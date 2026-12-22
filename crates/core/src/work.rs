@@ -49,6 +49,8 @@ pub struct Task {
     pub outcome: String,
     pub size: String,
     pub branch: String,
+    /// The architect's plan, as readable text; empty when none was made.
+    pub plan: String,
     pub paused_until: Option<i64>,
     pub pause_reason: String,
     pub created_at: i64,

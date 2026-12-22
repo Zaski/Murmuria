@@ -48,7 +48,10 @@ const GROUPS: { title: string; keys: string[] }[] = [
     keys: ["tools.script_languages", "tools.prefer_installed", "tools.installs", "tools.architect_may_choose"],
   },
   { title: "settings.usage", keys: ["usage.five_hour_budget_usd", "usage.weekly_budget_usd"] },
-  { title: "settings.team", keys: ["lead.model", "builder.model", "reviewer.model", "worktree.links"] },
+  {
+    title: "settings.team",
+    keys: ["lead.model", "architect.enabled", "architect.model", "builder.model", "reviewer.model", "worktree.links"],
+  },
 ];
 
 /** Global settings, or one project's: each row says where its value comes from and can go back to the global. */

@@ -335,6 +335,12 @@ function TaskCard({ task }: { task: Task }) {
         </p>
       )}
       {task.state === "done" && task.outcome && <p className="pre outcome">{task.outcome}</p>}
+      {task.plan && (
+        <details className="plan">
+          <summary>{t("task.plan")}</summary>
+          <p className="pre">{task.plan}</p>
+        </details>
+      )}
       {task.branch && (
         <p className="small">
           {t("task.branch")}: <code>{task.branch}</code>

@@ -1,4 +1,7 @@
-//! The pipeline: builders and reviewers work the tasks the lead creates.
+//! The pipeline: the architect, builders and reviewers work the tasks the lead creates.
+//!
+//! Flow: lead -> architect (plans every task that is not small; the plan stays on the task and shows in the panel)
+//! -> builders -> reviewers. The architect reads the project but changes nothing.
 //!
 //! One task at a time per project (and a few at most overall). In a Git repository each task gets its own worktree
 //! and branch, `task/<id>-<slug>`, so the owner's working copy is never touched; Murmuria commits there after the
@@ -37,6 +40,91 @@ pub struct BuildInput {
     pub git: bool,
     pub model: String,
     pub installs: String,
+    /// The architect's plan for the task, empty when there is none.
+    pub plan: String,
+}
+
+/// What the architect needs to plan one task.
+#[derive(Debug, Clone, Default)]
+pub struct PlanInput {
+    pub project_name: String,
+    pub task: Task,
+    pub preferences: String,
+    /// Whether the plan may name tools outside the owner's list (setting `tools.architect_may_choose`).
+    pub may_choose: bool,
+    pub cwd: PathBuf,
+    pub model: String,
+}
+
+/// A technical decision of the plan: what was chosen and why.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlanDecision {
+    pub title: String,
+    pub choice: String,
+    pub why: String,
+}
+
+/// A tool the plan relies on; `outside_list` when it is not one of the owner's preferred tools.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlanTool {
+    pub name: String,
+    pub why: String,
+    pub outside_list: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PlanOut {
+    pub summary: String,
+    pub decisions: Vec<PlanDecision>,
+    pub steps: Vec<String>,
+    pub tools: Vec<PlanTool>,
+    pub needs_user: String,
+    pub env: Envelope,
+}
+
+/// The plan as readable text, the way the panel and the builder see it. Tools outside the owner's list are left
+/// out unless the setting allows them: the architect's own say-so is not enough.
+pub fn render_plan(p: &PlanOut, may_choose: bool) -> String {
+    let mut out = String::new();
+    if !p.summary.trim().is_empty() {
+        out.push_str(p.summary.trim());
+        out.push_str("\n\n");
+    }
+    if !p.decisions.is_empty() {
+        out.push_str("Decisions:\n");
+        for d in &p.decisions {
+            out.push_str(&format!("- {}: {} — {}\n", d.title, d.choice, d.why));
+        }
+        out.push('\n');
+    }
+    if !p.steps.is_empty() {
+        out.push_str("Steps:\n");
+        for (i, s) in p.steps.iter().enumerate() {
+            out.push_str(&format!("{}. {s}\n", i + 1));
+        }
+        out.push('\n');
+    }
+    let tools: Vec<&PlanTool> = p
+        .tools
+        .iter()
+        .filter(|t| may_choose || !t.outside_list)
+        .collect();
+    if !tools.is_empty() {
+        out.push_str("Tools:\n");
+        for t in tools {
+            out.push_str(&format!(
+                "- {}{}: {}\n",
+                t.name,
+                if t.outside_list {
+                    " (outside the list)"
+                } else {
+                    ""
+                },
+                t.why
+            ));
+        }
+    }
+    out.trim_end().to_owned()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -72,6 +160,7 @@ pub struct ReviewOut {
 pub type WorkFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, CallError>> + Send + 'a>>;
 
 pub trait Worker: Send + Sync + 'static {
+    fn plan(&self, input: PlanInput) -> WorkFuture<'_, PlanOut>;
     fn build(&self, input: BuildInput) -> WorkFuture<'_, BuildOut>;
     fn review(&self, input: ReviewInput) -> WorkFuture<'_, ReviewOut>;
 }
@@ -80,6 +169,9 @@ pub trait Worker: Send + Sync + 'static {
 pub struct NoWorker;
 
 impl Worker for NoWorker {
+    fn plan(&self, _: PlanInput) -> WorkFuture<'_, PlanOut> {
+        Box::pin(async { Err(CallError::NotInstalled) })
+    }
     fn build(&self, _: BuildInput) -> WorkFuture<'_, BuildOut> {
         Box::pin(async { Err(CallError::NotInstalled) })
     }
@@ -87,6 +179,19 @@ impl Worker for NoWorker {
         Box::pin(async { Err(CallError::NotInstalled) })
     }
 }
+
+pub const ARCHITECT: &str = "You are the architect in Murmuria, a studio where a team of AI agents (starlings) builds what \
+the user asks. Between the project lead and the builders, you get one task and make the technical plan the builder \
+will follow. You read the project's files (you cannot change anything or run commands) and answer with:
+- decisions: the technical choices that matter (structure, libraries, formats, where code goes), each with what you \
+chose and why, grounded in what the project already does. No decision for things that are obvious.
+- steps: the ordered work a builder does, concrete enough to follow without guessing and small enough to check.
+- tools: the tools or languages the work needs, each with why. Follow the owner's tool preferences. outside_list is \
+true only for a tool that is not in the owner's list; you may use one only when the prompt says you may choose \
+outside the list, and then you must say why it is needed.
+- needs_user only when the plan cannot be made without a choice only the user can make; otherwise leave it empty.
+Keep to the task: do not widen its scope. Never put secrets, personal paths or private data in the plan. Write in \
+the language of the task.";
 
 pub const BUILDER: &str = "You are a builder in Murmuria, a studio where a team of AI agents (starlings) builds what \
 the user asks. You get one task. Do it completely in the current folder, then check it the way done_when says \
@@ -107,6 +212,20 @@ pub const REVIEWER: &str = "You are a reviewer in Murmuria. You get a task and t
 Check that the change does what the objective asks, meets done_when, works (you may run the project's checks), and \
 has no bugs, secrets or personal data. You cannot change files. Approve when it is right; otherwise list findings, \
 each one concrete and fixable, marked blocking, major or minor. Minor findings alone do not stop an approval.";
+
+fn plan_schema() -> Value {
+    let text = json!({"type": "string"});
+    json!({"type": "object", "additionalProperties": false,
+        "required": ["summary", "decisions", "steps", "tools", "needs_user"],
+        "properties": {"summary": text, "needs_user": text,
+            "steps": {"type": "array", "items": text},
+            "decisions": {"type": "array", "items": {"type": "object", "additionalProperties": false,
+                "required": ["title", "choice", "why"],
+                "properties": {"title": text, "choice": text, "why": text}}},
+            "tools": {"type": "array", "items": {"type": "object", "additionalProperties": false,
+                "required": ["name", "why", "outside_list"],
+                "properties": {"name": text, "why": text, "outside_list": {"type": "boolean"}}}}}})
+}
 
 fn build_schema() -> Value {
     let text = json!({"type": "string"});
@@ -171,6 +290,26 @@ const INSTALLERS: &[&str] = &[
     "Bash(shards install:*)",
 ];
 
+pub fn plan_prompt(i: &PlanInput) -> String {
+    let t = &i.task;
+    let mut p = format!(
+        "Project: {}\nTask #{}: {}\n\nObjective:\n{}\n\nDone when:\n{}\n",
+        i.project_name, t.id, t.title, t.objective, t.done_when
+    );
+    if !t.request.is_empty() {
+        p.push_str(&format!("\nThe user's own words:\n{}\n", t.request));
+    }
+    if !i.preferences.is_empty() {
+        p.push_str(&format!("\nTool preferences: {}\n", i.preferences));
+    }
+    p.push_str(if i.may_choose {
+        "You may choose tools outside the owner's list when the task needs it, saying why.\n"
+    } else {
+        "You may NOT choose tools outside the owner's list: plan with the list only.\n"
+    });
+    p
+}
+
 pub fn build_prompt(i: &BuildInput) -> String {
     let t = &i.task;
     let mut p = format!(
@@ -192,6 +331,12 @@ pub fn build_prompt(i: &BuildInput) -> String {
                 "do not install anything yourself; if the task needs a new tool, ask in needs_user",
         }
     ));
+    if !i.plan.is_empty() {
+        p.push_str(&format!(
+            "\nThe architect's plan (follow it; if it is wrong, say so in your summary):\n{}\n",
+            i.plan
+        ));
+    }
     if !i.git {
         p.push_str("\nThis folder is not a Git repository: your changes are final as soon as you make them.\n");
     }
@@ -231,6 +376,72 @@ pub struct ClaudeWorker {
 }
 
 impl Worker for ClaudeWorker {
+    fn plan(&self, i: PlanInput) -> WorkFuture<'_, PlanOut> {
+        Box::pin(async move {
+            let exe = self.exe.as_ref().ok_or(CallError::NotInstalled)?;
+            let mut deny: Vec<&str> = NEVER.to_vec();
+            deny.extend(INSTALLERS);
+            deny.extend(["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"]);
+            let args = vec![
+                "--append-system-prompt".into(),
+                ARCHITECT.into(),
+                "--tools".into(),
+                "Read,Glob,Grep".into(),
+                "--allowedTools".into(),
+                "Read,Glob,Grep".into(),
+                "--disallowedTools".into(),
+                deny.join(","),
+                "--json-schema".into(),
+                plan_schema().to_string(),
+            ];
+            let env = claude::run(claude::Call {
+                exe,
+                cwd: &i.cwd,
+                model: &i.model,
+                args,
+                prompt: plan_prompt(&i),
+                timeout: self.review_timeout,
+                track: Some((&self.procs, i.task.id)),
+            })
+            .await?;
+            let s = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().trim().to_owned();
+            let list = |k: &str| env.structured[k].as_array().cloned().unwrap_or_default();
+            Ok(PlanOut {
+                summary: if env.structured.is_null() {
+                    env.result.trim().to_owned()
+                } else {
+                    s(&env.structured, "summary")
+                },
+                decisions: list("decisions")
+                    .iter()
+                    .map(|d| PlanDecision {
+                        title: s(d, "title"),
+                        choice: s(d, "choice"),
+                        why: s(d, "why"),
+                    })
+                    .filter(|d| !d.title.is_empty())
+                    .collect(),
+                steps: list("steps")
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .map(|x| x.trim().to_owned())
+                    .filter(|x| !x.is_empty())
+                    .collect(),
+                tools: list("tools")
+                    .iter()
+                    .map(|t| PlanTool {
+                        name: s(t, "name"),
+                        why: s(t, "why"),
+                        outside_list: t["outside_list"].as_bool().unwrap_or(false),
+                    })
+                    .filter(|t| !t.name.is_empty())
+                    .collect(),
+                needs_user: s(&env.structured, "needs_user"),
+                env,
+            })
+        })
+    }
+
     fn build(&self, i: BuildInput) -> WorkFuture<'_, BuildOut> {
         Box::pin(async move {
             let exe = self.exe.as_ref().ok_or(CallError::NotInstalled)?;
@@ -362,6 +573,7 @@ pub struct TaskPatch {
     pub paused_until: Option<Option<i64>>,
     pub pause_reason: Option<String>,
     pub branch: Option<String>,
+    pub plan: Option<String>,
     /// Added to the objective, on a new paragraph (the user's answer to a question).
     pub objective_append: Option<String>,
 }
@@ -471,7 +683,7 @@ impl PipelineStore for Sqlite {
                state = coalesce(?1, state), stage = coalesce(?2, stage), outcome = coalesce(?3, outcome),
                waiting_for = coalesce(?4, waiting_for), review_round = coalesce(?5, review_round),
                paused_until = CASE WHEN ?6 THEN ?7 ELSE paused_until END, pause_reason = coalesce(?8, pause_reason),
-               branch = coalesce(?9, branch),
+               branch = coalesce(?9, branch), plan = coalesce(?13, plan),
                objective = CASE WHEN ?11 IS NULL THEN objective ELSE objective || char(10) || char(10) || ?11 END,
                updated_at = ?10
              WHERE id = ?12 RETURNING *",
@@ -488,6 +700,7 @@ impl PipelineStore for Sqlite {
         .bind(now)
         .bind(p.objective_append)
         .bind(id)
+        .bind(p.plan)
         .fetch_optional(&self.pool)
         .await
     }
@@ -1106,12 +1319,61 @@ async fn work<S: crate::api::Store>(
     } else {
         (folder.clone(), String::new())
     };
+    let may_choose = setting(&eff, "tools.architect_may_choose")
+        .as_bool()
+        .unwrap_or(false);
     let model = |k: &str| setting(&eff, k).as_str().unwrap_or("sonnet").to_owned();
     let installs = setting(&eff, "tools.installs")
         .as_str()
         .unwrap_or("ask")
         .to_owned();
     let preferences = crate::api::preferences(&eff);
+    // The architect plans what is not small, once: the plan stays with the task, and a task that comes back
+    // (a limit, a stop, an answer) keeps it.
+    if task.size != "small"
+        && task.plan.is_empty()
+        && setting(&eff, "architect.enabled").as_bool().unwrap_or(true)
+    {
+        patch(st, task.id, stage("planning")).await;
+        let planned = st
+            .pipeline
+            .worker
+            .plan(PlanInput {
+                project_name: p.name.clone(),
+                task: task.clone(),
+                preferences: preferences.clone(),
+                may_choose,
+                cwd: cwd.clone(),
+                model: model("architect.model"),
+            })
+            .await;
+        let planned = match planned {
+            Ok(o) => {
+                record(st, p.id, task.id, "architect", &o.env, true).await;
+                o
+            }
+            Err(e) => return Err(failure(st, p.id, task.id, e).await),
+        };
+        if let Some(stop) = halt(st, p.id, task.id).await {
+            return Err(stop);
+        }
+        if !planned.needs_user.is_empty() {
+            return Err(Stop::Waiting(planned.needs_user));
+        }
+        let text = render_plan(&planned, may_choose);
+        if !text.is_empty() {
+            task = patch(
+                st,
+                task.id,
+                TaskPatch {
+                    plan: Some(text),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or(task);
+        }
+    }
     let mut round = task.review_round;
     loop {
         let findings: Vec<String> = st
@@ -1144,6 +1406,7 @@ async fn work<S: crate::api::Store>(
                 git,
                 model: model("builder.model"),
                 installs: installs.clone(),
+                plan: task.plan.clone(),
             })
             .await;
         let built = match built {
@@ -1433,12 +1696,15 @@ mod tests {
     }
 
     type BuildFn = Box<dyn Fn(usize, &BuildInput) -> Result<BuildOut, CallError> + Send + Sync>;
+    type PlanFn = Box<dyn Fn(usize, &PlanInput) -> Result<PlanOut, CallError> + Send + Sync>;
     type ReviewFn = Box<dyn Fn(usize, &ReviewInput) -> Result<ReviewOut, CallError> + Send + Sync>;
 
     /// A worker that follows a script; `slow` makes each build take a moment, to stop it midway.
     struct Scripted {
         build: BuildFn,
         review: ReviewFn,
+        plan: PlanFn,
+        plans: AtomicUsize,
         builds: AtomicUsize,
         reviews: AtomicUsize,
         slow: bool,
@@ -1449,6 +1715,8 @@ mod tests {
             Self {
                 build,
                 review,
+                plan: Box::new(|_, _| Ok(planned("Use a small script"))),
+                plans: AtomicUsize::new(0),
                 builds: AtomicUsize::new(0),
                 reviews: AtomicUsize::new(0),
                 slow: false,
@@ -1457,6 +1725,10 @@ mod tests {
     }
 
     impl Worker for Scripted {
+        fn plan(&self, i: PlanInput) -> WorkFuture<'_, PlanOut> {
+            let n = self.plans.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { (self.plan)(n, &i) })
+        }
         fn build(&self, i: BuildInput) -> WorkFuture<'_, BuildOut> {
             let n = self.builds.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
@@ -1469,6 +1741,18 @@ mod tests {
         fn review(&self, i: ReviewInput) -> WorkFuture<'_, ReviewOut> {
             let n = self.reviews.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move { (self.review)(n, &i) })
+        }
+    }
+
+    fn planned(summary: &str) -> PlanOut {
+        PlanOut {
+            summary: summary.into(),
+            steps: vec!["Write tip.cr".into()],
+            env: Envelope {
+                model: "test".into(),
+                ..Default::default()
+            },
+            ..Default::default()
         }
     }
 
@@ -1629,6 +1913,158 @@ mod tests {
                 done.branch
             )]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_plan_hides_tools_outside_the_list_unless_the_owner_allows_them() {
+        let plan = PlanOut {
+            summary: "Small script".into(),
+            decisions: vec![PlanDecision {
+                title: "Language".into(),
+                choice: "Crystal".into(),
+                why: "first in the list".into(),
+            }],
+            steps: vec!["Write it".into(), "Run it".into()],
+            tools: vec![
+                PlanTool {
+                    name: "crystal".into(),
+                    why: "scripts".into(),
+                    outside_list: false,
+                },
+                PlanTool {
+                    name: "zig".into(),
+                    why: "speed".into(),
+                    outside_list: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let closed = render_plan(&plan, false);
+        assert!(closed.contains("Language: Crystal") && closed.contains("2. Run it"));
+        assert!(closed.contains("crystal") && !closed.contains("zig"));
+        let open = render_plan(&plan, true);
+        assert!(open.contains("zig (outside the list)"));
+        let p = plan_prompt(&PlanInput {
+            task: task("T"),
+            may_choose: false,
+            ..Default::default()
+        });
+        assert!(p.contains("may NOT choose"));
+    }
+
+    #[tokio::test]
+    async fn the_architect_plans_before_the_builder_and_the_plan_stays_on_the_task() {
+        let mut worker = Scripted::new(
+            Box::new(|_, i| {
+                assert!(i.plan.contains("Write tip.cr") && i.plan.contains("Use a small script"));
+                std::fs::write(i.cwd.join("tip.cr"), "puts 1\n").unwrap();
+                Ok(built("ok", "Add the tip calculator"))
+            }),
+            Box::new(|_, _| {
+                Ok(ReviewOut {
+                    approve: true,
+                    summary: "ok".into(),
+                    env: Envelope::default(),
+                    ..Default::default()
+                })
+            }),
+        );
+        worker.plan = Box::new(|_, i| {
+            assert!(!i.may_choose, "outside the list is off by default");
+            assert_eq!(i.model, "opus");
+            let mut p = planned("Use a small script");
+            p.tools.push(PlanTool {
+                name: "zig".into(),
+                why: "speed".into(),
+                outside_list: true,
+            });
+            Ok(p)
+        });
+        let (st, _, p, t, dir) = setup("pipe-architect", worker, "normal").await;
+        st.store
+            .set_setting(None, "architect.model", Some(&json!("opus")))
+            .await
+            .unwrap();
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "done");
+        assert!(done.plan.contains("Use a small script") && done.plan.contains("1. Write tip.cr"));
+        assert!(
+            !done.plan.contains("zig"),
+            "a tool outside the list is not kept"
+        );
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM runs WHERE project_id = ? AND role = 'architect'",
+        )
+        .bind(p)
+        .fetch_one(&st.store.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn small_tasks_and_a_disabled_architect_skip_the_plan() {
+        for (tag, size, off) in [
+            ("pipe-arch-small", "small", false),
+            ("pipe-arch-off", "normal", true),
+        ] {
+            let mut worker = Scripted::new(
+                Box::new(|_, i| {
+                    assert!(i.plan.is_empty());
+                    std::fs::write(i.cwd.join("a.txt"), "a\n").unwrap();
+                    Ok(built("ok", "Add a"))
+                }),
+                Box::new(|_, _| {
+                    Ok(ReviewOut {
+                        approve: true,
+                        ..Default::default()
+                    })
+                }),
+            );
+            worker.plan = Box::new(|_, _| panic!("no plan expected"));
+            let (st, _, _, t, dir) = setup(tag, worker, size).await;
+            if off {
+                st.store
+                    .set_setting(None, "architect.enabled", Some(&json!(false)))
+                    .await
+                    .unwrap();
+            }
+            let done = settle(&st, t).await;
+            assert_eq!((done.state.as_str(), done.plan.as_str()), ("done", ""));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_architect_question_waits_for_the_user_and_the_plan_is_made_once() {
+        let mut worker = Scripted::new(
+            Box::new(|_, i| {
+                std::fs::write(i.cwd.join("a.txt"), "a\n").unwrap();
+                Ok(built("ok", "Add a"))
+            }),
+            Box::new(|_, _| {
+                Ok(ReviewOut {
+                    approve: true,
+                    ..Default::default()
+                })
+            }),
+        );
+        worker.plan = Box::new(|n, _| {
+            let mut p = planned("Plan");
+            if n == 0 {
+                p.needs_user = "SQLite or files?".into();
+            }
+            Ok(p)
+        });
+        let (st, _, _, t, dir) = setup("pipe-arch-ask", worker, "normal").await;
+        let w = settle(&st, t).await;
+        assert_eq!(
+            (w.state.as_str(), w.waiting_for.as_str()),
+            ("waiting_user", "SQLite or files?")
+        );
+        assert!(w.plan.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

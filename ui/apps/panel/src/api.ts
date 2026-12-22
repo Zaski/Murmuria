@@ -47,6 +47,7 @@ export type Task = {
   outcome: string;
   size: "small" | "normal" | "large";
   branch: string;
+  plan: string;
   paused_until: number | null;
   pause_reason: string;
   created_at: number;

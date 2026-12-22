@@ -62,6 +62,17 @@ pub const KNOWN: &[Known] = &[
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
     },
     Known {
+        // The architect plans every task that is not small before a builder starts it.
+        key: "architect.enabled",
+        default: || json!(true),
+        valid: Value::is_boolean,
+    },
+    Known {
+        key: "architect.model",
+        default: || json!("sonnet"),
+        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+    },
+    Known {
         key: "builder.model",
         default: || json!("sonnet"),
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
