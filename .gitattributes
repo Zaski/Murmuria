@@ -1,0 +1,2 @@
+# sqlx checksums each migration: the same bytes on every system, or a database looks modified
+*.sql text eol=lf
