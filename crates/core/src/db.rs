@@ -321,4 +321,21 @@ pub mod tests {
         db.pool.close().await;
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// SQLite before 3.54.0 can leak memory through a crafted WAL file (RUSTSEC-2026-0459, CVE-2026-119375).
+    #[tokio::test]
+    async fn the_bundled_sqlite_has_the_wal_fix() {
+        let (db, dir) = store("version").await;
+        let version: String = sqlx::query_scalar("SELECT sqlite_version()")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let parts: Vec<u32> = version.split('.').filter_map(|p| p.parse().ok()).collect();
+        assert!(
+            parts.as_slice() >= [3, 54, 0].as_slice(),
+            "SQLite {version} is older than 3.54.0"
+        );
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

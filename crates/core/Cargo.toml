@@ -13,7 +13,7 @@ murmuria-api-types = { path = "../api-types" }
 axum = "0.8"
 serde.workspace = true
 serde_json.workspace = true
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs"] }
 
 [dev-dependencies]
