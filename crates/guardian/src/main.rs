@@ -1,8 +1,6 @@
 //! Murmuria's guardian (records 0001 and 0003): a Tauri 2 app that owns the tray icon, so Murmuria never runs
 //! unseen, the panic button (tray and Ctrl+Alt+Shift+M), the resource guard, the tree of every process Murmuria
 //! starts and the window that shows the panel the core serves. When the guardian exits or crashes, all of them die.
-//!
-//! The icons are the current Murmuria icon until the iconography is decided.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 

@@ -1,7 +1,8 @@
 //! The core's process. The guardian starts it. It serves the API on 127.0.0.1 only, on a port the system picks
 //! unless MURMURIA_PORT names one, and writes `core.json` (port and process id) in the data folder so the guardian
 //! and the interface can find it. The file is removed when the core stops. It also serves the interface: from
-//! MURMURIA_UI if set, else from the interface's build next to the sources (development).
+//! MURMURIA_UI if set, else from a `ui` folder next to the core (an installed copy), else from the interface's build
+//! next to the sources (development).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,14 +15,19 @@ use murmuria_core::{api, db, pipeline};
 use tower_http::services::{ServeDir, ServeFile};
 
 fn ui_dir() -> PathBuf {
-    std::env::var_os("MURMURIA_UI")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../ui/apps/panel/dist"
-            ))
-        })
+    if let Some(dir) = std::env::var_os("MURMURIA_UI") {
+        return PathBuf::from(dir);
+    }
+    let installed = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("ui")))
+        .filter(|d| d.join("index.html").is_file());
+    installed.unwrap_or_else(|| {
+        PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../ui/apps/panel/dist"
+        ))
+    })
 }
 
 #[tokio::main]

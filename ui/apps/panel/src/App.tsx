@@ -39,7 +39,7 @@ function Sidebar() {
   return (
     <nav className="sidebar" aria-label={t("app.projects")}>
       <div className="brand">
-        <Logo />
+        <img className="app-icon" src="/icon.svg" alt="" width="30" height="30" />
         <span>Murmuria</span>
       </div>
       <button className="primary wide" onClick={() => dialog.current?.showModal()}>
