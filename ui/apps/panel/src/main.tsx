@@ -40,9 +40,17 @@ const projectTab = createRoute({
     return <ProjectView id={Number(projectId)} tab={tab as Tab} />;
   },
 });
+const decisionPage = createRoute({
+  getParentRoute: () => root,
+  path: "/p/$projectId/decisions/$decisionId",
+  component: function DecisionRoute() {
+    const { projectId, decisionId } = decisionPage.useParams();
+    return <ProjectView id={Number(projectId)} tab="decisions" decision={Number(decisionId)} />;
+  },
+});
 const settings = createRoute({ getParentRoute: () => root, path: "/settings", component: GlobalSettings });
 
-const router = createRouter({ routeTree: root.addChildren([home, project, projectTab, settings]) });
+const router = createRouter({ routeTree: root.addChildren([home, project, decisionPage, projectTab, settings]) });
 
 declare module "@tanstack/react-router" {
   interface Register {

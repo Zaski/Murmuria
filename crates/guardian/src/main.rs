@@ -1,6 +1,6 @@
 //! Murmuria's guardian (records 0001 and 0003): a Tauri 2 app that owns the tray icon, so Murmuria never runs
-//! unseen, the panic button (tray and Ctrl+Alt+Shift+M; the app's button arrives with the interface), the resource
-//! guard and the tree of every process Murmuria starts. When the guardian exits or crashes, all of them die.
+//! unseen, the panic button (tray and Ctrl+Alt+Shift+M), the resource guard, the tree of every process Murmuria
+//! starts and the window that shows the panel the core serves. When the guardian exits or crashes, all of them die.
 //!
 //! The icons are the current Murmuria icon until the iconography is decided.
 
@@ -9,6 +9,8 @@
 mod texts;
 
 use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -49,8 +51,16 @@ impl Guardian {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The core and the guardian's own window (its web view's processes): panic and the guard never touch them.
     fn keep(&self) -> Vec<u32> {
-        self.core.into_iter().collect()
+        let under_core = self.core.map(processes::descendants).unwrap_or_default();
+        let mut keep: Vec<u32> = self.core.into_iter().collect();
+        keep.extend(
+            processes::descendants(std::process::id())
+                .into_iter()
+                .filter(|p| Some(*p) != self.core && !under_core.contains(p)),
+        );
+        keep
     }
 
     /// Everything Murmuria started except the core: what panic acts on.
@@ -89,6 +99,8 @@ fn press_panic(app: &AppHandle) {
             set_tooltip(app, g.texts.frozen);
         }
         PanicAction::KillAll => {
+            // The core stops taking tasks first, so nothing starts again behind the kill.
+            let _ = core_request("POST", "/api/panic");
             processes::kill_all(&work, &g.keep());
             s.panic_frozen.clear();
             let mode = s.guard.mode;
@@ -161,6 +173,44 @@ fn tick(app: &AppHandle) {
     set_tooltip(app, tip);
 }
 
+/// The core's port, from the `core.json` it writes in the data folder.
+fn core_port() -> Option<u16> {
+    let text = std::fs::read_to_string(murmuria_platform::data_dir().join("core.json")).ok()?;
+    let start = text.find("\"port\"")? + 6;
+    let digits: String = text[start..]
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok().filter(|p| *p != 0)
+}
+
+/// A small request to the core on 127.0.0.1; the status code, when it answers.
+fn core_request(method: &str, path: &str) -> Option<u16> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], core_port()?));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        addr.port()
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut head = [0u8; 12];
+    stream.read_exact(&mut head).ok()?;
+    std::str::from_utf8(&head[9..12]).ok()?.parse().ok()
+}
+
+/// The panel's address once the core answers, waiting a little for it to start.
+fn panel_url() -> Option<String> {
+    for _ in 0..40 {
+        if core_request("GET", "/api/health") == Some(200) {
+            return core_port().map(|p| format!("http://127.0.0.1:{p}/"));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    None
+}
+
 fn open_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -168,10 +218,24 @@ fn open_window(app: &AppHandle) {
         let _ = w.set_focus();
         return;
     }
-    let _ = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("Murmuria")
-        .inner_size(960.0, 640.0)
-        .build();
+    // Waiting for the core must not block the tray, so the window is built from another thread.
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let url = panel_url().and_then(|u| u.parse().ok()).map_or_else(
+            || WebviewUrl::App("index.html".into()),
+            WebviewUrl::External,
+        );
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if handle.get_webview_window("main").is_none() {
+                let _ = WebviewWindowBuilder::new(&handle, "main", url)
+                    .title("Murmuria")
+                    .inner_size(1280.0, 820.0)
+                    .min_inner_size(420.0, 520.0)
+                    .build();
+            }
+        });
+    });
 }
 
 /// Start the core from the guardian's own folder, if it is there. It belongs to the guardian's process tree.
@@ -248,6 +312,8 @@ fn main() {
                 resume_item,
                 wait_item,
             });
+            // Opening Murmuria shows the panel; closing the window keeps the guardian in the tray.
+            open_window(app.handle());
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 loop {

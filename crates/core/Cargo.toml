@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 murmuria-platform.workspace = true
 murmuria-api-types = { path = "../api-types" }
+murmuria-lookout = { path = "../lookout" }
 axum = { version = "0.8", features = ["ws"] }
 serde.workspace = true
 serde_json.workspace = true

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use murmuria_core::lead::{ClaudeLead, find_claude};
 use murmuria_core::work::WorkStore;
-use murmuria_core::{api, db};
+use murmuria_core::{api, db, pipeline};
 use tower_http::services::{ServeDir, ServeFile};
 
 fn ui_dir() -> PathBuf {
@@ -65,12 +65,23 @@ async fn main() -> ExitCode {
             "murmuria-core: the Claude Code CLI was not found; the lead cannot answer until it is installed"
         );
     }
+    let procs = murmuria_core::claude::Procs::default();
     let lead = ClaudeLead {
-        exe: claude,
+        exe: claude.clone(),
         scratch: data.join("scratch"),
         timeout: Duration::from_secs(20 * 60),
+        procs: procs.clone(),
     };
-    let state = api::AppState::new(db::Sqlite { pool }, Arc::new(lead));
+    let worker = pipeline::ClaudeWorker {
+        exe: claude,
+        procs: procs.clone(),
+        build_timeout: Duration::from_secs(45 * 60),
+        review_timeout: Duration::from_secs(20 * 60),
+    };
+    let state = api::AppState::new(db::Sqlite { pool }, Arc::new(lead)).with_pipeline(
+        pipeline::Pipeline::new(Arc::new(worker), procs.clone(), data.join("worktrees")),
+    );
+    pipeline::spawn(state.clone());
     // Answers that were pending when Murmuria stopped.
     for project in state
         .store
@@ -89,6 +100,8 @@ async fn main() -> ExitCode {
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(stop)
         .await;
+    // Nothing keeps running after the core: its agents stop with it.
+    murmuria_core::claude::kill_all(&procs);
     let _ = std::fs::remove_file(&runtime);
     match result {
         Ok(()) => ExitCode::SUCCESS,

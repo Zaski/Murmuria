@@ -51,6 +51,23 @@ pub const KNOWN: &[Known] = &[
         default: || json!("sonnet"),
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
     },
+    Known {
+        key: "builder.model",
+        default: || json!("sonnet"),
+        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+    },
+    Known {
+        key: "reviewer.model",
+        default: || json!("sonnet"),
+        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+    },
+    Known {
+        // Untracked paths of the project folder (private notes, local agent instructions) that every task's
+        // worktree gets too: folders are linked, files copied.
+        key: "worktree.links",
+        default: || json!([]),
+        valid: string_list,
+    },
 ];
 
 pub fn known(key: &str) -> Option<&'static Known> {

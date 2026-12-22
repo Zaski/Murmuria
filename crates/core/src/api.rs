@@ -19,15 +19,17 @@ use tokio::sync::broadcast;
 use crate::caps;
 use crate::db::{CapStore, NewCap, NewProject, Project, ProjectStore, Window, now_ms};
 use crate::lead::{Lead, LeadError, LeadInput};
+use crate::pipeline::{self, Pipeline, PipelineStore};
 use crate::settings;
 use crate::work::{
-    BACKLOG_KINDS, BACKLOG_STATES, BacklogEntry, BacklogPatch, Decision, LeadTurn, Message,
-    NewBacklog, ProjectSummary, Run, TASK_STATES, Task, WorkStore,
+    BACKLOG_KINDS, BACKLOG_STATES, BacklogEntry, BacklogPatch, Decision, DecisionOption,
+    DecisionStore, LeadTurn, Message, NewBacklog, NewDecision, ProjectSummary, Run, TASK_STATES,
+    Task, WorkStore,
 };
 
 /// Everything a request handler can reach.
-pub trait Store: ProjectStore + CapStore + WorkStore {}
-impl<T: ProjectStore + CapStore + WorkStore> Store for T {}
+pub trait Store: ProjectStore + CapStore + WorkStore + PipelineStore + DecisionStore {}
+impl<T: ProjectStore + CapStore + WorkStore + PipelineStore + DecisionStore> Store for T {}
 
 #[derive(Clone)]
 pub struct AppState<S> {
@@ -36,6 +38,7 @@ pub struct AppState<S> {
     pub lead: Arc<dyn Lead>,
     /// Projects whose lead is answering now.
     pub busy: Arc<Mutex<HashSet<i64>>>,
+    pub pipeline: Pipeline,
 }
 
 impl<S> AppState<S> {
@@ -45,7 +48,13 @@ impl<S> AppState<S> {
             events: broadcast::channel(256).0,
             lead,
             busy: Arc::default(),
+            pipeline: Pipeline::idle(),
         }
+    }
+
+    pub fn with_pipeline(mut self, pipeline: Pipeline) -> Self {
+        self.pipeline = pipeline;
+        self
     }
 
     /// Tell every open interface that something changed.
@@ -65,6 +74,44 @@ impl<S> AppState<S> {
     }
 }
 
+/// Only pages served from this computer may use the API. A browser always sends Host, and it must be a loopback
+/// name, which stops DNS rebinding; a browser's Origin, when sent, must be the page's own host, which stops other
+/// sites from calling the API or listening to its events. Clients that send neither (tests, the guardian) pass.
+async fn local_only(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    use axum::http::header::{HOST, ORIGIN};
+    let headers = req.headers();
+    let host = headers
+        .get(HOST)
+        .map(|h| h.to_str().unwrap_or("?"))
+        .unwrap_or_default();
+    let origin_ok = headers.get(ORIGIN).is_none_or(|o| {
+        o.to_str()
+            .ok()
+            .and_then(|o| o.strip_prefix("http://"))
+            .is_some_and(|o| o == host)
+    });
+    if (host.is_empty() || loopback(host)) && origin_ok {
+        next.run(req).await
+    } else {
+        fail(
+            StatusCode::FORBIDDEN,
+            "not_local",
+            "Only this computer may use Murmuria's API.",
+            None,
+        )
+        .into_response()
+    }
+}
+
+/// `127.0.0.1`, `localhost` or `[::1]`, with or without a port.
+fn loopback(host: &str) -> bool {
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    };
+    matches!(name, "127.0.0.1" | "localhost" | "[::1]")
+}
+
 pub fn router<S: Store>(state: AppState<S>) -> Router {
     Router::new()
         .route("/api/health", get(health))
@@ -73,7 +120,10 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
             "/api/projects",
             get(list_projects::<S>).post(create_project::<S>),
         )
-        .route("/api/projects/{id}", get(get_project::<S>))
+        .route(
+            "/api/projects/{id}",
+            get(get_project::<S>).patch(patch_project::<S>),
+        )
         .route("/api/projects/{id}/caps", get(project_caps::<S>))
         .route(
             "/api/projects/{id}/messages",
@@ -81,19 +131,33 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
         )
         .route("/api/projects/{id}/tasks", get(list_tasks::<S>))
         .route("/api/tasks/{id}", patch(update_task::<S>))
+        .route("/api/tasks/{id}/answer", post(answer_task::<S>))
+        .route("/api/tasks/{id}/findings", get(task_findings::<S>))
+        .route("/api/panic", post(panic::<S>))
         .route(
             "/api/projects/{id}/backlog",
             get(list_backlog::<S>).post(add_backlog::<S>),
         )
         .route("/api/backlog/{id}", patch(update_backlog::<S>))
-        .route("/api/projects/{id}/decisions", get(list_decisions::<S>))
+        .route(
+            "/api/projects/{id}/decisions",
+            get(list_decisions::<S>).post(add_decision::<S>),
+        )
+        .route(
+            "/api/decisions/{id}",
+            get(get_decision::<S>).patch(patch_decision::<S>),
+        )
         .route("/api/decisions/{id}/choose", post(choose::<S>))
+        .route("/api/decisions/{id}/feedback", post(send_feedback::<S>))
+        .route("/api/decision-options/{id}", patch(patch_option::<S>))
+        .route("/api/projects/{id}/media", get(media::<S>))
         .route(
             "/api/settings",
             get(get_settings::<S>).put(put_setting::<S>),
         )
         .route("/api/caps", post(add_cap::<S>))
         .route("/api/usage-events", post(usage_event::<S>))
+        .layer(axum::middleware::from_fn(local_only))
         .with_state(state)
 }
 
@@ -394,7 +458,7 @@ pub fn spawn_lead<S: Store>(st: AppState<S>, project: i64) {
     });
 }
 
-fn preferences(all: &[settings::Effective]) -> String {
+pub fn preferences(all: &[settings::Effective]) -> String {
     let get = |k: &str| {
         all.iter()
             .find(|e| e.key == k)
@@ -458,8 +522,21 @@ async fn lead_turn<S: Store>(
     {
         context.push_str(&format!("- backlog [{} {}] {}\n", b.kind, b.state, b.title));
     }
-    for d in decisions.iter().filter(|d| d.state != "decided").take(20) {
-        context.push_str(&format!("- decision waiting for the user: {}\n", d.title));
+    for d in decisions
+        .iter()
+        .filter(|d| d.state != "decided" && !d.superseded)
+        .take(20)
+    {
+        context.push_str(&format!(
+            "- decision #{} round {}{} waiting for the user: {}\n",
+            d.id,
+            d.round,
+            d.group_title
+                .as_ref()
+                .map(|g| format!(" (group «{g}»)"))
+                .unwrap_or_default(),
+            d.title
+        ));
     }
     let global = st.store.settings(None).await.unwrap_or_default();
     let own = st.store.settings(Some(project)).await.unwrap_or_default();
@@ -471,6 +548,7 @@ async fn lead_turn<S: Store>(
         .unwrap_or("sonnet")
         .to_owned();
     let input = LeadInput {
+        project_id: project,
         project_name: p.name.clone(),
         folder: p.folder.clone(),
         request: request.clone(),
@@ -522,6 +600,7 @@ async fn lead_turn<S: Store>(
             for kind in ["messages", "tasks", "backlog", "decisions", "projects"] {
                 st.emit(kind, project, json!({}));
             }
+            st.pipeline.kick();
             Ok(())
         }
         Err(e) => {
@@ -582,7 +661,95 @@ async fn update_task<S: Store>(
         .ok_or_else(not_found)?;
     st.emit("tasks", t.project_id, json!({}));
     st.emit("projects", t.project_id, json!({}));
+    st.pipeline.kick();
     Ok(Json(t))
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    text: String,
+}
+
+/// The user answers what a builder asked: the answer joins the objective and the task goes back to the queue.
+async fn answer_task<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(a): Json<Answer>,
+) -> Result<Json<Task>, Failure> {
+    let text = a.text.trim();
+    if text.is_empty() {
+        return Err(invalid("text", "Write an answer"));
+    }
+    let t = st
+        .store
+        .task(id)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    let q = if t.waiting_for.is_empty() {
+        String::new()
+    } else {
+        format!("Question: {}\n", t.waiting_for)
+    };
+    let t = st
+        .store
+        .patch_task(
+            id,
+            pipeline::TaskPatch {
+                state: Some("todo".into()),
+                stage: Some("queued".into()),
+                waiting_for: Some(String::new()),
+                objective_append: Some(format!("{q}The user answered: {text}")),
+                paused_until: Some(None),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    st.emit("tasks", t.project_id, json!({}));
+    st.emit("projects", t.project_id, json!({}));
+    st.pipeline.kick();
+    Ok(Json(t))
+}
+
+async fn task_findings<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, Failure> {
+    let rows: Vec<(String, String)> = st.store.open_findings(id).await.map_err(database)?;
+    Ok(Json(json!(
+        rows.into_iter()
+            .map(|(s, t)| json!({"severity": s, "text": t}))
+            .collect::<Vec<_>>()
+    )))
+}
+
+/// The panic button: every project stops taking work and every running agent is stopped now.
+async fn panic<S: Store>(State(st): State<AppState<S>>) -> Result<Json<Value>, Failure> {
+    let killed = pipeline::panic(&st).await;
+    st.emit("projects", 0, json!({"panic": true}));
+    Ok(Json(json!({"stopped": killed})))
+}
+
+#[derive(Deserialize)]
+struct ProjectPatch {
+    autorun: Option<bool>,
+}
+
+async fn patch_project<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(p): Json<ProjectPatch>,
+) -> Result<Json<Project>, Failure> {
+    must_exist(&st, id).await?;
+    if let Some(on) = p.autorun {
+        st.store.set_autorun(Some(id), on).await.map_err(database)?;
+    }
+    let project = must_exist(&st, id).await?;
+    st.emit("projects", id, json!({}));
+    st.pipeline.kick();
+    Ok(Json(project))
 }
 
 // ---- Backlog --------------------------------------------------------------------------------------------------
@@ -694,6 +861,198 @@ async fn choose<S: Store>(
     Ok(Json(d))
 }
 
+async fn add_decision<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(d): Json<NewDecision>,
+) -> Result<(StatusCode, Json<Decision>), Failure> {
+    must_exist(&st, id).await?;
+    if d.title.trim().is_empty() {
+        return Err(invalid("title", "Give the decision a title"));
+    }
+    if d.options.len() < 2 || d.options.iter().any(|o| o.label.trim().is_empty()) {
+        return Err(invalid(
+            "options",
+            "A decision needs at least two labelled options",
+        ));
+    }
+    if d.options.iter().any(|o| !media_path_ok(&o.media)) {
+        return Err(invalid(
+            "media",
+            "A picture must be a relative path inside the project's folder",
+        ));
+    }
+    let d = st.store.add_decision(id, d).await.map_err(database)?;
+    st.emit("decisions", id, json!({}));
+    st.emit("projects", id, json!({}));
+    Ok((StatusCode::CREATED, Json(d)))
+}
+
+async fn get_decision<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Decision>, Failure> {
+    st.store
+        .decision(id)
+        .await
+        .map_err(database)?
+        .map(Json)
+        .ok_or_else(not_found)
+}
+
+#[derive(Deserialize)]
+struct DecisionPatch {
+    comment: String,
+}
+
+async fn patch_decision<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(p): Json<DecisionPatch>,
+) -> Result<Json<Decision>, Failure> {
+    let d = st
+        .store
+        .set_comment(id, &p.comment)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    st.emit("decisions", d.project_id, json!({"decision": d.id}));
+    Ok(Json(d))
+}
+
+#[derive(Deserialize)]
+struct OptionPatch {
+    starred: Option<bool>,
+    note: Option<String>,
+}
+
+async fn patch_option<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(p): Json<OptionPatch>,
+) -> Result<Json<DecisionOption>, Failure> {
+    let o = st
+        .store
+        .patch_option(id, p.starred, p.note)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    if let Ok(Some(d)) = st.store.decision(o.decision_id).await {
+        st.emit("decisions", d.project_id, json!({"decision": d.id}));
+    }
+    Ok(Json(o))
+}
+
+/// The owner's stars, notes and comment go to the lead, who answers with the decision's next round.
+async fn send_feedback<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Decision>, Failure> {
+    let d = st
+        .store
+        .decision(id)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    let mut text = format!(
+        "Feedback on decision #{} «{}» (round {}), without choosing yet:\n",
+        d.id, d.title, d.round
+    );
+    if !d.comment.trim().is_empty() {
+        text.push_str(&format!("General: {}\n", d.comment.trim()));
+    }
+    for o in &d.options {
+        if o.starred || !o.note.trim().is_empty() {
+            text.push_str(&format!(
+                "- {}{}{}\n",
+                o.label,
+                if o.starred { " ★" } else { "" },
+                if o.note.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", o.note.trim())
+                }
+            ));
+        }
+    }
+    let _ = st
+        .store
+        .add_message(d.project_id, "user", "text", &text)
+        .await;
+    let _ = st.store.feedback_sent(id).await;
+    for kind in ["decisions", "messages", "projects"] {
+        st.emit(kind, d.project_id, json!({}));
+    }
+    spawn_lead(st.clone(), d.project_id);
+    let d = st
+        .store
+        .decision(id)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    Ok(Json(d))
+}
+
+/// A relative path with no way out of the folder.
+fn media_path_ok(p: &str) -> bool {
+    let p = p.trim();
+    p.is_empty()
+        || (!p.starts_with(['/', '\\'])
+            && !p.contains(':')
+            && !p.split(['/', '\\']).any(|part| part == ".."))
+}
+
+#[derive(Deserialize)]
+struct MediaQuery {
+    path: String,
+}
+
+/// A picture from the project's folder, for decision options. Pictures only, and never outside the folder.
+async fn media<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Query(q): Query<MediaQuery>,
+) -> Result<Response, Failure> {
+    let p = must_exist(&st, id).await?;
+    let folder = p
+        .folder
+        .map(std::path::PathBuf::from)
+        .ok_or_else(not_found)?;
+    if q.path.trim().is_empty() || !media_path_ok(&q.path) {
+        return Err(invalid("path", "Not a path inside the project's folder"));
+    }
+    let ext = q.path.rsplit('.').next().unwrap_or_default().to_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        _ => return Err(invalid("path", "Only pictures can be shown")),
+    };
+    let base = folder.canonicalize().map_err(|_| not_found())?;
+    let file = base
+        .join(q.path.trim())
+        .canonicalize()
+        .map_err(|_| not_found())?;
+    if !file.starts_with(&base) {
+        return Err(not_found());
+    }
+    let bytes = tokio::fs::read(&file).await.map_err(|_| not_found())?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, mime),
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+            ),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 // ---- Settings -------------------------------------------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -778,6 +1137,7 @@ mod tests {
                     tasks: vec![NewTask {
                         title: "Do it".into(),
                         objective: input.request.clone(),
+                        size: "normal".into(),
                         done_when: "Done".into(),
                     }],
                     backlog: vec![NewBacklog {
@@ -1040,6 +1400,174 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    #[tokio::test]
+    async fn only_this_computers_pages_may_use_the_api() {
+        let (db, _dir) = store("api-local").await;
+        let app = router(AppState::new(db, Arc::new(Silent)));
+        let status = |host: &'static str, origin: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut req = Request::builder().method("POST").uri("/api/panic");
+                if !host.is_empty() {
+                    req = req.header("host", host);
+                }
+                if let Some(o) = origin {
+                    req = req.header("origin", o);
+                }
+                let res = app.oneshot(req.body(Body::empty()).expect("request")).await;
+                res.expect("response").status()
+            }
+        };
+        assert_eq!(status("127.0.0.1:4000", None).await, StatusCode::OK);
+        assert_eq!(
+            status("localhost:4000", Some("http://localhost:4000")).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status("[::1]:4000", Some("http://[::1]:4000")).await,
+            StatusCode::OK
+        );
+        assert_eq!(status("", None).await, StatusCode::OK);
+        // Another site in the user's browser, and DNS rebinding.
+        assert_eq!(
+            status("127.0.0.1:4000", Some("https://evil.example")).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status("127.0.0.1:4000", Some("null")).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status("evil.example:4000", None).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status("localhost.evil.example", None).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn decisions_go_in_groups_and_rounds_with_notes_stars_and_pictures() {
+        let (db, dir) = store("api-decisions").await;
+        let folder = dir.join("alpha");
+        std::fs::create_dir_all(folder.join("art")).unwrap();
+        std::fs::write(
+            folder.join("art/a.svg"),
+            "<svg xmlns='http://www.w3.org/2000/svg'/>",
+        )
+        .unwrap();
+        std::fs::write(folder.join("notes.txt"), "not a picture").unwrap();
+        let app = router(AppState::new(db, Arc::new(Silent)));
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha", "folder": folder.to_string_lossy()})),
+        )
+        .await;
+        let id = &p["id"];
+        let url = format!("/api/projects/{id}/decisions");
+        let bad = json!({"title": "Logo", "options": [{"label": "A", "media": "../secret.png"}, {"label": "B"}]});
+        assert_eq!(
+            call(&app, "POST", &url, Some(bad)).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let (status, d1) = call(
+            &app,
+            "POST",
+            &url,
+            Some(json!({"title": "Logo", "group": "Iconography", "context": "The mark",
+                "options": [{"label": "A", "media": "art/a.svg"}, {"label": "B", "body": "Plain"}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(
+            (d1["round"].as_i64(), d1["group_title"].as_str()),
+            (Some(1), Some("Iconography"))
+        );
+        let (o1, o2) = (&d1["options"][0]["id"], &d1["options"][1]["id"]);
+        call(
+            &app,
+            "PATCH",
+            &format!("/api/decision-options/{o1}"),
+            Some(json!({"starred": true})),
+        )
+        .await;
+        let (_, o) = call(
+            &app,
+            "PATCH",
+            &format!("/api/decision-options/{o2}"),
+            Some(json!({"note": "thinner lines"})),
+        )
+        .await;
+        assert_eq!(
+            (o["note"].as_str(), o["starred"].as_bool()),
+            (Some("thinner lines"), Some(false))
+        );
+        let did = &d1["id"];
+        call(
+            &app,
+            "PATCH",
+            &format!("/api/decisions/{did}"),
+            Some(json!({"comment": "closer to A"})),
+        )
+        .await;
+        let (status, sent) = call(
+            &app,
+            "POST",
+            &format!("/api/decisions/{did}/feedback"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(sent["feedback_sent_at"].is_i64());
+        let (_, msgs) = call(&app, "GET", &format!("/api/projects/{id}/messages"), None).await;
+        let last = msgs["messages"].as_array().unwrap().last().unwrap()["body"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            last.contains("General: closer to A")
+                && last.contains("- A ★")
+                && last.contains("- B: thinner lines")
+        );
+        // The next round keeps the group and makes the first one history.
+        let (_, d2) = call(
+            &app,
+            "POST",
+            &url,
+            Some(json!({"title": "Logo", "iterates": did, "options": [{"label": "A2"}, {"label": "A3"}]})),
+        )
+        .await;
+        assert_eq!(
+            (d2["round"].as_i64(), d2["group_title"].as_str()),
+            (Some(2), Some("Iconography"))
+        );
+        assert_eq!(&d2["previous_id"], did);
+        let (_, first) = call(&app, "GET", &format!("/api/decisions/{did}"), None).await;
+        assert_eq!(first["superseded"].as_bool(), Some(true));
+        // Pictures come from the project's folder only.
+        let pic = Request::builder()
+            .uri(format!("/api/projects/{id}/media?path=art/a.svg"))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(pic).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["content-type"], "image/svg+xml");
+        for bad in ["notes.txt", "../alpha/art/a.svg", "missing.png"] {
+            let (status, _) = call(
+                &app,
+                "GET",
+                &format!("/api/projects/{id}/media?path={bad}"),
+                None,
+            )
+            .await;
+            assert_ne!(status, StatusCode::OK, "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

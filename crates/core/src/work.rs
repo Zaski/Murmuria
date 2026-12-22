@@ -33,7 +33,7 @@ pub struct Message {
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, sqlx::FromRow)]
 pub struct Task {
     pub id: i64,
     pub project_id: i64,
@@ -47,6 +47,10 @@ pub struct Task {
     pub review_round: i64,
     pub waiting_for: String,
     pub outcome: String,
+    pub size: String,
+    pub branch: String,
+    pub paused_until: Option<i64>,
+    pub pause_reason: String,
     pub created_at: i64,
     pub updated_at: i64,
     pub state_changed_at: i64,
@@ -59,6 +63,13 @@ pub struct NewTask {
     pub objective: String,
     #[serde(default)]
     pub done_when: String,
+    /// small (no review by another agent), normal or large.
+    #[serde(default = "normal")]
+    pub size: String,
+}
+
+fn normal() -> String {
+    "normal".into()
 }
 
 pub const TASK_STATES: &[&str] = &[
@@ -114,6 +125,12 @@ pub struct DecisionOption {
     pub label: String,
     pub pros: String,
     pub cons: String,
+    pub body: String,
+    /// A picture: a path inside the project's folder.
+    pub media: String,
+    /// The owner's note on this option.
+    pub note: String,
+    pub starred: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
@@ -125,25 +142,48 @@ pub struct Decision {
     pub state: String,
     pub decided_by: Option<String>,
     pub chosen: Option<i64>,
+    pub group_id: Option<i64>,
+    pub group_title: Option<String>,
+    pub context: String,
+    /// Decisions are iterated in rounds; previous_id is the round this one revises.
+    pub round: i64,
+    pub previous_id: Option<i64>,
+    /// The owner's general comment on this round.
+    pub comment: String,
+    pub feedback_sent_at: Option<i64>,
+    /// A later round revises this one: it is history.
+    pub superseded: bool,
     pub created_at: i64,
     pub updated_at: i64,
     #[sqlx(skip)]
     pub options: Vec<DecisionOption>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct NewOption {
     pub label: String,
     #[serde(default)]
     pub pros: String,
     #[serde(default)]
     pub cons: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub media: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct NewDecision {
     pub title: String,
     pub options: Vec<NewOption>,
+    /// The group's title; empty for none (a new round keeps its previous round's group).
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub context: String,
+    /// The id of the decision this round revises; 0 or absent for a new decision.
+    #[serde(default)]
+    pub iterates: Option<i64>,
 }
 
 /// What one agent call cost.
@@ -174,6 +214,167 @@ pub struct LeadTurn {
     pub backlog: Vec<NewBacklog>,
     pub decisions: Vec<NewDecision>,
     pub session_id: Option<String>,
+}
+
+/// A decision with its group's title and whether a later round revises it (a literal, for `concat!`).
+macro_rules! decision_select {
+    () => {
+        "SELECT d.*, g.title AS group_title,
+           EXISTS (SELECT 1 FROM decisions n WHERE n.previous_id = d.id) AS superseded
+         FROM decisions d LEFT JOIN decision_groups g ON g.id = d.group_id"
+    };
+}
+
+/// Store a decision (or a new round of one) with its options, inside a transaction.
+async fn insert_decision(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    project: i64,
+    d: &NewDecision,
+    now: i64,
+) -> Result<i64, sqlx::Error> {
+    // A new round: only of a decision of the same project; it keeps that decision's group.
+    let previous: Option<(i64, i64, Option<i64>)> = match d.iterates.filter(|i| *i > 0) {
+        Some(prev) => {
+            sqlx::query_as(
+                "SELECT id, round, group_id FROM decisions WHERE id = ? AND project_id = ?",
+            )
+            .bind(prev)
+            .bind(project)
+            .fetch_optional(&mut **tx)
+            .await?
+        }
+        None => None,
+    };
+    let group = if d.group.trim().is_empty() {
+        previous.and_then(|p| p.2)
+    } else {
+        sqlx::query("INSERT INTO decision_groups(project_id, title, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
+            .bind(project)
+            .bind(d.group.trim())
+            .bind(now)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query_scalar("SELECT id FROM decision_groups WHERE project_id = ? AND title = ?")
+            .bind(project)
+            .bind(d.group.trim())
+            .fetch_optional(&mut **tx)
+            .await?
+    };
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO decisions(project_id, title, group_id, context, round, previous_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+    )
+    .bind(project)
+    .bind(d.title.trim())
+    .bind(group)
+    .bind(d.context.trim())
+    .bind(previous.map(|p| p.1 + 1).unwrap_or(1))
+    .bind(previous.map(|p| p.0))
+    .bind(now)
+    .bind(now)
+    .fetch_one(&mut **tx)
+    .await?;
+    for o in &d.options {
+        sqlx::query("INSERT INTO decision_options(decision_id, label, pros, cons, body, media) VALUES (?, ?, ?, ?, ?, ?)")
+            .bind(id)
+            .bind(o.label.trim())
+            .bind(o.pros.trim())
+            .bind(o.cons.trim())
+            .bind(o.body.trim())
+            .bind(o.media.trim())
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(id)
+}
+
+/// Decisions one by one: what the owner writes on them and new ones from agents or tools.
+pub trait DecisionStore: Clone + Send + Sync + 'static {
+    fn decision(
+        &self,
+        id: i64,
+    ) -> impl Future<Output = Result<Option<Decision>, sqlx::Error>> + Send;
+    fn add_decision(
+        &self,
+        project: i64,
+        d: NewDecision,
+    ) -> impl Future<Output = Result<Decision, sqlx::Error>> + Send;
+    fn patch_option(
+        &self,
+        id: i64,
+        starred: Option<bool>,
+        note: Option<String>,
+    ) -> impl Future<Output = Result<Option<DecisionOption>, sqlx::Error>> + Send;
+    fn set_comment(
+        &self,
+        id: i64,
+        comment: &str,
+    ) -> impl Future<Output = Result<Option<Decision>, sqlx::Error>> + Send;
+    fn feedback_sent(&self, id: i64) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+}
+
+impl DecisionStore for Sqlite {
+    async fn decision(&self, id: i64) -> Result<Option<Decision>, sqlx::Error> {
+        let d: Option<Decision> = sqlx::query_as(concat!(decision_select!(), " WHERE d.id = ?"))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(mut d) = d else { return Ok(None) };
+        d.options =
+            sqlx::query_as("SELECT * FROM decision_options WHERE decision_id = ? ORDER BY id")
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(Some(d))
+    }
+
+    async fn add_decision(&self, project: i64, d: NewDecision) -> Result<Decision, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let id = insert_decision(&mut tx, project, &d, now_ms()).await?;
+        tx.commit().await?;
+        self.decision(id).await?.ok_or(sqlx::Error::RowNotFound)
+    }
+
+    async fn patch_option(
+        &self,
+        id: i64,
+        starred: Option<bool>,
+        note: Option<String>,
+    ) -> Result<Option<DecisionOption>, sqlx::Error> {
+        sqlx::query_as(
+            "UPDATE decision_options SET starred = coalesce(?, starred), note = coalesce(?, note) WHERE id = ? RETURNING *",
+        )
+        .bind(starred)
+        .bind(note)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    async fn set_comment(&self, id: i64, comment: &str) -> Result<Option<Decision>, sqlx::Error> {
+        let n = sqlx::query("UPDATE decisions SET comment = ?, updated_at = ? WHERE id = ?")
+            .bind(comment)
+            .bind(now_ms())
+            .bind(id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if n == 0 {
+            return Ok(None);
+        }
+        self.decision(id).await
+    }
+
+    async fn feedback_sent(&self, id: i64) -> Result<(), sqlx::Error> {
+        let now = now_ms();
+        sqlx::query("UPDATE decisions SET feedback_sent_at = ?, updated_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(now)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+    }
 }
 
 pub trait WorkStore: Clone + Send + Sync + 'static {
@@ -393,9 +594,10 @@ impl WorkStore for Sqlite {
     }
 
     async fn decisions(&self, project: i64) -> Result<Vec<Decision>, sqlx::Error> {
-        let mut all: Vec<Decision> = sqlx::query_as(
-            "SELECT * FROM decisions WHERE project_id = ? ORDER BY state = 'decided', id DESC",
-        )
+        let mut all: Vec<Decision> = sqlx::query_as(concat!(
+            decision_select!(),
+            " WHERE d.project_id = ? ORDER BY d.state = 'decided', d.id DESC"
+        ))
         .bind(project)
         .fetch_all(&self.pool)
         .await?;
@@ -490,14 +692,19 @@ impl WorkStore for Sqlite {
         let mut tx = self.pool.begin().await?;
         for task in &t.tasks {
             sqlx::query(
-                "INSERT INTO tasks(project_id, title, objective, done_when, request, created_at, updated_at, state_changed_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO tasks(project_id, title, objective, done_when, request, size, created_at, updated_at, state_changed_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(t.project_id)
             .bind(task.title.trim())
             .bind(task.objective.trim())
             .bind(task.done_when.trim())
             .bind(&t.request)
+            .bind(if ["small", "normal", "large"].contains(&task.size.as_str()) {
+                task.size.as_str()
+            } else {
+                "normal"
+            })
             .bind(now)
             .bind(now)
             .bind(now)
@@ -523,27 +730,10 @@ impl WorkStore for Sqlite {
             .await?;
         }
         for d in &t.decisions {
-            if d.options.len() < 2 {
+            if d.options.len() < 2 || d.title.trim().is_empty() {
                 continue;
             }
-            let id: i64 = sqlx::query_scalar(
-                "INSERT INTO decisions(project_id, title, created_at, updated_at) VALUES (?, ?, ?, ?) RETURNING id",
-            )
-            .bind(t.project_id)
-            .bind(d.title.trim())
-            .bind(now)
-            .bind(now)
-            .fetch_one(&mut *tx)
-            .await?;
-            for o in &d.options {
-                sqlx::query("INSERT INTO decision_options(decision_id, label, pros, cons) VALUES (?, ?, ?, ?)")
-                    .bind(id)
-                    .bind(o.label.trim())
-                    .bind(o.pros.trim())
-                    .bind(o.cons.trim())
-                    .execute(&mut *tx)
-                    .await?;
-            }
+            insert_decision(&mut tx, t.project_id, d, now).await?;
         }
         if let Some(session) = &t.session_id {
             sqlx::query(
@@ -626,6 +816,7 @@ mod tests {
             tasks: vec![NewTask {
                 title: "Login form".into(),
                 objective: "A form".into(),
+                size: "normal".into(),
                 done_when: "It logs in".into(),
             }],
             backlog: vec![
@@ -649,13 +840,16 @@ mod tests {
                         label: "Strict".into(),
                         pros: String::new(),
                         cons: String::new(),
+                        ..Default::default()
                     },
                     NewOption {
                         label: "Loose".into(),
                         pros: String::new(),
                         cons: String::new(),
+                        ..Default::default()
                     },
                 ],
+                ..Default::default()
             }],
             session_id: Some("s-1".into()),
         })

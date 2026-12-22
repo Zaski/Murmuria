@@ -101,6 +101,62 @@ const es = {
   "lang.down": "Bajar",
   "lang.remove": "Quitar",
   "caps.weekly": "Límite semanal",
+  "notice.task_done": "✓ Tarea #{id} «{title}» terminada y revisada. Está en la rama {branch}: fusiónala cuando quieras.",
+  "notice.task_done_here": "✓ Tarea #{id} «{title}» terminada.",
+  "notice.task_waiting": "La tarea #{id} «{title}» necesita una respuesta tuya. La tienes en el tablero.",
+  "notice.task_blocked": "La tarea #{id} «{title}» se ha bloqueado. El motivo está en el tablero.",
+  "stage.queued": "En cola",
+  "stage.preparing": "Preparando",
+  "stage.building": "Construyendo",
+  "stage.fixing": "Corrigiendo",
+  "stage.checking": "Comprobando",
+  "stage.reviewing": "En revisión",
+  "stage.committing": "Guardando en su rama",
+  "stage.stopped": "Parada",
+  "stage.waiting": "Esperándote",
+  "stage.blocked": "Bloqueada",
+  "stage.done": "Hecha",
+  "task.round": "Revisión {n} de 3",
+  "task.small": "Vía rápida",
+  "task.branch": "Rama",
+  "task.answer": "Tu respuesta",
+  "task.send": "Responder",
+  "task.why": "Motivo",
+  "task.findings": "Lo que pidió la revisión",
+  "task.outcome": "Resultado",
+  "task.limit": "En espera por el límite de uso: se reintenta sola.",
+  "task.cli": "No encuentro Claude Code: se reintenta en unos minutos.",
+  "project.stopped": "Parado",
+  "project.pause": "Pausar el equipo",
+  "project.resume": "Reanudar el equipo",
+  "project.noFolder": "Sin carpeta: el equipo aún no puede trabajar",
+  "app.panic": "Parar todo",
+  "app.panicTitle": "Para ya a todos los agentes y deja de coger tareas en todos los proyectos",
+  "app.panicDone": "Todo parado. Reanuda cada proyecto cuando quieras.",
+  "decisions.round": "Ronda {n}",
+  "decisions.current": "actual",
+  "decisions.noGroup": "Sueltas",
+  "decisions.star": "Favorita",
+  "decisions.note": "Nota",
+  "decisions.notePlaceholder": "Qué cambiarías de esta opción…",
+  "decisions.comment": "Comentario general",
+  "decisions.commentPlaceholder": "Lo que quieras decir de todas las opciones a la vez…",
+  "decisions.again": "Pedir otra ronda",
+  "decisions.sent": "Feedback enviado: el jefe de proyecto prepara la siguiente ronda.",
+  "decisions.back": "Todas las decisiones",
+  "decisions.rounds": "{n} rondas",
+  "decisions.hint": "Marca favoritas, deja notas o un comentario general y pide otra ronda; o elige una opción para cerrarla.",
+  "decisions.waitingFeedback": "Esperando la siguiente ronda",
+  "decisions.past": "Ronda anterior: solo lectura.",
+  "settings.team": "Equipo",
+  "settings.builder.model": "Modelo de los constructores",
+  "settings.reviewer.model": "Modelo de los revisores",
+  "settings.worktree.links": "Rutas locales que reciben las tareas",
+  "settings.worktree.linksHint": "Cada tarea trabaja en su propia copia del repositorio. Aquí van las rutas sin versionar de la carpeta del proyecto que también necesita ver (notas privadas, instrucciones locales): las carpetas se enlazan y los archivos se copian.",
+  "settings.language": "Idioma del panel",
+  "settings.language.system": "El del sistema",
+  "settings.language.es": "Español",
+  "settings.language.en": "English",
   "time.now": "ahora",
 };
 
@@ -207,12 +263,77 @@ const en: Record<Key, string> = {
   "lang.down": "Down",
   "lang.remove": "Remove",
   "caps.weekly": "Weekly cap",
+  "notice.task_done": "✓ Task #{id} «{title}» is done and reviewed. It is on branch {branch}: merge it when you like.",
+  "notice.task_done_here": "✓ Task #{id} «{title}» is done.",
+  "notice.task_waiting": "Task #{id} «{title}» needs an answer from you. It is on the board.",
+  "notice.task_blocked": "Task #{id} «{title}» is blocked. The reason is on the board.",
+  "stage.queued": "Queued",
+  "stage.preparing": "Preparing",
+  "stage.building": "Building",
+  "stage.fixing": "Fixing",
+  "stage.checking": "Checking",
+  "stage.reviewing": "In review",
+  "stage.committing": "Saving to its branch",
+  "stage.stopped": "Stopped",
+  "stage.waiting": "Waiting for you",
+  "stage.blocked": "Blocked",
+  "stage.done": "Done",
+  "task.round": "Review {n} of 3",
+  "task.small": "Fast lane",
+  "task.branch": "Branch",
+  "task.answer": "Your answer",
+  "task.send": "Answer",
+  "task.why": "Reason",
+  "task.findings": "What the review asked for",
+  "task.outcome": "Result",
+  "task.limit": "Waiting for the usage limit: it retries on its own.",
+  "task.cli": "Claude Code is not found: it retries in a few minutes.",
+  "project.stopped": "Stopped",
+  "project.pause": "Pause the team",
+  "project.resume": "Resume the team",
+  "project.noFolder": "No folder: the team cannot work yet",
+  "app.panic": "Stop everything",
+  "app.panicTitle": "Stop every agent now and take no more tasks in any project",
+  "app.panicDone": "Everything stopped. Resume each project when you like.",
+  "decisions.round": "Round {n}",
+  "decisions.current": "current",
+  "decisions.noGroup": "Ungrouped",
+  "decisions.star": "Favourite",
+  "decisions.note": "Note",
+  "decisions.notePlaceholder": "What you would change in this option…",
+  "decisions.comment": "General comment",
+  "decisions.commentPlaceholder": "Anything about all the options at once…",
+  "decisions.again": "Ask for another round",
+  "decisions.sent": "Feedback sent: the project lead prepares the next round.",
+  "decisions.back": "All decisions",
+  "decisions.rounds": "{n} rounds",
+  "decisions.hint": "Star favourites, leave notes or a general comment and ask for another round; or choose an option to close it.",
+  "decisions.waitingFeedback": "Waiting for the next round",
+  "decisions.past": "An earlier round: read only.",
+  "settings.team": "Team",
+  "settings.builder.model": "Builders' model",
+  "settings.reviewer.model": "Reviewers' model",
+  "settings.worktree.links": "Local paths tasks get",
+  "settings.worktree.linksHint": "Each task works in its own copy of the repository. List here the untracked paths of the project folder it also needs to see (private notes, local instructions): folders are linked and files copied.",
+  "settings.language": "Panel language",
+  "settings.language.system": "The system's",
+  "settings.language.es": "Español",
+  "settings.language.en": "English",
   "time.now": "now",
 };
 
+/** What the user picked on this computer, or "system". */
+export const chosenLang: "es" | "en" | "system" = (() => {
+  const v = localStorage.getItem("murmuria.lang");
+  return v === "es" || v === "en" ? v : "system";
+})();
+
 export const lang: "es" | "en" =
-  (localStorage.getItem("murmuria.lang") as "es" | "en" | null) ??
-  (navigator.language.toLowerCase().startsWith("es") ? "es" : "en");
+  chosenLang !== "system"
+    ? chosenLang
+    : navigator.language.toLowerCase().startsWith("es")
+      ? "es"
+      : "en";
 
 const words = lang === "es" ? es : en;
 
@@ -222,6 +343,11 @@ export function t(key: Key): string {
 
 export function tx(key: string): string {
   return (words as Record<string, string>)[key] ?? key;
+}
+
+/** A sentence with {placeholders} filled in. */
+export function fmt(key: string, vars: Record<string, string | number>): string {
+  return tx(key).replace(/\{(\w+)\}/g, (_, k: string) => String(vars[k] ?? ""));
 }
 
 const rtf = new Intl.RelativeTimeFormat(lang, { numeric: "auto" });

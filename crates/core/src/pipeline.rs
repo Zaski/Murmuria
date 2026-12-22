@@ -1,0 +1,1533 @@
+//! The pipeline: builders and reviewers work the tasks the lead creates.
+//!
+//! One task at a time per project (and a few at most overall). In a Git repository each task gets its own worktree
+//! and branch, `task/<id>-<slug>`, so the owner's working copy is never touched; Murmuria commits there after the
+//! review and the owner merges (record 0002). A builder edits and runs checks but cannot commit, push or merge; the
+//! secrets lookout scans what would be committed; then a reviewer reads the change, for at most 3 rounds
+//! (record 0003). Small tasks skip the reviewer.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::claude::{self, CallError, Envelope, Procs};
+use crate::db::{Project, Sqlite, now_ms};
+use crate::work::{Run, Task};
+
+pub const MAX_ROUNDS: i64 = 3;
+const MAX_PARALLEL: usize = 2;
+const MAX_DIFF: usize = 80_000;
+
+// ------------------------------------------------------------------------------------------------- the workers
+
+#[derive(Debug, Clone, Default)]
+pub struct BuildInput {
+    pub project_name: String,
+    pub task: Task,
+    pub preferences: String,
+    /// What the reviewer or the lookout asked to fix, from the last round.
+    pub findings: Vec<String>,
+    pub cwd: PathBuf,
+    pub git: bool,
+    pub model: String,
+    pub installs: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BuildOut {
+    /// Ideas and follow-ups the builder proposes for the project's backlog: (kind, title, details).
+    pub backlog: Vec<(String, String, String)>,
+    pub summary: String,
+    pub needs_user: String,
+    pub checks: String,
+    pub commit_message: String,
+    pub env: Envelope,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReviewInput {
+    pub task: Task,
+    pub diff: String,
+    pub build: BuildOut,
+    pub cwd: PathBuf,
+    pub model: String,
+    pub round: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReviewOut {
+    pub approve: bool,
+    /// (severity, text)
+    pub findings: Vec<(String, String)>,
+    pub summary: String,
+    pub env: Envelope,
+}
+
+pub type WorkFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, CallError>> + Send + 'a>>;
+
+pub trait Worker: Send + Sync + 'static {
+    fn build(&self, input: BuildInput) -> WorkFuture<'_, BuildOut>;
+    fn review(&self, input: ReviewInput) -> WorkFuture<'_, ReviewOut>;
+}
+
+/// A worker for when there is none: every call says the CLI is missing.
+pub struct NoWorker;
+
+impl Worker for NoWorker {
+    fn build(&self, _: BuildInput) -> WorkFuture<'_, BuildOut> {
+        Box::pin(async { Err(CallError::NotInstalled) })
+    }
+    fn review(&self, _: ReviewInput) -> WorkFuture<'_, ReviewOut> {
+        Box::pin(async { Err(CallError::NotInstalled) })
+    }
+}
+
+pub const BUILDER: &str = "You are a builder in Murmuria, a studio where a team of AI agents (starlings) builds what \
+the user asks. You get one task. Do it completely in the current folder, then check it the way done_when says \
+(build, tests, running the script...).
+- Stay inside the current folder. Do not commit, push, merge, switch branches or change Git settings: Murmuria \
+commits your work after a review.
+- Follow the tool preferences you are given; when the first choice is not available, use the next one.
+- needs_user is only for when you could not finish without the user (a choice only they can make, something only \
+they can provide, a tool you may not install). If you finished, leave it empty: optional ideas, follow-ups and \
+notes such as «rewrite in Crystal once it is installed» go to backlog, never into files of the project.
+- Never write secrets, tokens, personal paths or private data into files.
+- If you are given findings from a review, fix every one of them.
+- summary: what you did, in the language of the task. checks: what you ran to verify it and the result. \
+commit_message: one short English line in the imperative mood, then optionally a blank line and a short body; no \
+attribution lines.";
+
+pub const REVIEWER: &str = "You are a reviewer in Murmuria. You get a task and the change a builder made for it. \
+Check that the change does what the objective asks, meets done_when, works (you may run the project's checks), and \
+has no bugs, secrets or personal data. You cannot change files. Approve when it is right; otherwise list findings, \
+each one concrete and fixable, marked blocking, major or minor. Minor findings alone do not stop an approval.";
+
+fn build_schema() -> Value {
+    let text = json!({"type": "string"});
+    json!({"type": "object", "additionalProperties": false,
+        "required": ["summary", "needs_user", "checks", "commit_message", "backlog"],
+        "properties": {"summary": text, "needs_user": text, "checks": text, "commit_message": text,
+            "backlog": {"type": "array", "items": {"type": "object", "additionalProperties": false,
+                "required": ["kind", "title", "details"],
+                "properties": {"kind": {"type": "string", "enum": ["idea", "improvement", "bug", "feature"]},
+                    "title": text, "details": text}}}}})
+}
+
+fn review_schema() -> Value {
+    let text = json!({"type": "string"});
+    json!({"type": "object", "additionalProperties": false, "required": ["verdict", "findings", "summary"],
+    "properties": {
+        "verdict": {"type": "string", "enum": ["approve", "changes"]},
+        "summary": text,
+        "findings": {"type": "array", "items": {"type": "object", "additionalProperties": false,
+            "required": ["severity", "text"],
+            "properties": {"severity": {"type": "string", "enum": ["blocking", "major", "minor"]}, "text": text}}}
+    }})
+}
+
+/// Commands no agent may run: Murmuria and the owner handle history and remotes.
+const NEVER: &[&str] = &[
+    "Bash(git push:*)",
+    "Bash(git merge:*)",
+    "Bash(git rebase:*)",
+    "Bash(git reset:*)",
+    "Bash(git checkout:*)",
+    "Bash(git switch:*)",
+    "Bash(git branch:*)",
+    "Bash(git worktree:*)",
+    "Bash(git remote:*)",
+    "Bash(git config:*)",
+    "Bash(git commit:*)",
+    "Bash(git tag:*)",
+    "Bash(git filter-branch:*)",
+    "Bash(gh:*)",
+    "Bash(rm -rf:*)",
+    "WebFetch",
+    "WebSearch",
+];
+
+/// Installers, denied unless the owner allows new tools.
+const INSTALLERS: &[&str] = &[
+    "Bash(winget:*)",
+    "Bash(choco:*)",
+    "Bash(scoop:*)",
+    "Bash(apt:*)",
+    "Bash(apt-get:*)",
+    "Bash(brew:*)",
+    "Bash(npm install -g:*)",
+    "Bash(npm i -g:*)",
+    "Bash(pnpm add -g:*)",
+    "Bash(cargo install:*)",
+    "Bash(pip install:*)",
+    "Bash(pipx install:*)",
+    "Bash(uv tool install:*)",
+    "Bash(go install:*)",
+    "Bash(shards install:*)",
+];
+
+pub fn build_prompt(i: &BuildInput) -> String {
+    let t = &i.task;
+    let mut p = format!(
+        "Project: {}\nTask #{}: {}\n\nObjective:\n{}\n\nDone when:\n{}\n",
+        i.project_name, t.id, t.title, t.objective, t.done_when
+    );
+    if !t.request.is_empty() {
+        p.push_str(&format!("\nThe user's own words:\n{}\n", t.request));
+    }
+    if !i.preferences.is_empty() {
+        p.push_str(&format!("\nTool preferences: {}\n", i.preferences));
+    }
+    p.push_str(&format!(
+        "New tools: {}.\n",
+        match i.installs.as_str() {
+            "allowed" => "you may install what the task needs",
+            "never" => "never install anything; use what is installed",
+            _ =>
+                "do not install anything yourself; if the task needs a new tool, ask in needs_user",
+        }
+    ));
+    if !i.git {
+        p.push_str("\nThis folder is not a Git repository: your changes are final as soon as you make them.\n");
+    }
+    if !i.findings.is_empty() {
+        p.push_str("\nFix these findings from the last review:\n");
+        for f in &i.findings {
+            p.push_str(&format!("- {f}\n"));
+        }
+    }
+    p
+}
+
+pub fn review_prompt(i: &ReviewInput) -> String {
+    let t = &i.task;
+    format!(
+        "Task #{}: {}\n\nObjective:\n{}\n\nDone when:\n{}\n\nThe builder says:\n{}\n\nChecks the builder ran:\n{}\n\nReview round {} of {MAX_ROUNDS}.\n\nThe change:\n{}\n",
+        t.id,
+        t.title,
+        t.objective,
+        t.done_when,
+        i.build.summary,
+        i.build.checks,
+        i.round,
+        if i.diff.is_empty() {
+            "(no Git diff: read the files the builder names)"
+        } else {
+            &i.diff
+        }
+    )
+}
+
+pub struct ClaudeWorker {
+    pub exe: Option<PathBuf>,
+    pub procs: Procs,
+    pub build_timeout: Duration,
+    pub review_timeout: Duration,
+}
+
+impl Worker for ClaudeWorker {
+    fn build(&self, i: BuildInput) -> WorkFuture<'_, BuildOut> {
+        Box::pin(async move {
+            let exe = self.exe.as_ref().ok_or(CallError::NotInstalled)?;
+            let mut deny: Vec<&str> = NEVER.to_vec();
+            if i.installs != "allowed" {
+                deny.extend(INSTALLERS);
+            }
+            let args = vec![
+                "--append-system-prompt".into(),
+                BUILDER.into(),
+                "--permission-mode".into(),
+                "acceptEdits".into(),
+                "--allowedTools".into(),
+                "Read,Glob,Grep,Edit,Write,MultiEdit,NotebookEdit,TodoWrite,Bash".into(),
+                "--disallowedTools".into(),
+                deny.join(","),
+                "--json-schema".into(),
+                build_schema().to_string(),
+            ];
+            let env = claude::run(claude::Call {
+                exe,
+                cwd: &i.cwd,
+                model: &i.model,
+                args,
+                prompt: build_prompt(&i),
+                timeout: self.build_timeout,
+                track: Some((&self.procs, i.task.id)),
+            })
+            .await?;
+            let s = |k: &str| {
+                env.structured[k]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
+            };
+            Ok(BuildOut {
+                summary: if env.structured.is_null() {
+                    env.result.clone()
+                } else {
+                    s("summary")
+                },
+                needs_user: s("needs_user"),
+                checks: s("checks"),
+                backlog: env.structured["backlog"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|b| {
+                                let f =
+                                    |k: &str| b[k].as_str().unwrap_or_default().trim().to_owned();
+                                (f("kind"), f("title"), f("details"))
+                            })
+                            .filter(|(_, t, _)| !t.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                commit_message: s("commit_message"),
+                env,
+            })
+        })
+    }
+
+    fn review(&self, i: ReviewInput) -> WorkFuture<'_, ReviewOut> {
+        Box::pin(async move {
+            let exe = self.exe.as_ref().ok_or(CallError::NotInstalled)?;
+            let mut deny: Vec<&str> = NEVER.to_vec();
+            deny.extend(INSTALLERS);
+            deny.extend(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+            let args = vec![
+                "--append-system-prompt".into(),
+                REVIEWER.into(),
+                "--tools".into(),
+                "Read,Glob,Grep,Bash".into(),
+                "--allowedTools".into(),
+                "Read,Glob,Grep,Bash".into(),
+                "--disallowedTools".into(),
+                deny.join(","),
+                "--json-schema".into(),
+                review_schema().to_string(),
+            ];
+            let env = claude::run(claude::Call {
+                exe,
+                cwd: &i.cwd,
+                model: &i.model,
+                args,
+                prompt: review_prompt(&i),
+                timeout: self.review_timeout,
+                track: Some((&self.procs, i.task.id)),
+            })
+            .await?;
+            let findings = env.structured["findings"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|f| {
+                            (
+                                f["severity"].as_str().unwrap_or("major").to_owned(),
+                                f["text"].as_str().unwrap_or_default().to_owned(),
+                            )
+                        })
+                        .filter(|(_, t)| !t.trim().is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(ReviewOut {
+                approve: env.structured["verdict"] == "approve",
+                findings,
+                summary: env.structured["summary"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                env,
+            })
+        })
+    }
+}
+
+// ------------------------------------------------------------------------------------------------- the store
+
+#[derive(Debug, Clone, Default)]
+pub struct TaskPatch {
+    pub state: Option<String>,
+    pub stage: Option<String>,
+    pub outcome: Option<String>,
+    pub waiting_for: Option<String>,
+    pub review_round: Option<i64>,
+    /// Some(None) clears the pause.
+    pub paused_until: Option<Option<i64>>,
+    pub pause_reason: Option<String>,
+    pub branch: Option<String>,
+    /// Added to the objective, on a new paragraph (the user's answer to a question).
+    pub objective_append: Option<String>,
+}
+
+pub trait PipelineStore: Clone + Send + Sync + 'static {
+    fn runnable_projects(&self) -> impl Future<Output = Result<Vec<Project>, sqlx::Error>> + Send;
+    fn next_task(
+        &self,
+        project: i64,
+        now: i64,
+    ) -> impl Future<Output = Result<Option<Task>, sqlx::Error>> + Send;
+    /// Tasks left working by a stop or a crash go back to the queue.
+    fn requeue_working(&self) -> impl Future<Output = Result<u64, sqlx::Error>> + Send;
+    fn task(&self, id: i64) -> impl Future<Output = Result<Option<Task>, sqlx::Error>> + Send;
+    fn patch_task(
+        &self,
+        id: i64,
+        p: TaskPatch,
+    ) -> impl Future<Output = Result<Option<Task>, sqlx::Error>> + Send;
+    fn add_findings(
+        &self,
+        task: i64,
+        round: i64,
+        found: &[(String, String)],
+    ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+    fn open_findings(
+        &self,
+        task: i64,
+    ) -> impl Future<Output = Result<Vec<(String, String)>, sqlx::Error>> + Send;
+    fn close_findings(
+        &self,
+        task: i64,
+        state: &str,
+    ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+    /// Turn autorun on or off for one project, or for all of them.
+    fn set_autorun(
+        &self,
+        project: Option<i64>,
+        on: bool,
+    ) -> impl Future<Output = Result<u64, sqlx::Error>> + Send;
+}
+
+impl PipelineStore for Sqlite {
+    async fn runnable_projects(&self) -> Result<Vec<Project>, sqlx::Error> {
+        sqlx::query_as("SELECT * FROM projects WHERE autorun = 1 AND folder IS NOT NULL AND folder <> '' ORDER BY id")
+            .fetch_all(&self.pool)
+            .await
+    }
+
+    async fn next_task(&self, project: i64, now: i64) -> Result<Option<Task>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT * FROM tasks t WHERE t.project_id = ? AND t.state = 'todo'
+               AND (t.paused_until IS NULL OR t.paused_until <= ?)
+               AND NOT EXISTS (SELECT 1 FROM tasks w WHERE w.project_id = t.project_id AND w.state = 'working')
+               AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks o ON o.id = d.depends_on
+                               WHERE d.task_id = t.id AND o.state NOT IN ('done', 'cancelled'))
+             ORDER BY t.id LIMIT 1",
+        )
+        .bind(project)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    async fn requeue_working(&self) -> Result<u64, sqlx::Error> {
+        let now = now_ms();
+        Ok(sqlx::query(
+            "UPDATE tasks SET state = 'todo', stage = 'queued', updated_at = ?, state_changed_at = ? WHERE state = 'working'",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
+    }
+
+    async fn task(&self, id: i64) -> Result<Option<Task>, sqlx::Error> {
+        sqlx::query_as("SELECT * FROM tasks WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    async fn patch_task(&self, id: i64, p: TaskPatch) -> Result<Option<Task>, sqlx::Error> {
+        let now = now_ms();
+        let (set_pause, pause) = match p.paused_until {
+            Some(v) => (true, v),
+            None => (false, None),
+        };
+        sqlx::query_as(
+            "UPDATE tasks SET
+               state_changed_at = CASE WHEN ?1 IS NOT NULL AND ?1 <> state THEN ?10 ELSE state_changed_at END,
+               state = coalesce(?1, state), stage = coalesce(?2, stage), outcome = coalesce(?3, outcome),
+               waiting_for = coalesce(?4, waiting_for), review_round = coalesce(?5, review_round),
+               paused_until = CASE WHEN ?6 THEN ?7 ELSE paused_until END, pause_reason = coalesce(?8, pause_reason),
+               branch = coalesce(?9, branch),
+               objective = CASE WHEN ?11 IS NULL THEN objective ELSE objective || char(10) || char(10) || ?11 END,
+               updated_at = ?10
+             WHERE id = ?12 RETURNING *",
+        )
+        .bind(p.state)
+        .bind(p.stage)
+        .bind(p.outcome)
+        .bind(p.waiting_for)
+        .bind(p.review_round)
+        .bind(set_pause)
+        .bind(pause)
+        .bind(p.pause_reason)
+        .bind(p.branch)
+        .bind(now)
+        .bind(p.objective_append)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    async fn add_findings(
+        &self,
+        task: i64,
+        round: i64,
+        found: &[(String, String)],
+    ) -> Result<(), sqlx::Error> {
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
+        for (sev, text) in found {
+            let sev = if ["blocking", "major", "minor"].contains(&sev.as_str()) {
+                sev.as_str()
+            } else {
+                "major"
+            };
+            sqlx::query("INSERT INTO findings(task_id, round, severity, text, created_at) VALUES (?, ?, ?, ?, ?)")
+                .bind(task)
+                .bind(round)
+                .bind(sev)
+                .bind(text)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await
+    }
+
+    async fn open_findings(&self, task: i64) -> Result<Vec<(String, String)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT severity, text FROM findings WHERE task_id = ? AND state = 'open' ORDER BY id",
+        )
+        .bind(task)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    async fn close_findings(&self, task: i64, state: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE findings SET state = ? WHERE task_id = ? AND state = 'open'")
+            .bind(state)
+            .bind(task)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+    }
+
+    async fn set_autorun(&self, project: Option<i64>, on: bool) -> Result<u64, sqlx::Error> {
+        Ok(sqlx::query(
+            "UPDATE projects SET autorun = ?, updated_at = ? WHERE coalesce(?, id) = id",
+        )
+        .bind(on)
+        .bind(now_ms())
+        .bind(project)
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
+    }
+}
+
+// ------------------------------------------------------------------------------------------------- Git
+
+async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C").arg(dir).args(args).kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| format!("git {} took too long", args.join(" ")))?
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
+    } else {
+        Err(format!(
+            "git {}: {}",
+            args.first().unwrap_or(&""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+pub async fn is_repo(folder: &Path) -> bool {
+    git(folder, &["rev-parse", "--is-inside-work-tree"])
+        .await
+        .is_ok_and(|s| s == "true")
+}
+
+/// A branch name for a task: `task/<id>-<slug of the title>`.
+pub fn branch_name(task: &Task) -> String {
+    let mut slug = String::new();
+    for c in task.title.to_lowercase().chars() {
+        let c = match c {
+            'á' | 'à' | 'ä' | 'â' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c',
+            c => c,
+        };
+        if c.is_ascii_alphanumeric() {
+            slug.push(c);
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() {
+        format!("task/{}", task.id)
+    } else {
+        format!("task/{}-{}", task.id, slug)
+    }
+}
+
+/// The task's worktree on its branch, made or reused, with the project's linked paths.
+async fn worktree(
+    folder: &Path,
+    root: &Path,
+    project: i64,
+    task: &Task,
+    links: &[String],
+) -> Result<(PathBuf, String), String> {
+    let branch = if task.branch.is_empty() {
+        branch_name(task)
+    } else {
+        task.branch.clone()
+    };
+    let path = root
+        .join(format!("p{project}"))
+        .join(format!("t{}", task.id));
+    if !path.join(".git").exists() {
+        let _ = std::fs::create_dir_all(path.parent().unwrap_or(root));
+        let _ = git(folder, &["worktree", "prune"]).await;
+        let p = path.to_string_lossy().to_string();
+        let exists = git(
+            folder,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ],
+        )
+        .await
+        .is_ok();
+        if exists {
+            git(folder, &["worktree", "add", &p, &branch]).await?;
+        } else {
+            git(folder, &["worktree", "add", "-b", &branch, &p, "HEAD"]).await?;
+        }
+    }
+    for rel in links {
+        let rel = rel.trim().trim_matches(['/', '\\']);
+        if rel.is_empty() || rel.contains("..") {
+            continue;
+        }
+        let (src, dst) = (folder.join(rel), path.join(rel));
+        if dst.exists() || !src.exists() {
+            continue;
+        }
+        if src.is_dir() {
+            link_dir(&src, &dst);
+        } else {
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+    Ok((path, branch))
+}
+
+fn link_dir(src: &Path, dst: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("cmd")
+            .arg("/c")
+            .arg("mklink")
+            .arg("/J")
+            .arg(dst)
+            .arg(src)
+            .creation_flags(0x0800_0000)
+            .output();
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(src, dst);
+    }
+}
+
+/// Stage everything and return the change against the owner's HEAD, cut to a size a reviewer can read.
+async fn staged_diff(wt: &Path, folder: &Path) -> Result<String, String> {
+    git(wt, &["add", "-A"]).await?;
+    let head = git(folder, &["rev-parse", "HEAD"]).await?;
+    let base = git(wt, &["merge-base", "HEAD", &head])
+        .await
+        .unwrap_or(head);
+    let mut diff = git(wt, &["diff", "--cached", &base]).await?;
+    if diff.len() > MAX_DIFF {
+        let cut = (0..=MAX_DIFF)
+            .rev()
+            .find(|i| diff.is_char_boundary(*i))
+            .unwrap_or(0);
+        diff.truncate(cut);
+        diff.push_str("\n… (cut: read the rest of the files yourself)");
+    }
+    Ok(diff)
+}
+
+// ------------------------------------------------------------------------------------------------- the scheduler
+
+/// The pipeline's running state, shared with the API.
+#[derive(Clone)]
+pub struct Pipeline {
+    pub worker: Arc<dyn Worker>,
+    /// Running task id -> project id.
+    pub running: Arc<Mutex<HashMap<i64, i64>>>,
+    pub wake: Arc<tokio::sync::Notify>,
+    pub procs: Procs,
+    /// Where task worktrees live.
+    pub worktrees: PathBuf,
+}
+
+impl Pipeline {
+    pub fn new(worker: Arc<dyn Worker>, procs: Procs, worktrees: PathBuf) -> Self {
+        Self {
+            worker,
+            running: Arc::default(),
+            wake: Arc::default(),
+            procs,
+            worktrees,
+        }
+    }
+
+    pub fn idle() -> Self {
+        Self::new(Arc::new(NoWorker), Procs::default(), std::env::temp_dir())
+    }
+
+    pub fn kick(&self) {
+        self.wake.notify_one();
+    }
+
+    fn running_in(&self, project: i64) -> bool {
+        self.running
+            .lock()
+            .map(|r| r.values().any(|p| *p == project))
+            .unwrap_or(true)
+    }
+
+    fn count(&self) -> usize {
+        self.running.lock().map(|r| r.len()).unwrap_or(MAX_PARALLEL)
+    }
+}
+
+/// Start the scheduler: it looks for work every few seconds and whenever something changes.
+pub fn spawn<S: crate::api::Store>(st: crate::api::AppState<S>) {
+    tokio::spawn(async move {
+        let _ = st.store.requeue_working().await;
+        loop {
+            tick(&st).await;
+            tokio::select! {
+                _ = st.pipeline.wake.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
+        }
+    });
+}
+
+/// Start what can start now. Public for tests.
+pub async fn tick<S: crate::api::Store>(st: &crate::api::AppState<S>) {
+    let Ok(projects) = st.store.runnable_projects().await else {
+        return;
+    };
+    for p in projects {
+        if st.pipeline.count() >= MAX_PARALLEL {
+            break;
+        }
+        if st.pipeline.running_in(p.id) {
+            continue;
+        }
+        let folder = PathBuf::from(p.folder.clone().unwrap_or_default());
+        if !folder.is_dir() {
+            continue;
+        }
+        if let Ok(Some(task)) = st.store.next_task(p.id, now_ms()).await {
+            if let Ok(mut r) = st.pipeline.running.lock() {
+                r.insert(task.id, p.id);
+            }
+            let st2 = st.clone();
+            tokio::spawn(async move {
+                let id = task.id;
+                run_task(&st2, &p, task).await;
+                if let Ok(mut r) = st2.pipeline.running.lock() {
+                    r.remove(&id);
+                }
+                st2.pipeline.kick();
+            });
+        }
+    }
+}
+
+enum Stop {
+    Waiting(String),
+    Blocked(String),
+    Pause(&'static str),
+    Stopped,
+}
+
+async fn notice<S: crate::api::Store>(st: &crate::api::AppState<S>, project: i64, body: String) {
+    if let Ok(m) = st.store.add_message(project, "lead", "notice", &body).await {
+        st.emit("messages", project, json!({"message": m}));
+    }
+}
+
+async fn record<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    task: i64,
+    role: &str,
+    env: &Envelope,
+    ok: bool,
+) {
+    let _ = st
+        .store
+        .add_run(Run {
+            project_id: project,
+            task_id: Some(task),
+            role: role.into(),
+            provider: "claude-code".into(),
+            model: env.model.clone(),
+            tokens_in: env.tokens_in,
+            tokens_out: env.tokens_out,
+            tokens_cache: env.tokens_cache,
+            cost_usd: env.cost_usd,
+            duration_ms: env.duration_ms,
+            ok,
+            note: String::new(),
+            started_at: now_ms() - env.duration_ms,
+        })
+        .await;
+}
+
+async fn patch<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    id: i64,
+    p: TaskPatch,
+) -> Option<Task> {
+    let t = st.store.patch_task(id, p).await.ok().flatten();
+    if let Some(t) = &t {
+        st.emit("tasks", t.project_id, json!({"task": t}));
+        st.emit("projects", t.project_id, json!({}));
+    }
+    t
+}
+
+fn stage(s: &str) -> TaskPatch {
+    TaskPatch {
+        stage: Some(s.into()),
+        ..Default::default()
+    }
+}
+
+async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Project, task: Task) {
+    let id = task.id;
+    let Some(task) = patch(
+        st,
+        id,
+        TaskPatch {
+            state: Some("working".into()),
+            stage: Some("preparing".into()),
+            paused_until: Some(None),
+            ..Default::default()
+        },
+    )
+    .await
+    else {
+        return;
+    };
+    let result = work(st, p, task.clone()).await;
+    let title = task.title.replace('|', "/");
+    match result {
+        Ok((summary, branch)) => {
+            patch(
+                st,
+                id,
+                TaskPatch {
+                    state: Some("done".into()),
+                    stage: Some("done".into()),
+                    outcome: Some(summary),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let _ = st.store.close_findings(id, "fixed").await;
+            notice(st, p.id, format!("task_done|{id}|{title}|{branch}")).await;
+        }
+        Err(Stop::Waiting(q)) => {
+            patch(
+                st,
+                id,
+                TaskPatch {
+                    state: Some("waiting_user".into()),
+                    stage: Some("waiting".into()),
+                    waiting_for: Some(q),
+                    ..Default::default()
+                },
+            )
+            .await;
+            notice(st, p.id, format!("task_waiting|{id}|{title}")).await;
+        }
+        Err(Stop::Blocked(why)) => {
+            patch(
+                st,
+                id,
+                TaskPatch {
+                    state: Some("blocked".into()),
+                    stage: Some("blocked".into()),
+                    outcome: Some(why),
+                    ..Default::default()
+                },
+            )
+            .await;
+            notice(st, p.id, format!("task_blocked|{id}|{title}")).await;
+        }
+        Err(Stop::Pause(why)) => {
+            patch(
+                st,
+                id,
+                TaskPatch {
+                    state: Some("todo".into()),
+                    stage: Some("queued".into()),
+                    paused_until: Some(Some(now_ms() + 10 * 60_000)),
+                    pause_reason: Some(why.into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
+        Err(Stop::Stopped) => {
+            patch(
+                st,
+                id,
+                TaskPatch {
+                    state: Some("todo".into()),
+                    stage: Some("stopped".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
+    }
+}
+
+async fn stopped<S: crate::api::Store>(st: &crate::api::AppState<S>, project: i64) -> bool {
+    !matches!(st.store.project(project).await, Ok(Some(p)) if p.autorun)
+}
+
+fn setting(all: &[crate::settings::Effective], key: &str) -> Value {
+    all.iter()
+        .find(|e| e.key == key)
+        .map(|e| e.value.clone())
+        .unwrap_or(Value::Null)
+}
+
+async fn work<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    p: &Project,
+    mut task: Task,
+) -> Result<(String, String), Stop> {
+    let folder = PathBuf::from(p.folder.clone().unwrap_or_default());
+    let global = st.store.settings(None).await.unwrap_or_default();
+    let local = st.store.settings(Some(p.id)).await.unwrap_or_default();
+    let eff = crate::settings::effective(&global, &local);
+    let links: Vec<String> = setting(&eff, "worktree.links")
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let git = is_repo(&folder).await;
+    let (cwd, branch) = if git {
+        let (wt, branch) = worktree(&folder, &st.pipeline.worktrees, p.id, &task, &links)
+            .await
+            .map_err(Stop::Blocked)?;
+        if task.branch != branch {
+            task = patch(
+                st,
+                task.id,
+                TaskPatch {
+                    branch: Some(branch.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or(task);
+        }
+        (wt, branch)
+    } else {
+        (folder.clone(), String::new())
+    };
+    let model = |k: &str| setting(&eff, k).as_str().unwrap_or("sonnet").to_owned();
+    let installs = setting(&eff, "tools.installs")
+        .as_str()
+        .unwrap_or("ask")
+        .to_owned();
+    let preferences = crate::api::preferences(&eff);
+    let mut round = task.review_round;
+    loop {
+        let findings: Vec<String> = st
+            .store
+            .open_findings(task.id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(s, t)| format!("[{s}] {t}"))
+            .collect();
+        patch(
+            st,
+            task.id,
+            stage(if findings.is_empty() {
+                "building"
+            } else {
+                "fixing"
+            }),
+        )
+        .await;
+        let built = st
+            .pipeline
+            .worker
+            .build(BuildInput {
+                project_name: p.name.clone(),
+                task: task.clone(),
+                preferences: preferences.clone(),
+                findings,
+                cwd: cwd.clone(),
+                git,
+                model: model("builder.model"),
+                installs: installs.clone(),
+            })
+            .await;
+        let built = match built {
+            Ok(b) => {
+                record(st, p.id, task.id, "builder", &b.env, true).await;
+                b
+            }
+            Err(e) => return Err(failure(st, p.id, e).await),
+        };
+        if stopped(st, p.id).await {
+            return Err(Stop::Stopped);
+        }
+        // What the builder proposes waits in the backlog for the lead or the owner (record 0007).
+        let mut proposed = false;
+        for (kind, title, details) in &built.backlog {
+            if crate::work::BACKLOG_KINDS.contains(&kind.as_str()) {
+                let e = crate::work::NewBacklog {
+                    kind: kind.clone(),
+                    title: title.clone(),
+                    details: details.clone(),
+                    trigger_note: String::new(),
+                };
+                proposed |= st
+                    .store
+                    .add_backlog(p.id, e, "builder", "proposed")
+                    .await
+                    .is_ok();
+            }
+        }
+        if proposed {
+            st.emit("backlog", p.id, json!({}));
+            st.emit("projects", p.id, json!({}));
+        }
+        if !built.needs_user.is_empty() {
+            return Err(Stop::Waiting(built.needs_user));
+        }
+        let _ = st.store.close_findings(task.id, "fixed").await;
+        // Deterministic checks first: they cost nothing.
+        let diff = if git {
+            patch(st, task.id, stage("checking")).await;
+            let diff = staged_diff(&cwd, &folder).await.map_err(Stop::Blocked)?;
+            let leaks =
+                murmuria_lookout::scan_staged(&cwd).map_err(|e| Stop::Blocked(e.to_string()))?;
+            if !leaks.is_empty() {
+                let found: Vec<(String, String)> = leaks
+                    .iter()
+                    .map(|f| {
+                        (
+                            "blocking".to_owned(),
+                            format!(
+                                "Possible secret or local data in {}{}: {} ({}). Remove it; never commit it.",
+                                f.path,
+                                if f.line > 0 { format!(":{}", f.line) } else { String::new() },
+                                f.rule.label(murmuria_lookout::Lang::En),
+                                f.masked
+                            ),
+                        )
+                    })
+                    .collect();
+                round += 1;
+                if round > MAX_ROUNDS {
+                    return Err(Stop::Blocked(format!(
+                        "The secrets lookout still finds possible leaks after {MAX_ROUNDS} rounds."
+                    )));
+                }
+                let _ = st.store.add_findings(task.id, round, &found).await;
+                patch(
+                    st,
+                    task.id,
+                    TaskPatch {
+                        review_round: Some(round),
+                        ..Default::default()
+                    },
+                )
+                .await;
+                continue;
+            }
+            if diff.trim().is_empty() {
+                return Ok((
+                    format!("{}\n\n(no changes to commit)", built.summary),
+                    String::new(),
+                ));
+            }
+            diff
+        } else {
+            String::new()
+        };
+        if task.size != "small" {
+            round += 1;
+            patch(
+                st,
+                task.id,
+                TaskPatch {
+                    stage: Some("reviewing".into()),
+                    review_round: Some(round.min(MAX_ROUNDS)),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let review = st
+                .pipeline
+                .worker
+                .review(ReviewInput {
+                    task: task.clone(),
+                    diff: diff.clone(),
+                    build: built.clone(),
+                    cwd: cwd.clone(),
+                    model: model("reviewer.model"),
+                    round,
+                })
+                .await;
+            let review = match review {
+                Ok(r) => {
+                    record(st, p.id, task.id, "reviewer", &r.env, true).await;
+                    r
+                }
+                Err(e) => return Err(failure(st, p.id, e).await),
+            };
+            if stopped(st, p.id).await {
+                return Err(Stop::Stopped);
+            }
+            let stopping: Vec<(String, String)> = review
+                .findings
+                .iter()
+                .filter(|(s, _)| s != "minor")
+                .cloned()
+                .collect();
+            if !review.approve || !stopping.is_empty() {
+                if round >= MAX_ROUNDS {
+                    let _ = st
+                        .store
+                        .add_findings(task.id, round, &review.findings)
+                        .await;
+                    return Err(Stop::Blocked(format!(
+                        "Not approved after {MAX_ROUNDS} review rounds. Last review: {}",
+                        review.summary
+                    )));
+                }
+                let found = if review.findings.is_empty() {
+                    vec![("major".to_owned(), review.summary.clone())]
+                } else {
+                    review.findings.clone()
+                };
+                let _ = st.store.add_findings(task.id, round, &found).await;
+                continue;
+            }
+            let minors: Vec<(String, String)> = review.findings.clone();
+            if !minors.is_empty() {
+                let _ = st.store.add_findings(task.id, round, &minors).await;
+                let _ = st.store.close_findings(task.id, "deferred").await;
+            }
+        }
+        if !git {
+            return Ok((built.summary, String::new()));
+        }
+        patch(st, task.id, stage("committing")).await;
+        let msg = if built.commit_message.trim().is_empty() {
+            format!("Task {}", task.id)
+        } else {
+            built.commit_message.clone()
+        };
+        git_commit(&cwd, &msg).await.map_err(Stop::Blocked)?;
+        return Ok((built.summary, branch));
+    }
+}
+
+async fn git_commit(wt: &Path, msg: &str) -> Result<(), String> {
+    git(wt, &["add", "-A"]).await?;
+    let file = wt.join(".git-murmuria-msg");
+    std::fs::write(&file, msg).map_err(|e| e.to_string())?;
+    let f = file.to_string_lossy().to_string();
+    let r = git(wt, &["commit", "-q", "-F", &f]).await;
+    let _ = std::fs::remove_file(&file);
+    r.map(|_| ())
+}
+
+async fn failure<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    e: CallError,
+) -> Stop {
+    if stopped(st, project).await {
+        return Stop::Stopped;
+    }
+    match e {
+        CallError::Limit(_) => Stop::Pause("limit"),
+        CallError::NotInstalled => Stop::Pause("not_installed"),
+        CallError::LostSession => Stop::Pause("lost_session"),
+        CallError::Failed(why) => Stop::Blocked(why),
+    }
+}
+
+/// Stop everything now: autorun off in every project and every running agent killed.
+pub async fn panic<S: crate::api::Store>(st: &crate::api::AppState<S>) -> usize {
+    let _ = st.store.set_autorun(None, false).await;
+    claude::kill_all(&st.pipeline.procs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::AppState;
+    use crate::db::tests::store;
+    use crate::db::{NewProject, ProjectStore};
+    use crate::lead::{Lead, LeadFuture, LeadInput};
+    use crate::work::{LeadTurn, NewTask, WorkStore};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn task(title: &str) -> Task {
+        Task {
+            id: 7,
+            title: title.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn branch_names_are_short_ascii_slugs() {
+        assert_eq!(
+            branch_name(&task("Calculadora de propinas")),
+            "task/7-calculadora-de-propinas"
+        );
+        assert_eq!(branch_name(&task("¿Qué?")), "task/7-que");
+        assert_eq!(branch_name(&task("!!!")), "task/7");
+        assert!(branch_name(&task(&"x".repeat(90))).len() <= 50);
+    }
+
+    #[test]
+    fn the_builder_is_told_about_installs_and_findings() {
+        let mut i = BuildInput {
+            task: task("T"),
+            installs: "never".into(),
+            findings: vec!["[major] fix the rounding".into()],
+            ..Default::default()
+        };
+        let p = build_prompt(&i);
+        assert!(p.contains("never install anything") && p.contains("fix the rounding"));
+        i.installs = "ask".into();
+        assert!(build_prompt(&i).contains("ask in needs_user"));
+    }
+
+    struct NoLead;
+    impl Lead for NoLead {
+        fn answer(&self, _: LeadInput) -> LeadFuture<'_> {
+            Box::pin(async { Err(CallError::NotInstalled) })
+        }
+    }
+
+    type BuildFn = Box<dyn Fn(usize, &BuildInput) -> Result<BuildOut, CallError> + Send + Sync>;
+    type ReviewFn = Box<dyn Fn(usize, &ReviewInput) -> Result<ReviewOut, CallError> + Send + Sync>;
+
+    /// A worker that follows a script; `slow` makes each build take a moment, to stop it midway.
+    struct Scripted {
+        build: BuildFn,
+        review: ReviewFn,
+        builds: AtomicUsize,
+        reviews: AtomicUsize,
+        slow: bool,
+    }
+
+    impl Scripted {
+        fn new(build: BuildFn, review: ReviewFn) -> Self {
+            Self {
+                build,
+                review,
+                builds: AtomicUsize::new(0),
+                reviews: AtomicUsize::new(0),
+                slow: false,
+            }
+        }
+    }
+
+    impl Worker for Scripted {
+        fn build(&self, i: BuildInput) -> WorkFuture<'_, BuildOut> {
+            let n = self.builds.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if self.slow {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                (self.build)(n, &i)
+            })
+        }
+        fn review(&self, i: ReviewInput) -> WorkFuture<'_, ReviewOut> {
+            let n = self.reviews.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { (self.review)(n, &i) })
+        }
+    }
+
+    fn built(summary: &str, msg: &str) -> BuildOut {
+        BuildOut {
+            summary: summary.into(),
+            commit_message: msg.into(),
+            env: Envelope {
+                model: "test".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// A project whose folder is a fresh Git repository with one commit, and a task for it.
+    async fn setup(
+        tag: &str,
+        worker: Scripted,
+        size: &str,
+    ) -> (AppState<Sqlite>, PathBuf, i64, i64, PathBuf) {
+        let (db, dir) = store(tag).await;
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "commit.gpgsign", "false"],
+            vec!["config", "core.hooksPath", ".no-hooks"],
+        ] {
+            sh(&repo, &args);
+        }
+        std::fs::write(repo.join("README.md"), "Alpha\n").unwrap();
+        sh(&repo, &["add", "-A"]);
+        sh(&repo, &["commit", "-q", "-m", "Start"]);
+        let p = db
+            .create_project(NewProject {
+                name: "Alpha".into(),
+                description: String::new(),
+                folder: Some(repo.to_string_lossy().into()),
+            })
+            .await
+            .unwrap()
+            .id;
+        db.record_lead_turn(LeadTurn {
+            project_id: p,
+            reply: "Vale".into(),
+            request: "Una calculadora de propinas".into(),
+            tasks: vec![NewTask {
+                title: "Calculadora de propinas".into(),
+                objective: "Calcular la propina".into(),
+                done_when: "Imprime propina y total".into(),
+                size: size.into(),
+            }],
+            backlog: vec![],
+            decisions: vec![],
+            session_id: None,
+        })
+        .await
+        .unwrap();
+        let t = db.tasks(p).await.unwrap()[0].id;
+        let st = AppState::new(db, Arc::new(NoLead)).with_pipeline(Pipeline::new(
+            Arc::new(worker),
+            Procs::default(),
+            dir.join("worktrees"),
+        ));
+        (st, repo, p, t, dir)
+    }
+
+    /// Run the scheduler until the task leaves the pipeline.
+    async fn settle(st: &AppState<Sqlite>, t: i64) -> Task {
+        for _ in 0..200 {
+            tick(st).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let task = st.store.task(t).await.unwrap().unwrap();
+            let busy = st.pipeline.running.lock().unwrap().contains_key(&t);
+            if !busy && task.state != "todo" && task.state != "working" {
+                return task;
+            }
+            if !busy && task.stage == "stopped" {
+                return task;
+            }
+        }
+        panic!("the task did not settle");
+    }
+
+    #[tokio::test]
+    async fn a_task_is_built_reviewed_twice_and_committed_on_its_own_branch() {
+        let worker = Scripted::new(
+            Box::new(|n, i| {
+                if n == 1 {
+                    assert!(i.findings.iter().any(|f| f.contains("round to cents")));
+                }
+                let body = if n == 0 { "puts 1\n" } else { "puts 1.00\n" };
+                std::fs::write(i.cwd.join("tip.cr"), body).unwrap();
+                Ok(built(&format!("v{n}"), "Add the tip calculator"))
+            }),
+            Box::new(|n, i| {
+                assert!(i.diff.contains("tip.cr"));
+                Ok(ReviewOut {
+                    approve: n == 1,
+                    findings: if n == 0 {
+                        vec![("major".into(), "round to cents".into())]
+                    } else {
+                        vec![]
+                    },
+                    summary: "ok".into(),
+                    env: Envelope::default(),
+                })
+            }),
+        );
+        let (st, repo, p, t, dir) = setup("pipe-review", worker, "normal").await;
+        let done = settle(&st, t).await;
+        assert_eq!((done.state.as_str(), done.review_round), ("done", 2));
+        assert_eq!(done.branch, "task/1-calculadora-de-propinas");
+        assert_eq!(
+            sh(&repo, &["log", "-1", "--format=%s", &done.branch]),
+            "Add the tip calculator"
+        );
+        assert_eq!(
+            sh(&repo, &["show", &format!("{}:tip.cr", done.branch)]),
+            "puts 1.00"
+        );
+        assert!(
+            !repo.join("tip.cr").exists(),
+            "the owner's working copy is untouched"
+        );
+        assert!(st.store.open_findings(t).await.unwrap().is_empty());
+        let notices: Vec<String> = st
+            .store
+            .messages(p)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == "notice")
+            .map(|m| m.body)
+            .collect();
+        assert_eq!(
+            notices,
+            vec![format!(
+                "task_done|{t}|Calculadora de propinas|{}",
+                done.branch
+            )]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_lookout_sends_a_leaked_token_back_and_small_tasks_skip_the_reviewer() {
+        let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        let worker = Scripted::new(
+            Box::new(move |n, i| {
+                let text = if n == 0 {
+                    format!("token = \"{token}\"\n")
+                } else {
+                    assert!(i.findings.iter().any(|f| f.contains("config.txt")));
+                    "token = from the environment\n".to_owned()
+                };
+                std::fs::write(i.cwd.join("config.txt"), text).unwrap();
+                Ok(built("ok", "Read the token from the environment"))
+            }),
+            Box::new(|_, _| panic!("small tasks skip the reviewer")),
+        );
+        let (st, repo, _, t, dir) = setup("pipe-lookout", worker, "small").await;
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "done");
+        let content = sh(&repo, &["show", &format!("{}:config.txt", done.branch)]);
+        assert!(!content.contains("ghp_"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_question_waits_for_the_user_and_a_panic_stops_the_work() {
+        let worker = Scripted::new(
+            Box::new(|_, _| {
+                Ok(BuildOut {
+                    needs_user: "¿En euros o en dólares?".into(),
+                    ..built("", "")
+                })
+            }),
+            Box::new(|_, _| unreachable!()),
+        );
+        let (st, _, _, t, dir) = setup("pipe-question", worker, "normal").await;
+        let waiting = settle(&st, t).await;
+        assert_eq!(
+            (waiting.state.as_str(), waiting.waiting_for.as_str()),
+            ("waiting_user", "¿En euros o en dólares?")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        let mut slow = Scripted::new(
+            Box::new(|_, _| Err(CallError::Failed("killed".into()))),
+            Box::new(|_, _| unreachable!()),
+        );
+        slow.slow = true;
+        let (st, _, p, t, dir) = setup("pipe-panic", slow, "normal").await;
+        tick(&st).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        panic(&st).await;
+        let stopped = settle(&st, t).await;
+        assert_eq!(
+            (stopped.state.as_str(), stopped.stage.as_str()),
+            ("todo", "stopped")
+        );
+        assert!(!st.store.project(p).await.unwrap().unwrap().autorun);
+        tick(&st).await;
+        assert!(
+            st.pipeline.running.lock().unwrap().is_empty(),
+            "nothing starts while stopped"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

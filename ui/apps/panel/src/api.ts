@@ -45,6 +45,10 @@ export type Task = {
   review_round: number;
   waiting_for: string;
   outcome: string;
+  size: "small" | "normal" | "large";
+  branch: string;
+  paused_until: number | null;
+  pause_reason: string;
   created_at: number;
   updated_at: number;
   state_changed_at: number;
@@ -66,7 +70,17 @@ export type BacklogEntry = {
   updated_at: number;
 };
 
-export type DecisionOption = { id: number; decision_id: number; label: string; pros: string; cons: string };
+export type DecisionOption = {
+  id: number;
+  decision_id: number;
+  label: string;
+  pros: string;
+  cons: string;
+  body: string;
+  media: string;
+  note: string;
+  starred: boolean;
+};
 
 export type Decision = {
   id: number;
@@ -76,10 +90,20 @@ export type Decision = {
   state: "pending" | "decided" | "reopened";
   decided_by: "owner" | "murmuria" | null;
   chosen: number | null;
+  group_id: number | null;
+  group_title: string | null;
+  context: string;
+  round: number;
+  previous_id: number | null;
+  comment: string;
+  feedback_sent_at: number | null;
+  superseded: boolean;
   created_at: number;
   updated_at: number;
   options: DecisionOption[];
 };
+
+export type Finding = { severity: "blocking" | "major" | "minor"; text: string };
 
 export type Setting = {
   key: string;
@@ -127,6 +151,10 @@ export const api = {
   send: (id: number, text: string) => call<Message>("POST", `/api/projects/${id}/messages`, { text }),
   tasks: (id: number) => call<Task[]>("GET", `/api/projects/${id}/tasks`),
   setTaskState: (id: number, state: TaskState) => call<Task>("PATCH", `/api/tasks/${id}`, { state }),
+  answerTask: (id: number, text: string) => call<Task>("POST", `/api/tasks/${id}/answer`, { text }),
+  findings: (id: number) => call<Finding[]>("GET", `/api/tasks/${id}/findings`),
+  setAutorun: (id: number, autorun: boolean) => call<Project>("PATCH", `/api/projects/${id}`, { autorun }),
+  panic: () => call<{ stopped: number }>("POST", "/api/panic"),
   backlog: (id: number) => call<BacklogEntry[]>("GET", `/api/projects/${id}/backlog`),
   addBacklog: (id: number, e: { kind: BacklogKind; title: string; details: string; trigger_note: string }) =>
     call<BacklogEntry>("POST", `/api/projects/${id}/backlog`, e),
@@ -135,6 +163,11 @@ export const api = {
   decisions: (id: number) => call<Decision[]>("GET", `/api/projects/${id}/decisions`),
   choose: (decision: number, option: number) =>
     call<Decision>("POST", `/api/decisions/${decision}/choose`, { option_id: option }),
+  comment: (decision: number, comment: string) => call<Decision>("PATCH", `/api/decisions/${decision}`, { comment }),
+  feedback: (decision: number) => call<Decision>("POST", `/api/decisions/${decision}/feedback`),
+  patchOption: (option: number, patch: { starred?: boolean; note?: string }) =>
+    call<DecisionOption>("PATCH", `/api/decision-options/${option}`, patch),
+  mediaUrl: (project: number, path: string) => `/api/projects/${project}/media?path=${encodeURIComponent(path)}`,
   settings: (project?: number) =>
     call<Setting[]>("GET", project ? `/api/settings?project_id=${project}` : "/api/settings"),
   putSetting: (key: string, value: unknown, project?: number) =>

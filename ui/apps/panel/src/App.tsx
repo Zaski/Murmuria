@@ -53,11 +53,38 @@ function Sidebar() {
         ))}
       </ul>
       <div className="grow" />
+      <Panic />
       <Link to="/settings" className="nav-link" activeProps={{ className: "nav-link active" }}>
         ⚙ {t("app.settings")}
       </Link>
       <NewProject dialog={dialog} />
     </nav>
+  );
+}
+
+/** Stop every agent now; each project is resumed on its own afterwards. */
+function Panic() {
+  const client = useQueryClient();
+  const [done, setDone] = useState(false);
+  const stop = useMutation({
+    mutationFn: api.panic,
+    onSuccess: () => {
+      setDone(true);
+      window.setTimeout(() => setDone(false), 6000);
+    },
+    onSettled: () => client.invalidateQueries(),
+  });
+  return (
+    <>
+      {done && (
+        <p className="notice" role="status">
+          {t("app.panicDone")}
+        </p>
+      )}
+      <button className="panic wide" title={t("app.panicTitle")} disabled={stop.isPending} onClick={() => stop.mutate()}>
+        ■ {t("app.panic")}
+      </button>
+    </>
   );
 }
 
