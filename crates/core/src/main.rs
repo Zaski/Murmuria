@@ -1,10 +1,61 @@
-//! Murmuria's core (record 0001): planner, pipeline, model gateway, the HTTP/WS API and the only process that opens
-//! the SQLite database. Built in rewrite step 4.
+//! The core's process. The guardian starts it. It serves the API on 127.0.0.1 only, on a port the system picks
+//! unless MURMURIA_PORT names one, and writes `core.json` (port and process id) in the data folder so the guardian
+//! and the interface can find it. The file is removed when the core stops.
 
-fn main() {
-    println!(
-        "murmuria-core {} on {:?}: skeleton only",
-        env!("CARGO_PKG_VERSION"),
-        murmuria_platform::current()
+use std::process::ExitCode;
+
+use murmuria_core::{api, db};
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let data = murmuria_platform::data_dir();
+    if let Err(e) = std::fs::create_dir_all(&data) {
+        eprintln!("murmuria-core: cannot create the data folder: {e}");
+        return ExitCode::from(2);
+    }
+    let pool = match db::open(&data.join("murmuria.db")).await {
+        Ok(pool) => pool,
+        Err(e) => {
+            eprintln!("murmuria-core: cannot open the database: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let wanted: u16 = std::env::var("MURMURIA_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(0);
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", wanted)).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("murmuria-core: cannot listen on port {wanted}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(wanted);
+    let runtime = data.join("core.json");
+    let info = serde_json::json!({"port": port, "pid": std::process::id()});
+    if let Err(e) = std::fs::write(&runtime, info.to_string()) {
+        eprintln!("murmuria-core: cannot write core.json: {e}");
+    }
+    eprintln!(
+        "murmuria-core {} on http://127.0.0.1:{port}",
+        env!("CARGO_PKG_VERSION")
     );
+    let app = api::router(api::AppState {
+        store: db::Sqlite { pool },
+    });
+    let stop = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(stop)
+        .await;
+    let _ = std::fs::remove_file(&runtime);
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("murmuria-core: the server stopped: {e}");
+            ExitCode::from(1)
+        }
+    }
 }

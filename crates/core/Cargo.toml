@@ -1,6 +1,6 @@
 [package]
 name = "murmuria-core"
-description = "Murmuria's core: planner, pipeline, model gateway, API and the only owner of the SQLite database."
+description = "Murmuria's core: planner, pipeline, model gateway, the HTTP/WS API and the database."
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -9,6 +9,16 @@ repository.workspace = true
 
 [dependencies]
 murmuria-platform.workspace = true
+murmuria-api-types = { path = "../api-types" }
+axum = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
 
 [lints]
 workspace = true

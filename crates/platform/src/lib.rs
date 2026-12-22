@@ -34,6 +34,33 @@ pub const fn current() -> Os {
     }
 }
 
+/// Where Murmuria keeps each user's data (database, config, artifacts), unless MURMURIA_DATA says otherwise:
+/// `%APPDATA%\Murmuria` on Windows, `~/Library/Application Support/Murmuria` on macOS and
+/// `$XDG_DATA_HOME/murmuria` (or `~/.local/share/murmuria`) on Linux. Never inside a repository.
+pub fn data_dir() -> std::path::PathBuf {
+    use std::path::PathBuf;
+    if let Some(dir) = std::env::var_os("MURMURIA_DATA").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let home = || {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+    };
+    match current() {
+        Os::Windows => std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(home)
+            .join("Murmuria"),
+        Os::MacOs => home().join("Library/Application Support/Murmuria"),
+        Os::Linux => std::env::var_os("XDG_DATA_HOME")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join(".local/share"))
+            .join("murmuria"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
