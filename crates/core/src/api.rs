@@ -1,32 +1,97 @@
-//! The HTTP API. Every error is an [`ApiError`] with a stable code; the
-//! interface words it in the user's language. So far: health, projects and usage caps.
+//! The HTTP API. Every error is an [`ApiError`] with a stable code; the interface words it in the user's
+//! language. Changes are pushed to the interface over a WebSocket (`/api/events`), so it never polls.
 
-use axum::extract::{Path, State};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use murmuria_api_types::ApiError;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::broadcast;
 
 use crate::caps;
 use crate::db::{CapStore, NewCap, NewProject, Project, ProjectStore, Window, now_ms};
+use crate::lead::{Lead, LeadError, LeadInput};
+use crate::settings;
+use crate::work::{
+    BACKLOG_KINDS, BACKLOG_STATES, BacklogEntry, BacklogPatch, Decision, LeadTurn, Message,
+    NewBacklog, ProjectSummary, Run, TASK_STATES, Task, WorkStore,
+};
+
+/// Everything a request handler can reach.
+pub trait Store: ProjectStore + CapStore + WorkStore {}
+impl<T: ProjectStore + CapStore + WorkStore> Store for T {}
 
 #[derive(Clone)]
 pub struct AppState<S> {
     pub store: S,
+    pub events: broadcast::Sender<Value>,
+    pub lead: Arc<dyn Lead>,
+    /// Projects whose lead is answering now.
+    pub busy: Arc<Mutex<HashSet<i64>>>,
 }
 
-pub fn router<S: ProjectStore + CapStore>(state: AppState<S>) -> Router {
+impl<S> AppState<S> {
+    pub fn new(store: S, lead: Arc<dyn Lead>) -> Self {
+        Self {
+            store,
+            events: broadcast::channel(256).0,
+            lead,
+            busy: Arc::default(),
+        }
+    }
+
+    /// Tell every open interface that something changed.
+    pub fn emit(&self, kind: &str, project: i64, extra: Value) {
+        let mut e = json!({"kind": kind, "project_id": project, "at": now_ms()});
+        if let (Some(e), Value::Object(x)) = (e.as_object_mut(), extra) {
+            e.extend(x);
+        }
+        let _ = self.events.send(e);
+    }
+
+    fn lead_busy(&self, project: i64) -> bool {
+        self.busy
+            .lock()
+            .map(|b| b.contains(&project))
+            .unwrap_or(false)
+    }
+}
+
+pub fn router<S: Store>(state: AppState<S>) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/events", get(events::<S>))
         .route(
             "/api/projects",
             get(list_projects::<S>).post(create_project::<S>),
         )
         .route("/api/projects/{id}", get(get_project::<S>))
         .route("/api/projects/{id}/caps", get(project_caps::<S>))
+        .route(
+            "/api/projects/{id}/messages",
+            get(list_messages::<S>).post(send_message::<S>),
+        )
+        .route("/api/projects/{id}/tasks", get(list_tasks::<S>))
+        .route("/api/tasks/{id}", patch(update_task::<S>))
+        .route(
+            "/api/projects/{id}/backlog",
+            get(list_backlog::<S>).post(add_backlog::<S>),
+        )
+        .route("/api/backlog/{id}", patch(update_backlog::<S>))
+        .route("/api/projects/{id}/decisions", get(list_decisions::<S>))
+        .route("/api/decisions/{id}/choose", post(choose::<S>))
+        .route(
+            "/api/settings",
+            get(get_settings::<S>).put(put_setting::<S>),
+        )
         .route("/api/caps", post(add_cap::<S>))
         .route("/api/usage-events", post(usage_event::<S>))
         .with_state(state)
@@ -52,7 +117,24 @@ fn fail(status: StatusCode, code: &str, error: &str, field: Option<&str>) -> Fai
 }
 
 fn not_found() -> Failure {
-    fail(StatusCode::NOT_FOUND, "not_found", "No such project", None)
+    fail(StatusCode::NOT_FOUND, "not_found", "Not found", None)
+}
+
+fn invalid(field: &str, error: &str) -> Failure {
+    fail(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid",
+        error,
+        Some(field),
+    )
+}
+
+async fn must_exist<S: ProjectStore>(st: &AppState<S>, id: i64) -> Result<Project, Failure> {
+    st.store
+        .project(id)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)
 }
 
 fn database(e: sqlx::Error) -> Failure {
@@ -87,13 +169,18 @@ async fn health() -> Json<Value> {
     Json(json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}))
 }
 
-async fn list_projects<S: ProjectStore>(
+/// Every project with its counters, the most recently active first.
+async fn list_projects<S: Store>(
     State(st): State<AppState<S>>,
-) -> Result<Json<Vec<Project>>, Failure> {
-    st.store.projects().await.map(Json).map_err(database)
+) -> Result<Json<Vec<ProjectSummary>>, Failure> {
+    st.store
+        .project_summaries()
+        .await
+        .map(Json)
+        .map_err(database)
 }
 
-async fn create_project<S: ProjectStore>(
+async fn create_project<S: Store>(
     State(st): State<AppState<S>>,
     Json(new): Json<NewProject>,
 ) -> Result<(StatusCode, Json<Project>), Failure> {
@@ -106,6 +193,7 @@ async fn create_project<S: ProjectStore>(
         ));
     }
     let p = st.store.create_project(new).await.map_err(database)?;
+    st.emit("projects", p.id, json!({}));
     Ok((StatusCode::CREATED, Json(p)))
 }
 
@@ -122,7 +210,7 @@ async fn get_project<S: ProjectStore>(
 }
 
 /// The caps that apply to a project now, per usage window, with where each comes from.
-async fn project_caps<S: ProjectStore + CapStore>(
+async fn project_caps<S: Store>(
     State(st): State<AppState<S>>,
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, Failure> {
@@ -188,6 +276,478 @@ async fn usage_event<S: CapStore>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ---- Live events ------------------------------------------------------------------------------------------------
+
+async fn events<S: Store>(State(st): State<AppState<S>>, ws: WebSocketUpgrade) -> Response {
+    let rx = st.events.subscribe();
+    ws.on_upgrade(move |socket| forward(socket, rx))
+}
+
+async fn forward(mut socket: WebSocket, mut rx: broadcast::Receiver<Value>) {
+    let hello = json!({"kind": "hello", "at": now_ms()}).to_string();
+    if socket.send(WsMessage::Text(hello.into())).await.is_err() {
+        return;
+    }
+    loop {
+        tokio::select! {
+            event = rx.recv() => {
+                let text = match event {
+                    Ok(v) => v.to_string(),
+                    // The interface fell behind: it reloads everything.
+                    Err(broadcast::error::RecvError::Lagged(_)) => json!({"kind": "resync"}).to_string(),
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                if socket.send(WsMessage::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
+            incoming = socket.recv() => {
+                if !matches!(incoming, Some(Ok(_))) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+// ---- Conversation with the lead ---------------------------------------------------------------------------------
+
+async fn list_messages<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, Failure> {
+    must_exist(&st, id).await?;
+    let messages = st.store.messages(id).await.map_err(database)?;
+    Ok(Json(
+        json!({"messages": messages, "lead_busy": st.lead_busy(id)}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct NewMessage {
+    text: String,
+}
+
+/// The user writes to the lead. The message is stored at once; the lead answers in the background.
+async fn send_message<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(m): Json<NewMessage>,
+) -> Result<(StatusCode, Json<Message>), Failure> {
+    must_exist(&st, id).await?;
+    let text = m.text.trim();
+    if text.is_empty() {
+        return Err(invalid("text", "The message is empty"));
+    }
+    let msg = st
+        .store
+        .add_message(id, "user", "text", text)
+        .await
+        .map_err(database)?;
+    st.emit("messages", id, json!({}));
+    spawn_lead(st.clone(), id);
+    Ok((StatusCode::CREATED, Json(msg)))
+}
+
+/// Run the lead for a project until it has answered every message, unless it is already running.
+pub fn spawn_lead<S: Store>(st: AppState<S>, project: i64) {
+    let started = st
+        .busy
+        .lock()
+        .map(|mut busy| busy.insert(project))
+        .unwrap_or(false);
+    if !started {
+        return;
+    }
+    tokio::spawn(async move {
+        st.emit("lead", project, json!({"busy": true}));
+        let mut retry_in = None;
+        loop {
+            let pending = st.store.unanswered(project).await.unwrap_or_default();
+            if pending.is_empty() {
+                break;
+            }
+            match lead_turn(&st, project, &pending).await {
+                Ok(()) => {}
+                Err(wait) => {
+                    retry_in = wait;
+                    break;
+                }
+            }
+        }
+        if let Ok(mut busy) = st.busy.lock() {
+            busy.remove(&project);
+        }
+        st.emit("lead", project, json!({"busy": false}));
+        if let Some(wait) = retry_in {
+            tokio::time::sleep(wait).await;
+            spawn_lead(st, project);
+        } else if !st
+            .store
+            .unanswered(project)
+            .await
+            .unwrap_or_default()
+            .is_empty()
+        {
+            spawn_lead(st, project);
+        }
+    });
+}
+
+fn preferences(all: &[settings::Effective]) -> String {
+    let get = |k: &str| {
+        all.iter()
+            .find(|e| e.key == k)
+            .map(|e| e.value.clone())
+            .unwrap_or(Value::Null)
+    };
+    let languages = get("tools.script_languages")
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(|l| {
+                    if l == "stack" {
+                        "the project's own stack"
+                    } else {
+                        l
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" > ")
+        })
+        .unwrap_or_default();
+    format!(
+        "small scripts in {languages} (when one falls short, use the next and note why in the backlog); \
+         prefer tools already installed: {}; installing new tools: {}; the architect may choose outside this list: {}",
+        get("tools.prefer_installed"),
+        get("tools.installs"),
+        get("tools.architect_may_choose"),
+    )
+}
+
+/// One answer of the lead. Err(Some(wait)) asks to try again later; Err(None) gives up until the next message.
+async fn lead_turn<S: Store>(
+    st: &AppState<S>,
+    project: i64,
+    pending: &[Message],
+) -> Result<(), Option<Duration>> {
+    let Ok(Some(p)) = st.store.project(project).await else {
+        return Err(None);
+    };
+    let request = pending
+        .iter()
+        .map(|m| m.body.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let tasks = st.store.tasks(project).await.unwrap_or_default();
+    let backlog = st.store.backlog(project).await.unwrap_or_default();
+    let decisions = st.store.decisions(project).await.unwrap_or_default();
+    let mut context = String::new();
+    for t in tasks
+        .iter()
+        .filter(|t| t.state != "done" && t.state != "cancelled")
+        .take(40)
+    {
+        context.push_str(&format!("- task #{} [{}] {}\n", t.id, t.state, t.title));
+    }
+    for b in backlog
+        .iter()
+        .filter(|b| ["proposed", "open", "planned"].contains(&b.state.as_str()))
+        .take(30)
+    {
+        context.push_str(&format!("- backlog [{} {}] {}\n", b.kind, b.state, b.title));
+    }
+    for d in decisions.iter().filter(|d| d.state != "decided").take(20) {
+        context.push_str(&format!("- decision waiting for the user: {}\n", d.title));
+    }
+    let global = st.store.settings(None).await.unwrap_or_default();
+    let own = st.store.settings(Some(project)).await.unwrap_or_default();
+    let all = settings::effective(&global, &own);
+    let model = all
+        .iter()
+        .find(|e| e.key == "lead.model")
+        .and_then(|e| e.value.as_str())
+        .unwrap_or("sonnet")
+        .to_owned();
+    let input = LeadInput {
+        project_name: p.name.clone(),
+        folder: p.folder.clone(),
+        request: request.clone(),
+        context,
+        session: st.store.lead_session(project).await.ok().flatten(),
+        model: model.clone(),
+        preferences: preferences(&all),
+    };
+    let started = now_ms();
+    match st.lead.answer(input).await {
+        Ok(out) => {
+            let run = Run {
+                project_id: project,
+                role: "lead".into(),
+                provider: "claude".into(),
+                model: out.model.clone(),
+                tokens_in: out.tokens_in,
+                tokens_out: out.tokens_out,
+                tokens_cache: out.tokens_cache,
+                cost_usd: out.cost_usd,
+                duration_ms: out.duration_ms,
+                ok: true,
+                started_at: started,
+                ..Run::default()
+            };
+            let reply = if out.reply.trim().is_empty() {
+                "…".to_owned()
+            } else {
+                out.reply
+            };
+            let turn = LeadTurn {
+                project_id: project,
+                reply,
+                request,
+                tasks: out.tasks,
+                backlog: out.backlog,
+                decisions: out.decisions,
+                session_id: out.session_id,
+            };
+            if st.store.record_lead_turn(turn).await.is_err() {
+                let _ = st
+                    .store
+                    .add_message(project, "lead", "error", "lead_failed|database")
+                    .await;
+                st.emit("messages", project, json!({}));
+                return Err(None);
+            }
+            let _ = st.store.add_run(run).await;
+            for kind in ["messages", "tasks", "backlog", "decisions", "projects"] {
+                st.emit(kind, project, json!({}));
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let (code, wait) = match &e {
+                LeadError::NotInstalled => ("lead_not_installed".to_owned(), None),
+                LeadError::Limit(t) => (format!("lead_limit|{t}"), Some(Duration::from_secs(600))),
+                LeadError::LostSession => ("lead_failed|session".to_owned(), None),
+                LeadError::Failed(t) => (format!("lead_failed|{t}"), None),
+            };
+            let _ = st.store.add_message(project, "lead", "notice", &code).await;
+            let _ = st
+                .store
+                .add_run(Run {
+                    project_id: project,
+                    role: "lead".into(),
+                    provider: "claude".into(),
+                    model,
+                    ok: false,
+                    note: code.chars().take(300).collect(),
+                    started_at: started,
+                    ..Run::default()
+                })
+                .await;
+            st.emit("messages", project, json!({}));
+            Err(wait)
+        }
+    }
+}
+
+// ---- Tasks ----------------------------------------------------------------------------------------------------
+
+async fn list_tasks<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<Task>>, Failure> {
+    must_exist(&st, id).await?;
+    st.store.tasks(id).await.map(Json).map_err(database)
+}
+
+#[derive(Deserialize)]
+struct TaskPatch {
+    state: String,
+}
+
+async fn update_task<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(p): Json<TaskPatch>,
+) -> Result<Json<Task>, Failure> {
+    if !TASK_STATES.contains(&p.state.as_str()) {
+        return Err(invalid("state", "Unknown task state"));
+    }
+    let t = st
+        .store
+        .set_task_state(id, &p.state)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    st.emit("tasks", t.project_id, json!({}));
+    st.emit("projects", t.project_id, json!({}));
+    Ok(Json(t))
+}
+
+// ---- Backlog --------------------------------------------------------------------------------------------------
+
+async fn list_backlog<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<BacklogEntry>>, Failure> {
+    must_exist(&st, id).await?;
+    st.store.backlog(id).await.map(Json).map_err(database)
+}
+
+/// The user writes an entry; it is open at once.
+async fn add_backlog<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(e): Json<NewBacklog>,
+) -> Result<(StatusCode, Json<BacklogEntry>), Failure> {
+    must_exist(&st, id).await?;
+    if !BACKLOG_KINDS.contains(&e.kind.as_str()) {
+        return Err(invalid("kind", "Unknown kind"));
+    }
+    if e.title.trim().is_empty() {
+        return Err(invalid("title", "The entry needs a title"));
+    }
+    let entry = st
+        .store
+        .add_backlog(id, e, "user", "open")
+        .await
+        .map_err(database)?;
+    st.emit("backlog", id, json!({}));
+    st.emit("projects", id, json!({}));
+    Ok((StatusCode::CREATED, Json(entry)))
+}
+
+async fn update_backlog<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(p): Json<BacklogPatch>,
+) -> Result<Json<BacklogEntry>, Failure> {
+    if p.kind
+        .as_deref()
+        .is_some_and(|k| !BACKLOG_KINDS.contains(&k))
+    {
+        return Err(invalid("kind", "Unknown kind"));
+    }
+    if p.state
+        .as_deref()
+        .is_some_and(|s| !BACKLOG_STATES.contains(&s))
+    {
+        return Err(invalid("state", "Unknown state"));
+    }
+    if p.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
+        return Err(invalid("title", "The entry needs a title"));
+    }
+    let e = st
+        .store
+        .update_backlog(id, p)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    st.emit("backlog", e.project_id, json!({}));
+    st.emit("projects", e.project_id, json!({}));
+    Ok(Json(e))
+}
+
+// ---- Decisions ------------------------------------------------------------------------------------------------
+
+async fn list_decisions<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<Decision>>, Failure> {
+    must_exist(&st, id).await?;
+    st.store.decisions(id).await.map(Json).map_err(database)
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    option_id: i64,
+}
+
+/// The user picks an option; the lead hears about it in the conversation.
+async fn choose<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(c): Json<Choice>,
+) -> Result<Json<Decision>, Failure> {
+    let d = st
+        .store
+        .choose(id, c.option_id)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    let label = d
+        .options
+        .iter()
+        .find(|o| Some(o.id) == d.chosen)
+        .map(|o| o.label.clone())
+        .unwrap_or_default();
+    let note = format!("Decision «{}»: {}", d.title, label);
+    let _ = st
+        .store
+        .add_message(d.project_id, "user", "text", &note)
+        .await;
+    st.emit("decisions", d.project_id, json!({}));
+    st.emit("messages", d.project_id, json!({}));
+    st.emit("projects", d.project_id, json!({}));
+    spawn_lead(st.clone(), d.project_id);
+    Ok(Json(d))
+}
+
+// ---- Settings -------------------------------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct SettingsQuery {
+    project_id: Option<i64>,
+}
+
+/// Every known setting with its effective value and where it comes from, for one project or globally.
+async fn get_settings<S: Store>(
+    State(st): State<AppState<S>>,
+    Query(q): Query<SettingsQuery>,
+) -> Result<Json<Vec<settings::Effective>>, Failure> {
+    if let Some(p) = q.project_id {
+        must_exist(&st, p).await?;
+    }
+    let global = st.store.settings(None).await.map_err(database)?;
+    let own = match q.project_id {
+        Some(p) => st.store.settings(Some(p)).await.map_err(database)?,
+        None => vec![],
+    };
+    Ok(Json(settings::effective(&global, &own)))
+}
+
+#[derive(Deserialize)]
+struct SettingPut {
+    project_id: Option<i64>,
+    key: String,
+    /// null removes this layer's value (a project goes back to the global one).
+    value: Value,
+}
+
+async fn put_setting<S: Store>(
+    State(st): State<AppState<S>>,
+    Json(p): Json<SettingPut>,
+) -> Result<StatusCode, Failure> {
+    let known = settings::known(&p.key).ok_or_else(|| invalid("key", "Unknown setting"))?;
+    if !p.value.is_null() && !(known.valid)(&p.value) {
+        return Err(invalid("value", "Not a valid value for this setting"));
+    }
+    if let Some(id) = p.project_id {
+        must_exist(&st, id).await?;
+    }
+    st.store
+        .set_setting(
+            p.project_id,
+            &p.key,
+            (!p.value.is_null()).then_some(&p.value),
+        )
+        .await
+        .map_err(database)?;
+    st.emit("settings", p.project_id.unwrap_or(0), json!({}));
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,6 +756,269 @@ mod tests {
     use axum::http::Request;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
+
+    use crate::lead::{LeadFuture, LeadOutput};
+    use crate::work::{NewBacklog, NewTask};
+
+    /// A lead that is not installed.
+    struct Silent;
+    impl Lead for Silent {
+        fn answer(&self, _: LeadInput) -> LeadFuture<'_> {
+            Box::pin(async { Err(LeadError::NotInstalled) })
+        }
+    }
+
+    /// A lead that answers every request with one task and one backlog entry, and echoes its preferences.
+    struct Scripted;
+    impl Lead for Scripted {
+        fn answer(&self, input: LeadInput) -> LeadFuture<'_> {
+            Box::pin(async move {
+                Ok(LeadOutput {
+                    reply: format!("Recibido: {} ({})", input.request, input.preferences),
+                    tasks: vec![NewTask {
+                        title: "Do it".into(),
+                        objective: input.request.clone(),
+                        done_when: "Done".into(),
+                    }],
+                    backlog: vec![NewBacklog {
+                        kind: "improvement".into(),
+                        title: "Later".into(),
+                        details: String::new(),
+                        trigger_note: "after the first stable version".into(),
+                    }],
+                    session_id: Some("s1".into()),
+                    model: "test".into(),
+                    ..LeadOutput::default()
+                })
+            })
+        }
+    }
+
+    async fn settle(app: &Router, project: &Value, messages: usize) -> Value {
+        for _ in 0..200 {
+            let (_, m) = call(
+                app,
+                "GET",
+                &format!("/api/projects/{project}/messages"),
+                None,
+            )
+            .await;
+            if m["messages"].as_array().map_or(0, Vec::len) >= messages && m["lead_busy"] == false {
+                return m;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the lead did not settle");
+    }
+
+    #[tokio::test]
+    async fn a_message_gets_the_leads_answer_with_its_tasks_and_backlog() {
+        let (db, dir) = store("api-lead").await;
+        let app = router(AppState::new(db, Arc::new(Scripted)));
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha"})),
+        )
+        .await;
+        let id = &p["id"];
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/api/projects/{id}/messages"),
+                Some(json!({"text": "  "}))
+            )
+            .await
+            .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let (status, _) = call(
+            &app,
+            "POST",
+            &format!("/api/projects/{id}/messages"),
+            Some(json!({"text": "Haz el login"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let m = settle(&app, id, 2).await;
+        let reply = m["messages"][1]["body"].as_str().unwrap();
+        assert!(reply.starts_with("Recibido: Haz el login"));
+        assert!(reply.contains("crystal > the project's own stack > python > go"));
+        let (_, tasks) = call(&app, "GET", &format!("/api/projects/{id}/tasks"), None).await;
+        assert_eq!(tasks[0]["request"], "Haz el login");
+        let (_, backlog) = call(&app, "GET", &format!("/api/projects/{id}/backlog"), None).await;
+        assert_eq!(
+            (backlog[0]["author"].clone(), backlog[0]["state"].clone()),
+            (json!("lead"), json!("open"))
+        );
+        let (_, list) = call(&app, "GET", "/api/projects", None).await;
+        assert_eq!(
+            (list[0]["todo"].clone(), list[0]["open_backlog"].clone()),
+            (json!(1), json!(1))
+        );
+        let task = &tasks[0]["id"];
+        assert_eq!(
+            call(
+                &app,
+                "PATCH",
+                &format!("/api/tasks/{task}"),
+                Some(json!({"state": "sideways"}))
+            )
+            .await
+            .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let (_, t) = call(
+            &app,
+            "PATCH",
+            &format!("/api/tasks/{task}"),
+            Some(json!({"state": "paused"})),
+        )
+        .await;
+        assert_eq!(t["state"], "paused");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn without_the_claude_cli_the_user_is_told_and_the_message_stays_unanswered() {
+        let (db, dir) = store("api-silent").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha"})),
+        )
+        .await;
+        let id = &p["id"];
+        call(
+            &app,
+            "POST",
+            &format!("/api/projects/{id}/messages"),
+            Some(json!({"text": "Hola"})),
+        )
+        .await;
+        let m = settle(&app, id, 2).await;
+        assert_eq!(
+            (
+                m["messages"][1]["kind"].clone(),
+                m["messages"][1]["body"].clone()
+            ),
+            (json!("notice"), json!("lead_not_installed"))
+        );
+        assert_eq!(
+            db.unanswered(p["id"].as_i64().unwrap())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn backlog_and_settings_through_the_api() {
+        let (db, dir) = store("api-backlog").await;
+        let app = router(AppState::new(db, Arc::new(Silent)));
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha"})),
+        )
+        .await;
+        let id = &p["id"];
+        let url = format!("/api/projects/{id}/backlog");
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &url,
+                Some(json!({"kind": "wish", "title": "x"}))
+            )
+            .await
+            .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let (status, e) = call(
+            &app,
+            "POST",
+            &url,
+            Some(json!({"kind": "improvement", "title": "Reliable CI", "trigger_note": "after the first stable version"})),
+        )
+        .await;
+        assert_eq!(
+            (status, e["author"].clone(), e["state"].clone()),
+            (StatusCode::CREATED, json!("user"), json!("open"))
+        );
+        let (_, done) = call(
+            &app,
+            "PATCH",
+            &format!("/api/backlog/{}", e["id"]),
+            Some(json!({"state": "planned"})),
+        )
+        .await;
+        assert_eq!(done["state"], "planned");
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                "/api/settings",
+                Some(json!({"key": "tools.installs", "value": "maybe"}))
+            )
+            .await
+            .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                "/api/settings",
+                Some(json!({"key": "nope", "value": 1}))
+            )
+            .await
+            .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                "/api/settings",
+                Some(json!({"key": "tools.installs", "value": "never"}))
+            )
+            .await
+            .0,
+            StatusCode::NO_CONTENT
+        );
+        call(
+            &app,
+            "PUT",
+            "/api/settings",
+            Some(json!({"project_id": id, "key": "tools.installs", "value": "allowed"})),
+        )
+        .await;
+        let (_, s) = call(&app, "GET", &format!("/api/settings?project_id={id}"), None).await;
+        let installs = s
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["key"] == "tools.installs")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            (
+                installs["value"].clone(),
+                installs["source"].clone(),
+                installs["inherited"].clone()
+            ),
+            (json!("allowed"), json!("project"), json!("never"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     async fn call(
         app: &Router,
@@ -222,7 +1045,7 @@ mod tests {
     #[tokio::test]
     async fn projects_round_trip_with_typed_errors() {
         let (db, dir) = store("api-projects").await;
-        let app = router(AppState { store: db });
+        let app = router(AppState::new(db, Arc::new(Silent)));
         assert_eq!(call(&app, "GET", "/api/health", None).await.1["ok"], true);
         let (status, p) = call(
             &app,
@@ -266,7 +1089,7 @@ mod tests {
     #[tokio::test]
     async fn layered_caps_through_the_api() {
         let (db, dir) = store("api-caps").await;
-        let app = router(AppState { store: db });
+        let app = router(AppState::new(db, Arc::new(Silent)));
         let (_, m) = call(
             &app,
             "POST",

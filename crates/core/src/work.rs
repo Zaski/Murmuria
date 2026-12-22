@@ -1,0 +1,768 @@
+//! The project's work in the database: the conversation with the lead, tasks, the backlog, decisions, settings and
+//! the cost of every agent call.
+
+use std::future::Future;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::db::{Project, Sqlite, now_ms};
+
+#[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
+pub struct ProjectSummary {
+    #[sqlx(flatten)]
+    #[serde(flatten)]
+    pub project: Project,
+    pub todo: i64,
+    pub working: i64,
+    pub waiting: i64,
+    pub blocked: i64,
+    pub done: i64,
+    pub pending_decisions: i64,
+    pub open_backlog: i64,
+    pub last_activity: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
+pub struct Message {
+    pub id: i64,
+    pub project_id: i64,
+    pub author: String,
+    pub kind: String,
+    pub body: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
+pub struct Task {
+    pub id: i64,
+    pub project_id: i64,
+    pub parent_id: Option<i64>,
+    pub title: String,
+    pub objective: String,
+    pub done_when: String,
+    pub request: String,
+    pub state: String,
+    pub stage: String,
+    pub review_round: i64,
+    pub waiting_for: String,
+    pub outcome: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub state_changed_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct NewTask {
+    pub title: String,
+    #[serde(default)]
+    pub objective: String,
+    #[serde(default)]
+    pub done_when: String,
+}
+
+pub const TASK_STATES: &[&str] = &[
+    "todo",
+    "working",
+    "waiting_user",
+    "blocked",
+    "paused",
+    "done",
+    "cancelled",
+];
+
+#[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
+pub struct BacklogEntry {
+    pub id: i64,
+    pub project_id: i64,
+    pub kind: String,
+    pub title: String,
+    pub details: String,
+    pub state: String,
+    pub trigger_note: String,
+    pub author: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct NewBacklog {
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub details: String,
+    #[serde(default)]
+    pub trigger_note: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct BacklogPatch {
+    pub kind: Option<String>,
+    pub title: Option<String>,
+    pub details: Option<String>,
+    pub state: Option<String>,
+    pub trigger_note: Option<String>,
+}
+
+pub const BACKLOG_KINDS: &[&str] = &["idea", "improvement", "bug", "feature"];
+pub const BACKLOG_STATES: &[&str] = &["proposed", "open", "planned", "done", "dropped"];
+
+#[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
+pub struct DecisionOption {
+    pub id: i64,
+    pub decision_id: i64,
+    pub label: String,
+    pub pros: String,
+    pub cons: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
+pub struct Decision {
+    pub id: i64,
+    pub project_id: i64,
+    pub title: String,
+    pub weight: String,
+    pub state: String,
+    pub decided_by: Option<String>,
+    pub chosen: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[sqlx(skip)]
+    pub options: Vec<DecisionOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct NewOption {
+    pub label: String,
+    #[serde(default)]
+    pub pros: String,
+    #[serde(default)]
+    pub cons: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct NewDecision {
+    pub title: String,
+    pub options: Vec<NewOption>,
+}
+
+/// What one agent call cost.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Run {
+    pub project_id: i64,
+    pub task_id: Option<i64>,
+    pub role: String,
+    pub provider: String,
+    pub model: String,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub tokens_cache: i64,
+    pub cost_usd: f64,
+    pub duration_ms: i64,
+    pub ok: bool,
+    pub note: String,
+    pub started_at: i64,
+}
+
+/// Everything one lead turn produced, written in one transaction.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LeadTurn {
+    pub project_id: i64,
+    pub reply: String,
+    pub request: String,
+    pub tasks: Vec<NewTask>,
+    pub backlog: Vec<NewBacklog>,
+    pub decisions: Vec<NewDecision>,
+    pub session_id: Option<String>,
+}
+
+pub trait WorkStore: Clone + Send + Sync + 'static {
+    fn project_summaries(
+        &self,
+    ) -> impl Future<Output = Result<Vec<ProjectSummary>, sqlx::Error>> + Send;
+    fn messages(
+        &self,
+        project: i64,
+    ) -> impl Future<Output = Result<Vec<Message>, sqlx::Error>> + Send;
+    fn add_message(
+        &self,
+        project: i64,
+        author: &str,
+        kind: &str,
+        body: &str,
+    ) -> impl Future<Output = Result<Message, sqlx::Error>> + Send;
+    /// The user's messages the lead has not answered yet (sent after the lead's last message).
+    fn unanswered(
+        &self,
+        project: i64,
+    ) -> impl Future<Output = Result<Vec<Message>, sqlx::Error>> + Send;
+    fn projects_waiting_for_the_lead(
+        &self,
+    ) -> impl Future<Output = Result<Vec<i64>, sqlx::Error>> + Send;
+    fn tasks(&self, project: i64) -> impl Future<Output = Result<Vec<Task>, sqlx::Error>> + Send;
+    fn set_task_state(
+        &self,
+        id: i64,
+        state: &str,
+    ) -> impl Future<Output = Result<Option<Task>, sqlx::Error>> + Send;
+    fn backlog(
+        &self,
+        project: i64,
+    ) -> impl Future<Output = Result<Vec<BacklogEntry>, sqlx::Error>> + Send;
+    fn add_backlog(
+        &self,
+        project: i64,
+        entry: NewBacklog,
+        author: &str,
+        state: &str,
+    ) -> impl Future<Output = Result<BacklogEntry, sqlx::Error>> + Send;
+    fn update_backlog(
+        &self,
+        id: i64,
+        patch: BacklogPatch,
+    ) -> impl Future<Output = Result<Option<BacklogEntry>, sqlx::Error>> + Send;
+    fn decisions(
+        &self,
+        project: i64,
+    ) -> impl Future<Output = Result<Vec<Decision>, sqlx::Error>> + Send;
+    fn choose(
+        &self,
+        decision: i64,
+        option: i64,
+    ) -> impl Future<Output = Result<Option<Decision>, sqlx::Error>> + Send;
+    fn settings(
+        &self,
+        project: Option<i64>,
+    ) -> impl Future<Output = Result<Vec<(String, Value)>, sqlx::Error>> + Send;
+    fn set_setting(
+        &self,
+        project: Option<i64>,
+        key: &str,
+        value: Option<&Value>,
+    ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+    fn lead_session(
+        &self,
+        project: i64,
+    ) -> impl Future<Output = Result<Option<String>, sqlx::Error>> + Send;
+    fn record_lead_turn(
+        &self,
+        turn: LeadTurn,
+    ) -> impl Future<Output = Result<Message, sqlx::Error>> + Send;
+    fn add_run(&self, run: Run) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+}
+
+const SUMMARY: &str = "SELECT p.*,
+  (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'todo') AS todo,
+  (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'working') AS working,
+  (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'waiting_user') AS waiting,
+  (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'blocked') AS blocked,
+  (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'done') AS done,
+  (SELECT count(*) FROM decisions d WHERE d.project_id = p.id AND d.state <> 'decided') AS pending_decisions,
+  (SELECT count(*) FROM backlog b WHERE b.project_id = p.id AND b.state IN ('proposed', 'open', 'planned')) AS open_backlog,
+  max(p.updated_at,
+      coalesce((SELECT max(m.created_at) FROM messages m WHERE m.project_id = p.id), 0),
+      coalesce((SELECT max(t.updated_at) FROM tasks t WHERE t.project_id = p.id), 0)) AS last_activity
+FROM projects p ORDER BY last_activity DESC";
+
+const UNANSWERED: &str = "SELECT * FROM messages WHERE project_id = ? AND author = 'user'
+  AND id > coalesce((SELECT max(id) FROM messages WHERE project_id = ? AND author = 'lead' AND kind = 'text'), 0) ORDER BY id";
+
+impl WorkStore for Sqlite {
+    async fn project_summaries(&self) -> Result<Vec<ProjectSummary>, sqlx::Error> {
+        sqlx::query_as(SUMMARY).fetch_all(&self.pool).await
+    }
+
+    async fn messages(&self, project: i64) -> Result<Vec<Message>, sqlx::Error> {
+        sqlx::query_as("SELECT * FROM messages WHERE project_id = ? ORDER BY id")
+            .bind(project)
+            .fetch_all(&self.pool)
+            .await
+    }
+
+    async fn add_message(
+        &self,
+        project: i64,
+        author: &str,
+        kind: &str,
+        body: &str,
+    ) -> Result<Message, sqlx::Error> {
+        sqlx::query_as(
+            "INSERT INTO messages(project_id, author, kind, body, created_at) VALUES (?, ?, ?, ?, ?) RETURNING *",
+        )
+        .bind(project)
+        .bind(author)
+        .bind(kind)
+        .bind(body)
+        .bind(now_ms())
+        .fetch_one(&self.pool)
+        .await
+    }
+
+    async fn unanswered(&self, project: i64) -> Result<Vec<Message>, sqlx::Error> {
+        sqlx::query_as(UNANSWERED)
+            .bind(project)
+            .bind(project)
+            .fetch_all(&self.pool)
+            .await
+    }
+
+    async fn projects_waiting_for_the_lead(&self) -> Result<Vec<i64>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT p.id FROM projects p WHERE EXISTS (SELECT 1 FROM messages m WHERE m.project_id = p.id
+               AND m.author = 'user' AND m.id > coalesce((SELECT max(id) FROM messages WHERE project_id = p.id AND author = 'lead' AND kind = 'text'), 0))",
+        )
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    async fn tasks(&self, project: i64) -> Result<Vec<Task>, sqlx::Error> {
+        sqlx::query_as("SELECT * FROM tasks WHERE project_id = ? ORDER BY id")
+            .bind(project)
+            .fetch_all(&self.pool)
+            .await
+    }
+
+    async fn set_task_state(&self, id: i64, state: &str) -> Result<Option<Task>, sqlx::Error> {
+        let now = now_ms();
+        sqlx::query_as(
+            "UPDATE tasks SET state = ?, updated_at = ?, state_changed_at = CASE WHEN state = ? THEN state_changed_at ELSE ? END
+             WHERE id = ? RETURNING *",
+        )
+        .bind(state)
+        .bind(now)
+        .bind(state)
+        .bind(now)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    async fn backlog(&self, project: i64) -> Result<Vec<BacklogEntry>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT * FROM backlog WHERE project_id = ? ORDER BY updated_at DESC, id DESC",
+        )
+        .bind(project)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    async fn add_backlog(
+        &self,
+        project: i64,
+        e: NewBacklog,
+        author: &str,
+        state: &str,
+    ) -> Result<BacklogEntry, sqlx::Error> {
+        let now = now_ms();
+        sqlx::query_as(
+            "INSERT INTO backlog(project_id, kind, title, details, state, trigger_note, author, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+        )
+        .bind(project)
+        .bind(e.kind)
+        .bind(e.title.trim())
+        .bind(e.details.trim())
+        .bind(state)
+        .bind(e.trigger_note.trim())
+        .bind(author)
+        .bind(now)
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await
+    }
+
+    async fn update_backlog(
+        &self,
+        id: i64,
+        p: BacklogPatch,
+    ) -> Result<Option<BacklogEntry>, sqlx::Error> {
+        sqlx::query_as(
+            "UPDATE backlog SET kind = coalesce(?, kind), title = coalesce(?, title), details = coalesce(?, details),
+               state = coalesce(?, state), trigger_note = coalesce(?, trigger_note), updated_at = ?
+             WHERE id = ? RETURNING *",
+        )
+        .bind(p.kind)
+        .bind(p.title.map(|t| t.trim().to_owned()))
+        .bind(p.details)
+        .bind(p.state)
+        .bind(p.trigger_note)
+        .bind(now_ms())
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    async fn decisions(&self, project: i64) -> Result<Vec<Decision>, sqlx::Error> {
+        let mut all: Vec<Decision> = sqlx::query_as(
+            "SELECT * FROM decisions WHERE project_id = ? ORDER BY state = 'decided', id DESC",
+        )
+        .bind(project)
+        .fetch_all(&self.pool)
+        .await?;
+        let options: Vec<DecisionOption> = sqlx::query_as(
+            "SELECT o.* FROM decision_options o JOIN decisions d ON d.id = o.decision_id WHERE d.project_id = ? ORDER BY o.id",
+        )
+        .bind(project)
+        .fetch_all(&self.pool)
+        .await?;
+        for d in &mut all {
+            d.options = options
+                .iter()
+                .filter(|o| o.decision_id == d.id)
+                .cloned()
+                .collect();
+        }
+        Ok(all)
+    }
+
+    async fn choose(&self, decision: i64, option: i64) -> Result<Option<Decision>, sqlx::Error> {
+        let updated = sqlx::query_scalar::<_, i64>(
+            "UPDATE decisions SET state = 'decided', decided_by = 'owner', chosen = ?, updated_at = ?
+             WHERE id = ? AND EXISTS (SELECT 1 FROM decision_options WHERE id = ? AND decision_id = ?) RETURNING project_id",
+        )
+        .bind(option)
+        .bind(now_ms())
+        .bind(decision)
+        .bind(option)
+        .bind(decision)
+        .fetch_optional(&self.pool)
+        .await?;
+        match updated {
+            Some(project) => Ok(self
+                .decisions(project)
+                .await?
+                .into_iter()
+                .find(|d| d.id == decision)),
+            None => Ok(None),
+        }
+    }
+
+    async fn settings(&self, project: Option<i64>) -> Result<Vec<(String, Value)>, sqlx::Error> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT key, value FROM settings WHERE coalesce(project_id, 0) = coalesce(?, 0)",
+        )
+        .bind(project)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(k, v)| serde_json::from_str(&v).ok().map(|v| (k, v)))
+            .collect())
+    }
+
+    async fn set_setting(
+        &self,
+        project: Option<i64>,
+        key: &str,
+        value: Option<&Value>,
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "DELETE FROM settings WHERE coalesce(project_id, 0) = coalesce(?, 0) AND key = ?",
+        )
+        .bind(project)
+        .bind(key)
+        .execute(&mut *tx)
+        .await?;
+        if let Some(v) = value {
+            sqlx::query(
+                "INSERT INTO settings(project_id, key, value, updated_at) VALUES (?, ?, ?, ?)",
+            )
+            .bind(project)
+            .bind(key)
+            .bind(v.to_string())
+            .bind(now_ms())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await
+    }
+
+    async fn lead_session(&self, project: i64) -> Result<Option<String>, sqlx::Error> {
+        sqlx::query_scalar("SELECT session_id FROM lead_sessions WHERE project_id = ?")
+            .bind(project)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    async fn record_lead_turn(&self, t: LeadTurn) -> Result<Message, sqlx::Error> {
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
+        for task in &t.tasks {
+            sqlx::query(
+                "INSERT INTO tasks(project_id, title, objective, done_when, request, created_at, updated_at, state_changed_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(t.project_id)
+            .bind(task.title.trim())
+            .bind(task.objective.trim())
+            .bind(task.done_when.trim())
+            .bind(&t.request)
+            .bind(now)
+            .bind(now)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for e in &t.backlog {
+            if !BACKLOG_KINDS.contains(&e.kind.as_str()) || e.title.trim().is_empty() {
+                continue;
+            }
+            sqlx::query(
+                "INSERT INTO backlog(project_id, kind, title, details, state, trigger_note, author, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, 'open', ?, 'lead', ?, ?)",
+            )
+            .bind(t.project_id)
+            .bind(&e.kind)
+            .bind(e.title.trim())
+            .bind(e.details.trim())
+            .bind(e.trigger_note.trim())
+            .bind(now)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for d in &t.decisions {
+            if d.options.len() < 2 {
+                continue;
+            }
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO decisions(project_id, title, created_at, updated_at) VALUES (?, ?, ?, ?) RETURNING id",
+            )
+            .bind(t.project_id)
+            .bind(d.title.trim())
+            .bind(now)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+            for o in &d.options {
+                sqlx::query("INSERT INTO decision_options(decision_id, label, pros, cons) VALUES (?, ?, ?, ?)")
+                    .bind(id)
+                    .bind(o.label.trim())
+                    .bind(o.pros.trim())
+                    .bind(o.cons.trim())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        if let Some(session) = &t.session_id {
+            sqlx::query(
+                "INSERT INTO lead_sessions(project_id, session_id, updated_at) VALUES (?, ?, ?)
+                 ON CONFLICT(project_id) DO UPDATE SET session_id = excluded.session_id, updated_at = excluded.updated_at",
+            )
+            .bind(t.project_id)
+            .bind(session)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let message: Message = sqlx::query_as(
+            "INSERT INTO messages(project_id, author, kind, body, created_at) VALUES (?, 'lead', 'text', ?, ?) RETURNING *",
+        )
+        .bind(t.project_id)
+        .bind(t.reply.trim())
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(message)
+    }
+
+    async fn add_run(&self, r: Run) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO runs(project_id, task_id, role, provider, model, tokens_in, tokens_out, tokens_cache, cost_usd,
+               duration_ms, ok, note, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(r.project_id)
+        .bind(r.task_id)
+        .bind(r.role)
+        .bind(r.provider)
+        .bind(r.model)
+        .bind(r.tokens_in)
+        .bind(r.tokens_out)
+        .bind(r.tokens_cache)
+        .bind(r.cost_usd)
+        .bind(r.duration_ms)
+        .bind(r.ok)
+        .bind(r.note)
+        .bind(r.started_at)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::tests::store;
+    use crate::db::{NewProject, ProjectStore};
+    use serde_json::json;
+
+    async fn project(db: &Sqlite, name: &str) -> i64 {
+        db.create_project(NewProject {
+            name: name.into(),
+            description: String::new(),
+            folder: None,
+        })
+        .await
+        .unwrap()
+        .id
+    }
+
+    #[tokio::test]
+    async fn a_lead_turn_writes_its_reply_tasks_backlog_and_decisions_together() {
+        let (db, dir) = store("work-turn").await;
+        let p = project(&db, "Alpha").await;
+        db.add_message(p, "user", "text", "Build the login")
+            .await
+            .unwrap();
+        assert_eq!(db.projects_waiting_for_the_lead().await.unwrap(), vec![p]);
+        assert_eq!(db.unanswered(p).await.unwrap().len(), 1);
+        db.record_lead_turn(LeadTurn {
+            project_id: p,
+            reply: "On it.".into(),
+            request: "Build the login".into(),
+            tasks: vec![NewTask {
+                title: "Login form".into(),
+                objective: "A form".into(),
+                done_when: "It logs in".into(),
+            }],
+            backlog: vec![
+                NewBacklog {
+                    kind: "improvement".into(),
+                    title: "Remember me".into(),
+                    details: String::new(),
+                    trigger_note: String::new(),
+                },
+                NewBacklog {
+                    kind: "nonsense".into(),
+                    title: "Ignored".into(),
+                    details: String::new(),
+                    trigger_note: String::new(),
+                },
+            ],
+            decisions: vec![NewDecision {
+                title: "Password rules".into(),
+                options: vec![
+                    NewOption {
+                        label: "Strict".into(),
+                        pros: String::new(),
+                        cons: String::new(),
+                    },
+                    NewOption {
+                        label: "Loose".into(),
+                        pros: String::new(),
+                        cons: String::new(),
+                    },
+                ],
+            }],
+            session_id: Some("s-1".into()),
+        })
+        .await
+        .unwrap();
+        assert!(db.unanswered(p).await.unwrap().is_empty());
+        assert!(db.projects_waiting_for_the_lead().await.unwrap().is_empty());
+        assert_eq!(db.lead_session(p).await.unwrap().as_deref(), Some("s-1"));
+        let tasks = db.tasks(p).await.unwrap();
+        assert_eq!(
+            (tasks.len(), tasks[0].request.as_str()),
+            (1, "Build the login")
+        );
+        assert_eq!(db.backlog(p).await.unwrap().len(), 1);
+        let d = db.decisions(p).await.unwrap();
+        assert_eq!((d.len(), d[0].options.len()), (1, 2));
+        let chosen = db
+            .choose(d[0].id, d[0].options[1].id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (chosen.state.as_str(), chosen.chosen),
+            ("decided", Some(d[0].options[1].id))
+        );
+        assert!(db.choose(d[0].id, 9999).await.unwrap().is_none());
+        let s = &db.project_summaries().await.unwrap()[0];
+        assert_eq!((s.todo, s.pending_decisions, s.open_backlog), (1, 0, 1));
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn settings_are_stored_per_layer_and_cleared() {
+        let (db, dir) = store("work-settings").await;
+        let p = project(&db, "Alpha").await;
+        db.set_setting(None, "tools.installs", Some(&json!("never")))
+            .await
+            .unwrap();
+        db.set_setting(Some(p), "tools.installs", Some(&json!("allowed")))
+            .await
+            .unwrap();
+        db.set_setting(Some(p), "tools.installs", Some(&json!("ask")))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.settings(Some(p)).await.unwrap(),
+            vec![("tools.installs".to_owned(), json!("ask"))]
+        );
+        assert_eq!(
+            db.settings(None).await.unwrap(),
+            vec![("tools.installs".to_owned(), json!("never"))]
+        );
+        db.set_setting(Some(p), "tools.installs", None)
+            .await
+            .unwrap();
+        assert!(db.settings(Some(p)).await.unwrap().is_empty());
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn backlog_entries_can_be_proposed_accepted_and_edited() {
+        let (db, dir) = store("work-backlog").await;
+        let p = project(&db, "Alpha").await;
+        let e = db
+            .add_backlog(
+                p,
+                NewBacklog {
+                    kind: "bug".into(),
+                    title: "Flaky test".into(),
+                    details: String::new(),
+                    trigger_note: String::new(),
+                },
+                "reviewer",
+                "proposed",
+            )
+            .await
+            .unwrap();
+        assert_eq!(e.state, "proposed");
+        let open = db
+            .update_backlog(
+                e.id,
+                BacklogPatch {
+                    state: Some("open".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (open.state.as_str(), open.title.as_str()),
+            ("open", "Flaky test")
+        );
+        assert!(
+            db.update_backlog(
+                e.id,
+                BacklogPatch {
+                    state: Some("whenever".into()),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+        );
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

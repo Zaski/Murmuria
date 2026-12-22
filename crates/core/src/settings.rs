@@ -1,0 +1,158 @@
+//! Settings by layer: the product default, the user's global value, and a project's own value, the most specific
+//! winning. Only known keys are accepted, each with a check of its value.
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+/// A setting Murmuria knows: its key, its product default, and what a valid value looks like.
+pub struct Known {
+    pub key: &'static str,
+    pub default: fn() -> Value,
+    pub valid: fn(&Value) -> bool,
+}
+
+fn string_list(v: &Value) -> bool {
+    v.as_array().is_some_and(|a| {
+        !a.is_empty()
+            && a.iter()
+                .all(|x| x.as_str().is_some_and(|s| !s.trim().is_empty()))
+    })
+}
+
+fn one_of(v: &Value, options: &[&str]) -> bool {
+    v.as_str().is_some_and(|s| options.contains(&s))
+}
+
+/// Every setting, in the order the interface shows them (record 0007 for the tools).
+pub const KNOWN: &[Known] = &[
+    Known {
+        key: "tools.script_languages",
+        // Crystal first; "stack" stands for the project's own languages.
+        default: || json!(["crystal", "stack", "python", "go"]),
+        valid: string_list,
+    },
+    Known {
+        key: "tools.prefer_installed",
+        default: || json!(true),
+        valid: Value::is_boolean,
+    },
+    Known {
+        key: "tools.installs",
+        default: || json!("ask"),
+        valid: |v| one_of(v, &["ask", "allowed", "never"]),
+    },
+    Known {
+        key: "tools.architect_may_choose",
+        default: || json!(false),
+        valid: Value::is_boolean,
+    },
+    Known {
+        key: "lead.model",
+        default: || json!("sonnet"),
+        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+    },
+];
+
+pub fn known(key: &str) -> Option<&'static Known> {
+    KNOWN.iter().find(|k| k.key == key)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    Default,
+    Global,
+    Project,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Effective {
+    pub key: &'static str,
+    pub value: Value,
+    pub source: Source,
+    /// The value the project would get without its own: what "use global" goes back to.
+    pub inherited: Value,
+}
+
+/// The effective value of every known setting, from the stored global and project values.
+pub fn effective(global: &[(String, Value)], project: &[(String, Value)]) -> Vec<Effective> {
+    let find = |rows: &[(String, Value)], key: &str| {
+        rows.iter()
+            .find(|(k, v)| k == key && known(key).is_some_and(|kn| (kn.valid)(v)))
+            .map(|(_, v)| v.clone())
+    };
+    KNOWN
+        .iter()
+        .map(|k| {
+            let g = find(global, k.key);
+            let inherited = g.clone().unwrap_or_else(k.default);
+            match (find(project, k.key), g) {
+                (Some(v), _) => Effective {
+                    key: k.key,
+                    value: v,
+                    source: Source::Project,
+                    inherited,
+                },
+                (None, Some(v)) => Effective {
+                    key: k.key,
+                    value: v,
+                    source: Source::Global,
+                    inherited,
+                },
+                (None, None) => Effective {
+                    key: k.key,
+                    value: (k.default)(),
+                    source: Source::Default,
+                    inherited,
+                },
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get<'a>(all: &'a [Effective], key: &str) -> &'a Effective {
+        all.iter().find(|e| e.key == key).expect("known key")
+    }
+
+    #[test]
+    fn with_nothing_stored_crystal_comes_first_and_installs_ask() {
+        let all = effective(&[], &[]);
+        assert_eq!(
+            get(&all, "tools.script_languages").value,
+            json!(["crystal", "stack", "python", "go"])
+        );
+        assert_eq!(get(&all, "tools.installs").value, json!("ask"));
+        assert!(all.iter().all(|e| e.source == Source::Default));
+    }
+
+    #[test]
+    fn a_project_value_wins_over_the_global_one_which_wins_over_the_default() {
+        let global = vec![("tools.installs".to_owned(), json!("never"))];
+        let project = vec![("tools.installs".to_owned(), json!("allowed"))];
+        let p = effective(&global, &project);
+        let e = get(&p, "tools.installs");
+        assert_eq!(
+            (&e.value, e.source, &e.inherited),
+            (&json!("allowed"), Source::Project, &json!("never"))
+        );
+        let g = effective(&global, &[]);
+        assert_eq!(get(&g, "tools.installs").source, Source::Global);
+    }
+
+    #[test]
+    fn stored_values_that_are_not_valid_are_ignored() {
+        let global = vec![
+            ("tools.installs".to_owned(), json!("sometimes")),
+            ("tools.script_languages".to_owned(), json!([])),
+            ("unknown.key".to_owned(), json!(1)),
+        ];
+        let all = effective(&global, &[]);
+        assert_eq!(get(&all, "tools.installs").source, Source::Default);
+        assert_eq!(get(&all, "tools.script_languages").source, Source::Default);
+        assert!(known("unknown.key").is_none());
+    }
+}

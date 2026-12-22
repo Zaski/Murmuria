@@ -1,0 +1,143 @@
+// The core's API. Every call goes to the same origin (the core serves the panel; Vite proxies it in development).
+
+export type Project = {
+  id: number;
+  name: string;
+  description: string;
+  folder: string | null;
+  autorun: boolean;
+  created_at: number;
+  updated_at: number;
+};
+
+export type ProjectSummary = Project & {
+  todo: number;
+  working: number;
+  waiting: number;
+  blocked: number;
+  done: number;
+  pending_decisions: number;
+  open_backlog: number;
+  last_activity: number;
+};
+
+export type Message = {
+  id: number;
+  project_id: number;
+  author: "user" | "lead";
+  kind: "text" | "notice" | "error";
+  body: string;
+  created_at: number;
+};
+
+export type TaskState = "todo" | "working" | "waiting_user" | "blocked" | "paused" | "done" | "cancelled";
+
+export type Task = {
+  id: number;
+  project_id: number;
+  parent_id: number | null;
+  title: string;
+  objective: string;
+  done_when: string;
+  request: string;
+  state: TaskState;
+  stage: string;
+  review_round: number;
+  waiting_for: string;
+  outcome: string;
+  created_at: number;
+  updated_at: number;
+  state_changed_at: number;
+};
+
+export type BacklogKind = "idea" | "improvement" | "bug" | "feature";
+export type BacklogState = "proposed" | "open" | "planned" | "done" | "dropped";
+
+export type BacklogEntry = {
+  id: number;
+  project_id: number;
+  kind: BacklogKind;
+  title: string;
+  details: string;
+  state: BacklogState;
+  trigger_note: string;
+  author: string;
+  created_at: number;
+  updated_at: number;
+};
+
+export type DecisionOption = { id: number; decision_id: number; label: string; pros: string; cons: string };
+
+export type Decision = {
+  id: number;
+  project_id: number;
+  title: string;
+  weight: string;
+  state: "pending" | "decided" | "reopened";
+  decided_by: "owner" | "murmuria" | null;
+  chosen: number | null;
+  created_at: number;
+  updated_at: number;
+  options: DecisionOption[];
+};
+
+export type Setting = {
+  key: string;
+  value: unknown;
+  source: "default" | "global" | "project";
+  inherited: unknown;
+};
+
+export type CapSource =
+  | { kind: "product_default" }
+  | { kind: "global"; rule: number }
+  | { kind: "project"; rule: number }
+  | { kind: "temporary"; rule: number; ends_at: number | null; ends_on_event: string | null };
+
+export type Cap = { pct: number; source: CapSource; above_global: boolean; clamped: boolean };
+
+export class ApiFailure extends Error {
+  constructor(
+    public status: number,
+    public code: string,
+    public field: string | null,
+  ) {
+    super(code);
+  }
+}
+
+async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    headers: body === undefined ? undefined : { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const e = await res.json().catch(() => ({}));
+    throw new ApiFailure(res.status, e.code ?? "internal", e.field ?? null);
+  }
+  return res.status === 204 ? (undefined as T) : res.json();
+}
+
+export const api = {
+  projects: () => call<ProjectSummary[]>("GET", "/api/projects"),
+  createProject: (p: { name: string; description?: string; folder?: string | null }) =>
+    call<Project>("POST", "/api/projects", p),
+  messages: (id: number) => call<{ messages: Message[]; lead_busy: boolean }>("GET", `/api/projects/${id}/messages`),
+  send: (id: number, text: string) => call<Message>("POST", `/api/projects/${id}/messages`, { text }),
+  tasks: (id: number) => call<Task[]>("GET", `/api/projects/${id}/tasks`),
+  setTaskState: (id: number, state: TaskState) => call<Task>("PATCH", `/api/tasks/${id}`, { state }),
+  backlog: (id: number) => call<BacklogEntry[]>("GET", `/api/projects/${id}/backlog`),
+  addBacklog: (id: number, e: { kind: BacklogKind; title: string; details: string; trigger_note: string }) =>
+    call<BacklogEntry>("POST", `/api/projects/${id}/backlog`, e),
+  updateBacklog: (id: number, patch: Partial<Pick<BacklogEntry, "kind" | "title" | "details" | "state" | "trigger_note">>) =>
+    call<BacklogEntry>("PATCH", `/api/backlog/${id}`, patch),
+  decisions: (id: number) => call<Decision[]>("GET", `/api/projects/${id}/decisions`),
+  choose: (decision: number, option: number) =>
+    call<Decision>("POST", `/api/decisions/${decision}/choose`, { option_id: option }),
+  settings: (project?: number) =>
+    call<Setting[]>("GET", project ? `/api/settings?project_id=${project}` : "/api/settings"),
+  putSetting: (key: string, value: unknown, project?: number) =>
+    call<void>("PUT", "/api/settings", { key, value, project_id: project ?? null }),
+  caps: (id: number) => call<{ weekly: Cap; five_hour: Cap }>("GET", `/api/projects/${id}/caps`),
+};

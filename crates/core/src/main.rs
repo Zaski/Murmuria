@@ -1,10 +1,28 @@
 //! The core's process. The guardian starts it. It serves the API on 127.0.0.1 only, on a port the system picks
 //! unless MURMURIA_PORT names one, and writes `core.json` (port and process id) in the data folder so the guardian
-//! and the interface can find it. The file is removed when the core stops.
+//! and the interface can find it. The file is removed when the core stops. It also serves the interface: from
+//! MURMURIA_UI if set, else from the interface's build next to the sources (development).
 
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
+use murmuria_core::lead::{ClaudeLead, find_claude};
+use murmuria_core::work::WorkStore;
 use murmuria_core::{api, db};
+use tower_http::services::{ServeDir, ServeFile};
+
+fn ui_dir() -> PathBuf {
+    std::env::var_os("MURMURIA_UI")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../ui/apps/panel/dist"
+            ))
+        })
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -41,9 +59,30 @@ async fn main() -> ExitCode {
         "murmuria-core {} on http://127.0.0.1:{port}",
         env!("CARGO_PKG_VERSION")
     );
-    let app = api::router(api::AppState {
-        store: db::Sqlite { pool },
-    });
+    let claude = find_claude();
+    if claude.is_none() {
+        eprintln!(
+            "murmuria-core: the Claude Code CLI was not found; the lead cannot answer until it is installed"
+        );
+    }
+    let lead = ClaudeLead {
+        exe: claude,
+        scratch: data.join("scratch"),
+        timeout: Duration::from_secs(20 * 60),
+    };
+    let state = api::AppState::new(db::Sqlite { pool }, Arc::new(lead));
+    // Answers that were pending when Murmuria stopped.
+    for project in state
+        .store
+        .projects_waiting_for_the_lead()
+        .await
+        .unwrap_or_default()
+    {
+        api::spawn_lead(state.clone(), project);
+    }
+    let ui = ui_dir();
+    let app = api::router(state)
+        .fallback_service(ServeDir::new(&ui).fallback(ServeFile::new(ui.join("index.html"))));
     let stop = async {
         let _ = tokio::signal::ctrl_c().await;
     };
