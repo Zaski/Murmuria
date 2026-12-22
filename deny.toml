@@ -31,6 +31,11 @@ exceptions = [
     { allow = ["MPL-2.0"], crate = "option-ext" },
 ]
 
+# Murmuria's own crates are private (publish = false) and the project has no license chosen yet: the license check
+# applies to dependencies only.
+[licenses.private]
+ignore = true
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
