@@ -36,11 +36,18 @@ struct State {
     panic_frozen: Vec<u32>,
 }
 
+#[derive(Default)]
+struct CoreSlot {
+    child: Option<Child>,
+    /// When a core found another one running on the same data, the next try waits until then.
+    retry_at: Option<Instant>,
+}
+
 struct Guardian {
     state: Mutex<State>,
     texts: &'static Texts,
     /// The core, started as a child and started again if it dies; panic and the guard act on its work, never on it.
-    core: Mutex<Option<Child>>,
+    core: Mutex<CoreSlot>,
     resume_item: MenuItem<Wry>,
     wait_item: MenuItem<Wry>,
 }
@@ -51,12 +58,12 @@ impl Guardian {
     }
 
     /// Locks taken together are always taken state first, then core.
-    fn core(&self) -> MutexGuard<'_, Option<Child>> {
+    fn core(&self) -> MutexGuard<'_, CoreSlot> {
         self.core.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn core_pid(&self) -> Option<u32> {
-        self.core().as_ref().map(Child::id)
+        self.core().child.as_ref().map(Child::id)
     }
 
     /// The core and the guardian's own window (its web view's processes): panic and the guard never touch them.
@@ -284,17 +291,43 @@ fn core_log() -> Option<(std::fs::File, std::fs::File)> {
 }
 
 /// If the core died (closed from outside, or crashed), start it again; the open window moves to its new address.
+/// What the dead core left running is stopped first, so no task ever runs twice.
 fn keep_core_alive(app: &AppHandle) {
     let g = app.state::<Guardian>();
+    let now = Instant::now();
     {
         let mut core = g.core();
-        let dead = core
-            .as_mut()
-            .is_some_and(|c| !matches!(c.try_wait(), Ok(None)));
-        if !dead {
-            return;
+        let (status, old) = {
+            let Some(child) = core.child.as_mut() else {
+                return;
+            };
+            match child.try_wait() {
+                Ok(None) => return,
+                Ok(status) => (status, child.id()),
+                Err(_) => (None, child.id()),
+            }
+        };
+        // Another core already serves this data folder: try again later, in case it goes away.
+        let other_core = status.and_then(|s| s.code())
+            == Some(i32::from(murmuria_platform::CORE_ALREADY_RUNNING));
+        if other_core {
+            match core.retry_at {
+                None => {
+                    core.retry_at = Some(now + Duration::from_secs(30));
+                    return;
+                }
+                Some(at) if now < at => return,
+                Some(_) => {}
+            }
         }
-        *core = start_core();
+        core.retry_at = None;
+        let ours = processes::contained();
+        let orphans: Vec<u32> = processes::descendants(old)
+            .into_iter()
+            .filter(|p| ours.contains(p))
+            .collect();
+        processes::kill_all(&orphans, &[]);
+        core.child = start_core();
     }
     let app = app.clone();
     std::thread::spawn(move || {
@@ -322,6 +355,10 @@ fn main() {
     );
 
     let app = tauri::Builder::default()
+        // First: opening Murmuria again, from any copy, brings the open window instead of a second guardian.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            open_window(app);
+        }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(move |app, pressed, event| {
@@ -373,7 +410,10 @@ fn main() {
             app.manage(Guardian {
                 state: Mutex::new(State::default()),
                 texts: t,
-                core: Mutex::new(start_core()),
+                core: Mutex::new(CoreSlot {
+                    child: start_core(),
+                    retry_at: None,
+                }),
                 resume_item,
                 wait_item,
             });

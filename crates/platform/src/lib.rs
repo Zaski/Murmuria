@@ -7,6 +7,9 @@
 
 pub mod processes;
 
+/// The core's exit code when another core already runs on the same data folder.
+pub const CORE_ALREADY_RUNNING: u8 = 3;
+
 /// Total and available physical memory, in bytes. "Available" is what the system can give to new work without
 /// swapping, which is what the resource guard compares with its reserve.
 pub fn memory() -> (u64, u64) {

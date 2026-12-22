@@ -367,7 +367,9 @@ pub struct TaskPatch {
 
 pub trait PipelineStore: Clone + Send + Sync + 'static {
     fn runnable_projects(&self) -> impl Future<Output = Result<Vec<Project>, sqlx::Error>> + Send;
-    fn next_task(
+    /// Take the project's next task in one atomic step: it becomes working, and no other caller can take it, or
+    /// any task of the same project, until it leaves working.
+    fn claim_next(
         &self,
         project: i64,
         now: i64,
@@ -410,14 +412,19 @@ impl PipelineStore for Sqlite {
             .await
     }
 
-    async fn next_task(&self, project: i64, now: i64) -> Result<Option<Task>, sqlx::Error> {
+    async fn claim_next(&self, project: i64, now: i64) -> Result<Option<Task>, sqlx::Error> {
+        // One statement, so SQLite runs the choice and the change as one write: two callers cannot both win.
         sqlx::query_as(
-            "SELECT * FROM tasks t WHERE t.project_id = ? AND t.state = 'todo'
-               AND (t.paused_until IS NULL OR t.paused_until <= ?)
-               AND NOT EXISTS (SELECT 1 FROM tasks w WHERE w.project_id = t.project_id AND w.state = 'working')
-               AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks o ON o.id = d.depends_on
-                               WHERE d.task_id = t.id AND o.state NOT IN ('done', 'cancelled'))
-             ORDER BY t.id LIMIT 1",
+            "UPDATE tasks SET state = 'working', stage = 'preparing', paused_until = NULL,
+                              updated_at = ?2, state_changed_at = ?2
+             WHERE state = 'todo' AND id = (
+               SELECT t.id FROM tasks t WHERE t.project_id = ?1 AND t.state = 'todo'
+                 AND (t.paused_until IS NULL OR t.paused_until <= ?2)
+                 AND NOT EXISTS (SELECT 1 FROM tasks w WHERE w.project_id = t.project_id AND w.state = 'working')
+                 AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks o ON o.id = d.depends_on
+                                 WHERE d.task_id = t.id AND o.state NOT IN ('done', 'cancelled'))
+               ORDER BY t.id LIMIT 1)
+             RETURNING *",
         )
         .bind(project)
         .bind(now)
@@ -761,7 +768,7 @@ pub async fn tick<S: crate::api::Store>(st: &crate::api::AppState<S>) {
         if !folder.is_dir() {
             continue;
         }
-        if let Ok(Some(task)) = st.store.next_task(p.id, now_ms()).await {
+        if let Ok(Some(task)) = st.store.claim_next(p.id, now_ms()).await {
             if let Ok(mut r) = st.pipeline.running.lock() {
                 r.insert(task.id, p.id);
             }
@@ -783,6 +790,7 @@ enum Stop {
     Blocked(String),
     Pause(&'static str),
     Stopped,
+    Withdrawn,
 }
 
 async fn notice<S: crate::api::Store>(st: &crate::api::AppState<S>, project: i64, body: String) {
@@ -839,22 +847,11 @@ fn stage(s: &str) -> TaskPatch {
     }
 }
 
+/// Run a task already claimed (working).
 async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Project, task: Task) {
     let id = task.id;
-    let Some(task) = patch(
-        st,
-        id,
-        TaskPatch {
-            state: Some("working".into()),
-            stage: Some("preparing".into()),
-            paused_until: Some(None),
-            ..Default::default()
-        },
-    )
-    .await
-    else {
-        return;
-    };
+    st.emit("tasks", task.project_id, json!({"task": task}));
+    st.emit("projects", task.project_id, json!({}));
     let result = work(st, p, task.clone()).await;
     let title = task.title.replace('|', "/");
     match result {
@@ -927,11 +924,24 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
             )
             .await;
         }
+        // The owner moved it out of working (paused, cancelled, done): their state stands.
+        Err(Stop::Withdrawn) => {}
     }
 }
 
-async fn stopped<S: crate::api::Store>(st: &crate::api::AppState<S>, project: i64) -> bool {
-    !matches!(st.store.project(project).await, Ok(Some(p)) if p.autorun)
+/// Whether the work must stop now: the owner moved the task out of working, or turned the project's autorun off.
+async fn halt<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    task: i64,
+) -> Option<Stop> {
+    if !matches!(st.store.task(task).await, Ok(Some(t)) if t.state == "working") {
+        return Some(Stop::Withdrawn);
+    }
+    if !matches!(st.store.project(project).await, Ok(Some(p)) if p.autorun) {
+        return Some(Stop::Stopped);
+    }
+    None
 }
 
 fn setting(all: &[crate::settings::Effective], key: &str) -> Value {
@@ -1024,10 +1034,10 @@ async fn work<S: crate::api::Store>(
                 record(st, p.id, task.id, "builder", &b.env, true).await;
                 b
             }
-            Err(e) => return Err(failure(st, p.id, e).await),
+            Err(e) => return Err(failure(st, p.id, task.id, e).await),
         };
-        if stopped(st, p.id).await {
-            return Err(Stop::Stopped);
+        if let Some(stop) = halt(st, p.id, task.id).await {
+            return Err(stop);
         }
         // What the builder proposes waits in the backlog for the lead or the owner (record 0007).
         let mut proposed = false;
@@ -1133,10 +1143,10 @@ async fn work<S: crate::api::Store>(
                     record(st, p.id, task.id, "reviewer", &r.env, true).await;
                     r
                 }
-                Err(e) => return Err(failure(st, p.id, e).await),
+                Err(e) => return Err(failure(st, p.id, task.id, e).await),
             };
-            if stopped(st, p.id).await {
-                return Err(Stop::Stopped);
+            if let Some(stop) = halt(st, p.id, task.id).await {
+                return Err(stop);
             }
             let stopping: Vec<(String, String)> = review
                 .findings
@@ -1196,10 +1206,11 @@ async fn git_commit(wt: &Path, msg: &str) -> Result<(), String> {
 async fn failure<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     project: i64,
+    task: i64,
     e: CallError,
 ) -> Stop {
-    if stopped(st, project).await {
-        return Stop::Stopped;
+    if let Some(stop) = halt(st, project, task).await {
+        return stop;
     }
     match e {
         CallError::Limit(_) => Stop::Pause("limit"),
@@ -1486,6 +1497,98 @@ mod tests {
         assert_eq!(done.state, "done");
         let content = sh(&repo, &["show", &format!("{}:config.txt", done.branch)]);
         assert!(!content.contains("ghp_"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_task_is_claimed_once_however_many_schedulers_race_for_it() {
+        let worker = Scripted::new(
+            Box::new(|_, _| unreachable!()),
+            Box::new(|_, _| unreachable!()),
+        );
+        let (st, _, p, t, dir) = setup("pipe-claim", worker, "normal").await;
+        st.store
+            .record_lead_turn(LeadTurn {
+                project_id: p,
+                reply: "Otra".into(),
+                request: "Otra cosa".into(),
+                tasks: vec![NewTask {
+                    title: "Segunda".into(),
+                    objective: "Otra".into(),
+                    done_when: "Hecha".into(),
+                    size: "normal".into(),
+                }],
+                backlog: vec![],
+                decisions: vec![],
+                session_id: None,
+            })
+            .await
+            .unwrap();
+        let now = now_ms();
+        let tries: Vec<_> = (0..8)
+            .map(|_| {
+                let store = st.store.clone();
+                tokio::spawn(async move { store.claim_next(p, now).await.unwrap() })
+            })
+            .collect();
+        let mut won = Vec::new();
+        for h in tries {
+            if let Some(task) = h.await.unwrap() {
+                won.push(task.id);
+            }
+        }
+        assert_eq!(
+            won,
+            vec![t],
+            "exactly one claim wins, and it is the first task"
+        );
+        assert_eq!(st.store.task(t).await.unwrap().unwrap().state, "working");
+        assert!(
+            st.store.claim_next(p, now).await.unwrap().is_none(),
+            "nothing else in the project starts while one task works"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_task_the_owner_withdraws_midway_stops_and_keeps_their_state() {
+        let mut slow = Scripted::new(
+            Box::new(|_, i| {
+                std::fs::write(i.cwd.join("tip.txt"), "15%").unwrap();
+                Ok(built("Hecho", "Add the tip"))
+            }),
+            Box::new(|_, _| unreachable!()),
+        );
+        slow.slow = true;
+        let (st, repo, _, t, dir) = setup("pipe-withdraw", slow, "small").await;
+        tick(&st).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        st.store.set_task_state(t, "cancelled").await.unwrap();
+        for _ in 0..40 {
+            if st.pipeline.count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let task = st.store.task(t).await.unwrap().unwrap();
+        assert_eq!(task.state, "cancelled", "the owner's state stands");
+        assert_eq!(
+            sh(
+                &repo,
+                &["branch", "--list", "task/*", "--format=%(refname:short)"]
+            )
+            .lines()
+            .map(|b| sh(&repo, &["rev-list", "--count", &format!("main..{b}")]))
+            .collect::<Vec<_>>(),
+            vec!["0".to_owned()],
+            "nothing was committed for it"
+        );
+        tick(&st).await;
+        assert_eq!(
+            st.pipeline.count(),
+            0,
+            "a cancelled task does not start again"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

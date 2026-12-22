@@ -37,6 +37,18 @@ async fn main() -> ExitCode {
         eprintln!("murmuria-core: cannot create the data folder: {e}");
         return ExitCode::from(2);
     }
+    // Before anything else touches the data: never two cores on the same folder.
+    let _lock = match murmuria_core::instance::hold(&data) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            eprintln!("murmuria-core: another core is already running on this data folder");
+            return ExitCode::from(murmuria_core::instance::CORE_ALREADY_RUNNING);
+        }
+        Err(e) => {
+            eprintln!("murmuria-core: cannot lock the data folder: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let pool = match db::open(&data.join("murmuria.db")).await {
         Ok(pool) => pool,
         Err(e) => {

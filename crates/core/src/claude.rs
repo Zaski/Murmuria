@@ -241,6 +241,15 @@ pub fn kill_tree(pid: u32) {
 }
 
 /// Stop every tracked call.
+/// Stop one tracked agent and everything below it; false when none runs under that key.
+pub fn kill_one(procs: &Procs, key: i64) -> bool {
+    let pid = procs.lock().ok().and_then(|p| p.get(&key).copied());
+    if let Some(pid) = pid {
+        kill_tree(pid);
+    }
+    pid.is_some()
+}
+
 pub fn kill_all(procs: &Procs) -> usize {
     let pids: Vec<u32> = procs
         .lock()

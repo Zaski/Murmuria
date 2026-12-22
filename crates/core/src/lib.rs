@@ -5,6 +5,7 @@ pub mod api;
 pub mod caps;
 pub mod claude;
 pub mod db;
+pub mod instance;
 pub mod lead;
 pub mod pipeline;
 pub mod settings;

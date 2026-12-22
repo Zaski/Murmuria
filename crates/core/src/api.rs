@@ -653,12 +653,21 @@ async fn update_task<S: Store>(
     if !TASK_STATES.contains(&p.state.as_str()) {
         return Err(invalid("state", "Unknown task state"));
     }
+    // Only the pipeline starts work, by claiming the task, so nothing can start it a second time.
+    if p.state == "working" {
+        return Err(invalid(
+            "state",
+            "Tasks start on their own; put it back in the queue (todo) instead",
+        ));
+    }
     let t = st
         .store
         .set_task_state(id, &p.state)
         .await
         .map_err(database)?
         .ok_or_else(not_found)?;
+    // If an agent is on it, it stops now; the pipeline sees the new state and leaves it as it is.
+    crate::claude::kill_one(&st.pipeline.procs, id);
     st.emit("tasks", t.project_id, json!({}));
     st.emit("projects", t.project_id, json!({}));
     st.pipeline.kick();
@@ -1225,6 +1234,18 @@ mod tests {
                 "PATCH",
                 &format!("/api/tasks/{task}"),
                 Some(json!({"state": "sideways"}))
+            )
+            .await
+            .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        // Only the pipeline starts a task, so nothing can start it twice.
+        assert_eq!(
+            call(
+                &app,
+                "PATCH",
+                &format!("/api/tasks/{task}"),
+                Some(json!({"state": "working"}))
             )
             .await
             .0,
