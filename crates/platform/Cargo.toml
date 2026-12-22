@@ -12,9 +12,15 @@ sysinfo = { version = "0.38", default-features = false, features = ["system"] }
 
 [target.'cfg(windows)'.dependencies]
 win32job = "2"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.30", default-features = false, features = ["process"] }
 
-[lints]
-workspace = true
+# Like the workspace, except that unsafe code is denied instead of forbidden: Windows needs the thread API to
+# freeze processes, and that module (processes::win) is the only place allowed to use it.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

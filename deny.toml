@@ -21,6 +21,15 @@ allow = [
     "Zlib",
     "Unicode-3.0",
 ]
+# MPL-2.0 only for these crates, which Tauri 2 (record 0001) needs through its HTML and CSS handling. MPL-2.0 is
+# copyleft per file: it binds only changes to those files, never Murmuria's code. Not allowed in general.
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "cssparser" },
+    { allow = ["MPL-2.0"], crate = "cssparser-macros" },
+    { allow = ["MPL-2.0"], crate = "selectors" },
+    { allow = ["MPL-2.0"], crate = "dtoa-short" },
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+]
 
 [bans]
 multiple-versions = "warn"

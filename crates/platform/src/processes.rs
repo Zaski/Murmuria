@@ -118,6 +118,119 @@ pub fn kill_all(pids: &[u32], keep: &[u32]) -> usize {
         .count()
 }
 
+/// The processes whose parent is `pid`.
+pub fn children(pid: u32) -> Vec<u32> {
+    let sys = snapshot();
+    sys.processes()
+        .iter()
+        .filter(|(_, p)| p.parent().map(|q| q.as_u32()) == Some(pid))
+        .map(|(c, _)| c.as_u32())
+        .collect()
+}
+
+/// Freeze (suspend) every process in `pids` except the current one. Returns how many were frozen. Frozen
+/// processes keep their memory and state, and carry on where they were when resumed.
+pub fn freeze(pids: &[u32]) -> usize {
+    suspend_or_resume(pids, true)
+}
+
+/// Resume processes frozen by [`freeze`], however many times they were frozen. Returns how many were resumed.
+pub fn resume(pids: &[u32]) -> usize {
+    suspend_or_resume(pids, false)
+}
+
+#[cfg(not(windows))]
+fn suspend_or_resume(pids: &[u32], suspend: bool) -> usize {
+    use sysinfo::Signal;
+    let sys = snapshot();
+    let me = std::process::id();
+    let signal = if suspend {
+        Signal::Stop
+    } else {
+        Signal::Continue
+    };
+    pids.iter()
+        .filter(|p| **p != me)
+        .filter_map(|p| sys.process(Pid::from_u32(*p)))
+        .filter(|p| p.kill_with(signal) == Some(true))
+        .count()
+}
+
+#[cfg(windows)]
+fn suspend_or_resume(pids: &[u32], suspend: bool) -> usize {
+    let me = std::process::id();
+    let pids: Vec<u32> = pids.iter().copied().filter(|p| *p != me).collect();
+    win::each_thread(&pids, suspend).len()
+}
+
+/// Windows has no call to suspend a whole process, so every thread of it is suspended through the documented
+/// thread API. This is the only unsafe code in Murmuria: each call is a plain Win32 call on a handle this module
+/// opens and closes itself.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win {
+    use std::collections::HashSet;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows::Win32::System::Threading::{
+        OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME,
+    };
+
+    /// Suspend, or fully resume, every thread of the given processes. Returns the processes it reached.
+    pub fn each_thread(pids: &[u32], suspend: bool) -> HashSet<u32> {
+        let mut reached = HashSet::new();
+        if pids.is_empty() {
+            return reached;
+        }
+        // SAFETY: creates a snapshot handle that is closed at the end of this function.
+        let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }) else {
+            return reached;
+        };
+        let mut entry = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `entry` is a properly sized THREADENTRY32 that the call fills in.
+        let mut more = unsafe { Thread32First(snap, &mut entry) }.is_ok();
+        while more {
+            if pids.contains(&entry.th32OwnerProcessID) {
+                // SAFETY: opens a handle to one thread, used only for its suspend count and closed right after.
+                if let Ok(thread) =
+                    unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID) }
+                {
+                    let ok = if suspend {
+                        // SAFETY: raises the thread's suspend count by one; `thread` is a valid handle.
+                        (unsafe { SuspendThread(thread) }) != u32::MAX
+                    } else {
+                        // Resume until the count reaches zero, in case it was frozen more than once.
+                        let mut ok = false;
+                        // SAFETY: lowers the thread's suspend count by one; `thread` is a valid handle.
+                        while let previous @ 0..=0xFFFF_FFFE = unsafe { ResumeThread(thread) } {
+                            ok = true;
+                            if previous <= 1 {
+                                break;
+                            }
+                        }
+                        ok
+                    };
+                    if ok {
+                        reached.insert(entry.th32OwnerProcessID);
+                    }
+                    // SAFETY: closes the handle opened above, once.
+                    let _ = unsafe { CloseHandle(thread) };
+                }
+            }
+            // SAFETY: same snapshot and entry as above.
+            more = unsafe { Thread32Next(snap, &mut entry) }.is_ok();
+        }
+        // SAFETY: closes the snapshot handle, once.
+        let _ = unsafe { CloseHandle(snap) };
+        reached
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +364,57 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// A child that prints a line about every second until killed.
+    fn ticking_child() -> Child {
+        #[cfg(windows)]
+        let mut c = Command::new("ping");
+        #[cfg(windows)]
+        c.args(["-n", "60", "127.0.0.1"]);
+        #[cfg(not(windows))]
+        let mut c = Command::new("sh");
+        #[cfg(not(windows))]
+        c.args(["-c", "while true; do echo tick; sleep 0.3; done"]);
+        c.stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn")
+    }
+
+    #[test]
+    fn a_frozen_child_stops_and_carries_on_when_resumed() {
+        use std::io::{BufRead, BufReader};
+        use std::sync::mpsc;
+        let mut child = ticking_child();
+        let out = child.stdout.take().expect("stdout");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if !line.trim().is_empty() && tx.send(()).is_err() {
+                    break;
+                }
+            }
+        });
+        rx.recv_timeout(Duration::from_secs(10)).expect("it ticks");
+        assert_eq!(
+            children(std::process::id())
+                .iter()
+                .filter(|p| **p == child.id())
+                .count(),
+            1
+        );
+        assert_eq!(freeze(&[child.id()]), 1);
+        std::thread::sleep(Duration::from_millis(500)); // lines already on their way
+        while rx.try_recv().is_ok() {}
+        assert!(
+            rx.recv_timeout(Duration::from_millis(2500)).is_err(),
+            "a frozen child printed"
+        );
+        assert_eq!(resume(&[child.id()]), 1);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("it ticks again after resume");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

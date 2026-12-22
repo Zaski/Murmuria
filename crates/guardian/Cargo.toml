@@ -9,6 +9,13 @@ repository.workspace = true
 
 [dependencies]
 murmuria-platform.workspace = true
+murmuria-supervisor = { path = "../supervisor" }
+sys-locale = "0.3"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-global-shortcut = "2"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
 
 [lints]
 workspace = true
