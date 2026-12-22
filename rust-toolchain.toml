@@ -1,0 +1,4 @@
+# Same Rust for everyone and for CI. Dependabot does not bump this file: raise it on purpose.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

@@ -1,0 +1,36 @@
+# The owner's private repository (decisions, roadmap, features), cloned here
+private/
+# Each user's data: settings, database, logs, downloaded skill library
+data/
+# Downloaded models and engines
+models/
+engines/
+# Caches of one-off scripts
+__pycache__/
+*.pyc
+# Local tools
+.claude/
+*.log
+*.lnk
+# Local data and secrets that must never be published
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*.sqlite
+*.sqlite3
+*.db
+cookies*
+*cookies*.json
+credentials*.json
+.netrc
+.git-credentials
+# Build outputs and environments
+target/
+node_modules/
+dist/
+.venv/

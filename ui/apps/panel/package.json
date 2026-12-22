@@ -1,0 +1,6 @@
+{
+  "name": "@murmuria/panel",
+  "private": true,
+  "version": "0.1.0",
+  "description": "The Murmuria panel (React + TypeScript). Built in rewrite step 5."
+}

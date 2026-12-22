@@ -1,0 +1,116 @@
+# CI (record 0002, V4): every change, on Windows, macOS and Linux. Path filters run only the pieces that changed;
+# the required check `ci-ok` always reports, so nothing merges unless every check that ran passed. A manual run
+# (workflow_dispatch) checks everything, for when there is no previous commit to compare against.
+# Outside pull requests are not accepted for now, so this workflow is not hardened for untrusted forks.
+name: ci
+
+on:
+  push:
+    branches: [main, release, "task/**", "hotfix/**"]
+  pull_request:
+    branches: [main, release]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The repository uses SHA-256 object names (record 0005): without this, actions/checkout creates a SHA-1 repository
+# and the fetch fails with "mismatched algorithms".
+env:
+  GIT_DEFAULT_HASH: sha256
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.f.outputs.rust }}
+      ui: ${{ steps.f.outputs.ui }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: f
+        if: github.event_name != 'workflow_dispatch'
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            rust:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'deny.toml'
+              - 'crates/**'
+            ui:
+              - 'ui/**'
+
+  # Secrets lookout: always runs, on the whole tree and every commit author (never switched off, record 0003).
+  lookout:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      # The Rust lookout (crates/lookout); rustup installs the toolchain pinned in rust-toolchain.toml.
+      - run: cargo run --locked --release -q -p murmuria-lookout -- --push .
+
+  rust:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  rust-deps:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  ui:
+    needs: changes
+    if: needs.changes.outputs.ui == 'true' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ui/package.json
+      - uses: actions/setup-node@v5
+        with:
+          node-version: lts/*
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm test
+      - run: pnpm audit --audit-level moderate
+
+  # The one check branch protection requires. Skipped jobs count as passed; failed or cancelled ones do not.
+  ci-ok:
+    if: always()
+    needs: [changes, lookout, rust, rust-deps, ui]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every check that ran passed
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
+      - run: echo "ok"

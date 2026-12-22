@@ -1,0 +1,18 @@
+[package]
+name = "murmuria-lookout"
+description = "Secrets lookout: stops a commit or push that would leak credentials or local data."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+regex.workspace = true
+
+[[bin]]
+name = "murmuria-lookout"
+path = "src/main.rs"
+
+[lints]
+workspace = true

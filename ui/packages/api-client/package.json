@@ -1,0 +1,6 @@
+{
+  "name": "@murmuria/api-client",
+  "private": true,
+  "version": "0.1.0",
+  "description": "API client and TypeScript types generated from crates/api-types. Never edited by hand."
+}

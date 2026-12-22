@@ -1,0 +1,14 @@
+{
+  "name": "murmuria-ui",
+  "private": true,
+  "description": "Murmuria's interface: one React app for the desktop and the browser, talking to the core only through its API.",
+  "packageManager": "pnpm@12.30.1",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "test": "pnpm -r --if-present test",
+    "lint": "pnpm -r --if-present lint",
+    "build": "pnpm -r --if-present build"
+  }
+}

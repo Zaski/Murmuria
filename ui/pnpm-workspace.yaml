@@ -1,0 +1,4 @@
+# UI workspace (record 0002, V2): the panel app and the API client generated from crates/api-types.
+packages:
+  - apps/*
+  - packages/*

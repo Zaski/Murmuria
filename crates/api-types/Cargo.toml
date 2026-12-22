@@ -1,0 +1,17 @@
+[package]
+name = "murmuria-api-types"
+description = "Types of the Murmuria HTTP/WS API. The UI's TypeScript types are generated from here."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
