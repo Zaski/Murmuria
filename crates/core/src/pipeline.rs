@@ -674,35 +674,71 @@ async fn worktree(
             continue;
         }
         let (src, dst) = (folder.join(rel), path.join(rel));
-        if dst.exists() || !src.exists() {
+        if !src.exists() {
             continue;
         }
-        if src.is_dir() {
-            link_dir(&src, &dst);
-        } else {
-            let _ = std::fs::copy(&src, &dst);
+        // Never a live link to the real folder: a builder could write through it. Refresh the copy each time.
+        clear_copy(&dst);
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
         }
+        let _ = copy_read_only(&src, &dst);
     }
     Ok((path, branch))
 }
 
-fn link_dir(src: &Path, dst: &Path) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("cmd")
-            .arg("/c")
-            .arg("mklink")
-            .arg("/J")
-            .arg(dst)
-            .arg(src)
-            .creation_flags(0x0800_0000)
-            .output();
+/// Remove a previous copy (or an old junction/symlink, without touching what it points at).
+fn clear_copy(dst: &Path) {
+    if std::fs::symlink_metadata(dst).is_err() {
+        return;
     }
-    #[cfg(unix)]
-    {
-        let _ = std::os::unix::fs::symlink(src, dst);
+    // Removes a link, an empty dir or a file; never the target of a link.
+    if std::fs::remove_dir(dst).is_ok() || std::fs::remove_file(dst).is_ok() {
+        return;
     }
+    set_writable(dst);
+    let _ = std::fs::remove_dir_all(dst);
+}
+
+fn set_writable(path: &Path) {
+    let Ok(md) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if md.file_type().is_symlink() {
+        return;
+    }
+    let mut perm = md.permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perm.set_readonly(false);
+    let _ = std::fs::set_permissions(path, perm);
+    if md.is_dir()
+        && let Ok(rd) = std::fs::read_dir(path)
+    {
+        for e in rd.flatten() {
+            set_writable(&e.path());
+        }
+    }
+}
+
+/// Copy a file or folder and mark every copied file read-only, so writes to the copy are refused and the
+/// source is never reachable from the worktree.
+fn copy_read_only(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let md = std::fs::symlink_metadata(src)?;
+    if md.file_type().is_symlink() {
+        return Ok(());
+    }
+    if md.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for e in std::fs::read_dir(src)?.flatten() {
+            let _ = copy_read_only(&e.path(), &dst.join(e.file_name()));
+        }
+    } else {
+        std::fs::copy(src, dst)?;
+        let mut perm = std::fs::metadata(dst)?.permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(dst, perm)?;
+    }
+    Ok(())
 }
 
 /// Stage everything and return the change against the owner's HEAD, cut to a size a reviewer can read.
@@ -1348,6 +1384,45 @@ mod tests {
         assert!(p.contains("never install anything") && p.contains("fix the rounding"));
         i.installs = "ask".into();
         assert!(build_prompt(&i).contains("ask in needs_user"));
+    }
+
+    #[test]
+    fn linked_paths_are_read_only_copies() {
+        let base = std::env::temp_dir().join(format!("murmuria-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a.md"), "decision").unwrap();
+        std::fs::write(src.join("sub").join("b.md"), "design").unwrap();
+
+        copy_read_only(&src, &dst).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dst.join("a.md")).unwrap(),
+            "decision"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.join("sub").join("b.md")).unwrap(),
+            "design"
+        );
+        // A builder's write is refused, and the real folder is untouched.
+        assert!(std::fs::write(dst.join("a.md"), "hacked").is_err());
+        assert!(std::fs::write(dst.join("sub").join("b.md"), "hacked").is_err());
+        assert_eq!(
+            std::fs::read_to_string(src.join("a.md")).unwrap(),
+            "decision"
+        );
+        assert_eq!(
+            std::fs::read_to_string(src.join("sub").join("b.md")).unwrap(),
+            "design"
+        );
+        // A refresh replaces the read-only copy.
+        std::fs::write(src.join("a.md"), "newer").unwrap();
+        clear_copy(&dst);
+        copy_read_only(&src, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("a.md")).unwrap(), "newer");
+        clear_copy(&dst);
+        assert!(!dst.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     struct NoLead;

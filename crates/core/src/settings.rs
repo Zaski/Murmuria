@@ -85,7 +85,7 @@ pub const KNOWN: &[Known] = &[
     },
     Known {
         // Untracked paths of the project folder (private notes, local agent instructions) that every task's
-        // worktree gets too: folders are linked, files copied.
+        // worktree gets too: copied read-only so a builder can read them but never change the real ones.
         key: "worktree.links",
         default: || json!([]),
         valid: string_list,
