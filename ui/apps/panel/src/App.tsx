@@ -18,20 +18,6 @@ export function Layout({ children }: { children: ReactNode }) {
   );
 }
 
-function Logo() {
-  // A swirl of dots forming one shape.
-  const dots = Array.from({ length: 14 }, (_, i) => {
-    const a = i * 0.62;
-    const r = 3 + i * 0.62;
-    return <circle key={i} cx={16 + Math.cos(a) * r} cy={16 + Math.sin(a) * r * 0.7} r={1.1 + (i % 3) * 0.25} />;
-  });
-  return (
-    <svg className="logo" viewBox="0 0 32 32" aria-hidden="true">
-      {dots}
-    </svg>
-  );
-}
-
 function Sidebar() {
   const projects = useQuery({ queryKey: ["projects"], queryFn: api.projects });
   const params = useParams({ strict: false }) as { projectId?: string };
@@ -168,7 +154,7 @@ export function Home() {
   const projects = useQuery({ queryKey: ["projects"], queryFn: api.projects });
   return (
     <div className="empty-state">
-      <Logo />
+      <img className="app-icon" src="/icon.svg" alt="" width="72" height="72" />
       <p>{projects.data?.length ? t("app.pick") : t("app.empty")}</p>
     </div>
   );

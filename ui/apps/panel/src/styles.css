@@ -92,9 +92,8 @@
     overflow: auto;
   }
   .brand { display: flex; align-items: center; gap: 0.55rem; font-weight: 650; font-size: 1.1rem; padding: 0.2rem 0.4rem 0.6rem; }
-  .logo { width: 28px; height: 28px; fill: var(--accent); }
   .app-icon { width: 30px; height: 30px; border-radius: 8px; flex: none; }
-  .empty-state .logo { width: 72px; height: 72px; opacity: 0.8; }
+  .empty-state .app-icon { width: 72px; height: 72px; border-radius: 18px; opacity: 0.9; }
   .section { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); padding: 0.6rem 0.4rem 0; }
   .projects { list-style: none; padding: 0; display: grid; gap: 2px; }
   .projects .skeleton { height: 42px; border-radius: 10px; background: var(--sky-2); animation: pulse 1.4s ease-in-out infinite; }

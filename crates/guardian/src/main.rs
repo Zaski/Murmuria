@@ -9,6 +9,7 @@ mod texts;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -38,8 +39,8 @@ struct State {
 struct Guardian {
     state: Mutex<State>,
     texts: &'static Texts,
-    /// The core, started as a child; panic and the guard act on its work, never on it.
-    core: Option<u32>,
+    /// The core, started as a child and started again if it dies; panic and the guard act on its work, never on it.
+    core: Mutex<Option<Child>>,
     resume_item: MenuItem<Wry>,
     wait_item: MenuItem<Wry>,
 }
@@ -49,14 +50,24 @@ impl Guardian {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Locks taken together are always taken state first, then core.
+    fn core(&self) -> MutexGuard<'_, Option<Child>> {
+        self.core.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn core_pid(&self) -> Option<u32> {
+        self.core().as_ref().map(Child::id)
+    }
+
     /// The core and the guardian's own window (its web view's processes): panic and the guard never touch them.
     fn keep(&self) -> Vec<u32> {
-        let under_core = self.core.map(processes::descendants).unwrap_or_default();
-        let mut keep: Vec<u32> = self.core.into_iter().collect();
+        let core = self.core_pid();
+        let under_core = core.map(processes::descendants).unwrap_or_default();
+        let mut keep: Vec<u32> = core.into_iter().collect();
         keep.extend(
             processes::descendants(std::process::id())
                 .into_iter()
-                .filter(|p| Some(*p) != self.core && !under_core.contains(p)),
+                .filter(|p| Some(*p) != core && !under_core.contains(p)),
         );
         keep
     }
@@ -127,13 +138,14 @@ fn postpone(app: &AppHandle) {
 
 /// One look at memory. The pieces of work are the core's children, each with its own tree.
 fn tick(app: &AppHandle) {
+    keep_core_alive(app);
     let g = app.state::<Guardian>();
     let mut s = g.lock();
     if s.panic.is_active() {
         return; // panic owns everything until the user resumes
     }
     let now = Instant::now();
-    let roots = g.core.map(processes::children).unwrap_or_default();
+    let roots = g.core_pid().map(processes::children).unwrap_or_default();
     s.seen.retain(|p, _| roots.contains(p));
     let work: Vec<Work> = roots
         .iter()
@@ -236,11 +248,66 @@ fn open_window(app: &AppHandle) {
     });
 }
 
-/// Start the core from the guardian's own folder, if it is there. It belongs to the guardian's process tree.
-fn start_core() -> Option<u32> {
+/// Start the core from the guardian's own folder, if it is there. It belongs to the guardian's process tree, runs
+/// without a window of its own and writes what it says to `logs/core.log` in the data folder.
+fn start_core() -> Option<Child> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let exe = dir.join(format!("murmuria-core{}", std::env::consts::EXE_SUFFIX));
-    std::process::Command::new(exe).spawn().ok().map(|c| c.id())
+    let mut cmd = Command::new(exe);
+    cmd.stdin(Stdio::null());
+    if let Some((out, err)) = core_log() {
+        cmd.stdout(out).stderr(err);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console; the core's own children inherit that
+    }
+    cmd.spawn().ok()
+}
+
+/// The core's log, kept to about a megabyte: past that, the old one becomes `core.1.log`.
+fn core_log() -> Option<(std::fs::File, std::fs::File)> {
+    let logs = murmuria_platform::data_dir().join("logs");
+    std::fs::create_dir_all(&logs).ok()?;
+    let path = logs.join("core.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1_000_000) {
+        let _ = std::fs::rename(&path, logs.join("core.1.log"));
+    }
+    let out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()?;
+    let err = out.try_clone().ok()?;
+    Some((out, err))
+}
+
+/// If the core died (closed from outside, or crashed), start it again; the open window moves to its new address.
+fn keep_core_alive(app: &AppHandle) {
+    let g = app.state::<Guardian>();
+    {
+        let mut core = g.core();
+        let dead = core
+            .as_mut()
+            .is_some_and(|c| !matches!(c.try_wait(), Ok(None)));
+        if !dead {
+            return;
+        }
+        *core = start_core();
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let Some(url) = panel_url().and_then(|u| u.parse().ok()) else {
+            return;
+        };
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(w) = handle.get_webview_window("main") {
+                let _ = w.navigate(url);
+            }
+        });
+    });
 }
 
 fn main() {
@@ -306,7 +373,7 @@ fn main() {
             app.manage(Guardian {
                 state: Mutex::new(State::default()),
                 texts: t,
-                core: start_core(),
+                core: Mutex::new(start_core()),
                 resume_item,
                 wait_item,
             });
