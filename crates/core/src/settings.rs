@@ -19,6 +19,10 @@ fn string_list(v: &Value) -> bool {
     })
 }
 
+fn money(v: &Value) -> bool {
+    v.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0)
+}
+
 fn one_of(v: &Value, options: &[&str]) -> bool {
     v.as_str().is_some_and(|s| options.contains(&s))
 }
@@ -60,6 +64,18 @@ pub const KNOWN: &[Known] = &[
         key: "reviewer.model",
         default: || json!("sonnet"),
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+    },
+    Known {
+        // What the agents may spend in a window, in US dollars of the calls' cost: the base the usage caps are a
+        // percentage of. 0 = not measured, so only a cap of 0 % stops anything.
+        key: "usage.five_hour_budget_usd",
+        default: || json!(0),
+        valid: money,
+    },
+    Known {
+        key: "usage.weekly_budget_usd",
+        default: || json!(0),
+        valid: money,
     },
     Known {
         // Untracked paths of the project folder (private notes, local agent instructions) that every task's

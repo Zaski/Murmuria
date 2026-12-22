@@ -125,6 +125,7 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
             get(get_project::<S>).patch(patch_project::<S>),
         )
         .route("/api/projects/{id}/caps", get(project_caps::<S>))
+        .route("/api/projects/{id}/usage", get(project_usage::<S>))
         .route(
             "/api/projects/{id}/messages",
             get(list_messages::<S>).post(send_message::<S>),
@@ -292,6 +293,25 @@ async fn project_caps<S: Store>(
         out.insert(
             window.as_str().to_owned(),
             serde_json::to_value(cap).unwrap_or(Value::Null),
+        );
+    }
+    Ok(Json(Value::Object(out)))
+}
+
+/// What the agents used in each window, against its budget and the project's cap, and whether that stops work.
+async fn project_usage<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, Failure> {
+    must_exist(&st, id).await?;
+    let windows = crate::usage::report(&st, id, now_ms())
+        .await
+        .map_err(database)?;
+    let mut out = serde_json::Map::new();
+    for w in windows {
+        out.insert(
+            w.window.as_str().to_owned(),
+            serde_json::to_value(w).unwrap_or(Value::Null),
         );
     }
     Ok(Json(Value::Object(out)))
@@ -537,6 +557,26 @@ async fn lead_turn<S: Store>(
                 .unwrap_or_default(),
             d.title
         ));
+    }
+    if let Some(over) = crate::usage::check(st, project, now_ms()).await {
+        // Say it once; the retries in between stay quiet. A raised cap is noticed within a minute.
+        let code = format!("lead_cap|{}", over.detail());
+        let said = st
+            .store
+            .messages(project)
+            .await
+            .unwrap_or_default()
+            .last()
+            .is_some_and(|m| m.kind == "notice" && m.body.starts_with("lead_cap|"));
+        if !said {
+            let _ = st.store.add_message(project, "lead", "notice", &code).await;
+            st.emit("messages", project, json!({}));
+        }
+        let wait = over
+            .resumes_at
+            .map(|at| Duration::from_millis((at - now_ms()).clamp(5_000, 60_000) as u64))
+            .unwrap_or(Duration::from_secs(60));
+        return Err(Some(wait));
     }
     let global = st.store.settings(None).await.unwrap_or_default();
     let own = st.store.settings(Some(project)).await.unwrap_or_default();
@@ -1299,6 +1339,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn at_its_cap_the_lead_does_not_answer_and_the_usage_says_why() {
+        let (db, dir) = store("api-lead-cap").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Scripted)));
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha"})),
+        )
+        .await;
+        let id = p["id"].as_i64().unwrap();
+        db.add_run(crate::work::Run {
+            project_id: id,
+            role: "lead".into(),
+            provider: "claude".into(),
+            model: "test".into(),
+            cost_usd: 8.0,
+            ok: true,
+            started_at: now_ms() - 1000,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        call(
+            &app,
+            "PUT",
+            "/api/settings",
+            Some(json!({"key": "usage.five_hour_budget_usd", "value": 10})),
+        )
+        .await;
+        call(
+            &app,
+            "POST",
+            "/api/caps",
+            Some(json!({"window": "five_hour", "pct": 50})),
+        )
+        .await;
+        let (_, u) = call(&app, "GET", &format!("/api/projects/{id}/usage"), None).await;
+        assert_eq!(u["five_hour"]["used_pct"], 80.0);
+        assert_eq!(u["five_hour"]["over"]["cap_pct"], 50.0);
+        assert!(
+            u["weekly"]["over"].is_null(),
+            "the weekly window has no budget"
+        );
+        call(
+            &app,
+            "POST",
+            &format!("/api/projects/{id}/messages"),
+            Some(json!({"text": "Hola"})),
+        )
+        .await;
+        let m = settle(&app, &p["id"], 2).await;
+        assert_eq!(m["messages"][1]["kind"], "notice");
+        assert!(
+            m["messages"][1]["body"]
+                .as_str()
+                .unwrap()
+                .starts_with("lead_cap|five_hour|80|50|"),
+        );
+        assert_eq!(
+            db.unanswered(id).await.unwrap().len(),
+            1,
+            "the message waits"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
     #[tokio::test]
     async fn backlog_and_settings_through_the_api() {
         let (db, dir) = store("api-backlog").await;

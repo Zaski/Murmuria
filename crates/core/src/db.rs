@@ -75,6 +75,13 @@ impl Window {
     }
 }
 
+/// What one agent call cost and when it started: the source of usage.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct Spend {
+    pub started_at: i64,
+    pub cost_usd: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct NewCap {
     #[serde(default)]
@@ -112,6 +119,11 @@ pub trait CapStore: Clone + Send + Sync + 'static {
         window: Window,
     ) -> impl Future<Output = Result<Vec<CapRule>, sqlx::Error>> + Send;
     fn usage_events(&self) -> impl Future<Output = Result<Vec<UsageEvent>, sqlx::Error>> + Send;
+    /// What every agent call (tasks and the lead's chat, all projects) cost since a time.
+    fn spend_since(
+        &self,
+        since: i64,
+    ) -> impl Future<Output = Result<Vec<Spend>, sqlx::Error>> + Send;
     fn add_cap(&self, cap: NewCap) -> impl Future<Output = Result<i64, sqlx::Error>> + Send;
     fn record_usage_event(
         &self,
@@ -168,6 +180,15 @@ impl CapStore for Sqlite {
         sqlx::query_as("SELECT name, at FROM usage_events")
             .fetch_all(&self.pool)
             .await
+    }
+
+    async fn spend_since(&self, since: i64) -> Result<Vec<Spend>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT started_at, cost_usd FROM runs WHERE started_at > ? AND cost_usd > 0",
+        )
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await
     }
 
     async fn add_cap(&self, cap: NewCap) -> Result<i64, sqlx::Error> {

@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::claude::{self, CallError, Envelope, Procs};
 use crate::db::{Project, Sqlite, now_ms};
+use crate::usage;
 use crate::work::{Run, Task};
 
 pub const MAX_ROUNDS: i64 = 3;
@@ -398,6 +399,13 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         state: &str,
     ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
     /// Turn autorun on or off for one project, or for all of them.
+    /// Mark the project's waiting tasks as held back by a cap (Some) or let them go (None): only the reason, so
+    /// raising the cap resumes them at once. Returns how many changed.
+    fn set_cap_pause(
+        &self,
+        project: i64,
+        reason: Option<&str>,
+    ) -> impl Future<Output = Result<u64, sqlx::Error>> + Send;
     fn set_autorun(
         &self,
         project: Option<i64>,
@@ -415,7 +423,7 @@ impl PipelineStore for Sqlite {
     async fn claim_next(&self, project: i64, now: i64) -> Result<Option<Task>, sqlx::Error> {
         // One statement, so SQLite runs the choice and the change as one write: two callers cannot both win.
         sqlx::query_as(
-            "UPDATE tasks SET state = 'working', stage = 'preparing', paused_until = NULL,
+            "UPDATE tasks SET state = 'working', stage = 'preparing', paused_until = NULL, pause_reason = '',
                               updated_at = ?2, state_changed_at = ?2
              WHERE state = 'todo' AND id = (
                SELECT t.id FROM tasks t WHERE t.project_id = ?1 AND t.state = 'todo'
@@ -526,6 +534,29 @@ impl PipelineStore for Sqlite {
             .execute(&self.pool)
             .await
             .map(|_| ())
+    }
+
+    async fn set_cap_pause(&self, project: i64, reason: Option<&str>) -> Result<u64, sqlx::Error> {
+        let done = match reason {
+            Some(r) => {
+                sqlx::query(
+                    "UPDATE tasks SET pause_reason = ?2 WHERE project_id = ?1 AND state = 'todo' AND pause_reason <> ?2",
+                )
+                .bind(project)
+                .bind(r)
+                .execute(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "UPDATE tasks SET pause_reason = '' WHERE project_id = ?1 AND pause_reason LIKE 'cap|%'",
+                )
+                .bind(project)
+                .execute(&self.pool)
+                .await?
+            }
+        };
+        Ok(done.rows_affected())
     }
 
     async fn set_autorun(&self, project: Option<i64>, on: bool) -> Result<u64, sqlx::Error> {
@@ -768,6 +799,9 @@ pub async fn tick<S: crate::api::Store>(st: &crate::api::AppState<S>) {
         if !folder.is_dir() {
             continue;
         }
+        if hold_for_caps(st, p.id).await {
+            continue;
+        }
         if let Ok(Some(task)) = st.store.claim_next(p.id, now_ms()).await {
             if let Ok(mut r) = st.pipeline.running.lock() {
                 r.insert(task.id, p.id);
@@ -785,7 +819,37 @@ pub async fn tick<S: crate::api::Store>(st: &crate::api::AppState<S>) {
     }
 }
 
+/// Whether the project's usage cap stops its tasks now. Its waiting tasks carry the reason, so the panel shows it;
+/// when the cap allows work again (usage left the window, or the cap or the budget changed) they are released.
+async fn hold_for_caps<S: crate::api::Store>(st: &crate::api::AppState<S>, project: i64) -> bool {
+    let Some(over) = usage::check(st, project, now_ms()).await else {
+        if let Ok(n) = st.store.set_cap_pause(project, None).await
+            && n > 0
+        {
+            st.emit("tasks", project, json!({}));
+        }
+        return false;
+    };
+    let fresh = !st
+        .store
+        .tasks(project)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|t| t.state == "todo" && t.pause_reason.starts_with("cap|"));
+    if let Ok(n) = st.store.set_cap_pause(project, Some(&over.reason())).await
+        && n > 0
+    {
+        st.emit("tasks", project, json!({}));
+        if fresh {
+            notice(st, project, format!("task_cap|{}", over.detail())).await;
+        }
+    }
+    true
+}
+
 enum Stop {
+    Cap(usage::Over),
     Waiting(String),
     Blocked(String),
     Pause(&'static str),
@@ -912,6 +976,20 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
             )
             .await;
         }
+        Err(Stop::Cap(over)) => {
+            patch(
+                st,
+                id,
+                TaskPatch {
+                    state: Some("todo".into()),
+                    stage: Some("queued".into()),
+                    pause_reason: Some(over.reason()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            notice(st, p.id, format!("task_cap|{}", over.detail())).await;
+        }
         Err(Stop::Stopped) => {
             patch(
                 st,
@@ -940,6 +1018,9 @@ async fn halt<S: crate::api::Store>(
     }
     if !matches!(st.store.project(project).await, Ok(Some(p)) if p.autorun) {
         return Some(Stop::Stopped);
+    }
+    if let Some(over) = usage::check(st, project, now_ms()).await {
+        return Some(Stop::Cap(over));
     }
     None
 }
@@ -1631,6 +1712,183 @@ mod tests {
             st.pipeline.running.lock().unwrap().is_empty(),
             "nothing starts while stopped"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- usage caps ----
+
+    use crate::db::{CapStore, NewCap, Window};
+
+    fn ok_build() -> Scripted {
+        Scripted::new(
+            Box::new(|_, i| {
+                std::fs::write(i.cwd.join("tip.txt"), "15%").unwrap();
+                Ok(built("Hecho", "Add the tip"))
+            }),
+            Box::new(|_, _| unreachable!()),
+        )
+    }
+
+    async fn spent(st: &AppState<Sqlite>, project: i64, usd: f64) {
+        st.store
+            .add_run(Run {
+                project_id: project,
+                role: "builder".into(),
+                provider: "claude-code".into(),
+                model: "test".into(),
+                cost_usd: usd,
+                ok: true,
+                started_at: now_ms() - 60_000,
+                ..Run::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn cap(st: &AppState<Sqlite>, project: Option<i64>, pct: f64, event: Option<&str>) {
+        st.store
+            .add_cap(NewCap {
+                project_id: project,
+                window: Window::Weekly,
+                pct,
+                may_exceed_global: true,
+                starts_at: None,
+                ends_at: None,
+                ends_on_event: event.map(str::to_owned),
+                reason: String::new(),
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn budget(st: &AppState<Sqlite>, project: Option<i64>, usd: Option<f64>) {
+        let v = usd.map(|u| json!(u));
+        st.store
+            .set_setting(project, "usage.weekly_budget_usd", v.as_ref())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_task_waits_at_the_cap_and_runs_when_the_cap_is_raised() {
+        let (st, _, p, t, dir) = setup("pipe-cap-raise", ok_build(), "small").await;
+        spent(&st, p, 6.0).await;
+        budget(&st, None, Some(10.0)).await;
+        cap(&st, None, 50.0, None).await;
+        tick(&st).await;
+        let held = st.store.task(t).await.unwrap().unwrap();
+        assert_eq!(held.state, "todo", "it waits, it is not lost");
+        assert!(
+            held.pause_reason.starts_with("cap|weekly|60|50|"),
+            "the reason is on the task: {}",
+            held.pause_reason
+        );
+        assert_eq!(st.pipeline.count(), 0, "nothing started");
+        let notices = st.store.messages(p).await.unwrap();
+        assert!(
+            notices
+                .iter()
+                .any(|m| m.body.starts_with("task_cap|weekly|60|50|"))
+        );
+        tick(&st).await;
+        assert_eq!(
+            st.store
+                .messages(p)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|m| m.body.starts_with("task_cap|"))
+                .count(),
+            1,
+            "it says so once"
+        );
+        cap(&st, None, 100.0, None).await;
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "done");
+        assert_eq!(done.pause_reason, "");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_project_can_have_its_own_budget_and_cap_over_the_global_ones() {
+        let (st, _, p, t, dir) = setup("pipe-cap-layers", ok_build(), "small").await;
+        spent(&st, p, 6.0).await;
+        budget(&st, None, Some(10.0)).await;
+        cap(&st, None, 50.0, None).await;
+        tick(&st).await;
+        assert!(
+            st.store
+                .task(t)
+                .await
+                .unwrap()
+                .unwrap()
+                .pause_reason
+                .starts_with("cap|")
+        );
+        // The project's own, larger budget makes the same spending 6 %.
+        budget(&st, Some(p), Some(100.0)).await;
+        assert_eq!(settle(&st, t).await.state, "done");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_temporary_cap_that_ends_on_an_event_lets_the_task_go() {
+        let (st, _, p, t, dir) = setup("pipe-cap-event", ok_build(), "small").await;
+        cap(&st, Some(p), 0.0, Some("reset_used")).await;
+        tick(&st).await;
+        let held = st.store.task(t).await.unwrap().unwrap();
+        assert_eq!(held.state, "todo");
+        assert!(held.pause_reason.starts_with("cap|weekly|0|0|0"));
+        st.store
+            .record_usage_event("reset_used", now_ms() + 1)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(settle(&st, t).await.state, "done");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_cap_reached_mid_task_pauses_it_and_it_goes_on_when_raised() {
+        let worker = Scripted::new(
+            Box::new(|n, i| {
+                std::fs::write(i.cwd.join("tip.txt"), "15%").unwrap();
+                let mut b = built("Hecho", "Add the tip");
+                b.env.cost_usd = if n == 0 { 6.0 } else { 0.0 };
+                Ok(b)
+            }),
+            Box::new(|_, _| unreachable!()),
+        );
+        let (st, _, p, t, dir) = setup("pipe-cap-mid", worker, "small").await;
+        budget(&st, None, Some(10.0)).await;
+        cap(&st, None, 50.0, None).await;
+        tick(&st).await;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let task = st.store.task(t).await.unwrap().unwrap();
+            if task.state == "todo" && st.pipeline.count() == 0 {
+                break;
+            }
+        }
+        let task = st.store.task(t).await.unwrap().unwrap();
+        assert_eq!(task.state, "todo");
+        assert!(
+            task.pause_reason.starts_with("cap|weekly|60|50|"),
+            "{}",
+            task.pause_reason
+        );
+        tick(&st).await;
+        assert_eq!(st.pipeline.count(), 0, "it stays paused");
+        assert!(
+            st.store
+                .messages(p)
+                .await
+                .unwrap()
+                .iter()
+                .any(|m| m.body.starts_with("task_cap|"))
+        );
+        cap(&st, None, 100.0, None).await;
+        assert_eq!(settle(&st, t).await.state, "done");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

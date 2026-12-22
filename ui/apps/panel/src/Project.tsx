@@ -11,6 +11,7 @@ import {
   type Task,
   type TaskState,
 } from "./api";
+import { capText, parseCap } from "./caps";
 import { ago, fmt, t, tx } from "./i18n";
 import { SettingsPanel } from "./Settings";
 
@@ -26,6 +27,8 @@ export function ProjectView({ id, tab, decision }: { id: number; tab: Tab; decis
   const projects = useQuery({ queryKey: ["projects"], queryFn: api.projects });
   const p = projects.data?.find((x) => x.id === id);
   const caps = useQuery({ queryKey: ["caps", id], queryFn: () => api.caps(id) });
+  const usage = useQuery({ queryKey: ["usage", id], queryFn: () => api.usage(id), refetchInterval: 30_000 });
+  const over = usage.data ? Object.values(usage.data).find((w) => w.over)?.over : undefined;
   if (!p) return <div className="empty-state">{projects.isPending ? null : t("app.pick")}</div>;
   const counts: Partial<Record<Tab, number>> = {
     board: p.todo + p.working + p.waiting + p.blocked,
@@ -53,6 +56,11 @@ export function ProjectView({ id, tab, decision }: { id: number; tab: Tab; decis
                 ▶ {t("project.resume")}
               </button>
             </>
+          )}
+          {over && (
+            <span className="chip stopped" title={capText({ window: over.window, used: Math.floor(over.used_pct), cap: Math.round(over.cap_pct), resumesAt: over.resumes_at })}>
+              {t("caps.reached")}
+            </span>
           )}
           {caps.data && (
             <span className="chip" title={t("caps.weekly")}>
@@ -94,6 +102,10 @@ function notice(m: Message): string {
   if (code === "task_done") {
     const [id, title, branch] = rest;
     return branch ? fmt("notice.task_done", { id, title, branch }) : fmt("notice.task_done_here", { id, title });
+  }
+  if (code === "task_cap" || code === "lead_cap") {
+    const hold = parseCap(m.body);
+    return hold ? `${tx(`notice.${code}`)} ${capText(hold)}` : tx(`notice.${code}`);
   }
   if (code === "task_waiting" || code === "task_blocked") {
     const [id, title] = rest;
@@ -265,6 +277,7 @@ function TaskCard({ task }: { task: Task }) {
               ["cancelled", t("task.cancel")],
             ];
   const paused = task.state === "todo" && task.paused_until && task.paused_until > Date.now();
+  const hold = task.state === "todo" ? parseCap(task.pause_reason) : null;
   return (
     <details
       className={`card task ${task.state}`}
@@ -314,7 +327,8 @@ function TaskCard({ task }: { task: Task }) {
           </button>
         </form>
       )}
-      {paused && <p className="hint">{task.pause_reason === "limit" ? t("task.limit") : t("task.cli")}</p>}
+      {hold && <p className="hint cap-hold">{capText(hold)}</p>}
+      {!hold && paused && <p className="hint">{task.pause_reason === "limit" ? t("task.limit") : t("task.cli")}</p>}
       {task.state === "blocked" && task.outcome && (
         <p className="why">
           <strong>{t("task.why")}:</strong> {task.outcome}

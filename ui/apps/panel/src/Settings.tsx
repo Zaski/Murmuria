@@ -46,6 +46,7 @@ const GROUPS: { title: string; keys: string[] }[] = [
     title: "settings.tools",
     keys: ["tools.script_languages", "tools.prefer_installed", "tools.installs", "tools.architect_may_choose"],
   },
+  { title: "settings.usage", keys: ["usage.five_hour_budget_usd", "usage.weekly_budget_usd"] },
   { title: "settings.team", keys: ["lead.model", "builder.model", "reviewer.model", "worktree.links"] },
 ];
 
@@ -119,6 +120,7 @@ function Control({ s, save }: { s: Setting; save: (k: string, v: unknown) => voi
         ))}
       </div>
     );
+  if (s.key.startsWith("usage.")) return <Budget s={s} save={save} />;
   if (s.key === "worktree.links") return <Paths s={s} save={save} />;
   if (s.key.endsWith(".model"))
     return (
@@ -137,6 +139,31 @@ function Control({ s, save }: { s: Setting; save: (k: string, v: unknown) => voi
       </div>
     );
   return <code>{JSON.stringify(s.value)}</code>;
+}
+
+/** A budget in dollars: committed when the field loses focus or Enter is pressed. */
+function Budget({ s, save }: { s: Setting; save: (k: string, v: unknown) => void }) {
+  const [draft, setDraft] = useState(String(s.value ?? 0));
+  const commit = () => {
+    const n = Number(draft.replace(",", "."));
+    if (Number.isFinite(n) && n >= 0 && n !== s.value) save(s.key, n);
+    else setDraft(String(s.value ?? 0));
+  };
+  return (
+    <div className="row">
+      <input
+        type="number"
+        min="0"
+        step="any"
+        inputMode="decimal"
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => e.key === "Enter" && commit()}
+      />
+      <span className="muted small">{t("settings.usage.hint")}</span>
+    </div>
+  );
 }
 
 function Languages({ s, save }: { s: Setting; save: (k: string, v: unknown) => void }) {

@@ -120,6 +120,16 @@ export type CapSource =
 
 export type Cap = { pct: number; source: CapSource; above_global: boolean; clamped: boolean };
 
+export type UsageOver = { window: string; used_pct: number; cap_pct: number; resumes_at: number | null };
+export type WindowUse = {
+  window: string;
+  budget_usd: number;
+  used_usd: number;
+  used_pct: number | null;
+  cap_pct: number;
+  over: UsageOver | null;
+};
+
 export class ApiFailure extends Error {
   constructor(
     public status: number,
@@ -172,5 +182,6 @@ export const api = {
     call<Setting[]>("GET", project ? `/api/settings?project_id=${project}` : "/api/settings"),
   putSetting: (key: string, value: unknown, project?: number) =>
     call<void>("PUT", "/api/settings", { key, value, project_id: project ?? null }),
+  usage: (id: number) => call<{ weekly: WindowUse; five_hour: WindowUse }>("GET", `/api/projects/${id}/usage`),
   caps: (id: number) => call<{ weekly: Cap; five_hour: Cap }>("GET", `/api/projects/${id}/caps`),
 };
