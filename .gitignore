@@ -34,3 +34,6 @@ target/
 node_modules/
 dist/
 .venv/
+
+# Tauri regenerates these on every build
+crates/guardian/gen/
