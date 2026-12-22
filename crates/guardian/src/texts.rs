@@ -12,10 +12,23 @@ impl Lang {
             .ok()
             .or_else(sys_locale::get_locale)
             .unwrap_or_default();
+        Self::from_tag(&tag)
+    }
+
+    fn from_tag(tag: &str) -> Self {
         if tag.to_ascii_lowercase().starts_with("es") {
             Lang::Es
         } else {
             Lang::En
+        }
+    }
+
+    /// The panel's choice (`es`, `en` or `system`) over the system's language.
+    pub fn from_choice(choice: &str) -> Self {
+        match choice {
+            "es" => Lang::Es,
+            "en" => Lang::En,
+            _ => Self::detect(),
         }
     }
 }
@@ -89,5 +102,13 @@ mod tests {
             }
         }
         assert_ne!(texts(Lang::Es).panic, texts(Lang::En).panic);
+    }
+
+    #[test]
+    fn the_panel_choice_beats_the_system() {
+        assert_eq!(Lang::from_choice("es"), Lang::Es);
+        assert_eq!(Lang::from_choice("en"), Lang::En);
+        assert_eq!(Lang::from_tag("es-ES"), Lang::Es);
+        assert_eq!(Lang::from_tag("de-DE"), Lang::En);
     }
 }

@@ -45,16 +45,40 @@ struct CoreSlot {
 
 struct Guardian {
     state: Mutex<State>,
-    texts: &'static Texts,
+    texts: Mutex<&'static Texts>,
     /// The core, started as a child and started again if it dies; panic and the guard act on its work, never on it.
     core: Mutex<CoreSlot>,
+    open_item: MenuItem<Wry>,
+    panic_item: MenuItem<Wry>,
     resume_item: MenuItem<Wry>,
     wait_item: MenuItem<Wry>,
+    quit_item: MenuItem<Wry>,
 }
 
 impl Guardian {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn texts(&self) -> &'static Texts {
+        *self.texts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Words of a new language on the menu, now; true when the language changed.
+    fn set_texts(&self, t: &'static Texts) -> bool {
+        {
+            let mut current = self.texts.lock().unwrap_or_else(|e| e.into_inner());
+            if std::ptr::eq(*current, t) {
+                return false;
+            }
+            *current = t;
+        }
+        let _ = self.open_item.set_text(t.open);
+        let _ = self.panic_item.set_text(t.panic);
+        let _ = self.resume_item.set_text(t.resume);
+        let _ = self.wait_item.set_text(t.wait);
+        let _ = self.quit_item.set_text(t.quit);
+        true
     }
 
     /// Locks taken together are always taken state first, then core.
@@ -112,7 +136,7 @@ fn press_panic(app: &AppHandle) {
             processes::freeze(&work);
             s.panic_frozen = work;
             let _ = g.resume_item.set_enabled(true);
-            set_tooltip(app, g.texts.frozen);
+            set_tooltip(app, g.texts().frozen);
         }
         PanicAction::KillAll => {
             // The core stops taking tasks first, so nothing starts again behind the kill.
@@ -123,7 +147,7 @@ fn press_panic(app: &AppHandle) {
             s.guard = ResourceGuard::default(); // what was frozen is gone
             s.guard.mode = mode;
             let _ = g.resume_item.set_enabled(false);
-            set_tooltip(app, g.texts.killed);
+            set_tooltip(app, g.texts().killed);
         }
     }
 }
@@ -135,7 +159,7 @@ fn resume_after_panic(app: &AppHandle) {
     s.panic_frozen.clear();
     s.panic.resume();
     let _ = g.resume_item.set_enabled(false);
-    set_tooltip(app, g.texts.idle);
+    set_tooltip(app, g.texts().idle);
 }
 
 fn postpone(app: &AppHandle) {
@@ -147,9 +171,22 @@ fn postpone(app: &AppHandle) {
 fn tick(app: &AppHandle) {
     keep_core_alive(app);
     let g = app.state::<Guardian>();
+    let language_changed = panel_lang().is_some_and(|l| g.set_texts(texts(l)));
     let mut s = g.lock();
     if s.panic.is_active() {
-        return; // panic owns everything until the user resumes
+        // panic owns everything until the user resumes; only its words follow the language
+        if language_changed {
+            let t = g.texts();
+            set_tooltip(
+                app,
+                if s.panic_frozen.is_empty() {
+                    t.killed
+                } else {
+                    t.frozen
+                },
+            );
+        }
+        return;
     }
     let now = Instant::now();
     let roots = g.core_pid().map(processes::children).unwrap_or_default();
@@ -181,11 +218,11 @@ fn tick(app: &AppHandle) {
     let warning = s.guard.is_warning();
     let _ = g.wait_item.set_enabled(warning);
     let tip = if warning {
-        g.texts.low_memory
+        g.texts().low_memory
     } else if !s.guard.frozen().is_empty() {
-        g.texts.guard_frozen
+        g.texts().guard_frozen
     } else {
-        g.texts.idle
+        g.texts().idle
     };
     set_tooltip(app, tip);
 }
@@ -202,8 +239,29 @@ fn core_port() -> Option<u16> {
     digits.parse().ok().filter(|p| *p != 0)
 }
 
+/// The language the panel chose (the `ui.language` setting), when the core answers.
+fn panel_lang() -> Option<Lang> {
+    let (status, body) = core_call("GET", "/api/settings")?;
+    if status != 200 {
+        return None;
+    }
+    let settings: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let choice = settings
+        .as_array()?
+        .iter()
+        .find(|s| s["key"] == "ui.language")?["value"]
+        .as_str()?
+        .to_owned();
+    Some(Lang::from_choice(&choice))
+}
+
 /// A small request to the core on 127.0.0.1; the status code, when it answers.
 fn core_request(method: &str, path: &str) -> Option<u16> {
+    core_call(method, path).map(|(status, _)| status)
+}
+
+/// A small request to the core on 127.0.0.1; the status code and the body, when it answers.
+fn core_call(method: &str, path: &str) -> Option<(u16, String)> {
     let addr = SocketAddr::from(([127, 0, 0, 1], core_port()?));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
@@ -212,9 +270,13 @@ fn core_request(method: &str, path: &str) -> Option<u16> {
         addr.port()
     );
     stream.write_all(request.as_bytes()).ok()?;
-    let mut head = [0u8; 12];
-    stream.read_exact(&mut head).ok()?;
-    std::str::from_utf8(&head[9..12]).ok()?.parse().ok()
+    let mut raw = Vec::new();
+    // `Connection: close`: the answer ends when the core closes; a timeout still leaves what arrived.
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let status = text.get(9..12)?.parse().ok()?;
+    let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    Some((status, body.to_owned()))
 }
 
 /// The panel's address once the core answers, waiting a little for it to start.
@@ -409,13 +471,16 @@ fn main() {
                 .build(app)?;
             app.manage(Guardian {
                 state: Mutex::new(State::default()),
-                texts: t,
+                texts: Mutex::new(t),
                 core: Mutex::new(CoreSlot {
                     child: start_core(),
                     retry_at: None,
                 }),
+                open_item: open,
+                panic_item: panic,
                 resume_item,
                 wait_item,
+                quit_item: quit,
             });
             // Opening Murmuria shows the panel; closing the window keeps the guardian in the tray.
             open_window(app.handle());

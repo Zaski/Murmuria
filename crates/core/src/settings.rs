@@ -51,6 +51,12 @@ pub const KNOWN: &[Known] = &[
         valid: Value::is_boolean,
     },
     Known {
+        // The panel's language choice, kept here so the guardian's tray menu follows it.
+        key: "ui.language",
+        default: || json!("system"),
+        valid: |v| one_of(v, &["system", "es", "en"]),
+    },
+    Known {
         key: "lead.model",
         default: || json!("sonnet"),
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
@@ -149,6 +155,14 @@ mod tests {
 
     fn get<'a>(all: &'a [Effective], key: &str) -> &'a Effective {
         all.iter().find(|e| e.key == key).expect("known key")
+    }
+
+    #[test]
+    fn the_panel_language_is_system_es_or_en() {
+        let k = known("ui.language").expect("known key");
+        assert_eq!((k.default)(), json!("system"));
+        assert!(["system", "es", "en"].iter().all(|v| (k.valid)(&json!(v))));
+        assert!(!(k.valid)(&json!("fr")));
     }
 
     #[test]

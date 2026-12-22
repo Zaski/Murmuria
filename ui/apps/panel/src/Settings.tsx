@@ -25,7 +25,8 @@ export function GlobalSettings() {
                     onClick={() => {
                       if (v === "system") localStorage.removeItem("murmuria.lang");
                       else localStorage.setItem("murmuria.lang", v);
-                      window.location.reload();
+                      // The tray menu follows the panel's language: tell the core before the page reloads.
+                      void api.putSetting("ui.language", v).finally(() => window.location.reload());
                     }}
                   >
                     {tx(`settings.language.${v}`)}

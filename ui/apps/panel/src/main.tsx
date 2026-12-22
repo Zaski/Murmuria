@@ -11,12 +11,15 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { Home, Layout } from "./App";
 import { connect } from "./events";
-import { lang } from "./i18n";
+import { api } from "./api";
+import { chosenLang, lang } from "./i18n";
 import { ProjectView, type Tab } from "./Project";
 import { GlobalSettings } from "./Settings";
 import "./styles.css";
 
 document.documentElement.lang = lang;
+// The tray menu follows this choice; the core keeps it between runs.
+void api.putSetting("ui.language", chosenLang).catch(() => {});
 
 const client = new QueryClient({
   defaultOptions: { queries: { staleTime: 30_000, refetchOnWindowFocus: false, retry: 1 } },

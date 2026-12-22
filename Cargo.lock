@@ -2275,6 +2275,7 @@ version = "0.1.0"
 dependencies = [
  "murmuria-platform",
  "murmuria-supervisor",
+ "serde_json",
  "sys-locale",
  "tauri",
  "tauri-build",
