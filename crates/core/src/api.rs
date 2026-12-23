@@ -847,7 +847,7 @@ async fn lead_turn<S: Store>(
                     )
                 }
                 LeadError::LostSession => ("lead_failed|session".to_owned(), None),
-                LeadError::Failed(t) => (format!("lead_failed|{t}"), None),
+                LeadError::Failed(t) | LeadError::Stalled(t) => (format!("lead_failed|{t}"), None),
             };
             let _ = st.store.add_message(project, "lead", "notice", &code).await;
             let _ = st

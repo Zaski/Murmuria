@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 use crate::claude::{self, CallError, Envelope, Procs};
 use crate::db::{Project, Sqlite, now_ms};
+use crate::detect;
 use crate::usage;
 use crate::work::{NewDecision, Run, Task, insert_decision};
 
@@ -673,11 +674,17 @@ fn parse_review(env: Envelope) -> ReviewOut {
     }
 }
 
+/// How long a pipeline call may go without a line of output before it counts as stalled. Long enough for the
+/// slowest command a tool runs (a build or a test suite), which gives no output until it ends.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
 pub struct ClaudeWorker {
     pub exe: Option<PathBuf>,
     pub procs: Procs,
     pub build_timeout: Duration,
     pub review_timeout: Duration,
+    /// No output for this long stops a call as stalled.
+    pub idle_timeout: Duration,
 }
 
 impl ClaudeWorker {
@@ -720,6 +727,8 @@ impl ClaudeWorker {
             prompt,
             what: format!("{role} for task {task}"),
             timeout: self.review_timeout,
+            trace: true,
+            idle_timeout: Some(self.idle_timeout),
             track: Some((&self.procs, task)),
         })
         .await
@@ -881,6 +890,8 @@ impl Worker for ClaudeWorker {
                 prompt: build_prompt(&i),
                 what: format!("builder for task {}", i.task.id),
                 timeout: self.build_timeout,
+                trace: true,
+                idle_timeout: Some(self.idle_timeout),
                 track: Some((&self.procs, i.task.id)),
             })
             .await?;
@@ -946,6 +957,8 @@ impl Worker for ClaudeWorker {
                 prompt: review_prompt(&i),
                 what: format!("reviewer for task {}", i.task.id),
                 timeout: self.review_timeout,
+                trace: true,
+                idle_timeout: Some(self.idle_timeout),
                 track: Some((&self.procs, i.task.id)),
             })
             .await?;
@@ -1037,6 +1050,12 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         &self,
         project: i64,
     ) -> impl Future<Output = Result<Vec<TaskRun>, sqlx::Error>> + Send;
+    /// The answer digest of the task's latest run in `role` (empty when that run had none); None before the first.
+    fn last_digest(
+        &self,
+        task: i64,
+        role: &str,
+    ) -> impl Future<Output = Result<Option<String>, sqlx::Error>> + Send;
     /// Every finding of a task, whatever its state: (round, severity, text, state), oldest first.
     fn findings_history(
         &self,
@@ -1091,6 +1110,9 @@ pub struct TaskRun {
     pub cost_usd: f64,
     pub started_at: i64,
     pub note: String,
+    /// What the run came to (ok, refusal, partial, loop, repeated, stalled), with the reason in `note`; empty when
+    /// it was not judged.
+    pub outcome: String,
 }
 
 /// A lesson of the team's memory: what the coach learned from a task, read by the project's next agents while
@@ -1311,11 +1333,21 @@ impl PipelineStore for Sqlite {
 
     async fn task_runs(&self, project: i64) -> Result<Vec<TaskRun>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT task_id, role, provider, model, effort, ok, cost_usd, started_at, note FROM runs
+            "SELECT task_id, role, provider, model, effort, ok, cost_usd, started_at, note, outcome FROM runs
              WHERE project_id = ? AND task_id IS NOT NULL ORDER BY id",
         )
         .bind(project)
         .fetch_all(&self.pool)
+        .await
+    }
+
+    async fn last_digest(&self, task: i64, role: &str) -> Result<Option<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT digest FROM runs WHERE task_id = ? AND role = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(task)
+        .bind(role)
+        .fetch_optional(&self.pool)
         .await
     }
 
@@ -1787,7 +1819,16 @@ async fn record<S: crate::api::Store>(
     role: &str,
     env: &Envelope,
     ok: bool,
+    judged: Option<(&detect::Finding, &str)>,
 ) {
+    let (outcome, note, digest) = match judged {
+        Some((f, digest)) => (
+            f.outcome.as_str().to_owned(),
+            f.reason.clone(),
+            digest.to_owned(),
+        ),
+        None => Default::default(),
+    };
     let _ = st
         .store
         .add_run(Run {
@@ -1803,10 +1844,73 @@ async fn record<S: crate::api::Store>(
             cost_usd: env.cost_usd,
             duration_ms: env.duration_ms,
             ok,
-            note: String::new(),
+            note,
             started_at: now_ms() - env.duration_ms,
+            outcome,
+            digest,
         })
         .await;
+}
+
+/// What a run of a judged role (architect, builder, reviewer, final reviewer) gave, for [`judge`].
+struct Answer<'a> {
+    /// The text a reader would call its answer.
+    summary: &'a str,
+    /// What is compared with the previous round to tell a repeat.
+    gist: String,
+    /// A builder's change in Git.
+    diff: Option<&'a str>,
+    asked: bool,
+}
+
+/// Classify a finished run, say in the core's log when it is flagged, and record it with its outcome. Detection
+/// only: the flow goes on as before.
+async fn judge<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    task: i64,
+    role: &str,
+    env: &Envelope,
+    a: Answer<'_>,
+) -> detect::Finding {
+    let digest = detect::digest(&a.gist);
+    let previous = st.store.last_digest(task, role).await.ok().flatten();
+    let evidence = detect::Evidence {
+        summary: a.summary,
+        result: &env.result,
+        structured: !env.structured.is_null(),
+        diff: a.diff,
+        asked: a.asked,
+        tools: &env.tools,
+        digest: &digest,
+        previous: previous.as_deref(),
+        stalled: None,
+    };
+    let found = detect::classify(role, &evidence);
+    flag(task, role, &found);
+    record(st, project, task, role, env, true, Some((&found, &digest))).await;
+    found
+}
+
+/// A line in the core's log for a run that is not ok.
+fn flag(task: i64, role: &str, f: &detect::Finding) {
+    if f.outcome != detect::Outcome::Ok {
+        crate::steps::note(format!(
+            "task {task}: {} run flagged as {}: {}",
+            role.replace('_', " "),
+            f.outcome.as_str(),
+            f.reason
+        ));
+    }
+}
+
+/// What a review answered, as one text: the verdict and the findings.
+fn review_gist(r: &ReviewOut) -> String {
+    let mut gist = if r.approve { "approve" } else { "reject" }.to_owned();
+    for (severity, text) in &r.findings {
+        gist.push_str(&format!("\n[{severity}] {text}"));
+    }
+    gist
 }
 
 /// A review that did not run because its role is switched off: the task's history says so (unreviewed).
@@ -1833,6 +1937,7 @@ async fn skipped<S: crate::api::Store>(
             ok: true,
             note: "skipped".into(),
             started_at: now_ms(),
+            ..Default::default()
         })
         .await;
 }
@@ -2082,7 +2187,7 @@ async fn coach<S: crate::api::Store>(
         .await;
     match out {
         Ok(o) => {
-            record(st, p.id, task.id, "coach", &o.env, true).await;
+            record(st, p.id, task.id, "coach", &o.env, true, None).await;
             let texts: Vec<String> = o
                 .lessons
                 .into_iter()
@@ -2209,10 +2314,17 @@ async fn work<S: crate::api::Store>(
             .await;
         let planned = match planned {
             Ok(o) => {
-                record(st, p.id, task.id, "architect", &o.env, true).await;
+                let gist = render_plan(&o, true);
+                let answer = Answer {
+                    summary: &o.summary,
+                    gist,
+                    diff: None,
+                    asked: !o.needs_user.is_empty(),
+                };
+                judge(st, p.id, task.id, "architect", &o.env, answer).await;
                 o
             }
-            Err(e) => return Err(failure(st, p.id, task.id, e).await),
+            Err(e) => return Err(failure(st, p.id, task.id, "architect", e).await),
         };
         if let Some(stop) = halt(st, p.id, task.id).await {
             return Err(stop);
@@ -2255,10 +2367,10 @@ async fn work<S: crate::api::Store>(
             .await;
         let briefed = match briefed {
             Ok(o) => {
-                record(st, p.id, task.id, "briefer", &o.env, true).await;
+                record(st, p.id, task.id, "briefer", &o.env, true, None).await;
                 o
             }
-            Err(e) => return Err(failure(st, p.id, task.id, e).await),
+            Err(e) => return Err(failure(st, p.id, task.id, "briefer", e).await),
         };
         if let Some(stop) = halt(st, p.id, task.id).await {
             return Err(stop);
@@ -2316,10 +2428,22 @@ async fn work<S: crate::api::Store>(
             .await;
         let built = match built {
             Ok(b) => {
-                record(st, p.id, task.id, "builder", &b.env, true).await;
+                // The change so far, to judge the run by; the checks below read it again.
+                let change = if git {
+                    staged_diff(&cwd, &folder).await.ok()
+                } else {
+                    None
+                };
+                let answer = Answer {
+                    summary: &b.summary,
+                    gist: b.summary.clone(),
+                    diff: change.as_deref(),
+                    asked: !b.needs_user.is_empty(),
+                };
+                judge(st, p.id, task.id, "builder", &b.env, answer).await;
                 b
             }
-            Err(e) => return Err(failure(st, p.id, task.id, e).await),
+            Err(e) => return Err(failure(st, p.id, task.id, "builder", e).await),
         };
         if let Some(stop) = halt(st, p.id, task.id).await {
             return Err(stop);
@@ -2436,10 +2560,16 @@ async fn work<S: crate::api::Store>(
                 .await;
             let review = match review {
                 Ok(r) => {
-                    record(st, p.id, task.id, "reviewer", &r.env, true).await;
+                    let answer = Answer {
+                        summary: &r.summary,
+                        gist: review_gist(&r),
+                        diff: None,
+                        asked: false,
+                    };
+                    judge(st, p.id, task.id, "reviewer", &r.env, answer).await;
                     r
                 }
-                Err(e) => return Err(failure(st, p.id, task.id, e).await),
+                Err(e) => return Err(failure(st, p.id, task.id, "reviewer", e).await),
             };
             if let Some(stop) = halt(st, p.id, task.id).await {
                 return Err(stop);
@@ -2492,10 +2622,18 @@ async fn work<S: crate::api::Store>(
                     .await;
                 let last = match last {
                     Ok(r) => {
-                        record(st, p.id, task.id, "final_reviewer", &r.env, true).await;
+                        let answer = Answer {
+                            summary: &r.summary,
+                            gist: review_gist(&r),
+                            diff: None,
+                            asked: false,
+                        };
+                        judge(st, p.id, task.id, "final_reviewer", &r.env, answer).await;
                         r
                     }
-                    Err(e) => return Err(failure(st, p.id, task.id, e).await),
+                    Err(e) => {
+                        return Err(failure(st, p.id, task.id, "final_reviewer", e).await);
+                    }
                 };
                 if let Some(stop) = halt(st, p.id, task.id).await {
                     return Err(stop);
@@ -2561,8 +2699,22 @@ async fn failure<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     project: i64,
     task: i64,
+    role: &str,
     e: CallError,
 ) -> Stop {
+    // A stalled call leaves a run in the task's history with its reason; the stop is the same as before.
+    if let CallError::Stalled(why) = &e {
+        let found = detect::classify(
+            role,
+            &detect::Evidence {
+                stalled: Some(why),
+                ..Default::default()
+            },
+        );
+        flag(task, role, &found);
+        let env = Envelope::default();
+        record(st, project, task, role, &env, false, Some((&found, ""))).await;
+    }
     if let Some(stop) = halt(st, project, task).await {
         return stop;
     }
@@ -2574,7 +2726,7 @@ async fn failure<S: crate::api::Store>(
         }
         CallError::NotInstalled => Stop::Pause("not_installed"),
         CallError::LostSession => Stop::Pause("lost_session"),
-        CallError::Failed(why) => Stop::Blocked(why),
+        CallError::Failed(why) | CallError::Stalled(why) => Stop::Blocked(why),
     }
 }
 
@@ -2932,6 +3084,103 @@ mod tests {
                 done.branch
             )]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The task's runs as (role, outcome, note), oldest first.
+    async fn outcomes(st: &AppState<Sqlite>, p: i64) -> Vec<(String, String, String)> {
+        st.store
+            .task_runs(p)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.role, r.outcome, r.note))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_builder_that_repeats_its_answer_is_flagged_and_a_normal_run_is_ok() {
+        let worker = Scripted::new(
+            Box::new(|_, i| {
+                std::fs::write(i.cwd.join("tip.cr"), "puts 1\n").unwrap();
+                Ok(built("Added the tip calculator", "Add the tip calculator"))
+            }),
+            Box::new(|n, _| {
+                Ok(ReviewOut {
+                    approve: n == 1,
+                    findings: if n == 0 {
+                        vec![("major".into(), "round to cents".into())]
+                    } else {
+                        vec![]
+                    },
+                    summary: "ok".into(),
+                    env: Envelope::default(),
+                })
+            }),
+        );
+        let (st, _repo, p, t, dir) = setup("pipe-repeated", worker, "normal").await;
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "done", "detection does not change the flow");
+        let runs = outcomes(&st, p).await;
+        let of = |role: &str| -> Vec<(String, String)> {
+            runs.iter()
+                .filter(|r| r.0 == role)
+                .map(|r| (r.1.clone(), r.2.clone()))
+                .collect()
+        };
+        let builder = of("builder");
+        assert_eq!(builder.len(), 2);
+        assert_eq!(builder[0], ("ok".into(), String::new()));
+        assert_eq!(builder[1].0, "repeated");
+        assert!(builder[1].1.contains("previous round"));
+        assert!(of("reviewer").iter().all(|r| r.0 == "ok"));
+        assert_eq!(of("architect"), vec![("ok".into(), String::new())]);
+        assert_eq!(
+            of("briefer"),
+            vec![(String::new(), String::new())],
+            "roles that are not judged keep an empty outcome"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_builder_that_refuses_is_flagged_with_its_reason() {
+        let worker = Scripted::new(
+            Box::new(|_, _| Ok(built("I can't help with that request.", ""))),
+            Box::new(|_, _| Ok(ReviewOut::default())),
+        );
+        let (st, _repo, p, t, dir) = setup("pipe-refusal", worker, "small").await;
+        settle(&st, t).await;
+        let runs = outcomes(&st, p).await;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            (runs[0].0.as_str(), runs[0].1.as_str()),
+            ("builder", "refusal")
+        );
+        assert!(runs[0].2.contains("declined"), "{}", runs[0].2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_call_blocks_the_task_and_is_recorded_as_stalled() {
+        let worker = Scripted::new(
+            Box::new(|_, _| {
+                Err(CallError::Stalled(
+                    "the Claude CLI gave no output for 900 s".into(),
+                ))
+            }),
+            Box::new(|_, _| Ok(ReviewOut::default())),
+        );
+        let (st, _repo, p, t, dir) = setup("pipe-stalled", worker, "small").await;
+        let task = settle(&st, t).await;
+        assert_eq!(task.state, "blocked");
+        let runs = st.store.task_runs(p).await.unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            (runs[0].role.as_str(), runs[0].outcome.as_str(), runs[0].ok),
+            ("builder", "stalled", false)
+        );
+        assert_eq!(runs[0].note, "the Claude CLI gave no output for 900 s");
         let _ = std::fs::remove_dir_all(dir);
     }
 

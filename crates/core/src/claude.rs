@@ -17,7 +17,16 @@ pub enum CallError {
     Limit(String),
     /// The resumed conversation no longer exists; start a new one.
     LostSession,
+    /// The call ran past its time, or gave no output for too long, and was stopped.
+    Stalled(String),
     Failed(String),
+}
+
+/// One tool call an agent made, from the CLI's streamed output.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    pub name: String,
+    pub input: Value,
 }
 
 /// The CLI's JSON result.
@@ -35,6 +44,8 @@ pub struct Envelope {
     pub tokens_cache: i64,
     pub cost_usd: f64,
     pub duration_ms: i64,
+    /// The tool calls made, in order; empty unless the call was traced.
+    pub tools: Vec<ToolCall>,
 }
 
 /// Running calls by owner (a task id, or a negative project id for a lead), for the panic button.
@@ -234,7 +245,59 @@ pub fn envelope(stdout: &str, stderr: &str, model: &str) -> Result<Envelope, Cal
         tokens_cache: n(&u["cache_read_input_tokens"]),
         cost_usd: data["total_cost_usd"].as_f64().unwrap_or(0.0),
         duration_ms: n(&data["duration_ms"]),
+        tools: Vec::new(),
     })
+}
+
+/// The tool calls in the CLI's `stream-json` output: the `tool_use` blocks of its assistant messages, in order.
+pub fn tool_calls(stdout: &str) -> Vec<ToolCall> {
+    stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .filter(|v| v["type"] == "assistant")
+        .flat_map(|v| {
+            v["message"]["content"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|b| b["type"] == "tool_use")
+        .map(|b| ToolCall {
+            name: b["name"].as_str().unwrap_or_default().to_owned(),
+            input: b["input"].clone(),
+        })
+        .collect()
+}
+
+/// Why reading a call's output stopped before its end.
+#[derive(Debug, PartialEq)]
+enum ReadError {
+    /// No line came for this long.
+    Idle(Duration),
+    Io(String),
+}
+
+/// Read a stream to its end, line by line; with `idle`, give up when no line comes for that long.
+async fn read_lines<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    idle: Option<Duration>,
+) -> Result<String, ReadError> {
+    use tokio::io::AsyncBufReadExt;
+    let mut reader = tokio::io::BufReader::new(reader);
+    let mut all = Vec::new();
+    loop {
+        let next = match idle {
+            Some(d) => tokio::time::timeout(d, reader.read_until(b'\n', &mut all))
+                .await
+                .map_err(|_| ReadError::Idle(d))?,
+            None => reader.read_until(b'\n', &mut all).await,
+        };
+        match next {
+            Ok(0) => return Ok(String::from_utf8_lossy(&all).into_owned()),
+            Ok(_) => {}
+            Err(e) => return Err(ReadError::Io(e.to_string())),
+        }
+    }
 }
 
 /// Where the Claude Code CLI is: MURMURIA_CLAUDE, the PATH, or its usual install folders.
@@ -269,10 +332,14 @@ pub struct Call<'a> {
     pub model: &'a str,
     /// How hard the model thinks: low, medium, high, xhigh or max; empty leaves it to the CLI.
     pub effort: &'a str,
-    /// Arguments after `-p --output-format json --model <model> --settings <SETTINGS> --strict-mcp-config`.
+    /// Arguments after `-p --output-format json|stream-json --model <model> --settings <SETTINGS> --strict-mcp-config`.
     pub args: Vec<String>,
     pub prompt: String,
     pub timeout: Duration,
+    /// Stream the output (`stream-json`) to see the tool calls and catch a call that goes quiet.
+    pub trace: bool,
+    /// With `trace`, stop the call when no output line comes for this long.
+    pub idle_timeout: Option<Duration>,
     /// Track the process under this key while it runs.
     pub track: Option<(&'a Procs, i64)>,
     /// Who is called and for what, for the core's log ("builder for task 7").
@@ -282,8 +349,9 @@ pub struct Call<'a> {
 /// Run a call and read its result.
 pub async fn run(call: Call<'_>) -> Result<Envelope, CallError> {
     let mut cmd = tokio::process::Command::new(call.exe);
+    let format = if call.trace { "stream-json" } else { "json" };
     cmd.arg("-p")
-        .args(["--output-format", "json", "--model", call.model])
+        .args(["--output-format", format, "--model", call.model])
         .args(["--settings", SETTINGS])
         .arg("--strict-mcp-config")
         .args(&call.args)
@@ -292,6 +360,9 @@ pub async fn run(call: Call<'_>) -> Result<Envelope, CallError> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    if call.trace {
+        cmd.arg("--verbose");
+    }
     if !call.effort.is_empty() {
         cmd.args(["--effort", call.effort]);
     }
@@ -324,36 +395,66 @@ pub async fn run(call: Call<'_>) -> Result<Envelope, CallError> {
         "prompt sent ({} bytes), waiting",
         call.prompt.len()
     ));
-    let out = tokio::time::timeout(call.timeout, child.wait_with_output()).await;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let idle = if call.trace { call.idle_timeout } else { None };
+    // Stdout and stderr are read at once, so a full stderr pipe never holds the call up.
+    let read = async {
+        let err = tokio::spawn(async move {
+            match stderr {
+                Some(e) => read_lines(e, None).await.unwrap_or_default(),
+                None => String::new(),
+            }
+        });
+        let out = match stdout {
+            Some(o) => read_lines(o, idle).await?,
+            None => String::new(),
+        };
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| ReadError::Io(e.to_string()))?;
+        Ok::<_, ReadError>((out, err.await.unwrap_or_default(), status))
+    };
+    let out = tokio::time::timeout(call.timeout, read).await;
     if let Some((procs, key)) = call.track
         && let Ok(mut p) = procs.lock()
     {
         p.remove(&key);
     }
-    let out = match out {
-        Ok(Ok(o)) => {
-            step.say(format!("exited with {}", o.status));
-            o
+    let stalled = |why: String| {
+        step.say(format!("{why}: stopping it and what it started"));
+        if let Some(pid) = pid {
+            kill_tree(pid);
         }
-        Ok(Err(e)) => {
+        CallError::Stalled(why)
+    };
+    let (stdout, stderr) = match out {
+        Ok(Ok((o, e, status))) => {
+            step.say(format!("exited with {status}"));
+            (o, e)
+        }
+        Ok(Err(ReadError::Io(e))) => {
             step.say(format!("cannot read its answer: {e}"));
-            return Err(CallError::Failed(e.to_string()));
+            return Err(CallError::Failed(e));
+        }
+        Ok(Err(ReadError::Idle(d))) => {
+            return Err(stalled(format!(
+                "the Claude CLI gave no output for {} s",
+                d.as_secs()
+            )));
         }
         Err(_) => {
-            step.say("did not finish in time: stopping it and what it started");
-            if let Some(pid) = pid {
-                kill_tree(pid);
-            }
-            return Err(CallError::Failed(
-                "the Claude CLI did not finish in time".into(),
-            ));
+            return Err(stalled(format!(
+                "the Claude CLI did not finish in {} s",
+                call.timeout.as_secs()
+            )));
         }
     };
-    let mut env = envelope(
-        &String::from_utf8_lossy(&out.stdout),
-        &String::from_utf8_lossy(&out.stderr),
-        call.model,
-    )?;
+    let mut env = envelope(&stdout, &stderr, call.model)?;
+    if call.trace {
+        env.tools = tool_calls(&stdout);
+    }
     if env.duration_ms == 0 {
         env.duration_ms = started.elapsed().as_millis() as i64;
     }
@@ -454,6 +555,58 @@ mod tests {
         assert_eq!(e.structured["summary"], "ok");
         assert_eq!((e.tokens_in, e.tokens_out, e.tokens_cache), (15, 7, 100));
         assert_eq!(e.model, "claude-b");
+    }
+
+    #[test]
+    fn tool_calls_are_read_from_the_stream_and_the_result_is_its_last_line() {
+        let lines = [
+            json!({"type": "system", "subtype": "init", "session_id": "s"}),
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "text", "text": "Looking"},
+                {"type": "tool_use", "id": "1", "name": "Read", "input": {"file_path": "a.rs"}}]}}),
+            json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "1", "content": "fn main() {}"}]}}),
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "2", "name": "Bash", "input": {"command": "cargo test"}}]}}),
+            json!({"type": "result", "is_error": false, "result": "done", "session_id": "s"}),
+        ];
+        let out: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let calls = tool_calls(&out);
+        assert_eq!(
+            calls,
+            vec![
+                ToolCall {
+                    name: "Read".into(),
+                    input: json!({"file_path": "a.rs"})
+                },
+                ToolCall {
+                    name: "Bash".into(),
+                    input: json!({"command": "cargo test"})
+                },
+            ]
+        );
+        assert_eq!(envelope(&out, "", "m").unwrap().result, "done");
+        assert!(tool_calls(&json!({"result": "x"}).to_string()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_goes_quiet_is_caught_and_one_that_ends_is_read_whole() {
+        let (mut w, r) = tokio::io::duplex(64);
+        use tokio::io::AsyncWriteExt;
+        w.write_all(b"one\n").await.unwrap();
+        let quiet = read_lines(r, Some(Duration::from_millis(100))).await;
+        assert_eq!(quiet, Err(ReadError::Idle(Duration::from_millis(100))));
+        drop(w);
+        let (mut w, r) = tokio::io::duplex(64);
+        let writer = tokio::spawn(async move {
+            for l in [b"a\n", b"b\n"] {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                w.write_all(l).await.unwrap();
+            }
+        });
+        let whole = read_lines(r, Some(Duration::from_millis(500))).await;
+        writer.await.unwrap();
+        assert_eq!(whole, Ok("a\nb\n".into()));
     }
 
     #[test]

@@ -346,6 +346,10 @@ pub struct Run {
     pub ok: bool,
     pub note: String,
     pub started_at: i64,
+    /// What the run came to (`detect::Outcome`), empty when it was not judged; the reason goes in `note`.
+    pub outcome: String,
+    /// A short hash of the run's answer, to tell a repeat of the previous round.
+    pub digest: String,
 }
 
 /// Everything one lead turn produced, written in one transaction.
@@ -1195,7 +1199,8 @@ impl WorkStore for Sqlite {
     async fn add_run(&self, r: Run) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO runs(project_id, task_id, role, provider, model, effort, tokens_in, tokens_out, tokens_cache,
-               cost_usd, duration_ms, ok, note, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               cost_usd, duration_ms, ok, note, started_at, outcome, digest)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(r.project_id)
         .bind(r.task_id)
@@ -1211,6 +1216,8 @@ impl WorkStore for Sqlite {
         .bind(r.ok)
         .bind(r.note)
         .bind(r.started_at)
+        .bind(r.outcome)
+        .bind(r.digest)
         .execute(&self.pool)
         .await
         .map(|_| ())

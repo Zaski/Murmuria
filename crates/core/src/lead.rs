@@ -202,6 +202,8 @@ impl ClaudeLead {
             args,
             prompt: prompt(input),
             timeout: self.timeout,
+            trace: false,
+            idle_timeout: None,
             track: Some((&self.procs, -input.project_id)),
             what: format!("lead of project {}", input.project_id),
         })

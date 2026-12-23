@@ -96,6 +96,7 @@ async fn main() -> ExitCode {
         procs: procs.clone(),
         build_timeout: Duration::from_secs(45 * 60),
         review_timeout: Duration::from_secs(20 * 60),
+        idle_timeout: pipeline::IDLE_TIMEOUT,
     };
     let state = api::AppState::new(db::Sqlite { pool }, Arc::new(lead)).with_pipeline(
         pipeline::Pipeline::new(Arc::new(worker), procs.clone(), data.join("worktrees")),
