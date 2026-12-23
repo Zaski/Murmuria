@@ -3585,24 +3585,26 @@ mod tests {
         tick(&st).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         st.store.set_task_state(t, "cancelled").await.unwrap();
-        for _ in 0..40 {
+        // Under a loaded test run the worker may not even have made its branch yet: wait for it to let go.
+        for _ in 0..200 {
             if st.pipeline.count() == 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        assert_eq!(st.pipeline.count(), 0, "the withdrawn task let go");
         let task = st.store.task(t).await.unwrap().unwrap();
         assert_eq!(task.state, "cancelled", "the owner's state stands");
-        assert_eq!(
-            sh(
-                &repo,
-                &["branch", "--list", "task/*", "--format=%(refname:short)"]
-            )
-            .lines()
-            .map(|b| sh(&repo, &["rev-list", "--count", &format!("main..{b}")]))
-            .collect::<Vec<_>>(),
-            vec!["0".to_owned()],
-            "nothing was committed for it"
+        let commits: Vec<String> = sh(
+            &repo,
+            &["branch", "--list", "task/*", "--format=%(refname:short)"],
+        )
+        .lines()
+        .map(|b| sh(&repo, &["rev-list", "--count", &format!("main..{b}")]))
+        .collect();
+        assert!(
+            commits.iter().all(|c| c == "0"),
+            "nothing was committed for it: {commits:?}"
         );
         tick(&st).await;
         assert_eq!(
