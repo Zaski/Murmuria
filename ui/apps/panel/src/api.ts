@@ -266,8 +266,8 @@ export class ApiFailure extends Error {
   }
 }
 
-export type DocKind = "maxim" | "rule" | "report" | "note";
-export const DOC_KINDS: DocKind[] = ["maxim", "rule", "report", "note"];
+export type DocKind = "maxim" | "rule" | "report" | "note" | "vision";
+export const DOC_KINDS: DocKind[] = ["maxim", "rule", "report", "note", "vision"];
 
 /** A page of the project's documentation. Active maxims and rules reach every agent of the project. */
 export type Doc = {

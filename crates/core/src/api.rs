@@ -2380,10 +2380,18 @@ mod tests {
             1,
             "pages the owner writes are not announced"
         );
+        let (code, _) = call(
+            &app,
+            "POST",
+            &docs,
+            Some(json!({"kind": "vision", "title": "How it should work", "author": "claude"})),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "a vision is kept for review");
         assert_eq!(
             crate::work::owner_rules(&db, id).await,
             vec!["Plain words: No jargon on screen."],
-            "reports are not rules"
+            "reports and visions are not rules"
         );
         let rid = rule["id"].as_i64().unwrap();
         let (_, off) = call(
@@ -2398,7 +2406,7 @@ mod tests {
         let (code, _) = call(&app, "DELETE", &format!("/api/docs/{rid}"), None).await;
         assert_eq!(code, StatusCode::NO_CONTENT);
         let (_, all) = call(&app, "GET", &docs, None).await;
-        assert_eq!(all.as_array().unwrap().len(), 1);
+        assert_eq!(all.as_array().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 

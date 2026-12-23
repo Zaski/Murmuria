@@ -17,17 +17,39 @@ export type Role =
   | "user"
   | "claude";
 
-/** A role's colour (a hue for oklch) and the mark shown in its avatar. */
-export const ROLES: Record<Role, { hue: number; mark: string }> = {
-  lead: { hue: 48, mark: "T" },
-  product_head: { hue: 20, mark: "P" },
-  architect: { hue: 280, mark: "A" },
+/**
+ * The guides: each department's head has a name and a portrait (placeholders until the art is final). The
+ * starlings that work under them stay anonymous.
+ */
+export const GUIDES = {
+  trina: { name: "Trina", portrait: true },
+  rumbo: { name: "Rumbo", portrait: true },
+  diana: { name: "Diana", portrait: false },
+  bit: { name: "Bit", portrait: true },
+  paleta: { name: "Paleta", portrait: true },
+  visto: { name: "Visto", portrait: true },
+  vigia: { name: "Vigía", portrait: true },
+  silbo: { name: "Silbo", portrait: true },
+  tictac: { name: "Tictac", portrait: true },
+} as const;
+export type Guide = keyof typeof GUIDES;
+
+/** Where a guide's portrait is served from, when there is one. */
+export function portrait(g: Guide | undefined): string | null {
+  return g && GUIDES[g].portrait ? `/guides/${g}.jpg` : null;
+}
+
+/** A role's colour (a hue for oklch), the mark shown in its avatar, and its guide when a department head plays it. */
+export const ROLES: Record<Role, { hue: number; mark: string; guide?: Guide }> = {
+  lead: { hue: 48, mark: "T", guide: "trina" },
+  product_head: { hue: 20, mark: "D", guide: "diana" },
+  architect: { hue: 280, mark: "B", guide: "bit" },
   briefer: { hue: 240, mark: "E" },
   builder: { hue: 200, mark: "C" },
   reviewer: { hue: 150, mark: "R" },
-  final_reviewer: { hue: 120, mark: "F" },
-  lookout: { hue: 330, mark: "V" },
-  coach: { hue: 80, mark: "M" },
+  final_reviewer: { hue: 120, mark: "V", guide: "visto" },
+  lookout: { hue: 330, mark: "V", guide: "vigia" },
+  coach: { hue: 80, mark: "S", guide: "silbo" },
   user: { hue: 265, mark: "" },
   claude: { hue: 35, mark: "" },
 };
@@ -59,12 +81,29 @@ const DEPT_HUE: Record<Department, number> = {
   art: 0,
 };
 
+/** The guide at the head of each department. */
+export const DEPT_GUIDE: Record<Department, Guide> = {
+  direction: "rumbo",
+  product: "diana",
+  architecture: "bit",
+  frontend: "bit",
+  backend: "bit",
+  data: "bit",
+  security: "vigia",
+  quality: "visto",
+  operations: "tictac",
+  art: "paleta",
+};
+
 export function deptHue(d: string): number | null {
   return (DEPT_HUE as Record<string, number>)[d] ?? null;
 }
 
+/** A department as the panel shows it: its guide, then the department, as in "Paleta (Art)". */
 export function deptName(d: string): string {
-  return d ? tx(`dept.${d}`) : tx("dept.none");
+  if (!d) return tx("dept.none");
+  const g = (DEPT_GUIDE as Record<string, Guide>)[d];
+  return g ? `${GUIDES[g].name} (${tx(`dept.${d}`)})` : tx(`dept.${d}`);
 }
 
 export function roleName(r: string): string {

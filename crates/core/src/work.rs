@@ -555,7 +555,7 @@ pub(crate) async fn insert_decision(
     Ok(id)
 }
 
-pub const DOC_KINDS: &[&str] = &["maxim", "rule", "report", "note"];
+pub const DOC_KINDS: &[&str] = &["maxim", "rule", "report", "note", "vision"];
 
 /// A page of the project's documentation: a maxim or rule the agents follow, a report for the owner, or a note.
 #[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]

@@ -8,7 +8,7 @@ import { Icon, type IconName } from "./icons";
 import { ROLES, type Role, roleName } from "./people";
 import { Rich } from "./rich";
 
-const KIND_ICON: Record<DocKind, IconName> = { maxim: "star", rule: "shield", report: "docs", note: "edit" };
+const KIND_ICON: Record<DocKind, IconName> = { maxim: "star", rule: "shield", report: "docs", note: "edit", vision: "layers" };
 const followed = (d: Pick<Doc, "kind">) => d.kind === "maxim" || d.kind === "rule";
 
 /** Who wrote a page, in words. */
@@ -27,6 +27,7 @@ export function Docs({ id, doc }: { id: number; doc?: number }) {
   const groups: { key: string; docs: Doc[] }[] = [
     // What the team keeps to reads in the order it was set; reports and notes, newest first.
     { key: "rules", docs: all.filter(followed).sort((a, b) => a.id - b.id) },
+    { key: "vision", docs: all.filter((d) => d.kind === "vision") },
     { key: "report", docs: all.filter((d) => d.kind === "report") },
     { key: "note", docs: all.filter((d) => d.kind === "note") },
   ];

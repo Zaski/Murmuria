@@ -2,17 +2,23 @@
 // (who is on, with which model and effort) is read, so the page stays true; what is planned but not built is marked.
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
+import { useState } from "react";
 import { api } from "./api";
 import { Avatar } from "./Avatar";
 import { brain } from "./Board";
-import { lang, tx } from "./i18n";
+import { ago, lang, tx } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { DEPARTMENTS, deptName, type Role, roleName } from "./people";
+import { Rich } from "./rich";
 
 type Words = typeof ES;
 
 const ES = {
   title: "Cómo funciona Murmuria",
+  visionTab: "Visión en revisión",
+  todayTab: "Lo que hay hoy",
+  visionNote: "Propuesta para revisar contigo, actualizada",
+  visionOpen: "Abrir en Docs",
   lead: "Una empresa entera a tu servicio. Tú hablas con una sola voz, en tu idioma; detrás, un equipo de estorninos se reparte el trabajo y se coordina solo, como una murmuración al atardecer.",
   who: "Quién es quién",
   you: "Tú",
@@ -66,6 +72,10 @@ const ES = {
 const EN: Words = {
   ...ES,
   title: "How Murmuria works",
+  visionTab: "Vision under review",
+  todayTab: "What there is today",
+  visionNote: "A proposal to review with you, updated",
+  visionOpen: "Open in Docs",
   lead: "A whole company at your service. You talk to one voice, in your language; behind it, a team of starlings shares out the work and coordinates itself, like a murmuration at dusk.",
   who: "Who is who",
   you: "You",
@@ -150,6 +160,11 @@ export function HowItWorks() {
   // The parity review lives in a project: the first one that has it, Murmuria's own.
   const projects = useQuery({ queryKey: ["projects"], queryFn: () => api.projects() });
   const home = projects.data?.[0]?.id;
+  // The vision under review, when there is one: the newest active vision page of that project.
+  const docs = useQuery({ queryKey: ["docs", home], queryFn: () => api.docs(home as number), enabled: home !== undefined });
+  const vision = (docs.data ?? []).filter((d) => d.kind === "vision" && d.active).sort((a, b) => b.updated_at - a.updated_at)[0];
+  const [picked, setView] = useState<"vision" | "today" | null>(null);
+  const view = vision ? (picked ?? "vision") : "today";
   const get = (key: string) => settings.data?.find((s) => s.key === key)?.value;
   const on = (r: Role) => !SWITCHABLE.has(r) || get(`${r}.enabled`) !== false;
   const model = (r: Role) => {
@@ -173,6 +188,33 @@ export function HowItWorks() {
         </div>
         <Flock />
       </header>
+
+      {vision && (
+        <div className="how-switch">
+          <div className="segmented" role="radiogroup" aria-label={w.title}>
+            {(["vision", "today"] as const).map((v) => (
+              <button key={v} role="radio" aria-checked={view === v} className={view === v ? "on" : ""} onClick={() => setView(v)}>
+                <Icon name={v === "vision" ? "layers" : "check"} size={15} /> {v === "vision" ? w.visionTab : w.todayTab}
+              </button>
+            ))}
+          </div>
+          {view === "vision" && home !== undefined && (
+            <span className="faint">
+              {w.visionNote} {ago(vision.updated_at)}{" "}
+              <Link to="/p/$projectId/docs/$docId" params={{ projectId: String(home), docId: String(vision.id) }} className="link-btn">
+                {w.visionOpen} <Icon name="arrow" size={15} />
+              </Link>
+            </span>
+          )}
+        </div>
+      )}
+
+      {view === "vision" && vision ? (
+        <section className="how-vision">
+          <Rich text={vision.body} title={vision.title} />
+        </section>
+      ) : (
+      <>
 
       <section className="how-card">
         <h2>{w.who}</h2>
@@ -303,6 +345,8 @@ export function HowItWorks() {
           </Link>
         )}
       </p>
+      </>
+      )}
     </section>
   );
 }

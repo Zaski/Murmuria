@@ -6,7 +6,7 @@ import { Prose } from "./prose";
 
 /** Whether a text is an HTML report rather than plain text with light formatting. */
 export function isHtml(text: string): boolean {
-  return /^\s*<(!doctype|html|article|section|div|header|main|h[1-6]|p|figure|svg|table|ul|ol)\b/i.test(text);
+  return /^\s*<(!doctype|html|style|article|section|div|header|main|h[1-6]|p|figure|svg|table|ul|ol)\b/i.test(text);
 }
 
 /** Plain text and light formatting as prose; an HTML report in its frame. */
