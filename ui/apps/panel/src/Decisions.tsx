@@ -246,6 +246,10 @@ function Proposals({ project, tasks, ideas }: { project: number; tasks: Task[]; 
   const approve = useMutation({ mutationFn: (task: number) => api.approveTask(task), onSettled: refresh });
   const reject = useMutation({ mutationFn: (task: number) => api.setTaskState(task, "cancelled"), onSettled: refresh });
   const idea = useDecideBacklog();
+  // The newest few ideas are enough to see what the team is proposing; the rest wait one click away.
+  const [everyIdea, setEveryIdea] = useState(false);
+  const newest = [...ideas].sort((a, b) => b.created_at - a.created_at);
+  const shownIdeas = everyIdea ? newest : newest.slice(0, IDEAS_SHOWN);
   const all = useMutation({
     mutationFn: async () => {
       for (const x of tasks) await api.approveTask(x.id);
@@ -282,7 +286,7 @@ function Proposals({ project, tasks, ideas }: { project: number; tasks: Task[]; 
             </span>
           </li>
         ))}
-        {ideas.map((e) => (
+        {shownIdeas.map((e) => (
           <li key={`b${e.id}`} className="proposal">
             <Icon name="ideas" />
             <div>
@@ -301,9 +305,17 @@ function Proposals({ project, tasks, ideas }: { project: number; tasks: Task[]; 
           </li>
         ))}
       </ul>
+      {ideas.length > IDEAS_SHOWN && (
+        <button className="ghost small more-ideas" aria-expanded={everyIdea} onClick={() => setEveryIdea(!everyIdea)}>
+          <Icon name={everyIdea ? "back" : "down"} size={15} />
+          {everyIdea ? t("decisions.fewerIdeas") : fmt("decisions.moreIdeas", { n: ideas.length - IDEAS_SHOWN })}
+        </button>
+      )}
     </section>
   );
 }
+
+const IDEAS_SHOWN = 5;
 
 function Row({ project, chain }: { project: number; chain: Decision[] }) {
   const d = chain[0];

@@ -368,6 +368,7 @@
   a.button .icon-svg { width: 15px; height: 15px; }
   .tone-ask a.button { background: var(--accent); color: var(--on-accent); border-color: transparent; }
   .tone-ask a.button:hover { background: var(--accent-hover); }
+  .more-ideas { margin-top: 0.5rem; }
   .keys-hint { margin-top: 1.5rem; font-size: 0.78rem; color: var(--text-3, var(--text-2)); }
   .keys-hint kbd {
     display: inline-block; min-width: 1.4em; padding: 0 0.3em; border: 1px solid var(--border); border-bottom-width: 2px;
