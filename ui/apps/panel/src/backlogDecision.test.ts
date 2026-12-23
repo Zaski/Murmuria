@@ -57,8 +57,8 @@ describe("the decision on a proposed entry", () => {
       expect(r.group).toBe(word("backlogDecision.group"));
       expect(r.options.map((o) => [o.label, o.effect, o.recommended])).toEqual([
         [word("backlogDecision.accept"), "planned", true],
-        [word("backlogDecision.drop"), "dropped", false],
         [word("backlogDecision.later"), "", false],
+        [word("backlogDecision.drop"), "dropped", false],
       ]);
       for (const o of r.options) {
         for (const text of [o.label, o.summary, o.pros, o.cons]) {
@@ -75,9 +75,11 @@ describe("the decision on a proposed entry", () => {
   it("is in Spanish and in English", () => {
     const es = decisionRequest(entry("proposed"), (k) => txIn("es", k));
     const en = decisionRequest(entry("proposed"), (k) => txIn("en", k));
-    expect(es.options[2].label).toBe("Dejar para más tarde");
-    expect(en.options[2].label).toBe("Leave it for later");
-    expect(es.title).toBe("¿Qué hacemos con «Export to PDF»?");
-    expect(en.title).toBe("What do we do with “Export to PDF”?");
+    expect(es.options[1].label).toBe("Más adelante");
+    expect(en.options[1].label).toBe("Later");
+    expect(es.title).toBe("¿Cuándo hacemos «Export to PDF»?");
+    expect(en.title).toBe("When do we do “Export to PDF”?");
+    // The cost in usage is no reason to give: every change has one.
+    for (const o of [...es.options, ...en.options]) expect(`${o.pros} ${o.cons}`).not.toMatch(/uso|usage|token/i);
   });
 });

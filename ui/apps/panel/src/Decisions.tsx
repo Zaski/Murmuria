@@ -7,6 +7,7 @@ import { useDecideBacklog } from "./Backlog";
 import { ago, fmt, t } from "./i18n";
 import { Icon } from "./icons";
 import { ROLES, type Role, roleName } from "./people";
+import { isHtml, Rich } from "./rich";
 
 /** The decisions waiting for the owner, in the order to take them: those that hold work up first, then the oldest. */
 export function waitingFirst(chains: Decision[][]): Decision[][] {
@@ -27,6 +28,10 @@ function typing(e: KeyboardEvent): boolean {
  * decides anything), C goes to the comment, J and K to the next and previous decision waiting, Escape back to the list.
  */
 function useDecisionKeys(project: number, id: number, waiting: number[]) {
+  // "Decline" on a card with no option to decline opens the decision with the comment box ready.
+  useEffect(() => {
+    if (window.location.hash === "#feedback") document.querySelector<HTMLTextAreaElement>(".feedback textarea")?.focus();
+  }, [id]);
   const navigate = useNavigate();
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -183,15 +188,30 @@ export function Decisions({ id }: { id: number }) {
 }
 
 /** A decision waiting for the owner, at a glance: who asks, the question, what is at stake and the options. */
+/** What a waiting decision can be answered with from its card: the recommendation, a no, or Murmuria's call. */
+export function quickAnswers(d: Decision): { accept?: DecisionOption; decline?: DecisionOption } {
+  const accept = d.options.find((o) => o.recommended);
+  const decline = d.options.find((o) => o.effect === "dropped" && o !== accept);
+  return { accept, decline };
+}
+
 function PendingCard({ project, chain }: { project: number; chain: Decision[] }) {
   const d = chain[0];
   const blocks = d.blocks ?? [];
+  const client = useQueryClient();
+  const navigate = useNavigate();
+  const { accept, decline } = quickAnswers(d);
+  const choose = useMutation({
+    mutationFn: ({ option, murmuria }: { option: number; murmuria: boolean }) => api.choose(d.id, option, murmuria),
+    onSettled: () => {
+      for (const key of ["decisions", "tasks", "backlog"]) client.invalidateQueries({ queryKey: [key, project] });
+      client.invalidateQueries({ queryKey: ["projects"] });
+    },
+  });
+  const page = { to: "/p/$projectId/decisions/$decisionId", params: { projectId: String(project), decisionId: String(d.id) } } as const;
   return (
-    <Link
-      to="/p/$projectId/decisions/$decisionId"
-      params={{ projectId: String(project), decisionId: String(d.id) }}
-      className="card decision-card"
-    >
+    <article className="card decision-card">
+      <Link {...page} className="card-cover" aria-label={d.title} />
       <span className="decision-card-head">
         <Who d={d} />
         {blocks.length > 0 ? (
@@ -226,13 +246,43 @@ function PendingCard({ project, chain }: { project: number; chain: Decision[] })
           ))}
         </ul>
       )}
-      <span className="decision-card-foot">
-        <span className="link-btn">
-          {d.options.length > 0 ? t("decisions.decide") : t("decisions.answer")} <Icon name="arrow" size={15} />
-        </span>
-        {chain.length > 1 && <span className="faint">{fmt("decisions.round", { n: d.round })}</span>}
-      </span>
-    </Link>
+      {chain.length > 1 && <span className="faint round">{fmt("decisions.round", { n: d.round })}</span>}
+      <div className="quick" role="group" aria-label={t("decisions.quick")}>
+        {accept && (
+          <button
+            className="small primary"
+            disabled={choose.isPending}
+            title={fmt("decisions.quick.acceptHint", { option: accept.label })}
+            onClick={() => choose.mutate({ option: accept.id, murmuria: false })}
+          >
+            <Icon name="check" size={15} /> {t("decisions.quick.accept")}
+          </button>
+        )}
+        <button
+          className="small"
+          disabled={choose.isPending}
+          title={decline ? fmt("decisions.quick.declineHint", { option: decline.label }) : t("decisions.quick.declineOpen")}
+          onClick={() =>
+            decline ? choose.mutate({ option: decline.id, murmuria: false }) : navigate({ ...page, hash: "feedback" })
+          }
+        >
+          <Icon name="x" size={15} /> {t("decisions.quick.decline")}
+        </button>
+        {accept && (
+          <button
+            className="small"
+            disabled={choose.isPending}
+            title={t("decisions.quick.delegateHint")}
+            onClick={() => choose.mutate({ option: accept.id, murmuria: true })}
+          >
+            <Icon name="sparkle" size={15} /> {t("decisions.quick.delegate")}
+          </button>
+        )}
+        <Link {...page} className="link-btn report-link">
+          {t("decisions.quick.report")} <Icon name="arrow" size={15} />
+        </Link>
+      </div>
+    </article>
   );
 }
 
@@ -442,12 +492,17 @@ export function DecisionPage({ project, id }: { project: number; id: number }) {
             </span>
           )}
         </div>
-        {shown.context && shown.context !== shown.title && (
+        {shown.context && shown.context !== shown.title && !isHtml(shown.context) && (
           <Details label={t("decisions.context")}>
             <p className="pre">{shown.context}</p>
           </Details>
         )}
       </header>
+      {shown.context && isHtml(shown.context) && (
+        <section className="decision-report" aria-label={t("decisions.report")}>
+          <Rich text={shown.context} title={shown.title} />
+        </section>
+      )}
       {chain.length > 1 && (
         <div className="rounds segmented" role="tablist">
           {chain.map((d) => (

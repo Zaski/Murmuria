@@ -1067,10 +1067,12 @@ pub trait WorkStore: Clone + Send + Sync + 'static {
         &self,
         project: i64,
     ) -> impl Future<Output = Result<Vec<Decision>, sqlx::Error>> + Send;
+    /// `by` is who decided: "owner", or "murmuria" when the owner left it to Murmuria's deciders.
     fn choose(
         &self,
         decision: i64,
         option: i64,
+        by: &'static str,
     ) -> impl Future<Output = Result<Option<Decision>, sqlx::Error>> + Send;
     fn settings(
         &self,
@@ -1422,7 +1424,12 @@ impl WorkStore for Sqlite {
 
     /// Choosing an option of a backlog decision also does what that option says to the entry, in the same
     /// transaction: while the entry is proposed, or still where an earlier choice of this decision left it.
-    async fn choose(&self, decision: i64, option: i64) -> Result<Option<Decision>, sqlx::Error> {
+    async fn choose(
+        &self,
+        decision: i64,
+        option: i64,
+        by: &'static str,
+    ) -> Result<Option<Decision>, sqlx::Error> {
         let now = now_ms();
         let mut tx = self.pool.begin().await?;
         // Where the option chosen before (if any) left the entry.
@@ -1434,10 +1441,11 @@ impl WorkStore for Sqlite {
         .fetch_optional(&mut *tx)
         .await?;
         let updated = sqlx::query_as::<_, (i64, Option<i64>)>(
-            "UPDATE decisions SET state = 'decided', decided_by = 'owner', chosen = ?, updated_at = ?
+            "UPDATE decisions SET state = 'decided', decided_by = ?, chosen = ?, updated_at = ?
              WHERE id = ? AND EXISTS (SELECT 1 FROM decision_options WHERE id = ? AND decision_id = ?)
              RETURNING project_id, backlog_id",
         )
+        .bind(by)
         .bind(option)
         .bind(now)
         .bind(decision)
@@ -1778,7 +1786,7 @@ mod tests {
         let d = db.decisions(p).await.unwrap();
         assert_eq!((d.len(), d[0].options.len()), (1, 2));
         let chosen = db
-            .choose(d[0].id, d[0].options[1].id)
+            .choose(d[0].id, d[0].options[1].id, "owner")
             .await
             .unwrap()
             .unwrap();
@@ -1786,7 +1794,18 @@ mod tests {
             (chosen.state.as_str(), chosen.chosen),
             ("decided", Some(d[0].options[1].id))
         );
-        assert!(db.choose(d[0].id, 9999).await.unwrap().is_none());
+        assert_eq!(chosen.decided_by.as_deref(), Some("owner"));
+        // Left to Murmuria: the same choice, on record as Murmuria's.
+        let again = db
+            .choose(d[0].id, d[0].options[0].id, "murmuria")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.decided_by.as_deref(), Some("murmuria"));
+        db.choose(d[0].id, d[0].options[1].id, "owner")
+            .await
+            .unwrap();
+        assert!(db.choose(d[0].id, 9999, "owner").await.unwrap().is_none());
         let s = &db.project_summaries().await.unwrap()[0];
         assert_eq!((s.todo, s.pending_decisions, s.open_backlog), (1, 0, 1));
         db.pool.close().await;
@@ -1944,7 +1963,10 @@ mod tests {
                 (open.state.as_str(), open.open_decision_id),
                 ("proposed", Some(d.id))
             );
-            db.choose(d.id, d.options[pick].id).await.unwrap().unwrap();
+            db.choose(d.id, d.options[pick].id, "owner")
+                .await
+                .unwrap()
+                .unwrap();
             let after = db.backlog_entry(e.id).await.unwrap().unwrap();
             assert_eq!(
                 (
@@ -1961,8 +1983,8 @@ mod tests {
             .add_backlog_decision(e.id, backlog_decision(), &ContextLabels::default())
             .await
             .unwrap();
-        db.choose(d.id, d.options[0].id).await.unwrap();
-        db.choose(d.id, d.options[1].id).await.unwrap();
+        db.choose(d.id, d.options[0].id, "owner").await.unwrap();
+        db.choose(d.id, d.options[1].id, "owner").await.unwrap();
         assert_eq!(
             db.backlog_entry(e.id).await.unwrap().unwrap().state,
             "dropped"
@@ -1982,7 +2004,7 @@ mod tests {
         )
         .await
         .unwrap();
-        db.choose(d.id, d.options[0].id).await.unwrap();
+        db.choose(d.id, d.options[0].id, "owner").await.unwrap();
         assert_eq!(db.backlog_entry(e.id).await.unwrap().unwrap().state, "open");
         assert!(matches!(
             db.add_backlog_decision(9999, backlog_decision(), &ContextLabels::default())
@@ -2032,7 +2054,9 @@ mod tests {
                 .open_decision_id,
             Some(round.id)
         );
-        db.choose(round.id, round.options[0].id).await.unwrap();
+        db.choose(round.id, round.options[0].id, "owner")
+            .await
+            .unwrap();
         let after = db.backlog_entry(e.id).await.unwrap().unwrap();
         assert_eq!(
             (after.state.as_str(), after.last_decision_id),

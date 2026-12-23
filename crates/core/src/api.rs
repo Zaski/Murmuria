@@ -1659,6 +1659,9 @@ async fn list_decisions<S: Store>(
 #[derive(Deserialize)]
 struct Choice {
     option_id: i64,
+    /// The owner left the decision to Murmuria's deciders: the recommendation stands, on record as Murmuria's.
+    #[serde(default)]
+    by_murmuria: bool,
 }
 
 /// What a task blocked by a decision learns when the owner chooses: the question and the answer, for its objective.
@@ -1694,7 +1697,11 @@ async fn choose<S: Store>(
 ) -> Result<Json<Decision>, Failure> {
     let d = st
         .store
-        .choose(id, c.option_id)
+        .choose(
+            id,
+            c.option_id,
+            if c.by_murmuria { "murmuria" } else { "owner" },
+        )
         .await
         .map_err(database)?
         .ok_or_else(not_found)?;

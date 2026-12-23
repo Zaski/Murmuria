@@ -4998,7 +4998,7 @@ mod tests {
         // The owner chooses: the task goes on, the architect plans once with the answer, and it is done.
         let d = st
             .store
-            .choose(did, d.options[0].id)
+            .choose(did, d.options[0].id, "owner")
             .await
             .unwrap()
             .unwrap();

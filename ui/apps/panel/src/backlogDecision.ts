@@ -23,10 +23,11 @@ export function entryActions(e: BacklogEntry): EntryActions {
   return { states, decide: false, open, last };
 }
 
+// The question is when, not whether: what the team proposes improves the product.
 const OPTIONS: [string, BacklogEffect][] = [
   ["accept", "planned"],
-  ["drop", "dropped"],
   ["later", ""],
+  ["drop", "dropped"],
 ];
 
 /** The decision on a proposed entry, in the words of `word` (one language): accepting first, as the recommendation. */

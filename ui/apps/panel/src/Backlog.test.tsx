@@ -125,7 +125,7 @@ describe("deciding a proposed entry in the panel", () => {
     const [id, body] = api.decideBacklog.mock.calls[0];
     expect(id).toBe(7);
     expect(body.title).toContain("Slow board");
-    expect(body.options.map((o: { effect: string }) => o.effect)).toEqual(["planned", "dropped", ""]);
+    expect(body.options.map((o: { effect: string }) => o.effect)).toEqual(["planned", "", "dropped"]);
     expect(body.options[0].recommended).toBe(true);
     expect(body.labels.kind).toBe(t("backlog.kind.bug"));
     expect(navigate).toHaveBeenCalledWith({

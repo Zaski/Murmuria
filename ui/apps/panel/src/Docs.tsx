@@ -6,7 +6,7 @@ import { Avatar } from "./Avatar";
 import { ago, fmt, t, tx } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { ROLES, type Role, roleName } from "./people";
-import { Prose } from "./prose";
+import { Rich } from "./rich";
 
 const KIND_ICON: Record<DocKind, IconName> = { maxim: "star", rule: "shield", report: "docs", note: "edit" };
 const followed = (d: Pick<Doc, "kind">) => d.kind === "maxim" || d.kind === "rule";
@@ -151,7 +151,7 @@ function DocPage({ project, d }: { project: number; d: Doc }) {
           </button>
         )}
       </div>
-      {d.body.trim() ? <Prose text={d.body} /> : <p className="muted">{t("docs.noBody")}</p>}
+      {d.body.trim() ? <Rich text={d.body} title={d.title} /> : <p className="muted">{t("docs.noBody")}</p>}
     </article>
   );
 }

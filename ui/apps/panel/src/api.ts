@@ -324,8 +324,9 @@ export const api = {
   lessons: (id: number) => call<Lesson[]>("GET", `/api/projects/${id}/lessons`),
   setLesson: (lesson: number, active: boolean) => call<Lesson>("PATCH", `/api/lessons/${lesson}`, { active }),
   decisions: (id: number) => call<Decision[]>("GET", `/api/projects/${id}/decisions`),
-  choose: (decision: number, option: number) =>
-    call<Decision>("POST", `/api/decisions/${decision}/choose`, { option_id: option }),
+  /** `byMurmuria`: the owner leaves it to Murmuria's deciders, so the recommendation stands as theirs. */
+  choose: (decision: number, option: number, byMurmuria = false) =>
+    call<Decision>("POST", `/api/decisions/${decision}/choose`, { option_id: option, by_murmuria: byMurmuria }),
   comment: (decision: number, comment: string) => call<Decision>("PATCH", `/api/decisions/${decision}`, { comment }),
   feedback: (decision: number) => call<Decision>("POST", `/api/decisions/${decision}/feedback`),
   patchOption: (option: number, patch: { starred?: boolean; note?: string }) =>
