@@ -368,6 +368,13 @@
   a.button .icon-svg { width: 15px; height: 15px; }
   .tone-ask a.button { background: var(--accent); color: var(--on-accent); border-color: transparent; }
   .tone-ask a.button:hover { background: var(--accent-hover); }
+  .keys-hint { margin-top: 1.5rem; font-size: 0.78rem; color: var(--text-3, var(--text-2)); }
+  .keys-hint kbd {
+    display: inline-block; min-width: 1.4em; padding: 0 0.3em; border: 1px solid var(--border); border-bottom-width: 2px;
+    border-radius: 5px; font: inherit; font-size: 0.74rem; text-align: center; background: var(--surface-2);
+  }
+  @media (hover: none) { .keys-hint { display: none; } }
+
   /* ---- While you were away ------------------------------------------------------------------------------------ */
   .away {
     display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0.45rem 0.75rem;

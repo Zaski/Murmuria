@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { api, type BacklogEntry, type Decision, type DecisionOption, type Task } from "./api";
 import { Avatar } from "./Avatar";
@@ -7,6 +7,60 @@ import { useDecideBacklog } from "./Backlog";
 import { ago, fmt, t } from "./i18n";
 import { Icon } from "./icons";
 import { ROLES, type Role, roleName } from "./people";
+
+/** The decisions waiting for the owner, in the order to take them: those that hold work up first, then the oldest. */
+export function waitingFirst(chains: Decision[][]): Decision[][] {
+  const urgency = (d: Decision) => (d.weight === "blocking" || (d.blocks?.length ?? 0) > 0 ? 0 : 1);
+  return chains
+    .filter((c) => status(c[0]) === "pending")
+    .sort((a, b) => urgency(a[0]) - urgency(b[0]) || a[0].created_at - b[0].created_at);
+}
+
+/** Is the user typing? Then a letter is a letter, not a shortcut. */
+function typing(e: KeyboardEvent): boolean {
+  const el = e.target as HTMLElement | null;
+  return !!el && (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName));
+}
+
+/**
+ * Keys on a decision's page: 1 to 9 put the focus on that option's button (Enter then chooses it, so one key never
+ * decides anything), C goes to the comment, J and K to the next and previous decision waiting, Escape back to the list.
+ */
+function useDecisionKeys(project: number, id: number, waiting: number[]) {
+  const navigate = useNavigate();
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || typing(e)) return;
+      const k = e.key.toLowerCase();
+      const page = document.querySelector(".decision-page");
+      if (!page) return;
+      if (/^[1-9]$/.test(k)) {
+        const button = page.querySelectorAll<HTMLButtonElement>(".option-grid .option-card button.choose")[Number(k) - 1];
+        if (!button) return;
+        e.preventDefault();
+        button.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        button.focus({ preventScroll: true });
+      } else if (k === "c") {
+        const box = page.querySelector<HTMLTextAreaElement>(".feedback textarea");
+        if (!box) return;
+        e.preventDefault();
+        box.focus();
+      } else if (k === "j" || k === "k") {
+        if (waiting.length === 0) return;
+        const at = waiting.indexOf(id);
+        const next = at < 0 ? 0 : (at + (k === "j" ? 1 : -1) + waiting.length) % waiting.length;
+        if (waiting[next] === id) return;
+        e.preventDefault();
+        navigate({ to: "/p/$projectId/decisions/$decisionId", params: { projectId: String(project), decisionId: String(waiting[next]) } });
+      } else if (k === "escape") {
+        e.preventDefault();
+        navigate({ to: "/p/$projectId/$tab", params: { projectId: String(project), tab: "decisions" } });
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [project, id, waiting.join(","), navigate]);
+}
 
 /** Each decision with its rounds, newest first. */
 export function threads(all: Decision[]): Decision[][] {
@@ -57,11 +111,7 @@ export function Decisions({ id }: { id: number }) {
   const backlog = useQuery({ queryKey: ["backlog", id], queryFn: () => api.backlog(id) });
   const [history, setHistory] = useState(false);
   const chains = threads(q.data ?? []);
-  // Blocking ones and questions that hold a task up come first, then the oldest: what has waited longest goes first.
-  const urgency = (d: Decision) => (d.weight === "blocking" || (d.blocks?.length ?? 0) > 0 ? 0 : 1);
-  const pending = chains
-    .filter((c) => status(c[0]) === "pending")
-    .sort((a, b) => urgency(a[0]) - urgency(b[0]) || a[0].created_at - b[0].created_at);
+  const pending = waitingFirst(chains);
   const sent = chains.filter((c) => status(c[0]) === "sent");
   const taken = chains.filter((c) => status(c[0]) === "taken").sort((a, b) => b[0].updated_at - a[0].updated_at);
   const decided = chains.filter((c) => status(c[0]) === "decided").sort((a, b) => b[0].updated_at - a[0].updated_at);
@@ -335,6 +385,8 @@ export function DecisionPage({ project, id }: { project: number; id: number }) {
   const comment = useMutation({ mutationFn: (c: string) => api.comment(chain![0].id, c), onSettled: refresh });
   const latest = chain?.[0];
   const commentBox = useAutosave(latest?.comment ?? "", (v) => comment.mutate(v));
+  const waiting = waitingFirst(threads(q.data ?? [])).map((c) => c[0].id);
+  useDecisionKeys(project, latest?.id ?? id, waiting);
   if (!chain || !latest) return q.isPending ? null : <p className="empty-line">{t("decisions.gone")}</p>;
   const shown = chain.find((d) => d.id === shownId) ?? latest;
   const current = shown.id === latest.id;
@@ -460,6 +512,24 @@ export function DecisionPage({ project, id }: { project: number; id: number }) {
           )}
         </section>
       )}
+      <p className="keys-hint">
+        {open && !free && (
+          <>
+            <kbd>1</kbd>–<kbd>{Math.min(9, shown.options.length)}</kbd> {t("keys.option")}{" "}
+          </>
+        )}
+        {open && (
+          <>
+            <kbd>C</kbd> {t("keys.comment")}{" "}
+          </>
+        )}
+        {waiting.length > 1 && (
+          <>
+            <kbd>J</kbd> <kbd>K</kbd> {t("keys.nextPrev")}{" "}
+          </>
+        )}
+        <kbd>Esc</kbd> {t("keys.back")}
+      </p>
     </article>
   );
 }
@@ -569,7 +639,7 @@ function OptionCard(props: {
               <Icon name="edit" size={15} /> {t("decisions.note")}
             </button>
           )}
-          <button className={`small ${o.recommended && open ? "primary" : ""}`} disabled={props.busy} onClick={props.onChoose}>
+          <button className={`small choose ${o.recommended && open ? "primary" : ""}`} disabled={props.busy} onClick={props.onChoose}>
             {open ? t("decisions.choose") : t("decisions.chooseInstead")}
           </button>
         </div>
