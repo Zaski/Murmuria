@@ -1,0 +1,27 @@
+// Where each project goes in the sidebar. A project sits in the first group that fits: what needs the owner comes
+// before what uses resources, so nothing that waits for them is hidden under a busy project.
+
+import type { ProjectSummary } from "./api";
+
+export const GROUPS = ["needs", "working", "queued", "paused", "idle", "archived"] as const;
+export type Group = (typeof GROUPS)[number];
+
+/** What the owner has to do in a project: decide, answer, unblock or approve. */
+export function needs(p: ProjectSummary): number {
+  return p.pending_decisions + p.waiting + p.blocked + p.proposed;
+}
+
+export function groupOf(p: ProjectSummary): Group {
+  if (p.archived) return "archived";
+  if (needs(p) > 0) return "needs";
+  if (p.working > 0 || p.lead_busy) return "working";
+  if (!p.autorun && p.todo > 0) return "paused";
+  if (p.todo > 0) return "queued";
+  if (!p.autorun) return "paused";
+  return "idle";
+}
+
+/** Starlings working in a project now: one per running task, plus Trina while answering. */
+export function starlings(p: ProjectSummary): number {
+  return p.working + (p.lead_busy ? 1 : 0);
+}

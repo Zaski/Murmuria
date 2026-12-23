@@ -1,50 +1,113 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { type ReactNode, useRef, useState } from "react";
-import { ApiFailure, api, type ProjectSummary } from "./api";
+import { ApiFailure, api, type ProjectSummary, type Spend, type Usage } from "./api";
 import { useLive } from "./events";
-import { ago, t } from "./i18n";
+import { GROUPS, type Group, groupOf, needs, starlings } from "./groups";
+import { ago, at, fmt, t, tx, usd } from "./i18n";
 
 export function Layout({ children }: { children: ReactNode }) {
   const connected = useLive((s) => s.connected);
+  const usage = useQuery({ queryKey: ["usage-now"], queryFn: api.usageNow, refetchInterval: 30_000 });
   return (
     <div className="shell">
+      <TopBar usage={usage.data} />
       <Sidebar />
       <main className="main">
         {!connected && <div className="offline" role="status">{t("app.offline")}</div>}
+        <LimitBanner usage={usage.data} />
         {children}
       </main>
     </div>
   );
 }
 
-function Sidebar() {
-  const projects = useQuery({ queryKey: ["projects"], queryFn: api.projects });
-  const params = useParams({ strict: false }) as { projectId?: string };
-  const dialog = useRef<HTMLDialogElement>(null);
+// ---- Top bar: Murmuria as a whole ----------------------------------------------------------------------------
+
+function TopBar({ usage }: { usage?: Usage }) {
+  const busy = (usage?.working ?? 0) + (usage?.leads ?? 0);
   return (
-    <nav className="sidebar" aria-label={t("app.projects")}>
+    <header className="topbar">
       <div className="brand">
-        <img className="app-icon" src="/icon.svg" alt="" width="30" height="30" />
+        <img className="app-icon" src="/icon.svg" alt="" width="28" height="28" />
         <span>Murmuria</span>
       </div>
-      <button className="primary wide" onClick={() => dialog.current?.showModal()}>
-        + {t("app.newProject")}
-      </button>
-      <h2 className="section">{t("app.projects")}</h2>
-      <ul className="projects">
-        {projects.isPending && [0, 1, 2].map((i) => <li key={i} className="skeleton" />)}
-        {projects.data?.map((p) => (
-          <ProjectItem key={p.id} p={p} active={String(p.id) === params.projectId} />
+      <div className="meters" title={t("top.usageHint")}>
+        {usage?.providers.map((p) => (
+          <div key={p.provider} className={`provider ${p.limit ? "limited" : ""}`}>
+            <span className="provider-name">{p.provider === "claude" ? "Claude" : p.provider}</span>
+            {p.limit ? (
+              <span className="chip bad">
+                {t("top.limitHit")} · {fmt("top.resets", { when: at(p.limit.until) })}
+              </span>
+            ) : (
+              <>
+                <Meter label={t("top.fiveHour")} spend={p.windows.five_hour} />
+                <Meter label={t("top.weekly")} spend={p.windows.weekly} />
+              </>
+            )}
+          </div>
         ))}
-      </ul>
+      </div>
+      <span className={`crew ${busy ? "on" : ""}`}>
+        {busy > 0 && (
+          <span className="murmur" aria-hidden="true">
+            <i />
+            <i />
+            <i />
+          </span>
+        )}
+        {busy === 0 ? t("top.idle") : busy === 1 ? t("top.workingOne") : fmt("top.working", { n: busy })}
+      </span>
       <div className="grow" />
       <Panic />
       <Link to="/settings" className="nav-link" activeProps={{ className: "nav-link active" }}>
         ⚙ {t("app.settings")}
       </Link>
-      <NewProject dialog={dialog} />
-    </nav>
+    </header>
+  );
+}
+
+/** One window of a provider: a bar when a budget is set, else what the starlings spent. */
+function Meter({ label, spend }: { label: string; spend: Spend }) {
+  const pct = spend.used_pct;
+  return (
+    <span className="meter">
+      <span className="meter-label">{label}</span>
+      {pct === null ? (
+        <span className="muted small">{fmt("top.noBudget", { usd: usd(spend.used_usd) })}</span>
+      ) : (
+        <>
+          <span className="bar" aria-hidden="true">
+            <span style={{ width: `${Math.min(100, pct)}%` }} className={pct >= 90 ? "bad" : pct >= 70 ? "warn" : ""} />
+          </span>
+          <span className="small">{Math.round(pct)} %</span>
+        </>
+      )}
+    </span>
+  );
+}
+
+/** A provider's own limit stops everyone: say so on every page, with when it lifts. */
+function LimitBanner({ usage }: { usage?: Usage }) {
+  const limited = usage?.providers.filter((p) => p.limit) ?? [];
+  return (
+    <>
+      {limited.map((p) => (
+        <div key={p.provider} className="limit-banner" role="status">
+          <span className="limit-icon" aria-hidden="true">
+            ⏸
+          </span>
+          <p>
+            {fmt(p.limit!.known ? "limit.banner" : "limit.bannerGuess", {
+              provider: p.provider === "claude" ? "Claude" : p.provider,
+              text: p.limit!.text,
+              when: at(p.limit!.until),
+            })}
+          </p>
+        </div>
+      ))}
+    </>
   );
 }
 
@@ -63,19 +126,72 @@ function Panic() {
   return (
     <>
       {done && (
-        <p className="notice" role="status">
+        <span className="chip" role="status">
           {t("app.panicDone")}
-        </p>
+        </span>
       )}
-      <button className="panic wide" title={t("app.panicTitle")} disabled={stop.isPending} onClick={() => stop.mutate()}>
+      <button className="panic" title={t("app.panicTitle")} disabled={stop.isPending} onClick={() => stop.mutate()}>
         ■ {t("app.panic")}
       </button>
     </>
   );
 }
 
+// ---- Sidebar: projects grouped by what they need --------------------------------------------------------------
+
+function Sidebar() {
+  const projects = useQuery({ queryKey: ["projects"], queryFn: api.projects });
+  const params = useParams({ strict: false }) as { projectId?: string };
+  const dialog = useRef<HTMLDialogElement>(null);
+  const byGroup = new Map<Group, ProjectSummary[]>();
+  for (const p of projects.data ?? []) byGroup.set(groupOf(p), [...(byGroup.get(groupOf(p)) ?? []), p]);
+  return (
+    <nav className="sidebar" aria-label={t("app.projects")}>
+      <button className="primary wide" onClick={() => dialog.current?.showModal()}>
+        + {t("app.newProject")}
+      </button>
+      {projects.isPending && (
+        <ul className="projects">
+          {[0, 1, 2].map((i) => (
+            <li key={i} className="skeleton" />
+          ))}
+        </ul>
+      )}
+      {GROUPS.filter((g) => byGroup.has(g)).map((g) => (
+        <ProjectGroup key={g} group={g} list={byGroup.get(g)!} active={params.projectId} />
+      ))}
+      <NewProject dialog={dialog} />
+    </nav>
+  );
+}
+
+function ProjectGroup({ group, list, active }: { group: Group; list: ProjectSummary[]; active?: string }) {
+  const [open, setOpen] = useState(group !== "archived");
+  const dot = group === "needs" ? "warn" : group === "working" ? "busy" : group === "paused" ? "stopped" : "";
+  return (
+    <section className={`project-group ${group}`}>
+      <button className="group-head" aria-expanded={open} onClick={() => setOpen(!open)} title={tx(`group.${group}Hint`)}>
+        <span className={`dot ${dot}`} />
+        <span>{tx(`group.${group}`)}</span>
+        <span className="count">{list.length}</span>
+        <span className="caret" aria-hidden="true">
+          {open ? "▾" : "▸"}
+        </span>
+      </button>
+      {open && (
+        <ul className="projects">
+          {list.map((p) => (
+            <ProjectItem key={p.id} p={p} active={String(p.id) === active} />
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 function ProjectItem({ p, active }: { p: ProjectSummary; active: boolean }) {
-  const attention = p.waiting + p.pending_decisions;
+  const waiting = needs(p);
+  const crew = starlings(p);
   return (
     <li>
       <Link
@@ -83,11 +199,23 @@ function ProjectItem({ p, active }: { p: ProjectSummary; active: boolean }) {
         params={{ projectId: String(p.id), tab: "chat" }}
         className={`project ${active ? "active" : ""}`}
       >
-        <span className={`dot ${p.blocked ? "bad" : attention ? "warn" : p.working ? "busy" : ""}`} />
         <span className="name">{p.name}</span>
         <span className="counts">
-          {attention > 0 && <span className="badge warn" title={t("state.waiting_user")}>{attention}</span>}
-          {p.working + p.todo > 0 && <span className="badge">{p.working + p.todo}</span>}
+          {waiting > 0 && (
+            <span className="badge warn" title={t("status.needs")}>
+              {waiting}
+            </span>
+          )}
+          {crew > 0 && (
+            <span className="badge busy" title={t("status.starlings")}>
+              <span className="murmur tiny" aria-hidden="true">
+                <i />
+                <i />
+                <i />
+              </span>
+              {crew}
+            </span>
+          )}
         </span>
         <span className="when">{ago(p.last_activity)}</span>
       </Link>

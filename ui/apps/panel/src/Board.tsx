@@ -1,0 +1,431 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import { api, type Graph, type Task, type TaskRun, type TaskState } from "./api";
+import { Avatar } from "./Avatar";
+import { capText, parseCap } from "./caps";
+import { ago, at, fmt, t, tx } from "./i18n";
+import { deptHue, deptName, hueStyle, lane, ROLES, type Role, roleName, stageRole } from "./people";
+
+type Column = TaskState | "proposed";
+const COLUMNS: Column[] = ["proposed", "waiting_user", "todo", "working", "blocked", "paused", "done"];
+
+const isProposed = (x: Task) => x.state === "todo" && x.stage === "proposed";
+const columnOf = (x: Task): Column => (isProposed(x) ? "proposed" : x.state);
+
+/** Who waits for whom, and who was born from whom, as lookups. */
+type Links = { waitsFor: Map<number, number[]>; unblocks: Map<number, number[]>; runs: Map<number, TaskRun[]> };
+
+function links(g: Graph | undefined): Links {
+  const waitsFor = new Map<number, number[]>();
+  const unblocks = new Map<number, number[]>();
+  const runs = new Map<number, TaskRun[]>();
+  for (const [task, before] of g?.dependencies ?? []) {
+    waitsFor.set(task, [...(waitsFor.get(task) ?? []), before]);
+    unblocks.set(before, [...(unblocks.get(before) ?? []), task]);
+  }
+  for (const r of g?.runs ?? []) runs.set(r.task_id, [...(runs.get(r.task_id) ?? []), r]);
+  return { waitsFor, unblocks, runs };
+}
+
+export function Board({ id }: { id: number }) {
+  const q = useQuery({ queryKey: ["tasks", id], queryFn: () => api.tasks(id) });
+  const g = useQuery({ queryKey: ["graph", id], queryFn: () => api.graph(id) });
+  const settings = useQuery({ queryKey: ["settings", id], queryFn: () => api.settings(id) });
+  const architect = settings.data?.find((s) => s.key === "architect.enabled")?.value !== false;
+  const [view, setView] = useState<"columns" | "graph">("columns");
+  const tasks = q.data ?? [];
+  const l = links(g.data);
+  const byId = new Map(tasks.map((x) => [x.id, x]));
+  if (q.isSuccess && tasks.length === 0) return <p className="empty-line">{t("board.empty")}</p>;
+  return (
+    <div className="board-wrap">
+      <div className="board-bar">
+        <div className="segmented" role="radiogroup">
+          {(["columns", "graph"] as const).map((v) => (
+            <button key={v} role="radio" aria-checked={view === v} className={view === v ? "on" : ""} onClick={() => setView(v)}>
+              {v === "columns" ? `▥ ${t("board.columns")}` : `⌬ ${t("board.graph")}`}
+            </button>
+          ))}
+        </div>
+        <ApproveAll tasks={tasks} />
+      </div>
+      {view === "columns" ? (
+        <div className="board">
+          {COLUMNS.filter((c) => !["proposed", "paused"].includes(c) || tasks.some((x) => columnOf(x) === c)).map((c) => {
+            const list = tasks.filter((x) => columnOf(x) === c);
+            return (
+              <section key={c} className={`column ${c}`}>
+                <h3>
+                  {c === "proposed" ? t("board.proposed") : tx(`state.${c}`)} <span className="count">{list.length}</span>
+                </h3>
+                {list.map((task) => (
+                  <TaskCard key={task.id} task={task} links={l} byId={byId} architect={architect} />
+                ))}
+              </section>
+            );
+          })}
+        </div>
+      ) : (
+        <GraphView tasks={tasks} links={l} byId={byId} architect={architect} />
+      )}
+    </div>
+  );
+}
+
+function ApproveAll({ tasks }: { tasks: Task[] }) {
+  const client = useQueryClient();
+  const proposed = tasks.filter(isProposed);
+  const go = useMutation({
+    mutationFn: async () => {
+      for (const x of proposed) await api.approveTask(x.id);
+    },
+    onSettled: () => client.invalidateQueries(),
+  });
+  if (proposed.length < 2) return null;
+  return (
+    <button className="small primary" disabled={go.isPending} onClick={() => go.mutate()}>
+      ✓ {t("board.approveAll")} ({proposed.length})
+    </button>
+  );
+}
+
+/** A dependency or child chip: the other task's number, coloured by its state. */
+function Ref({ id, byId }: { id: number; byId: Map<number, Task> }) {
+  const other = byId.get(id);
+  return (
+    <span className={`ref ${other?.state ?? ""}`} title={other ? `${other.title} · ${tx(`state.${other.state}`)}` : undefined}>
+      #{id}
+    </span>
+  );
+}
+
+/** The roles a task goes through, the current one lit and moving, the finished ones solid. */
+function LaneRow({ task, runs, architect }: { task: Task; runs: TaskRun[]; architect: boolean }) {
+  const now = task.state === "working" ? stageRole(task.stage) : null;
+  const did = new Set(runs.map((r) => r.role));
+  if (task.state === "done") did.add("lookout");
+  return (
+    <span className="lane" aria-label={t("board.lane")}>
+      <Avatar role={task.created_by in ROLES ? (task.created_by as Role) : "lead"} size={20} />
+      <span className="lane-arrow">→</span>
+      {lane(task, architect).map((r) => (
+        <span key={r} className={`lane-step ${now === r ? "now" : did.has(r) ? "did" : "next"}`}>
+          <Avatar role={r} size={20} busy={now === r} />
+        </span>
+      ))}
+    </span>
+  );
+}
+
+function TaskCard(props: { task: Task; links: Links; byId: Map<number, Task>; architect: boolean; open?: boolean }) {
+  const { task, links: l, byId, architect } = props;
+  const client = useQueryClient();
+  const refresh = () => client.invalidateQueries();
+  const set = useMutation({ mutationFn: (s: TaskState) => api.setTaskState(task.id, s), onSettled: refresh });
+  const approve = useMutation({ mutationFn: () => api.approveTask(task.id), onSettled: refresh });
+  const [answer, setAnswer] = useState("");
+  const reply = useMutation({
+    mutationFn: () => api.answerTask(task.id, answer.trim()),
+    onSuccess: () => setAnswer(""),
+    onSettled: refresh,
+  });
+  const [open, setOpen] = useState(props.open ?? task.state === "waiting_user");
+  const findings = useQuery({
+    queryKey: ["findings", task.id, task.updated_at],
+    queryFn: () => api.findings(task.id),
+    enabled: open && (task.state === "blocked" || task.review_round > 0),
+  });
+  const runs = l.runs.get(task.id) ?? [];
+  const waits = l.waitsFor.get(task.id) ?? [];
+  const unblocks = l.unblocks.get(task.id) ?? [];
+  const actions: [TaskState, string][] =
+    task.state === "done" || task.state === "cancelled"
+      ? [["todo", t("task.reopen")]]
+      : task.state === "paused"
+        ? [
+            ["todo", t("task.resume")],
+            ["cancelled", t("task.cancel")],
+          ]
+        : task.state === "working"
+          ? []
+          : [
+              ["paused", t("task.pause")],
+              ["done", t("task.done")],
+              ["cancelled", t("task.cancel")],
+            ];
+  const paused = task.state === "todo" && task.paused_until && task.paused_until > Date.now();
+  const hold = task.state === "todo" ? parseCap(task.pause_reason) : null;
+  const limitUntil = task.pause_reason.startsWith("limit|") ? Number(task.pause_reason.split("|")[1]) : null;
+  const hue = deptHue(task.domain);
+  const roles = new Map<string, { n: number; model: string }>();
+  for (const r of runs) roles.set(r.role, { n: (roles.get(r.role)?.n ?? 0) + 1, model: r.model });
+  return (
+    <details
+      className={`card task ${task.state} ${isProposed(task) ? "proposed" : ""}`}
+      style={hueStyle(hue)}
+      open={open}
+      onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}
+    >
+      <summary>
+        <span className="task-top">
+          <span className={`dept ${hue === null ? "none" : ""}`}>{deptName(task.domain)}</span>
+          {task.size === "small" && <span className="chip">{t("task.small")}</span>}
+          {task.review_round > 0 && task.state !== "done" && <span className="chip">{fmt("task.round", { n: task.review_round })}</span>}
+          <span className="muted small">#{task.id}</span>
+        </span>
+        <span className="title">{task.title}</span>
+        <span className="task-people">
+          <LaneRow task={task} runs={runs} architect={architect} />
+          {task.state === "working" && (
+            <span className="chip busy">
+              <span className="murmur" aria-hidden="true">
+                <i />
+                <i />
+                <i />
+              </span>
+              {tx(`stage.${task.stage}`)}
+            </span>
+          )}
+        </span>
+        {(waits.length > 0 || unblocks.length > 0 || task.parent_id) && (
+          <span className="task-links">
+            {task.parent_id && <span className="muted small">{fmt("board.childOf", { id: task.parent_id })}</span>}
+            {waits.length > 0 && (
+              <span className="small">
+                {t("board.waitsFor")} {waits.map((w) => <Ref key={w} id={w} byId={byId} />)}
+              </span>
+            )}
+            {unblocks.length > 0 && (
+              <span className="small muted">
+                {t("board.blocks")} {unblocks.map((w) => <Ref key={w} id={w} byId={byId} />)}
+              </span>
+            )}
+          </span>
+        )}
+        <span className="muted small when">{ago(task.updated_at)}</span>
+      </summary>
+      {isProposed(task) && (
+        <div className="actions">
+          <button className="small primary" disabled={approve.isPending} onClick={() => approve.mutate()}>
+            ✓ {t("board.approve")}
+          </button>
+        </div>
+      )}
+      {task.state === "waiting_user" && (
+        <form
+          className="answer"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (answer.trim()) reply.mutate();
+          }}
+        >
+          <p className="question">{task.waiting_for}</p>
+          <textarea value={answer} onChange={(e) => setAnswer(e.target.value)} placeholder={t("task.answer")} rows={2} />
+          <button className="small primary" disabled={!answer.trim() || reply.isPending}>
+            {t("task.send")}
+          </button>
+        </form>
+      )}
+      {hold && <p className="hint cap-hold">{capText(hold)}</p>}
+      {limitUntil !== null && paused && <p className="hint">{fmt("status.limitHeld", { provider: "Claude", when: at(limitUntil) })}</p>}
+      {!hold && limitUntil === null && paused && <p className="hint">{t("task.cli")}</p>}
+      {task.state === "blocked" && task.outcome && (
+        <p className="why">
+          <strong>{t("task.why")}:</strong> {task.outcome}
+        </p>
+      )}
+      {task.state === "done" && task.outcome && <p className="pre outcome">{task.outcome}</p>}
+      <dl className="task-facts">
+        <dt>{t("board.lane")}</dt>
+        <dd>
+          {fmt("board.by", { who: roleName(task.created_by) })} · {lane(task, architect).map(roleName).join(" → ")}
+        </dd>
+        {roles.size > 0 && (
+          <>
+            <dt>{t("board.worked")}</dt>
+            <dd className="worked">
+              {[...roles].map(([r, v]) => (
+                <span key={r} className="chip">
+                  <Avatar role={r as Role} size={16} /> {roleName(r)} ×{v.n} · {v.model}
+                </span>
+              ))}
+            </dd>
+          </>
+        )}
+        <dt>{t("board.songs")}</dt>
+        <dd>
+          <span className="chip song">♪ {t("board.songLookout")}</span> <span className="muted small">{t("board.songsLater")}</span>
+        </dd>
+      </dl>
+      {task.plan && (
+        <details className="plan">
+          <summary>{t("task.plan")}</summary>
+          <p className="pre">{task.plan}</p>
+        </details>
+      )}
+      {task.branch && (
+        <p className="small">
+          {t("task.branch")}: <code>{task.branch}</code>
+        </p>
+      )}
+      {(findings.data?.length ?? 0) > 0 && (
+        <div className="findings">
+          <strong>{t("task.findings")}</strong>
+          <ul>
+            {findings.data!.map((f, i) => (
+              <li key={i} className={f.severity}>
+                {f.text}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {task.state !== "done" && task.objective && <p className="pre">{task.objective}</p>}
+      {task.state !== "done" && task.done_when && (
+        <p>
+          <strong>{t("task.doneWhen")}:</strong> {task.done_when}
+        </p>
+      )}
+      {actions.length > 0 && (
+        <div className="actions">
+          {actions.map(([s, label]) => (
+            <button key={s} className="small" disabled={set.isPending} onClick={() => set.mutate(s)}>
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+    </details>
+  );
+}
+
+// ---- Graph -------------------------------------------------------------------------------------------------------
+
+const NODE_W = 210;
+const NODE_H = 58;
+const GAP_X = 70;
+const GAP_Y = 18;
+
+/** Tasks left to right by how many others come before them; a task's column is one past its latest prerequisite. */
+export function layout(tasks: Task[], waitsFor: Map<number, number[]>) {
+  const ids = new Set(tasks.map((x) => x.id));
+  const before = (x: Task) => [
+    ...(waitsFor.get(x.id) ?? []).filter((b) => ids.has(b)),
+    ...(x.parent_id && ids.has(x.parent_id) ? [x.parent_id] : []),
+  ];
+  const depth = new Map<number, number>();
+  const byId = new Map(tasks.map((x) => [x.id, x]));
+  const visit = (x: Task, seen: Set<number>): number => {
+    if (depth.has(x.id)) return depth.get(x.id)!;
+    if (seen.has(x.id)) return 0; // a cycle the data should not have: cut it
+    seen.add(x.id);
+    const d = Math.max(-1, ...before(x).map((b) => visit(byId.get(b)!, seen))) + 1;
+    depth.set(x.id, d);
+    return d;
+  };
+  for (const x of tasks) visit(x, new Set());
+  const columns: Task[][] = [];
+  for (const x of [...tasks].sort((a, b) => a.id - b.id)) (columns[depth.get(x.id)!] ??= []).push(x);
+  const pos = new Map<number, { x: number; y: number }>();
+  columns.forEach((col, c) => col.forEach((x, r) => pos.set(x.id, { x: c * (NODE_W + GAP_X), y: r * (NODE_H + GAP_Y) })));
+  const width = columns.length * (NODE_W + GAP_X) - GAP_X;
+  const height = Math.max(...columns.map((c) => c.length)) * (NODE_H + GAP_Y) - GAP_Y;
+  return { pos, width: Math.max(width, NODE_W), height: Math.max(height, NODE_H) };
+}
+
+function GraphView(props: { tasks: Task[]; links: Links; byId: Map<number, Task>; architect: boolean }) {
+  const { links: l, byId } = props;
+  const tasks = props.tasks.filter((x) => x.state !== "cancelled");
+  const [picked, setPicked] = useState<number | null>(null);
+  const { pos, width, height } = layout(tasks, l.waitsFor);
+  const edges: { from: number; to: number; child: boolean }[] = [];
+  for (const x of tasks) {
+    for (const b of l.waitsFor.get(x.id) ?? []) if (pos.has(b)) edges.push({ from: b, to: x.id, child: false });
+    if (x.parent_id && pos.has(x.parent_id)) edges.push({ from: x.parent_id, to: x.id, child: true });
+  }
+  const pad = 12;
+  const chosen = picked !== null ? byId.get(picked) : undefined;
+  return (
+    <div className="graph-wrap">
+      <div className="graph-canvas">
+        <div className="graph-legend small muted">
+          <span>
+            <svg width="28" height="8" aria-hidden="true">
+              <line x1="0" y1="4" x2="28" y2="4" className="edge" />
+            </svg>{" "}
+            {t("board.graphLegendWait")}
+          </span>
+          <span>
+            <svg width="28" height="8" aria-hidden="true">
+              <line x1="0" y1="4" x2="28" y2="4" className="edge child" />
+            </svg>{" "}
+            {t("board.graphLegendChild")}
+          </span>
+        </div>
+        {edges.length === 0 && <p className="hint">{t("board.graphEmpty")}</p>}
+        <svg width={width + pad * 2} height={height + pad * 2} role="img" aria-label={t("board.graph")}>
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M0,0 L10,5 L0,10 z" className="arrowhead" />
+            </marker>
+          </defs>
+          <g transform={`translate(${pad},${pad})`}>
+            {edges.map((e) => {
+              const a = pos.get(e.from)!;
+              const b = pos.get(e.to)!;
+              const x1 = a.x + NODE_W;
+              const y1 = a.y + NODE_H / 2;
+              const x2 = b.x;
+              const y2 = b.y + NODE_H / 2;
+              const mid = (x1 + x2) / 2;
+              return (
+                <path
+                  key={`${e.from}-${e.to}-${e.child}`}
+                  d={`M${x1},${y1} C${mid},${y1} ${mid},${y2} ${x2 - 2},${y2}`}
+                  className={`edge ${e.child ? "child" : ""}`}
+                  markerEnd="url(#arrow)"
+                />
+              );
+            })}
+            {tasks.map((x) => {
+              const p = pos.get(x.id)!;
+              const hue = deptHue(x.domain);
+              const role = x.state === "working" ? stageRole(x.stage) : null;
+              return (
+                <g
+                  key={x.id}
+                  transform={`translate(${p.x},${p.y})`}
+                  className={`node ${x.state} ${isProposed(x) ? "proposed" : ""} ${picked === x.id ? "picked" : ""}`}
+                  style={hueStyle(hue)}
+                  onClick={() => setPicked(x.id)}
+                  tabIndex={0}
+                  role="button"
+                  aria-label={`#${x.id} ${x.title}`}
+                  onKeyDown={(e) => e.key === "Enter" && setPicked(x.id)}
+                >
+                  <rect width={NODE_W} height={NODE_H} rx="10" />
+                  <rect width="5" height={NODE_H} rx="2" className="stripe" />
+                  <text x="14" y="20" className="node-meta">
+                    #{x.id} · {deptName(x.domain)}
+                    {role ? ` · ${roleName(role)}` : ""}
+                  </text>
+                  <text x="14" y="40" className="node-title">
+                    {x.title.length > 28 ? `${x.title.slice(0, 27)}…` : x.title}
+                  </text>
+                  {x.state === "working" && <circle cx={NODE_W - 14} cy="14" r="4" className="pulse" />}
+                </g>
+              );
+            })}
+          </g>
+        </svg>
+      </div>
+      <aside className="graph-side">
+        {chosen ? (
+          <TaskCard key={chosen.id} task={chosen} links={l} byId={byId} architect={props.architect} open />
+        ) : (
+          <p className="hint">{t("board.pick")}</p>
+        )}
+      </aside>
+    </div>
+  );
+}

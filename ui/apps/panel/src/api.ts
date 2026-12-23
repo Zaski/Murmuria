@@ -6,12 +6,17 @@ export type Project = {
   description: string;
   folder: string | null;
   autorun: boolean;
+  archived: boolean;
   created_at: number;
   updated_at: number;
 };
 
 export type ProjectSummary = Project & {
   todo: number;
+  /** Waiting for the owner's go-ahead (manual mode). */
+  proposed: number;
+  /** Held by a limit or a cap. */
+  paused: number;
   working: number;
   waiting: number;
   blocked: number;
@@ -19,6 +24,7 @@ export type ProjectSummary = Project & {
   pending_decisions: number;
   open_backlog: number;
   last_activity: number;
+  lead_busy: boolean;
 };
 
 export type Message = {
@@ -48,6 +54,9 @@ export type Task = {
   size: "small" | "normal" | "large";
   branch: string;
   plan: string;
+  /** The department (see people.ts); empty when not said. */
+  domain: string;
+  created_by: string;
   paused_until: number | null;
   pause_reason: string;
   created_at: number;
@@ -99,10 +108,32 @@ export type Decision = {
   comment: string;
   feedback_sent_at: number | null;
   superseded: boolean;
+  asked_by: string;
+  kind: DecisionKind;
   created_at: number;
   updated_at: number;
   options: DecisionOption[];
 };
+
+export type DecisionKind = "product" | "design" | "technical" | "process" | "cost";
+
+export type ProviderLimit = { provider: string; until: number; known: boolean; text: string; since: number };
+export type Spend = { used_usd: number; budget_usd: number; used_pct: number | null };
+export type Usage = {
+  providers: { provider: string; limit: ProviderLimit | null; windows: { five_hour: Spend; weekly: Spend } }[];
+  working: number;
+  leads: number;
+};
+export type TaskRun = {
+  task_id: number;
+  role: string;
+  provider: string;
+  model: string;
+  ok: boolean;
+  cost_usd: number;
+  started_at: number;
+};
+export type Graph = { dependencies: [number, number][]; runs: TaskRun[] };
 
 export type Finding = { severity: "blocking" | "major" | "minor"; text: string };
 
@@ -129,6 +160,7 @@ export type WindowUse = {
   used_pct: number | null;
   cap_pct: number;
   over: UsageOver | null;
+  project_usd: number;
 };
 
 export class ApiFailure extends Error {
@@ -165,6 +197,10 @@ export const api = {
   answerTask: (id: number, text: string) => call<Task>("POST", `/api/tasks/${id}/answer`, { text }),
   findings: (id: number) => call<Finding[]>("GET", `/api/tasks/${id}/findings`),
   setAutorun: (id: number, autorun: boolean) => call<Project>("PATCH", `/api/projects/${id}`, { autorun }),
+  setArchived: (id: number, archived: boolean) => call<Project>("PATCH", `/api/projects/${id}`, { archived }),
+  approveTask: (id: number) => call<Task>("POST", `/api/tasks/${id}/approve`),
+  graph: (id: number) => call<Graph>("GET", `/api/projects/${id}/graph`),
+  usageNow: () => call<Usage>("GET", "/api/usage"),
   panic: () => call<{ stopped: number }>("POST", "/api/panic"),
   backlog: (id: number) => call<BacklogEntry[]>("GET", `/api/projects/${id}/backlog`),
   addBacklog: (id: number, e: { kind: BacklogKind; title: string; details: string; trigger_note: string }) =>
