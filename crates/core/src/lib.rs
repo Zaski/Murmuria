@@ -9,5 +9,6 @@ pub mod instance;
 pub mod lead;
 pub mod pipeline;
 pub mod settings;
+pub mod steps;
 pub mod usage;
 pub mod work;

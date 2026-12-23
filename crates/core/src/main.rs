@@ -73,10 +73,11 @@ async fn main() -> ExitCode {
     if let Err(e) = std::fs::write(&runtime, info.to_string()) {
         eprintln!("murmuria-core: cannot write core.json: {e}");
     }
-    eprintln!(
+    murmuria_core::steps::note(format!(
         "murmuria-core {} on http://127.0.0.1:{port}",
         env!("CARGO_PKG_VERSION")
-    );
+    ));
+    murmuria_core::steps::watch();
     let claude = find_claude();
     if claude.is_none() {
         eprintln!(

@@ -200,6 +200,7 @@ impl ClaudeLead {
             prompt: prompt(input),
             timeout: self.timeout,
             track: Some((&self.procs, -input.project_id)),
+            what: format!("lead of project {}", input.project_id),
         })
         .await?;
         let out = env_to_output(env);

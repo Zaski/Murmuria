@@ -259,6 +259,8 @@ pub struct Call<'a> {
     pub timeout: Duration,
     /// Track the process under this key while it runs.
     pub track: Option<(&'a Procs, i64)>,
+    /// Who is called and for what, for the core's log ("builder for task 7").
+    pub what: String,
 }
 
 /// Run a call and read its result.
@@ -279,10 +281,13 @@ pub async fn run(call: Call<'_>) -> Result<Envelope, CallError> {
     #[cfg(unix)]
     cmd.process_group(0); // its own group, so a panic stops the tools it started too
     let started = Instant::now();
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| CallError::Failed(format!("cannot start the Claude CLI: {e}")))?;
+    let step = crate::steps::step(format!("{} ({})", call.what, call.model));
+    let mut child = cmd.spawn().map_err(|e| {
+        step.say(format!("cannot start: {e}"));
+        CallError::Failed(format!("cannot start the Claude CLI: {e}"))
+    })?;
     let pid = child.id();
+    step.say(format!("started, pid {}", pid.unwrap_or(0)));
     if let (Some((procs, key)), Some(pid)) = (call.track, pid)
         && let Ok(mut p) = procs.lock()
     {
@@ -292,6 +297,10 @@ pub async fn run(call: Call<'_>) -> Result<Envelope, CallError> {
         use tokio::io::AsyncWriteExt;
         let _ = stdin.write_all(call.prompt.as_bytes()).await;
     }
+    step.say(format!(
+        "prompt sent ({} bytes), waiting",
+        call.prompt.len()
+    ));
     let out = tokio::time::timeout(call.timeout, child.wait_with_output()).await;
     if let Some((procs, key)) = call.track
         && let Ok(mut p) = procs.lock()
@@ -299,9 +308,16 @@ pub async fn run(call: Call<'_>) -> Result<Envelope, CallError> {
         p.remove(&key);
     }
     let out = match out {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(CallError::Failed(e.to_string())),
+        Ok(Ok(o)) => {
+            step.say(format!("exited with {}", o.status));
+            o
+        }
+        Ok(Err(e)) => {
+            step.say(format!("cannot read its answer: {e}"));
+            return Err(CallError::Failed(e.to_string()));
+        }
         Err(_) => {
+            step.say("did not finish in time: stopping it and what it started");
             if let Some(pid) = pid {
                 kill_tree(pid);
             }

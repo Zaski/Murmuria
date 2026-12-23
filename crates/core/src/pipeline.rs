@@ -400,6 +400,7 @@ impl Worker for ClaudeWorker {
                 model: &i.model,
                 args,
                 prompt: plan_prompt(&i),
+                what: format!("architect for task {}", i.task.id),
                 timeout: self.review_timeout,
                 track: Some((&self.procs, i.task.id)),
             })
@@ -467,6 +468,7 @@ impl Worker for ClaudeWorker {
                 model: &i.model,
                 args,
                 prompt: build_prompt(&i),
+                what: format!("builder for task {}", i.task.id),
                 timeout: self.build_timeout,
                 track: Some((&self.procs, i.task.id)),
             })
@@ -529,6 +531,7 @@ impl Worker for ClaudeWorker {
                 model: &i.model,
                 args,
                 prompt: review_prompt(&i),
+                what: format!("reviewer for task {}", i.task.id),
                 timeout: self.review_timeout,
                 track: Some((&self.procs, i.task.id)),
             })
@@ -873,14 +876,28 @@ impl PipelineStore for Sqlite {
 // ------------------------------------------------------------------------------------------------- Git
 
 async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let mut line = args.join(" ");
+    if line.len() > 160 {
+        line = format!("{}…", line.chars().take(160).collect::<String>());
+    }
+    let step = crate::steps::step(format!("git {line} (in {})", dir.display()));
     let mut cmd = tokio::process::Command::new("git");
     cmd.arg("-C").arg(dir).args(args).kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
     let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
         .await
-        .map_err(|_| format!("git {} took too long", args.join(" ")))?
-        .map_err(|e| format!("cannot run git: {e}"))?;
+        .map_err(|_| {
+            step.say("took too long");
+            format!("git {} took too long", args.join(" "))
+        })?
+        .map_err(|e| {
+            step.say(format!("cannot run: {e}"));
+            format!("cannot run git: {e}")
+        })?;
+    if !out.status.success() {
+        step.say(format!("failed with {}", out.status));
+    }
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
     } else {
@@ -1141,6 +1158,7 @@ pub async fn tick<S: crate::api::Store>(st: &crate::api::AppState<S>) {
             continue;
         }
         if let Ok(Some(task)) = st.store.claim_next(p.id, now_ms()).await {
+            crate::steps::note(format!("task {} claimed (project {})", task.id, p.id));
             if let Ok(mut r) = st.pipeline.running.lock() {
                 r.insert(task.id, p.id);
             }
@@ -1236,6 +1254,13 @@ async fn patch<S: crate::api::Store>(
     id: i64,
     p: TaskPatch,
 ) -> Option<Task> {
+    if p.state.is_some() || p.stage.is_some() {
+        crate::steps::note(format!(
+            "task {id}: {} / {}",
+            p.state.as_deref().unwrap_or("-"),
+            p.stage.as_deref().unwrap_or("-")
+        ));
+    }
     let t = st.store.patch_task(id, p).await.ok().flatten();
     if let Some(t) = &t {
         st.emit("tasks", t.project_id, json!({"task": t}));
@@ -1254,6 +1279,7 @@ fn stage(s: &str) -> TaskPatch {
 /// Run a task already claimed (working).
 async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Project, task: Task) {
     let id = task.id;
+    let _run = crate::steps::step(format!("task {id}"));
     st.emit("tasks", task.project_id, json!({"task": task}));
     st.emit("projects", task.project_id, json!({}));
     let result = work(st, p, task.clone()).await;
@@ -1558,10 +1584,12 @@ async fn work<S: crate::api::Store>(
             let diff = staged_diff(&cwd, &folder).await.map_err(Stop::Blocked)?;
             // The lookout runs git and reads files: off the threads that serve the API.
             let at = cwd.clone();
+            let scan = crate::steps::step(format!("lookout for task {}", task.id));
             let leaks = tokio::task::spawn_blocking(move || murmuria_lookout::scan_staged(&at))
                 .await
                 .map_err(|e| Stop::Blocked(e.to_string()))?
                 .map_err(|e| Stop::Blocked(e.to_string()))?;
+            drop(scan);
             if !leaks.is_empty() {
                 let found: Vec<(String, String)> = leaks
                     .iter()

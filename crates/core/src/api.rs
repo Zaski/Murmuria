@@ -525,6 +525,7 @@ pub fn spawn_lead<S: Store>(st: AppState<S>, project: i64) {
         return;
     }
     tokio::spawn(async move {
+        let answering = crate::steps::step(format!("lead of project {project}, answering"));
         st.emit("lead", project, json!({"busy": true}));
         let mut retry_in = None;
         let mut failed = false;
@@ -552,6 +553,7 @@ pub fn spawn_lead<S: Store>(st: AppState<S>, project: i64) {
             busy.remove(&project);
         }
         st.emit("lead", project, json!({"busy": false}));
+        drop(answering);
         if let Some(wait) = retry_in {
             tokio::time::sleep(wait).await;
             spawn_lead(st, project);
