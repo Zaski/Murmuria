@@ -64,8 +64,10 @@ export function Board({ id }: { id: number }) {
       </div>
       {view === "columns" ? (
         <div className="board">
-          {COLUMNS.filter((c) => !["proposed", "paused"].includes(c) || tasks.some((x) => columnOf(x) === c)).map((c) => {
+          {COLUMNS.filter((c) => !["proposed", "blocked", "paused"].includes(c) || tasks.some((x) => columnOf(x) === c)).map((c) => {
             const list = tasks.filter((x) => columnOf(x) === c);
+            // What finished last comes first; the other columns keep the queue's order.
+            if (c === "done") list.sort((a, b) => b.state_changed_at - a.state_changed_at || b.id - a.id);
             return (
               <section key={c} className={`column ${c}`}>
                 <h3>
@@ -185,8 +187,11 @@ export function TaskCard(props: { task: Task; links: Links; byId: Map<number, Ta
     enabled: open && (task.state === "blocked" || task.review_round > 0),
   });
   const runs = l.runs.get(task.id) ?? [];
-  const waits = l.waitsFor.get(task.id) ?? [];
-  const unblocks = l.unblocks.get(task.id) ?? [];
+  // Only what still holds it up, and only while it is open: a finished task neither waits nor unblocks.
+  const open_ = (id: number) => !["done", "cancelled"].includes(byId.get(id)?.state ?? "");
+  const finished = task.state === "done" || task.state === "cancelled";
+  const waits = finished ? [] : (l.waitsFor.get(task.id) ?? []).filter(open_);
+  const unblocks = finished ? [] : (l.unblocks.get(task.id) ?? []).filter(open_);
   const actions: [TaskState, string][] =
     task.state === "done" || task.state === "cancelled"
       ? [["todo", t("task.reopen")]]
@@ -219,7 +224,7 @@ export function TaskCard(props: { task: Task; links: Links; byId: Map<number, Ta
     >
       <summary title={fmt("task.updated", { when: ago(task.updated_at) })}>
         <span className="task-top">
-          <span className={`dept ${hue === null ? "none" : ""}`}>{deptName(task.domain)}</span>
+          {hue !== null && <span className="dept">{deptName(task.domain)}</span>}
           {task.size === "small" && <span className="chip">{t("task.small")}</span>}
           {unreviewed && (
             <span className="chip" title={t("task.unreviewedHint")}>
