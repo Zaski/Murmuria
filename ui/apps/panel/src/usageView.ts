@@ -1,7 +1,7 @@
 // What the usage view shows, worked out without the DOM: ranges, meters and the bars of the breakdowns.
 
-import type { Task, UsageSummary, UsageTotals } from "./api";
-import { fmt, t, tx } from "./i18n";
+import type { Task, UsageBucket, UsageSummary, UsageTotals } from "./api";
+import { fmt, lang, t, tx } from "./i18n";
 
 export type Range = "day" | "week" | "month" | "all";
 export const RANGES: Range[] = ["day", "week", "month", "all"];
@@ -45,6 +45,75 @@ export function usageError(err: unknown): string {
   if (tx(key) !== key) return tx(key);
   const said = e.body?.error;
   return typeof said === "string" && said.trim() ? said : t("usage.err.other");
+}
+
+/** All the tokens a set of runs moved. */
+export function tokensOf(t: Pick<UsageTotals, "tokens_in" | "tokens_out" | "tokens_cache">): number {
+  return t.tokens_in + t.tokens_out + t.tokens_cache;
+}
+
+/**
+ * The trend's bars, 0–100 against the highest bucket. They measure cost, or tokens when nothing in the series cost
+ * anything. A bucket with anything in it is at least 2, so it never disappears.
+ */
+export function trendBars(series: UsageBucket[]): { heights: number[]; by: "cost" | "tokens" } {
+  const by = series.some((b) => b.cost_usd > 0) ? "cost" : "tokens";
+  const values = series.map((b) => (by === "cost" ? b.cost_usd : tokensOf(b)));
+  const top = Math.max(0, ...values);
+  const heights = values.map((v) => (top > 0 && v > 0 ? Math.max(2, clamp((v / top) * 100)) : 0));
+  return { heights, by };
+}
+
+export type Direction = { dir: "rising" | "steady" | "falling"; pct: number; by: "cost" | "tokens" };
+
+/**
+ * This period against the one of the same length before it, by cost (or by tokens when the earlier one cost
+ * nothing). Nothing when either period had no runs, or the earlier one has nothing to compare with. A change under
+ * 10 % is steady.
+ */
+export function direction(now: UsageTotals, previous: UsageTotals | null): Direction | null {
+  if (!previous || previous.runs === 0 || now.runs === 0) return null;
+  let by: "cost" | "tokens";
+  let was: number;
+  let is: number;
+  if (previous.cost_usd > 0) {
+    [by, was, is] = ["cost", previous.cost_usd, now.cost_usd];
+  } else if (tokensOf(previous) > 0) {
+    [by, was, is] = ["tokens", tokensOf(previous), tokensOf(now)];
+  } else {
+    return null;
+  }
+  const change = (is - was) / was;
+  const pct = Math.round(Math.abs(change) * 100);
+  // The margin keeps float noise (1.8 against 2 is -0.0999…) from making exactly 10 % read as steady.
+  if (Math.abs(change) < 0.1 - 1e-9) return { dir: "steady", pct, by };
+  return { dir: change > 0 ? "rising" : "falling", pct, by };
+}
+
+const pad = (n: number) => String(n).padStart(2, "0");
+const clock = (d: Date) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+const isMidnight = (ms: number) => {
+  const d = new Date(ms);
+  return d.getHours() === 0 && d.getMinutes() === 0 && d.getSeconds() === 0 && d.getMilliseconds() === 0;
+};
+
+/** A bucket's span in words: the day and the hours for an hour; the date for a day, with the hours when clipped. */
+export function bucketLabel(b: Pick<UsageBucket, "start" | "end">, step: "hour" | "day"): string {
+  const start = new Date(b.start);
+  const end = new Date(b.end);
+  if (step === "hour") {
+    const day = new Intl.DateTimeFormat(lang, { weekday: "short", day: "numeric", month: "short" }).format(start);
+    return `${day}, ${clock(start)}–${clock(end)}`;
+  }
+  const year = start.getFullYear() === new Date().getFullYear() ? undefined : "numeric";
+  const day = new Intl.DateTimeFormat(lang, { weekday: "short", day: "numeric", month: "short", year }).format(start);
+  return isMidnight(b.start) && isMidnight(b.end) ? day : `${day}, ${clock(start)}–${clock(end)}`;
+}
+
+/** A label under the chart's ends: the time for hours, the day and month for days. */
+export function axisLabel(ms: number, step: "hour" | "day"): string {
+  const d = new Date(ms);
+  return step === "hour" ? clock(d) : new Intl.DateTimeFormat(lang, { day: "numeric", month: "short" }).format(d);
 }
 
 /** A board card shows its cost only when there is one: never a zero. */

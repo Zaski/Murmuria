@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use jiff::tz::TimeZone;
 use serde::Serialize;
 
 use crate::api::{AppState, Store};
@@ -271,7 +272,136 @@ pub struct TaskUsage {
     pub totals: UsageTotals,
 }
 
-/// A project's usage over a time range: the totals, by role and by task.
+/// One run on its own: when it started and what it cost (`runs` is 1), with or without a task.
+#[derive(Debug, Clone, Default, PartialEq, sqlx::FromRow)]
+pub struct UsagePoint {
+    pub started_at: i64,
+    #[sqlx(flatten)]
+    pub totals: UsageTotals,
+}
+
+/// The size of the buckets of a usage series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Step {
+    Hour,
+    Day,
+}
+
+/// What the runs started in `[start, end)` added up to. A bucket at either end of a range may be shorter than its
+/// step: it is clipped to the range.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UsageBucket {
+    pub start: i64,
+    pub end: i64,
+    #[serde(flatten)]
+    pub totals: UsageTotals,
+}
+
+const DAY: i64 = 24 * HOUR;
+
+/// The longest span a series still draws by the hour; longer ones go by the day.
+pub const HOURLY_UP_TO: i64 = 2 * DAY;
+
+/// Adds up summed rows into one set of totals.
+pub fn add_up(rows: &[UsageRow]) -> UsageTotals {
+    rows.iter().fold(UsageTotals::default(), |mut sum, r| {
+        sum.add(&r.totals);
+        sum
+    })
+}
+
+/// The edge of `at`'s local hour or day: the latest edge at or before it.
+fn floor_edge(at: i64, step: Step, tz: &TimeZone) -> i64 {
+    match step {
+        Step::Hour => {
+            let off = jiff::Timestamp::from_millisecond(at)
+                .map(|ts| i64::from(tz.to_offset(ts).seconds()) * 1000)
+                .unwrap_or(0);
+            (at + off).div_euclid(HOUR) * HOUR - off
+        }
+        Step::Day => local_midnight(at, tz, false).unwrap_or(at.div_euclid(DAY) * DAY),
+    }
+}
+
+/// The first edge strictly after `at`.
+fn next_edge(at: i64, step: Step, tz: &TimeZone) -> i64 {
+    match step {
+        Step::Hour => floor_edge(at, step, tz) + HOUR,
+        Step::Day => local_midnight(at, tz, true).unwrap_or(at.div_euclid(DAY) * DAY + DAY),
+    }
+}
+
+/// The start of `at`'s local date, or of the date after it.
+fn local_midnight(at: i64, tz: &TimeZone, next: bool) -> Option<i64> {
+    let here = jiff::Timestamp::from_millisecond(at)
+        .ok()?
+        .to_zoned_datetime(tz.clone());
+    let date = if next {
+        here.date().tomorrow().ok()?
+    } else {
+        here.date()
+    };
+    Some(
+        date.at(0, 0, 0, 0)
+            .to_zoned_datetime(tz.clone())
+            .ok()?
+            .timestamp()
+            .as_millisecond(),
+    )
+}
+
+/// Pure part: the runs spread over local clock hours (spans up to `HOURLY_UP_TO`) or local days (longer spans), from
+/// `from` (included) to `end` (excluded), with zeros where nothing ran. Without `from` the series starts at the
+/// hour or day of the earliest run; with no runs either it is empty. The first and last buckets are clipped to the
+/// range, so `from` counts and `end` does not, as for the totals.
+pub fn series(
+    points: &[UsagePoint],
+    from: Option<i64>,
+    end: i64,
+    tz: &TimeZone,
+) -> (Step, Vec<UsageBucket>) {
+    let Some(start) = from.or_else(|| points.iter().map(|p| p.started_at).min()) else {
+        return (Step::Day, Vec::new());
+    };
+    if start >= end {
+        return (Step::Hour, Vec::new());
+    }
+    let step = if end.saturating_sub(start) <= HOURLY_UP_TO {
+        Step::Hour
+    } else {
+        Step::Day
+    };
+    let mut edge = if from.is_some() {
+        start
+    } else {
+        floor_edge(start, step, tz)
+    };
+    let mut buckets = Vec::new();
+    while edge < end {
+        let next = next_edge(edge, step, tz).min(end);
+        if next <= edge {
+            break;
+        }
+        buckets.push(UsageBucket {
+            start: edge,
+            end: next,
+            totals: UsageTotals::default(),
+        });
+        edge = next;
+    }
+    for p in points {
+        let i = buckets.partition_point(|b| b.end <= p.started_at);
+        if let Some(b) = buckets.get_mut(i)
+            && b.start <= p.started_at
+        {
+            b.totals.add(&p.totals);
+        }
+    }
+    (step, buckets)
+}
+
+/// A project's usage over a time range: the totals, by role and by task, and how it moved over the range.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UsageSummary {
     pub from: Option<i64>,
@@ -279,15 +409,26 @@ pub struct UsageSummary {
     pub totals: UsageTotals,
     pub by_role: Vec<RoleUsage>,
     pub by_task: Vec<TaskUsage>,
+    /// Whether `series` goes by the hour or by the day.
+    pub step: Step,
+    /// The range in local hours or days, oldest first, with zeros where nothing ran.
+    pub series: Vec<UsageBucket>,
+    /// The totals of the period of the same length right before `from`; None without `from`. Filled by the API
+    /// handler.
+    pub previous: Option<UsageTotals>,
 }
 
 /// Pure part: spreads the summed rows into totals, by role and by task, the costliest first (ties by role or id).
 /// Runs without a task count in the totals and by role, never by task, so the roles always add up to the totals.
+/// The runs one by one (`points`) make the series up to `to`, or up to `now` when `to` is open.
 pub fn summarize(
     rows: &[UsageRow],
+    points: &[UsagePoint],
     titles: &HashMap<i64, String>,
     from: Option<i64>,
     to: Option<i64>,
+    now: i64,
+    tz: &TimeZone,
 ) -> UsageSummary {
     let mut totals = UsageTotals::default();
     let mut roles: HashMap<&str, UsageTotals> = HashMap::new();
@@ -326,12 +467,16 @@ pub fn summarize(
             .total_cmp(&a.totals.cost_usd)
             .then_with(|| a.task_id.cmp(&b.task_id))
     });
+    let (step, series) = series(points, from, to.unwrap_or(now), tz);
     UsageSummary {
         from,
         to,
         totals,
         by_role,
         by_task,
+        step,
+        series,
+        previous: None,
     }
 }
 
@@ -363,7 +508,7 @@ mod tests {
             row("lead", None, 40, 1.0),
         ];
         let titles = HashMap::from([(1, "Logo".to_owned()), (2, "Site".to_owned())]);
-        let s = summarize(&rows, &titles, Some(5), None);
+        let s = summarize(&rows, &[], &titles, Some(5), None, 0, &TimeZone::UTC);
         assert_eq!((s.from, s.to), (Some(5), None));
         assert_eq!(
             s.totals,
@@ -411,14 +556,14 @@ mod tests {
             row("tester", Some(9), 1, 0.5),
             row("architect", Some(3), 1, 0.5),
         ];
-        let s = summarize(&rows, &HashMap::new(), None, None);
+        let s = summarize(&rows, &[], &HashMap::new(), None, None, 0, &TimeZone::UTC);
         let roles: Vec<&str> = s.by_role.iter().map(|r| r.role.as_str()).collect();
         assert_eq!(roles, ["architect", "tester"]);
         let ids: Vec<i64> = s.by_task.iter().map(|t| t.task_id).collect();
         assert_eq!(ids, [3, 9]);
         assert_eq!(s.by_task[0].title, "", "a task without a title");
 
-        let empty = summarize(&[], &HashMap::new(), None, None);
+        let empty = summarize(&[], &[], &HashMap::new(), None, None, 0, &TimeZone::UTC);
         assert_eq!(empty.totals, UsageTotals::default());
         assert!(empty.by_role.is_empty() && empty.by_task.is_empty());
     }
@@ -504,5 +649,121 @@ mod tests {
             resumes_at: Some(5),
         };
         assert_eq!(o.reason(), "cap|weekly|83|60|5");
+    }
+
+    /// 2026-12-23 00:00 UTC.
+    const T0: i64 = 1_797_984_000_000;
+
+    fn point(at: i64) -> UsagePoint {
+        UsagePoint {
+            started_at: at,
+            totals: UsageTotals {
+                runs: 1,
+                tokens_in: 10,
+                tokens_out: 5,
+                tokens_cache: 1,
+                cost_usd: 0.5,
+                duration_ms: 100,
+            },
+        }
+    }
+
+    fn runs(buckets: &[UsageBucket]) -> Vec<i64> {
+        buckets.iter().map(|b| b.totals.runs).collect()
+    }
+
+    #[test]
+    fn the_series_is_hourly_up_to_two_days_and_daily_beyond() {
+        let end = T0 + 2 * DAY;
+        let (step, hours) = series(&[], Some(T0), end, &TimeZone::UTC);
+        assert_eq!(step, Step::Hour);
+        assert_eq!(hours.len(), 48);
+        assert_eq!((hours[0].start, hours[47].end), (T0, end));
+        assert!(hours.windows(2).all(|w| w[0].end == w[1].start));
+        assert!(hours.iter().all(|b| b.end - b.start == HOUR));
+
+        let end = T0 + 2 * DAY + HOUR;
+        let (step, days) = series(&[], Some(T0), end, &TimeZone::UTC);
+        assert_eq!(step, Step::Day);
+        assert_eq!(days.len(), 3);
+        assert_eq!((days[2].start, days[2].end), (T0 + 2 * DAY, end));
+    }
+
+    #[test]
+    fn empty_hours_and_days_are_zeros() {
+        let points = [point(T0 + 10 * 60_000), point(T0 + 3 * HOUR + 5 * 60_000)];
+        let (_, hours) = series(&points, Some(T0), T0 + 5 * HOUR, &TimeZone::UTC);
+        assert_eq!(runs(&hours), [1, 0, 0, 1, 0]);
+        for gap in [1, 2, 4] {
+            assert_eq!(hours[gap].totals, UsageTotals::default());
+        }
+        assert_eq!(hours[0].totals, points[0].totals);
+
+        let points = [point(T0 + HOUR), point(T0 + 3 * DAY + 20 * HOUR)];
+        let (step, days) = series(&points, Some(T0), T0 + 5 * DAY, &TimeZone::UTC);
+        assert_eq!(step, Step::Day);
+        assert_eq!(runs(&days), [1, 0, 0, 1, 0]);
+        assert_eq!(days[1].totals, UsageTotals::default());
+    }
+
+    #[test]
+    fn a_run_at_from_counts_and_one_at_the_end_does_not() {
+        let points = [
+            point(T0 - 1),
+            point(T0),
+            point(T0 + HOUR),
+            point(T0 + 3 * HOUR),
+        ];
+        let (_, hours) = series(&points, Some(T0), T0 + 3 * HOUR, &TimeZone::UTC);
+        assert_eq!(runs(&hours), [1, 1, 0]);
+    }
+
+    #[test]
+    fn the_all_range_starts_at_the_earliest_runs_bucket() {
+        let points = [point(T0 + 5 * DAY + HOUR), point(T0 + 3 * DAY + 5 * HOUR)];
+        let (step, days) = series(&points, None, T0 + 6 * DAY, &TimeZone::UTC);
+        assert_eq!(step, Step::Day);
+        assert_eq!(days[0].start, T0 + 3 * DAY);
+        assert_eq!(runs(&days), [1, 0, 1]);
+
+        let (step, hours) = series(
+            &[point(T0 + 5 * HOUR + 30 * 60_000)],
+            None,
+            T0 + 8 * HOUR,
+            &TimeZone::UTC,
+        );
+        assert_eq!(step, Step::Hour);
+        assert_eq!(hours[0].start, T0 + 5 * HOUR);
+        assert_eq!(runs(&hours), [1, 0, 0]);
+
+        assert_eq!(series(&[], None, T0, &TimeZone::UTC), (Step::Day, vec![]));
+        assert!(series(&points, Some(T0), T0, &TimeZone::UTC).1.is_empty());
+    }
+
+    #[test]
+    fn days_follow_local_midnight() {
+        let plus_one = TimeZone::fixed(jiff::tz::offset(1));
+        let (step, days) = series(&[], Some(T0), T0 + 3 * DAY, &plus_one);
+        assert_eq!(step, Step::Day);
+        let edges: Vec<(i64, i64)> = days.iter().map(|b| (b.start, b.end)).collect();
+        assert_eq!(
+            edges,
+            [
+                (T0, T0 + 23 * HOUR),
+                (T0 + 23 * HOUR, T0 + 47 * HOUR),
+                (T0 + 47 * HOUR, T0 + 71 * HOUR),
+                (T0 + 71 * HOUR, T0 + 72 * HOUR),
+            ]
+        );
+    }
+
+    #[test]
+    fn runs_without_a_task_count_in_the_series_and_add_up_sums_rows() {
+        let rows = [row("builder", Some(1), 10, 0.5), row("lead", None, 20, 1.0)];
+        let t = add_up(&rows);
+        assert_eq!((t.runs, t.tokens_in, t.cost_usd), (2, 30, 1.5));
+        // A point carries no task: the lead's runs land in the series like any other.
+        let (_, hours) = series(&[point(T0), point(T0)], Some(T0), T0 + HOUR, &TimeZone::UTC);
+        assert_eq!(runs(&hours), [2]);
     }
 }

@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UsageSummary, UsageTotals, WindowUse } from "./api";
-import { fmt, t, txIn, usd } from "./i18n";
+import { fmt, lang, t, tx, txIn, usd } from "./i18n";
 
 const { api } = vi.hoisted(() => ({ api: { usageSummary: vi.fn(), usage: vi.fn(), caps: vi.fn() } }));
 vi.mock("./api", () => ({ api }));
@@ -27,6 +27,9 @@ const totals = (over: Partial<UsageTotals> = {}): UsageTotals => ({
   ...over,
 });
 
+const DAY = 86_400_000;
+const DAY0 = new Date(2026, 11, 20).getTime();
+
 const seeded: UsageSummary = {
   from: null,
   to: null,
@@ -39,9 +42,25 @@ const seeded: UsageSummary = {
     { task_id: 7, title: "Usage view", ...totals({ runs: 4, cost_usd: 3 }) },
     { task_id: 9, title: "", ...totals({ runs: 1, cost_usd: 0.5 }) },
   ],
+  step: "day",
+  series: [
+    { start: DAY0, end: DAY0 + DAY, ...totals({ runs: 2, cost_usd: 1, tokens_in: 1_000 }) },
+    { start: DAY0 + DAY, end: DAY0 + 2 * DAY, ...totals() },
+    { start: DAY0 + 2 * DAY, end: DAY0 + 3 * DAY, ...totals({ runs: 3, cost_usd: 2.5, tokens_in: 11_000, tokens_out: 3_000, tokens_cache: 40_000 }) },
+  ],
+  previous: totals({ runs: 2, cost_usd: 2 }),
 };
 
-const empty: UsageSummary = { from: null, to: null, totals: totals(), by_role: [], by_task: [] };
+const empty: UsageSummary = {
+  from: null,
+  to: null,
+  totals: totals(),
+  by_role: [],
+  by_task: [],
+  step: "day",
+  series: [],
+  previous: null,
+};
 
 const window = (w: string, used: number, cap: number, over = false): WindowUse => ({
   window: w,
@@ -141,6 +160,66 @@ describe("the usage view", () => {
   });
 });
 
+describe("the usage trend", () => {
+  const tokens = (n: string) => fmt("usage.trend.tokens", { n });
+
+  it("draws one target per bucket and reads a bucket out on hover, tap and the arrow keys", async () => {
+    api.usageSummary.mockResolvedValue(seeded);
+    show();
+    const plot = await screen.findByRole("group", { name: tx("usage.trend.chart.day") });
+    const targets = plot.querySelectorAll("[data-bucket]");
+    expect(targets).toHaveLength(3);
+    const readout = screen.getByRole("status");
+    expect(readout.textContent).toBe("");
+
+    // Focus with nothing picked reads the latest bucket; the arrow goes one back.
+    fireEvent.focus(plot);
+    expect(within(readout).getByText(usd(2.5))).toBeTruthy();
+    fireEvent.keyDown(plot, { key: "ArrowLeft" });
+    expect(within(readout).getByText(usd(0))).toBeTruthy();
+    fireEvent.keyDown(plot, { key: "Home" });
+    expect(within(readout).getByText(usd(1))).toBeTruthy();
+    fireEvent.blur(plot);
+    expect(readout.textContent).toBe("");
+
+    fireEvent.pointerEnter(targets[2]);
+    expect(within(readout).getByText(usd(2.5))).toBeTruthy();
+    expect(within(readout).getByText(tokens(new Intl.NumberFormat(lang, { notation: "compact", maximumFractionDigits: 1 }).format(54_000)))).toBeTruthy();
+    fireEvent.click(targets[0]);
+    expect(within(readout).getByText(usd(1))).toBeTruthy();
+  });
+
+  it("draws no chart when nothing ran, or when there is no series to draw", async () => {
+    api.usageSummary.mockResolvedValue(empty);
+    show();
+    expect(await screen.findByText(t("usage.empty"))).toBeTruthy();
+    expect(screen.queryByRole("group", { name: tx("usage.trend.chart.day") })).toBeNull();
+    cleanup();
+
+    api.usageSummary.mockResolvedValue({ ...seeded, series: [] });
+    show();
+    expect(await screen.findByText(usd(3.5))).toBeTruthy();
+    expect(screen.queryByRole("group", { name: tx("usage.trend.chart.day") })).toBeNull();
+  });
+
+  it("says which way the cost went against the period before", async () => {
+    api.usageSummary.mockResolvedValue(seeded);
+    show();
+    const line = fmt("usage.trend.rising", { pct: 75, before: tx("usage.trend.before.week"), was: usd(2) });
+    expect(await screen.findByText(line)).toBeTruthy();
+  });
+
+  it.each([
+    ["the whole history", null],
+    ["an empty period before", totals()],
+  ])("leaves the line empty with %s", async (_, previous) => {
+    api.usageSummary.mockResolvedValue({ ...seeded, previous });
+    show();
+    await screen.findByRole("group", { name: tx("usage.trend.chart.day") });
+    expect(document.querySelector(".usage-trend-line")!.textContent).toBe("");
+  });
+});
+
 describe("the usage view's words", () => {
   it("exist in Spanish and in English, without capitals or dots as separators", () => {
     const keys = [
@@ -164,6 +243,17 @@ describe("the usage view's words", () => {
       "usage.err.not_found",
       "usage.err.invalid",
       "usage.err.other",
+      "usage.trend",
+      "usage.trend.chart.hour",
+      "usage.trend.chart.day",
+      "usage.trend.tokens",
+      "usage.trend.now",
+      "usage.trend.rising",
+      "usage.trend.steady",
+      "usage.trend.falling",
+      "usage.trend.before.day",
+      "usage.trend.before.week",
+      "usage.trend.before.month",
       "task.runs.one",
       "task.runs.other",
       "task.cost",

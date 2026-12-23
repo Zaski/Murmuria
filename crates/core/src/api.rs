@@ -525,6 +525,11 @@ fn millis(field: &str, value: Option<&str>) -> Result<Option<i64>, Failure> {
 /// What the project's runs cost, started from `from` (included) to `to` (excluded), either end optional: totals,
 /// by role and by task, the costliest first. Runs without a task (the lead's chat, or a task that was deleted)
 /// count in the totals and by role, never by task, so the roles always add up to the totals.
+///
+/// `series` is the range in local clock hours (spans up to two days) or local days (longer ones), with zeros where
+/// nothing ran, up to `to` or to now. It is empty when there is nothing to draw (no `from` and no runs, or an empty
+/// range): the panel then shows no chart. `previous` holds the totals of the period of the same length right before
+/// `from`; it is null without `from`, and the panel then shows no comparison line.
 async fn usage_summary<S: Store>(
     State(st): State<AppState<S>>,
     Path(id): Path<i64>,
@@ -538,7 +543,13 @@ async fn usage_summary<S: Store>(
     {
         return Err(invalid("from", "The range starts after it ends"));
     }
+    let now = now_ms();
     let rows = st.store.usage_rows(id, from, to).await.map_err(database)?;
+    let points = st
+        .store
+        .usage_points(id, from, to)
+        .await
+        .map_err(database)?;
     let titles: HashMap<i64, String> = st
         .store
         .tasks(id)
@@ -547,7 +558,25 @@ async fn usage_summary<S: Store>(
         .into_iter()
         .map(|t| (t.id, t.title))
         .collect();
-    Ok(Json(crate::usage::summarize(&rows, &titles, from, to)))
+    let mut summary = crate::usage::summarize(
+        &rows,
+        &points,
+        &titles,
+        from,
+        to,
+        now,
+        &jiff::tz::TimeZone::system(),
+    );
+    if let Some(f) = from {
+        let span = to.unwrap_or(now).saturating_sub(f).max(0);
+        let before = st
+            .store
+            .usage_rows(id, Some(f.saturating_sub(span)), Some(f))
+            .await
+            .map_err(database)?;
+        summary.previous = Some(crate::usage::add_up(&before));
+    }
+    Ok(Json(summary))
 }
 
 /// Add a cap rule. Temporary ones carry an end date, an end event, or both.
@@ -4112,7 +4141,20 @@ mod tests {
                  "tokens_cache": 7, "cost_usd": 1.25, "duration_ms": 7000}
             ])
         );
+        // The series: by the day from the earliest run, adding up to the totals; nothing before it to compare.
+        assert_eq!(s["step"], "day");
+        assert_eq!(s["previous"], Value::Null);
+        let buckets = s["series"].as_array().unwrap();
+        let runs: i64 = buckets.iter().map(|b| b["runs"].as_i64().unwrap()).sum();
+        let cost: f64 = buckets
+            .iter()
+            .map(|b| b["cost_usd"].as_f64().unwrap())
+            .sum();
+        assert_eq!(runs, 5);
+        assert!((cost - 4.25).abs() < 1e-9);
 
+        // No time zone has an hour edge in the first seconds after 1970-01-01 00:00 UTC other than 0 itself, so the
+        // short ranges below are one bucket each whatever the system zone.
         // (c) `from` is included and `to` is not, right at the edges: the runs at 2000 and 3000.
         let (_, r) = call(&app, "GET", &format!("{summary}?from=2000&to=4000"), None).await;
         assert_eq!(
@@ -4137,6 +4179,33 @@ mod tests {
             r["by_task"][1]["tokens_in"], 200,
             "only the reviewer's run of the logo"
         );
+        assert_eq!(r["step"], "hour");
+        assert_eq!(
+            r["series"],
+            json!([{"start": 2000, "end": 4000, "runs": 2, "tokens_in": 500, "tokens_out": 50,
+                    "tokens_cache": 5, "cost_usd": 2.25, "duration_ms": 5000}])
+        );
+        // The same length right before: the run at 1000 counts, the one at 2000 does not.
+        assert_eq!(
+            r["previous"],
+            json!({"runs": 1, "tokens_in": 100, "tokens_out": 10, "tokens_cache": 1,
+                   "cost_usd": 0.5, "duration_ms": 1000})
+        );
+        // A run without a task (the lead's) counts in the series, while by task only lists the logo.
+        let (_, r) = call(&app, "GET", &format!("{summary}?from=4000&to=6000"), None).await;
+        let buckets = r["series"].as_array().unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(
+            (buckets[0]["runs"].as_i64(), buckets[0]["cost_usd"].as_f64()),
+            (Some(2), Some(1.5))
+        );
+        let ids: Vec<i64> = r["by_task"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["task_id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, [logo]);
         // Only one end: from the lead's run on, and up to (not including) the first.
         let (_, r) = call(&app, "GET", &format!("{summary}?from=5000"), None).await;
         assert_eq!(
@@ -4149,6 +4218,7 @@ mod tests {
         assert_eq!(r["by_task"], json!([]));
         let (_, r) = call(&app, "GET", &format!("{summary}?to=1000"), None).await;
         assert_eq!(r["totals"]["runs"], 0);
+        assert_eq!(r["series"], json!([]));
 
         // (d) A range without runs: zeros and empty lists.
         let (status, r) = call(&app, "GET", &format!("{summary}?from=6000&to=6000"), None).await;
@@ -4166,6 +4236,8 @@ mod tests {
                 json!([])
             )
         );
+        assert_eq!(r["series"], json!([]));
+        assert_eq!(r["previous"]["runs"], 0);
 
         // (e) An unknown project, a range backwards and a value that is not a number.
         let (status, _) = call(&app, "GET", "/api/projects/9999/usage/summary", None).await;

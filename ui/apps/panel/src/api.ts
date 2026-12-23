@@ -90,7 +90,15 @@ export type UsageSummary = {
   totals: UsageTotals;
   by_role: RoleUsage[];
   by_task: TaskUsage[];
+  /** Whether `series` goes by local clock hours or local days. */
+  step: "hour" | "day";
+  /** The range bucket by bucket, oldest first, with zeros where nothing ran; empty when there is nothing to draw. */
+  series: UsageBucket[];
+  /** The totals of the period of the same length right before `from`; null for the whole history. */
+  previous: UsageTotals | null;
 };
+/** What the runs started in `[start, end)` added up to; the first and last buckets are clipped to the range. */
+export type UsageBucket = UsageTotals & { start: number; end: number };
 
 export type BacklogKind = "idea" | "improvement" | "bug" | "feature";
 export type BacklogState = "proposed" | "open" | "planned" | "done" | "dropped";

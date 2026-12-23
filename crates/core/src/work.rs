@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::db::{Project, Sqlite, now_ms};
-use crate::usage::{UsageRow, UsageTotals};
+use crate::usage::{UsagePoint, UsageRow, UsageTotals};
 
 #[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
 pub struct ProjectSummary {
@@ -1104,6 +1104,13 @@ pub trait WorkStore: Clone + Send + Sync + 'static {
         from: Option<i64>,
         to: Option<i64>,
     ) -> impl Future<Output = Result<Vec<UsageRow>, sqlx::Error>> + Send;
+    /// The project's runs one by one, started in `[from, to)`, oldest first; with or without a task.
+    fn usage_points(
+        &self,
+        project: i64,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> impl Future<Output = Result<Vec<UsagePoint>, sqlx::Error>> + Send;
     /// Every run of each of the project's tasks, summed by task. Tasks without runs are not in it.
     fn task_usage(
         &self,
@@ -1681,6 +1688,25 @@ impl WorkStore for Sqlite {
              WHERE project_id = ?1 AND (?2 IS NULL OR started_at >= ?2) AND (?3 IS NULL OR started_at < ?3)
              GROUP BY role, task_id"
         ))
+        .bind(project)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    async fn usage_points(
+        &self,
+        project: i64,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<Vec<UsagePoint>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT started_at, 1 AS runs, tokens_in, tokens_out, tokens_cache, cost_usd, duration_ms
+             FROM runs
+             WHERE project_id = ?1 AND (?2 IS NULL OR started_at >= ?2) AND (?3 IS NULL OR started_at < ?3)
+             ORDER BY started_at, id",
+        )
         .bind(project)
         .bind(from)
         .bind(to)

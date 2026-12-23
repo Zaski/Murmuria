@@ -870,6 +870,18 @@
   .usage-body { display: grid; gap: 0.8rem; align-content: start; overflow-anchor: none; transition: opacity 160ms var(--ease-out); }
   .usage-body.loading { opacity: 0.6; }
   .usage-stat { display: grid; gap: 0.15rem; align-content: start; }
+  .usage-trend { display: grid; gap: 0.5rem; }
+  .usage-trend-head { display: flex; gap: 0.2rem 1rem; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+  .usage-trend-head h3 { font-size: 0.9rem; font-weight: 600; color: var(--text-2); }
+  .usage-trend-readout { display: flex; flex-wrap: wrap; gap: 0 0.6rem; min-height: 1.4em; font-size: 0.84rem; line-height: 1.4; font-variant-numeric: tabular-nums; }
+  .usage-trend-readout b { font-weight: 650; }
+  .usage-trend-plot { border-radius: var(--r-sm); touch-action: pan-y; cursor: crosshair; }
+  .usage-trend-plot svg { display: block; width: 100%; height: 88px; overflow: visible; }
+  .usage-trend .spend { fill: var(--accent); }
+  .usage-trend .col { fill: var(--surface-3); }
+  .usage-trend .base { stroke: var(--border-strong); }
+  .usage-trend-axis { display: flex; justify-content: space-between; font-size: 0.76rem; color: var(--text-3); }
+  .usage-trend-line { min-height: 1.4em; font-size: 0.86rem; line-height: 1.4; color: var(--text-2); }
   .usage-stat strong { font-family: var(--font-display); font-size: 1.6rem; font-weight: 700; font-variant-numeric: tabular-nums; }
   .usage-breakdown { padding: 0.7rem 1.1rem; }
   .usage-breakdown > summary { cursor: pointer; font-weight: 650; display: flex; gap: 0.5rem; align-items: center; }
@@ -891,6 +903,9 @@
     .usage-totals { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
     .usage-row { grid-template-columns: minmax(0, 1fr) auto; }
     .usage-share { grid-column: 1 / -1; grid-row: 2; }
+    /* Their own two lines from the start: picking a bar or a range never pushes what is below. */
+    .usage-trend-readout { flex-basis: 100%; min-height: 2.8em; align-content: flex-start; }
+    .usage-trend-line { min-height: 2.8em; }
   }
 }
 

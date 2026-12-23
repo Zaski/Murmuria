@@ -5965,7 +5965,15 @@ mod tests {
                 assert!(runs_of(&st, p, "architect").await.is_empty());
             }
             let rows = st.store.usage_rows(p, None, None).await.unwrap();
-            let s = usage::summarize(&rows, &HashMap::new(), None, None);
+            let s = usage::summarize(
+                &rows,
+                &[],
+                &HashMap::new(),
+                None,
+                None,
+                0,
+                &jiff::tz::TimeZone::UTC,
+            );
             let role = s
                 .by_role
                 .iter()
