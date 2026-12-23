@@ -276,6 +276,14 @@ pub struct Decision {
     pub purpose: String,
     /// For a behalf decision, how it was reached: alone, heads or specialist.
     pub basis: String,
+    /// Why it is asked, and what the product gains (filled when the lead rewrote a starling's question).
+    pub why: String,
+    pub improves: String,
+    /// Who wrote what the owner reads: empty (the asker), "trina" (the lead rewrote the starling's draft) or
+    /// "draft" (the lead could not, so it is the starling's draft as it was).
+    pub written_by: String,
+    /// The starling's original question as JSON, kept for reference; empty when there was no draft.
+    pub draft: String,
     #[sqlx(skip)]
     pub options: Vec<DecisionOption>,
     /// The tasks blocked until this decision is made.
@@ -312,7 +320,7 @@ async fn blocked_tasks(
         .collect())
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NewOption {
     pub label: String,
     #[serde(default)]
@@ -332,7 +340,7 @@ pub struct NewOption {
     pub effect: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NewDecision {
     pub title: String,
     pub options: Vec<NewOption>,
@@ -684,6 +692,10 @@ pub struct Doc {
     pub active: bool,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Who wrote what the owner reads (see `Decision::written_by`).
+    pub written_by: String,
+    /// The starling's original report as JSON; empty when there was no draft.
+    pub draft: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -721,7 +733,7 @@ pub trait DocStore: Clone + Send + Sync + 'static {
 
 impl DocStore for Sqlite {
     async fn docs(&self, project: i64) -> Result<Vec<Doc>, sqlx::Error> {
-        sqlx::query_as("SELECT * FROM docs WHERE project_id = ? ORDER BY kind = 'report', updated_at DESC, id DESC")
+        sqlx::query_as("SELECT * FROM docs WHERE project_id = ? AND drafting = 0 ORDER BY kind = 'report', updated_at DESC, id DESC")
             .bind(project)
             .fetch_all(&self.pool)
             .await
@@ -883,10 +895,13 @@ pub fn backlog_context(e: &BacklogEntry, comments: &[BacklogComment], l: &Contex
 
 impl DecisionStore for Sqlite {
     async fn decision(&self, id: i64) -> Result<Option<Decision>, sqlx::Error> {
-        let d: Option<Decision> = sqlx::query_as(concat!(decision_select!(), " WHERE d.id = ?"))
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let d: Option<Decision> = sqlx::query_as(concat!(
+            decision_select!(),
+            " WHERE d.id = ? AND d.drafting = 0"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
         let Some(mut d) = d else { return Ok(None) };
         d.options =
             sqlx::query_as("SELECT * FROM decision_options WHERE decision_id = ? ORDER BY id")
@@ -915,7 +930,8 @@ impl DecisionStore for Sqlite {
         note: Option<String>,
     ) -> Result<Option<DecisionOption>, sqlx::Error> {
         sqlx::query_as(
-            "UPDATE decision_options SET starred = coalesce(?, starred), note = coalesce(?, note) WHERE id = ? RETURNING *",
+            "UPDATE decision_options SET starred = coalesce(?, starred), note = coalesce(?, note)
+             WHERE id = ? AND decision_id IN (SELECT id FROM decisions WHERE drafting = 0) RETURNING *",
         )
         .bind(starred)
         .bind(note)
@@ -925,13 +941,15 @@ impl DecisionStore for Sqlite {
     }
 
     async fn set_comment(&self, id: i64, comment: &str) -> Result<Option<Decision>, sqlx::Error> {
-        let n = sqlx::query("UPDATE decisions SET comment = ?, updated_at = ? WHERE id = ?")
-            .bind(comment)
-            .bind(now_ms())
-            .bind(id)
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
+        let n = sqlx::query(
+            "UPDATE decisions SET comment = ?, updated_at = ? WHERE id = ? AND drafting = 0",
+        )
+        .bind(comment)
+        .bind(now_ms())
+        .bind(id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
         if n == 0 {
             return Ok(None);
         }
@@ -1276,7 +1294,8 @@ const SUMMARY: &str = "SELECT p.*,
   (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'blocked' AND t.blocked_by_decision IS NOT NULL) AS waiting,
   (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'blocked' AND t.blocked_by_decision IS NULL) AS blocked,
   (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'done') AS done,
-  (SELECT count(*) FROM decisions d WHERE d.project_id = p.id AND d.state <> 'decided' AND d.kind <> 'parity')
+  (SELECT count(*) FROM decisions d WHERE d.project_id = p.id AND d.state <> 'decided' AND d.kind <> 'parity'
+     AND d.drafting = 0)
      AS pending_decisions,
   (SELECT count(*) FROM backlog b WHERE b.project_id = p.id AND b.state IN ('proposed', 'open', 'planned')) AS open_backlog,
   max(p.updated_at,
@@ -1567,7 +1586,7 @@ impl WorkStore for Sqlite {
     async fn decisions(&self, project: i64) -> Result<Vec<Decision>, sqlx::Error> {
         let mut all: Vec<Decision> = sqlx::query_as(concat!(
             decision_select!(),
-            " WHERE d.project_id = ? ORDER BY d.state = 'decided', d.id DESC"
+            " WHERE d.project_id = ? AND d.drafting = 0 ORDER BY d.state = 'decided', d.id DESC"
         ))
         .bind(project)
         .fetch_all(&self.pool)
@@ -1614,7 +1633,8 @@ impl WorkStore for Sqlite {
         .await?;
         let updated = sqlx::query_as::<_, (i64, Option<i64>)>(
             "UPDATE decisions SET state = 'decided', decided_by = ?, chosen = ?, updated_at = ?
-             WHERE id = ? AND EXISTS (SELECT 1 FROM decision_options WHERE id = ? AND decision_id = ?)
+             WHERE id = ? AND drafting = 0
+               AND EXISTS (SELECT 1 FROM decision_options WHERE id = ? AND decision_id = ?)
              RETURNING project_id, backlog_id",
         )
         .bind(by)

@@ -71,6 +71,13 @@ pub type LeadFuture<'a> = Pin<Box<dyn Future<Output = Result<LeadOutput, LeadErr
 
 pub trait Lead: Send + Sync + 'static {
     fn answer(&self, input: LeadInput) -> LeadFuture<'_>;
+
+    /// Writes the starlings' drafts for the owner in one call (`crate::drafts`). A lead that cannot is not
+    /// installed: the drafts are then published as they are.
+    fn write(&self, input: crate::drafts::WriteInput) -> crate::drafts::WriteFuture<'_> {
+        let _ = input;
+        Box::pin(async { Err(LeadError::NotInstalled) })
+    }
 }
 
 pub const SYSTEM: &str = "You are Trina, the head of Customer service in Murmuria, a studio where a team of AI agents \
@@ -309,6 +316,44 @@ impl ClaudeLead {
         .await?;
         Ok(reply_to_output(reply))
     }
+
+    /// One call, no session: the drafts in, the owner's versions out. It runs in the empty scratch folder with
+    /// read-only tools, so no project instructions are loaded.
+    async fn write_drafts(
+        &self,
+        input: &crate::drafts::WriteInput,
+    ) -> Result<crate::drafts::WriteOut, LeadError> {
+        let exe = self.exe.as_ref().ok_or(LeadError::NotInstalled)?;
+        let _ = std::fs::create_dir_all(&self.scratch);
+        let mut args: Vec<String> = [
+            "--tools",
+            "Read,Glob,Grep",
+            "--allowedTools",
+            "Read,Glob,Grep",
+        ]
+        .map(String::from)
+        .into();
+        args.extend(["--json-schema".into(), crate::drafts::schema().to_string()]);
+        let env = crate::claude::run(crate::claude::Call {
+            exe,
+            cwd: &self.scratch,
+            model: &input.model,
+            effort: &input.effort,
+            args,
+            message: crate::drafts::prompt(input),
+            timeout: crate::drafts::WRITE_TIMEOUT,
+            trace: false,
+            idle_timeout: None,
+            track: Some((&self.procs, crate::drafts::writer_key(input.project_id))),
+            what: format!("lead of project {}, writing drafts", input.project_id),
+            env: vec![],
+        })
+        .await?;
+        Ok(crate::drafts::WriteOut {
+            drafts: crate::drafts::parse(&env.structured),
+            env,
+        })
+    }
 }
 
 fn reply_to_output(e: crate::claude::Reply) -> LeadOutput {
@@ -346,6 +391,10 @@ impl Lead for ClaudeLead {
                 other => other,
             }
         })
+    }
+
+    fn write(&self, input: crate::drafts::WriteInput) -> crate::drafts::WriteFuture<'_> {
+        Box::pin(async move { self.write_drafts(&input).await })
     }
 }
 

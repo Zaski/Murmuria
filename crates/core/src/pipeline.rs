@@ -1860,10 +1860,20 @@ impl PipelineStore for Sqlite {
         let mut tx = self.pool.begin().await?;
         let d = q.decision(task, asked_by);
         let id = insert_decision(&mut tx, task.project_id, &d, now).await?;
-        sqlx::query("UPDATE decisions SET weight = 'blocking' WHERE id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        // A hidden draft until the lead has written it for the owner (`crate::drafts`); the task waits on this
+        // same decision from start to finish.
+        let draft = crate::drafts::DecisionDraft {
+            task_id: task.id,
+            text: q.text.clone(),
+            decision: d,
+        };
+        sqlx::query(
+            "UPDATE decisions SET weight = 'blocking', drafting = 1, draft = ? WHERE id = ?",
+        )
+        .bind(serde_json::to_string(&draft).unwrap_or_default())
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "UPDATE tasks SET state = 'blocked', stage = 'blocked', blocked_by_decision = ?1, waiting_for = '',
                state_changed_at = CASE WHEN state = 'blocked' THEN state_changed_at ELSE ?2 END, updated_at = ?2
@@ -2516,7 +2526,7 @@ pub(crate) fn notice_fingerprint(body: &str, detail: &str) -> String {
 
 /// A notice about a task, posted only if it differs from the last notice of that task. `detail` is what tells
 /// two notices with the same body apart (why a task was blocked, the summary of a finished task).
-async fn task_notice<S: crate::api::Store>(
+pub(crate) async fn task_notice<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     project: i64,
     task: i64,
@@ -2858,19 +2868,14 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
             crate::steps::note(format!("task {id}: blocked by a question of the {role}"));
             match st.store.ask_for_task(&task, role, &q).await {
                 Ok(decision) => {
-                    for kind in ["tasks", "decisions", "projects"] {
+                    crate::steps::note(format!(
+                        "task {id}: question {decision} waits for the lead to write it"
+                    ));
+                    for kind in ["tasks", "projects"] {
                         st.emit(kind, p.id, json!({}));
                     }
-                    // The decision id is part of the fingerprint: a question asked again opens a new decision,
-                    // and only that one releases the task, so the chat must link to it.
-                    task_notice(
-                        st,
-                        p.id,
-                        id,
-                        format!("question|{id}|{decision}|{role}|{}", q.title(&task.title)),
-                        "",
-                    )
-                    .await;
+                    // The owner sees the question, and the chat gets its notice, once the lead has written it.
+                    crate::drafts::spawn_writer(st.clone(), p.id);
                 }
                 // The question could not be stored: the task is blocked with it as the reason, so it is not lost.
                 Err(e) => {
@@ -4412,6 +4417,23 @@ mod tests {
         setup_with(tag, worker, size, Procs::default()).await
     }
 
+    /// A starling's question once the writer has published it and posted its notice (this lead cannot write, so
+    /// it comes out as the starling wrote it).
+    async fn published(st: &AppState<Sqlite>, did: i64) -> crate::work::Decision {
+        for _ in 0..500 {
+            if let Some(d) = st.store.decision(did).await.unwrap() {
+                let said = st.store.messages(d.project_id).await.unwrap();
+                if said.iter().any(|m| {
+                    m.body.starts_with("question|") && m.body.contains(&format!("|{did}|"))
+                }) {
+                    return d;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("decision {did} was never published");
+    }
+
     /// [`setup`] with the agents tracked in `procs`.
     async fn setup_with(
         tag: &str,
@@ -4458,11 +4480,13 @@ mod tests {
         .await
         .unwrap();
         let t = db.tasks(p).await.unwrap()[0].id;
-        let st = AppState::new(db, Arc::new(NoLead)).with_pipeline(Pipeline::new(
-            Arc::new(worker),
-            procs,
-            dir.join("worktrees"),
-        ));
+        let st = AppState::new(db, Arc::new(NoLead))
+            .with_pipeline(Pipeline::new(
+                Arc::new(worker),
+                procs,
+                dir.join("worktrees"),
+            ))
+            .with_gather(Duration::from_millis(10));
         (st, repo, p, t, dir)
     }
 
@@ -5650,7 +5674,8 @@ mod tests {
         );
         assert!(w.plan.is_empty());
         let did = w.blocked_by_decision.expect("blocked by a decision");
-        let d = st.store.decision(did).await.unwrap().unwrap();
+        let d = published(&st, did).await;
+        assert_eq!(d.written_by, "draft", "this lead cannot write: as it is");
         assert_eq!(
             (
                 d.weight.as_str(),
@@ -6209,7 +6234,8 @@ mod tests {
         let asked = settle(&st, t).await;
         assert_eq!(asked.state, "blocked");
         let did = asked.blocked_by_decision.expect("blocked by a decision");
-        let d = st.store.decision(did).await.unwrap().unwrap();
+        let d = published(&st, did).await;
+        assert_eq!(d.written_by, "draft");
         assert_eq!(
             (d.kind.as_str(), d.weight.as_str(), d.asked_by.as_str()),
             ("product", "blocking", "product_head")
@@ -6274,7 +6300,8 @@ mod tests {
         let asked = settle(&st, t).await;
         assert_eq!(asked.state, "blocked");
         let did = asked.blocked_by_decision.expect("blocked by a decision");
-        let d = st.store.decision(did).await.unwrap().unwrap();
+        let d = published(&st, did).await;
+        assert_eq!(d.written_by, "draft");
         assert_eq!(
             (d.kind.as_str(), d.asked_by.as_str()),
             ("product", "product_head")
@@ -6802,6 +6829,8 @@ mod tests {
         let (st, _, p, t, dir) = setup("pipe-question", worker, "normal").await;
         let waiting = settle(&st, t).await;
         assert_eq!(waiting.state, "blocked");
+        let did = waiting.blocked_by_decision.expect("blocked by a decision");
+        assert_eq!(published(&st, did).await.written_by, "draft");
         let all = st.store.decisions(p).await.unwrap();
         assert_eq!(all.len(), 1);
         let d = &all[0];
@@ -7140,12 +7169,15 @@ mod tests {
         let mut decision = None;
         if state == "blocked" {
             let task = st.store.task(t).await.unwrap().unwrap();
-            decision = Some(
-                st.store
-                    .ask_for_task(&task, "builder", &Question::new("¿Sí?", None))
-                    .await
-                    .unwrap(),
-            );
+            let did = st
+                .store
+                .ask_for_task(&task, "builder", &Question::new("¿Sí?", None))
+                .await
+                .unwrap();
+            crate::drafts::DraftStore::publish_decision(&st.store, did, None)
+                .await
+                .unwrap();
+            decision = Some(did);
         } else if state == "todo" {
             // A done task only goes back to todo through retry.
             st.store.retry_task(t, false).await.unwrap();

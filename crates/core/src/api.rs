@@ -21,6 +21,7 @@ use crate::caps;
 use crate::db::{CapStore, NewCap, NewProject, Project, ProjectStore, Window, now_ms};
 use crate::departments::{self, By, DepartmentStore};
 use crate::direction::{self, DirectionStore, Director};
+use crate::drafts::DraftStore;
 use crate::lead::{Lead, LeadError, LeadInput};
 use crate::pipeline::{self, Pipeline, PipelineStore};
 use crate::requests::{self, RequestStore};
@@ -44,6 +45,7 @@ pub trait Store:
     + DepartmentStore
     + RequestStore
     + DirectionStore
+    + DraftStore
 {
 }
 impl<
@@ -55,7 +57,8 @@ impl<
         + DocStore
         + DepartmentStore
         + RequestStore
-        + DirectionStore,
+        + DirectionStore
+        + DraftStore,
 > Store for T
 {
 }
@@ -74,6 +77,10 @@ pub struct AppState<S> {
     pub director: Option<Arc<dyn Director>>,
     /// Projects whose direction jobs are being worked on now.
     pub directing: Arc<Mutex<HashSet<i64>>>,
+    /// Projects whose starlings' drafts the lead is writing now (`crate::drafts`).
+    pub writing: Arc<Mutex<HashSet<i64>>>,
+    /// How long the writer waits for drafts raised close together, so they go in one call.
+    pub gather: Duration,
 }
 
 impl<S> AppState<S> {
@@ -87,7 +94,14 @@ impl<S> AppState<S> {
             limits: Arc::default(),
             director: None,
             directing: Arc::default(),
+            writing: Arc::default(),
+            gather: crate::drafts::GATHER,
         }
+    }
+
+    pub fn with_gather(mut self, gather: Duration) -> Self {
+        self.gather = gather;
+        self
     }
 
     pub fn with_pipeline(mut self, pipeline: Pipeline) -> Self {
@@ -916,6 +930,22 @@ fn day(ms: i64) -> String {
         .unwrap_or_default()
 }
 
+/// The lead's model and effort flag from the effective settings: its turns and its writing of drafts use both.
+pub fn lead_brain(all: &[settings::Effective]) -> (String, String) {
+    let model = all
+        .iter()
+        .find(|e| e.key == "lead.model")
+        .and_then(|e| e.value.as_str())
+        .unwrap_or("sonnet")
+        .to_owned();
+    let effort = all
+        .iter()
+        .find(|e| e.key == "lead.effort")
+        .map(|e| settings::effort_flag(&e.value))
+        .unwrap_or_default();
+    (model, effort)
+}
+
 /// One answer of the lead. Err(Some(wait)) asks to try again later; Err(None) gives up until the next message.
 /// How many of the latest requests Trina reads, so she can refer to or amend them.
 const RECENT_REQUESTS: i64 = 8;
@@ -1051,17 +1081,7 @@ async fn lead_turn<S: Store>(
     let global = st.store.settings(None).await.unwrap_or_default();
     let own = st.store.settings(Some(project)).await.unwrap_or_default();
     let all = settings::effective(&global, &own);
-    let model = all
-        .iter()
-        .find(|e| e.key == "lead.model")
-        .and_then(|e| e.value.as_str())
-        .unwrap_or("sonnet")
-        .to_owned();
-    let effort = all
-        .iter()
-        .find(|e| e.key == "lead.effort")
-        .map(|e| settings::effort_flag(&e.value))
-        .unwrap_or_default();
+    let (model, effort) = lead_brain(&all);
     let mode = all
         .iter()
         .find(|e| e.key == "project.mode")
@@ -1897,9 +1917,22 @@ pub fn decided_text(d: &Decision) -> String {
         .find(|o| Some(o.id) == d.chosen)
         .map(|o| o.label.trim())
         .unwrap_or_default();
+    // The starling gets its own question back, not what the lead wrote for the owner (maybe HTML, in another
+    // language).
+    let asked = serde_json::from_str::<crate::drafts::DecisionDraft>(&d.draft)
+        .ok()
+        .map(|draft| {
+            if draft.text.trim().is_empty() {
+                draft.decision.context
+            } else {
+                draft.text
+            }
+        })
+        .filter(|q| !q.trim().is_empty())
+        .unwrap_or_else(|| d.context.clone());
     let mut text = String::new();
-    if !d.context.trim().is_empty() {
-        text.push_str(&format!("Question: {}\n", d.context.trim()));
+    if !asked.trim().is_empty() {
+        text.push_str(&format!("Question: {}\n", asked.trim()));
     }
     if label.is_empty() {
         text.push_str("The owner answered without choosing an option.");
@@ -2164,6 +2197,13 @@ async fn add_doc<S: Store>(
     doc_kind_ok(&d.kind)?;
     if d.title.trim().is_empty() {
         return Err(invalid("title", "Give the page a title"));
+    }
+    // A starling's report is a hidden draft until the lead has written it for the owner; it is announced then.
+    let author = d.author.trim();
+    if d.kind.trim() == "report" && !["", "user", "lead"].contains(&author) {
+        let d = st.store.add_report_draft(id, d).await.map_err(database)?;
+        crate::drafts::spawn_writer(st.clone(), id);
+        return Ok((StatusCode::ACCEPTED, Json(d)));
     }
     let d = st.store.add_doc(id, d).await.map_err(database)?;
     st.emit("docs", id, json!({}));
@@ -2734,6 +2774,7 @@ mod tests {
         let task = db.tasks(pid).await.unwrap().remove(0);
         let q = pipeline::Question::new("Which file has the brand colours?", None);
         let did = db.ask_for_task(&task, "builder", &q).await.unwrap();
+        db.publish_decision(did, None).await.unwrap();
         call(
             &app,
             "PATCH",
@@ -2797,21 +2838,22 @@ mod tests {
             .await
             .unwrap()
             .id;
-        db.record_lead_turn(LeadTurn {
-            project_id: pid,
-            reply: "Vale".into(),
-            tasks: vec![crate::work::NewTask {
+        db.file_tasks(
+            pid,
+            "Do it",
+            &[crate::work::NewTask {
                 title: "X|Y".into(),
                 objective: "Do it".into(),
                 ..Default::default()
             }],
-            ..Default::default()
-        })
+            false,
+        )
         .await
         .unwrap();
         let task = db.tasks(pid).await.unwrap().remove(0);
         let q = pipeline::Question::new("Which one?", None);
         let did = db.ask_for_task(&task, "builder", &q).await.unwrap();
+        db.publish_decision(did, None).await.unwrap();
         let d = db.decision(did).await.unwrap().unwrap();
         let st = AppState::new(db.clone(), Arc::new(Silent));
         say_answered(&st, &d, std::slice::from_ref(&task), "A|B").await;
@@ -2829,7 +2871,7 @@ mod tests {
     #[tokio::test]
     async fn documentation_pages_and_the_rules_the_agents_follow() {
         let (db, dir) = store("api-docs").await;
-        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)).with_gather(Duration::ZERO));
         let (_, p) = call(
             &app,
             "POST",
@@ -2855,18 +2897,37 @@ mod tests {
         )
         .await;
         assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
-        let (_, report) = call(
+        let (code, report) = call(
             &app,
             "POST",
             &docs,
             Some(json!({"kind": "report", "title": "Overnight", "author": "claude"})),
         )
         .await;
-        let said = db.messages(id).await.unwrap();
+        assert_eq!(
+            code,
+            StatusCode::ACCEPTED,
+            "a starling's report is written by the lead first"
+        );
+        // This lead cannot write, so the writer publishes it as it is.
+        let mut said = vec![];
+        for _ in 0..500 {
+            said = db.messages(id).await.unwrap();
+            if said.iter().any(|m| m.body.starts_with("report|")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(
             said.last().map(|m| m.body.clone()),
             Some(format!("report|{}|claude|Overnight", report["id"])),
-            "a report left for the owner is announced in the chat"
+            "a report left for the owner is announced in the chat once published"
+        );
+        let shown = db.docs(id).await.unwrap();
+        assert!(
+            shown
+                .iter()
+                .any(|d| d.title == "Overnight" && d.written_by == "draft")
         );
         assert_eq!(
             said.iter()
@@ -4466,6 +4527,7 @@ mod tests {
                 let task = task_at(&db, &app, state, 1).await;
                 let q = pipeline::Question::new("Which colour?", None);
                 let did = db.ask_for_task(&task, "builder", &q).await.unwrap();
+                db.publish_decision(did, None).await.unwrap();
                 sqlx::query(
                     "UPDATE tasks SET state = ?1, stage = ?1, pause_reason = 'limit|1|x', paused_until = ?2,
                        blocked_by_decision = ?3, waiting_for = 'Which colour?', outcome = 'It stopped.'
@@ -4904,6 +4966,7 @@ mod tests {
         let task = db.tasks(pid).await.unwrap().remove(0);
         let q = pipeline::Question::new("¿En euros o en dólares?\nEl cliente no lo dijo.", None);
         let d1 = db.ask_for_task(&task, "builder", &q).await.unwrap();
+        db.publish_decision(d1, None).await.unwrap();
 
         let (_, list) = call(&app, "GET", &format!("/api/projects/{pid}/decisions"), None).await;
         let d = &list[0];

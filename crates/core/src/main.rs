@@ -9,9 +9,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use murmuria_core::drafts::DraftStore;
 use murmuria_core::lead::{ClaudeLead, find_claude};
 use murmuria_core::work::WorkStore;
-use murmuria_core::{api, db, pipeline};
+use murmuria_core::{api, db, drafts, pipeline};
 use tower_http::services::{ServeDir, ServeFile};
 
 fn ui_dir() -> PathBuf {
@@ -127,6 +128,10 @@ async fn main() -> ExitCode {
     pipeline::spawn(state.clone());
     // Requests Project direction had not planned yet when Murmuria stopped.
     murmuria_core::direction::resume(&state).await;
+    // Drafts the lead had not written yet when Murmuria stopped.
+    for project in state.store.draft_projects().await.unwrap_or_default() {
+        drafts::spawn_writer(state.clone(), project);
+    }
     // Answers that were pending when Murmuria stopped.
     for project in state
         .store
