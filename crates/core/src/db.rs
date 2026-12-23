@@ -42,6 +42,8 @@ pub async fn open(path: &Path) -> Result<SqlitePool, sqlx::Error> {
 
 /// How many copies made before a migration are kept; older ones are removed.
 const BACKUPS_KEPT: usize = 5;
+/// How many daily copies are kept: a week.
+const DAILY_KEPT: usize = 7;
 
 /// Copy the database to `dir` when it has data and a migration is about to change it, so an update that goes
 /// wrong never costs the owner their history. A new, empty database is not copied. Returns the copy's path.
@@ -72,35 +74,71 @@ pub async fn backup_before_migrations(
     else {
         return Ok(None);
     };
+    let file = copy_to(pool, dir, &format!("before-{next:04}")).await?;
+    prune_backups(dir, "-before-", BACKUPS_KEPT);
+    Ok(Some(file))
+}
+
+/// One copy a day: when the newest daily copy in `dir` is a day old or there is none, make another and keep a week.
+pub async fn backup_daily(
+    pool: &SqlitePool,
+    dir: &Path,
+) -> Result<Option<std::path::PathBuf>, sqlx::Error> {
+    let day = Duration::from_secs(24 * 3600);
+    let newest = copies(dir, "-daily.db").pop();
+    let fresh = newest
+        .and_then(|p| p.metadata().ok())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < day);
+    if fresh {
+        return Ok(None);
+    }
+    let file = copy_to(pool, dir, "daily").await?;
+    prune_backups(dir, "-daily.db", DAILY_KEPT);
+    Ok(Some(file))
+}
+
+/// A consistent copy of the database in `dir`, named after the local time and `what`.
+async fn copy_to(
+    pool: &SqlitePool,
+    dir: &Path,
+    what: &str,
+) -> Result<std::path::PathBuf, sqlx::Error> {
     std::fs::create_dir_all(dir).map_err(sqlx::Error::Io)?;
     let stamp = jiff::Timestamp::now()
         .to_zoned_datetime(jiff::tz::TimeZone::system())
         .strftime("%Y%m%d-%H%M%S");
-    let file = dir.join(format!("murmuria-{stamp}-before-{next:04}.db"));
+    let file = dir.join(format!("murmuria-{stamp}-{what}.db"));
     // `VACUUM INTO` writes a consistent copy even while the database is in WAL mode.
     sqlx::query("VACUUM INTO ?")
         .bind(file.to_string_lossy().to_string())
         .execute(pool)
         .await?;
-    prune_backups(dir, BACKUPS_KEPT);
-    Ok(Some(file))
+    Ok(file)
 }
 
-/// Keep the `keep` newest copies in `dir` (their names sort by time) and remove the rest.
-fn prune_backups(dir: &Path, keep: usize) {
+/// The copies in `dir` whose name contains `kind`, oldest first (their names sort by time).
+fn copies(dir: &Path, kind: &str) -> Vec<std::path::PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
     let mut copies: Vec<std::path::PathBuf> = entries
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("murmuria-") && n.ends_with(".db"))
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with("murmuria-") && n.ends_with(".db") && n.contains(kind)
+            })
         })
         .collect();
     copies.sort();
+    copies
+}
+
+/// Keep the `keep` newest copies of one kind in `dir` and remove the older ones of that kind.
+fn prune_backups(dir: &Path, kind: &str, keep: usize) {
+    let copies = copies(dir, kind);
     let extra = copies.len().saturating_sub(keep);
     for old in copies.into_iter().take(extra) {
         let _ = std::fs::remove_file(old);
@@ -651,15 +689,30 @@ pub mod tests {
             .unwrap();
         }
         std::fs::write(dir.join("notes.txt"), "keep me").unwrap();
-        prune_backups(&dir, 5);
+        std::fs::write(dir.join("murmuria-20261201-000000-daily.db"), "x").unwrap();
+        prune_backups(&dir, "-before-", 5);
         let mut left: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
         left.sort();
-        assert_eq!(left.len(), 6);
-        assert_eq!(left[0], "murmuria-20261203-000000-before-0013.db");
+        // Five copies before a migration, the daily one (another kind) and the unrelated file.
+        assert_eq!(left.len(), 7);
+        assert_eq!(left[0], "murmuria-20261201-000000-daily.db");
+        assert_eq!(left[1], "murmuria-20261203-000000-before-0013.db");
         assert!(left.contains(&"notes.txt".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_daily_copy_is_made_once_a_day() {
+        let dir = temp_dir("daily");
+        let pool = open(&dir.join("murmuria.db")).await.expect("open");
+        let backups = dir.join("backups");
+        let first = backup_daily(&pool, &backups).await.unwrap();
+        assert!(first.is_some_and(|f| f.exists()));
+        // Made just now: no second copy today.
+        assert_eq!(backup_daily(&pool, &backups).await.unwrap(), None);
+        assert_eq!(copies(&backups, "-daily.db").len(), 1);
     }
 }

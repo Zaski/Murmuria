@@ -98,6 +98,19 @@ async fn main() -> ExitCode {
         idle_timeout: pipeline::IDLE_TIMEOUT,
         target_root: data.join("target"),
     };
+    // A copy of the database a day, checked every hour, so a bad day never costs more than a day.
+    {
+        let pool = pool.clone();
+        let backups = data.join("backups");
+        tokio::spawn(async move {
+            loop {
+                if let Err(e) = db::backup_daily(&pool, &backups).await {
+                    murmuria_core::steps::note(format!("daily database copy failed: {e}"));
+                }
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            }
+        });
+    }
     let state = api::AppState::new(db::Sqlite { pool }, Arc::new(lead)).with_pipeline(
         pipeline::Pipeline::new(Arc::new(worker), procs.clone(), data.join("worktrees")),
     );
