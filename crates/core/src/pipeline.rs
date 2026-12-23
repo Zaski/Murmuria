@@ -347,6 +347,9 @@ commits your work after a review.
 they can provide, a tool you may not install), and then question is filled too, the way the rules for asking \
 below say. If you finished, leave it empty: optional ideas, follow-ups and \
 notes such as «rewrite in Crystal once it is installed» go to backlog, never into files of the project.
+- A chore that needs no choice but that you may not do (copy a note into a folder you cannot write, delete a \
+leftover outside the current folder, run a command you are not allowed to) is never a question: finish the task \
+and list the chore at the end of summary under «For the owner», ready to paste or run.
 - Never write secrets, tokens, personal paths or private data into files.
 - If you are given findings from a review, fix every one of them.
 - summary: what you did, in the language of the task. checks: what you ran to verify it and the result. \

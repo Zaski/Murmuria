@@ -47,17 +47,24 @@ export function ProjectView({ id, tab, decision, doc }: { id: number; tab: Tab; 
           <ProjectMark name={p.name} />
           <div>
             <h1>{p.name}</h1>
-            {p.description && <p className="muted">{p.description}</p>}
+            {p.description && (
+              <p className="muted" title={p.description}>
+                {p.description}
+              </p>
+            )}
           </div>
         </div>
-        <div className="head-actions">
-          <button className="ghost small" disabled={archive.isPending} onClick={() => archive.mutate(!p.archived)}>
-            <Icon name="archive" size={16} />
-            {p.archived ? t("project.unarchive") : t("project.archive")}
-          </button>
-        </div>
+        <ProjectStatus p={p} />
+        <button
+          className="icon"
+          title={p.archived ? t("project.unarchive") : t("project.archive")}
+          aria-label={p.archived ? t("project.unarchive") : t("project.archive")}
+          disabled={archive.isPending}
+          onClick={() => archive.mutate(!p.archived)}
+        >
+          <Icon name="archive" size={17} />
+        </button>
       </header>
-      <ProjectStatus p={p} />
       <nav className="tabs" role="tablist">
         {TABS.map((k) => (
           <Link
@@ -110,110 +117,97 @@ function ProjectStatus({ p }: { p: ProjectSummary }) {
   const limit = now.data?.providers.find((x) => x.limit)?.limit;
   const over = usage.data ? Object.values(usage.data).find((w) => w.over)?.over : undefined;
   const state = group === "archived" ? "idle" : group;
+  const stateHint = limit
+    ? fmt("status.limitHeld", { provider: "Claude", when: at(limit.until) })
+    : state === "needs"
+      ? t("status.needsHint")
+      : "";
+  const crew = [
+    ...(p.lead_busy ? [{ key: "lead", role: "lead" as const, title: `${roleName("lead")}: ${t("chat.thinking")}` }] : []),
+    ...working.map((x) => {
+      const role = stageRole(x.stage) ?? "builder";
+      return { key: `t${x.id}`, role, title: `${roleName(role)}: #${x.id} ${x.title}, ${tx(`stage.${x.stage}`)}` };
+    }),
+  ];
+  const capsLine = caps.data
+    ? fmt("status.caps", { five: Math.round(caps.data.five_hour.pct), week: Math.round(caps.data.weekly.pct) })
+    : "";
+  const pill = (
+    <>
+      <span className="dot" />
+      {tx(`status.${state}`)}
+    </>
+  );
   return (
     <div className="status-strip">
-      <div className="status-cell">
-        <span className="status-label">{t("status.label")}</span>
-        <span className="status-value">
-          <span className={`status ${state}`}>
-            <span className="dot" />
-            {tx(`status.${state}`)}
-          </span>
+      {state === "needs" ? (
+        <Link
+          className={`status-pill status ${state}`}
+          title={stateHint}
+          to="/p/$projectId/$tab"
+          params={{ projectId: String(id), tab: "decisions" }}
+          resetScroll={false}
+        >
+          {pill}
+        </Link>
+      ) : (
+        <span className={`status-pill status ${state}`} title={stateHint || undefined}>
+          {pill}
         </span>
-        {limit ? (
-          <span className="status-note" title={limit.text}>
-            {fmt("status.limitHeld", { provider: "Claude", when: at(limit.until) })}
-          </span>
-        ) : (
-          state === "needs" && <span className="status-note">{t("status.needsHint")}</span>
-        )}
-      </div>
-      <div className="status-cell">
-        <span className="status-label">{t("status.starlings")}</span>
-        <span className="status-value">
-          <span className="crew-now">
-            {p.lead_busy && (
-              <span title={`${roleName("lead")} · ${t("chat.thinking")}`}>
-                <Avatar role="lead" size={26} busy />
-              </span>
-            )}
-            {working.map((x) => {
-              const role = stageRole(x.stage) ?? "builder";
-              return (
-                <span key={x.id} title={`${roleName(role)} · #${x.id} ${x.title} · ${tx(`stage.${x.stage}`)}`}>
-                  <Avatar role={role} size={26} busy />
-                </span>
-              );
-            })}
-          </span>
-          {!p.lead_busy && working.length === 0 && <span className="muted">{t("status.none")}</span>}
-        </span>
-        {working.length > 0 && <span className="status-note">{working.map((x) => `#${x.id}`).join(" · ")}</span>}
-      </div>
-      <div className="status-cell mode" title={current === "auto" ? t("mode.autoHint") : t("mode.manualHint")}>
-        <span className="status-label">{t("mode.label")}</span>
-        <span className="status-value">
-          <span className="segmented" role="radiogroup">
-            {(["auto", "manual"] as const).map((m) => (
-              <button
-                key={m}
-                role="radio"
-                aria-checked={current === m}
-                className={current === m ? "on" : ""}
-                disabled={mode.isPending}
-                onClick={() => current !== m && mode.mutate(m)}
-              >
-                <Icon name={m === "auto" ? "bolt" : "hand"} />
-                {m === "auto" ? t("mode.auto") : t("mode.manual")}
-              </button>
-            ))}
-          </span>
-        </span>
-        <span className="status-note">{current === "auto" ? t("mode.autoShort") : t("mode.manualShort")}</span>
-      </div>
-      <div className="status-cell">
-        <span className="status-label">{t("status.team")}</span>
-        <span className="status-value">
-          {!p.folder ? (
-            <span className="muted">{t("project.noFolder")}</span>
-          ) : p.autorun ? (
-            <button className="small" disabled={autorun.isPending} onClick={() => autorun.mutate(false)}>
-              <Icon name="pause" size={15} /> {t("project.pause")}
-            </button>
-          ) : (
-            <button className="small primary" disabled={autorun.isPending} onClick={() => autorun.mutate(true)}>
-              <Icon name="play" size={15} /> {t("project.resume")}
-            </button>
-          )}
-        </span>
-        <span className="status-note">{p.autorun ? t("status.teamOn") : t("status.teamOff")}</span>
-      </div>
-      <div className="status-cell">
-        <span className="status-label">{t("status.usage")}</span>
-        <span className="status-value usage-line">
-          {usage.data &&
-            (["five_hour", "weekly"] as const).map((w) => (
-              <span key={w}>
-                <span className="muted">{w === "five_hour" ? t("top.fiveHour") : t("top.weekly")}</span>{" "}
-                <b>{usd(usage.data[w].project_usd)}</b>
-              </span>
-            ))}
-        </span>
-        {over ? (
-          <span
-            className="status-note"
-            title={capText({ window: over.window, used: Math.floor(over.used_pct), cap: Math.round(over.cap_pct), resumesAt: over.resumes_at })}
-          >
-            <span className="chip bad">{t("caps.reached")}</span>
-          </span>
-        ) : (
-          caps.data && (
-            <span className="status-note">
-              {fmt("status.caps", { five: Math.round(caps.data.five_hour.pct), week: Math.round(caps.data.weekly.pct) })}
+      )}
+      {crew.length > 0 && (
+        <span className="crew-now" aria-label={t("status.starlings")}>
+          {crew.map((c) => (
+            <span key={c.key} title={c.title}>
+              <Avatar role={c.role} size={24} busy />
             </span>
-          )
-        )}
-      </div>
+          ))}
+        </span>
+      )}
+      <span className="segmented mode" role="radiogroup" aria-label={t("mode.label")} title={current === "auto" ? t("mode.autoHint") : t("mode.manualHint")}>
+        {(["auto", "manual"] as const).map((m) => (
+          <button
+            key={m}
+            role="radio"
+            aria-checked={current === m}
+            className={current === m ? "on" : ""}
+            disabled={mode.isPending}
+            onClick={() => current !== m && mode.mutate(m)}
+          >
+            <Icon name={m === "auto" ? "bolt" : "hand"} />
+            {m === "auto" ? t("mode.auto") : t("mode.manual")}
+          </button>
+        ))}
+      </span>
+      {!p.folder ? (
+        <span className="muted small-text">{t("project.noFolder")}</span>
+      ) : p.autorun ? (
+        <button className="small" title={t("status.teamOn")} disabled={autorun.isPending} onClick={() => autorun.mutate(false)}>
+          <Icon name="pause" size={15} /> {t("project.pause")}
+        </button>
+      ) : (
+        <button className="small primary" title={t("status.teamOff")} disabled={autorun.isPending} onClick={() => autorun.mutate(true)}>
+          <Icon name="play" size={15} /> {t("project.resume")}
+        </button>
+      )}
+      {over ? (
+        <span
+          className="chip bad"
+          title={capText({ window: over.window, used: Math.floor(over.used_pct), cap: Math.round(over.cap_pct), resumesAt: over.resumes_at })}
+        >
+          {t("caps.reached")}
+        </span>
+      ) : (
+        usage.data && (
+          <span className="usage-line" title={`${t("status.usage")}. ${capsLine}`}>
+            {(["five_hour", "weekly"] as const).map((w) => (
+              <span key={w}>
+                <span className="muted">{w === "five_hour" ? t("top.fiveHour") : t("top.weekly")}</span> <b>{usd(usage.data![w].project_usd)}</b>
+              </span>
+            ))}
+          </span>
+        )
+      )}
     </div>
   );
 }

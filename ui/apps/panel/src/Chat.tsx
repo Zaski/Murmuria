@@ -7,6 +7,7 @@ import { capText, parseCap } from "./caps";
 import { at, fmt, stamp, t, tx } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { ROLES, type Role, roleName } from "./people";
+import { Prose } from "./prose";
 
 /** What a message of Trina's is, by its look: talk, a finished job, a question, a problem or a notice. */
 export type Tone = "talk" | "done" | "ask" | "problem" | "info";
@@ -50,9 +51,6 @@ function noticeText(m: Message): string {
     const [until, ...said] = rest;
     const key = code === "limit" ? "notice.limit" : "notice.lead_limit_at";
     return fmt(key, { provider, text: said.join("|"), when: at(Number(until)) });
-  }
-  if (code === "lead_failed" && rest.join("|").trim()) {
-    return `${tx("notice.lead_failed")} (${rest.join("|").trim()})`;
   }
   return tx(`notice.${code}`);
 }
@@ -261,7 +259,7 @@ function ChatMessage({ m, project, times = 1, first }: { m: Message; project: nu
         {first ? <Avatar role="lead" /> : <span className="avatar-space" />}
         <div className="bubble">
           {first && <span className="who">Trina</span>}
-          <p className="pre">{m.body}</p>
+          <Prose text={m.body} />
         </div>
       </div>
     );
@@ -289,6 +287,12 @@ function Notice({ m, project, times, when }: { m: Message; project: number; time
           <DecisionLine project={project} id={decision} />
         ) : (
           <p>{noticeText(m)}</p>
+        )}
+        {code === "lead_failed" && rest.join("|").trim() && (
+          <details className="more technical">
+            <summary>{t("msg.technical")}</summary>
+            <pre>{rest.join("|").trim()}</pre>
+          </details>
         )}
         {times > 1 && <span className="chip times">{fmt("msg.times", { n: times })}</span>}
         {decision !== null && code !== "answered" && <OpenDecision project={project} id={decision} />}
