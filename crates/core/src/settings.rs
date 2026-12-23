@@ -112,6 +112,23 @@ pub const KNOWN: &[Known] = &[
         valid: effort,
     },
     Known {
+        // The product head checks every task that is not small, and every product task, against the owner's
+        // request and the project's feature list before the architect plans it.
+        key: "product_head.enabled",
+        default: || json!(true),
+        valid: Value::is_boolean,
+    },
+    Known {
+        key: "product_head.model",
+        default: || json!("sonnet"),
+        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+    },
+    Known {
+        key: "product_head.effort",
+        default: || json!("auto"),
+        valid: effort,
+    },
+    Known {
         // The briefer turns the objective and the plan into the builder's brief, for tasks that are not small.
         key: "briefer.enabled",
         default: || json!(true),

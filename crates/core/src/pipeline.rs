@@ -1,11 +1,14 @@
-//! The pipeline: the architect, the briefer, builders, reviewers, the final reviewer and the coach work the tasks
-//! the lead creates.
+//! The pipeline: the product head, the architect, the briefer, builders, reviewers, the final reviewer and the coach
+//! work the tasks the lead creates.
 //!
-//! Flow: lead -> architect (plans every task that is not small; the plan stays on the task and shows in the panel)
-//! -> briefer (condenses the objective and the plan into the builder's brief, kept on the task too) -> builders ->
-//! lookout -> reviewers -> final reviewer (one last look before the commit) -> commit -> coach (keeps a few short
-//! lessons for the project's next tasks). The architect, the briefer, the final reviewer and the coach read the
-//! project but change nothing; small tasks go straight to the builder and skip every review by an agent.
+//! Flow: lead -> product head (checks every task that is not small, and every product task, against the owner's
+//! request and the project's feature list; sharpens a vague objective, settles what a department head can settle in
+//! autopilot and asks the owner the rest) -> architect (plans every task that is not small; the plan stays on the
+//! task and shows in the panel) -> briefer (condenses the objective and the plan into the builder's brief, kept on
+//! the task too) -> builders -> lookout -> reviewers -> final reviewer (one last look before the commit) -> commit
+//! -> coach (keeps a few short lessons for the project's next tasks). The product head, the architect, the briefer,
+//! the final reviewer and the coach read the project but change nothing; small tasks go straight to the builder and
+//! skip every review by an agent.
 //!
 //! One task at a time per project (and a few at most overall). In a Git repository each task gets its own worktree
 //! and branch, `task/<id>-<slug>`, so the owner's working copy is never touched; Murmuria commits there after the
@@ -92,6 +95,43 @@ pub struct BriefInput {
 #[derive(Debug, Clone, Default)]
 pub struct BriefOut {
     pub brief: String,
+    pub env: Envelope,
+}
+
+/// What the product head needs to check one task against the owner's request.
+#[derive(Debug, Clone, Default)]
+pub struct ProductInput {
+    pub project_name: String,
+    pub task: Task,
+    pub preferences: String,
+    pub lessons: Vec<String>,
+    pub cwd: PathBuf,
+    pub model: String,
+    /// low, medium, high, xhigh or max; empty leaves it to the CLI.
+    pub effort: String,
+    /// The project's working mode: "auto" (autopilot) or "manual".
+    pub mode: String,
+    /// Why the previous attempt is being retried, when it is.
+    pub retry: Option<String>,
+}
+
+/// The product head's verdict on a task.
+#[derive(Debug, Clone, Default)]
+pub struct ProductOut {
+    /// ok (the task is clear and follows the request), sharpen (objective or done_when rewritten) or drift
+    /// (something strays from what the owner asked).
+    pub verdict: String,
+    /// The objective, sharpened; empty or unchanged keeps the task's.
+    pub objective: String,
+    /// The done_when, sharpened; empty or unchanged keeps the task's.
+    pub done_when: String,
+    /// What it noticed: drifts from the request, gaps, conflicts with the feature list.
+    pub findings: Vec<String>,
+    /// The product choices it settled itself (autopilot only), one line each.
+    pub settled: Vec<String>,
+    pub needs_user: String,
+    /// The question for the owner, ready to be a decision; None when the agent did not shape one.
+    pub question: Option<crate::work::NewDecision>,
     pub env: Envelope,
 }
 
@@ -300,6 +340,7 @@ pub struct ReviewOut {
 pub type WorkFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, CallError>> + Send + 'a>>;
 
 pub trait Worker: Send + Sync + 'static {
+    fn product(&self, input: ProductInput) -> WorkFuture<'_, ProductOut>;
     fn plan(&self, input: PlanInput) -> WorkFuture<'_, PlanOut>;
     fn brief(&self, input: BriefInput) -> WorkFuture<'_, BriefOut>;
     fn build(&self, input: BuildInput) -> WorkFuture<'_, BuildOut>;
@@ -312,6 +353,9 @@ pub trait Worker: Send + Sync + 'static {
 pub struct NoWorker;
 
 impl Worker for NoWorker {
+    fn product(&self, _: ProductInput) -> WorkFuture<'_, ProductOut> {
+        Box::pin(async { Err(CallError::NotInstalled) })
+    }
     fn plan(&self, _: PlanInput) -> WorkFuture<'_, PlanOut> {
         Box::pin(async { Err(CallError::NotInstalled) })
     }
@@ -383,6 +427,27 @@ files and commands. Keep every requirement, constraint and detail the user gave:
 content, and add nothing the task does not ask for. The user's own words reach the builder unchanged, so do not \
 repeat them. Never put secrets, personal paths or private data in the brief. Write in the language of the task.";
 
+pub const PRODUCT_HEAD: &str = "You are the head of the Product department in Murmuria, a studio where a team of AI \
+agents (starlings) builds what the user asks. Before the architect plans a task, you check it against what the user \
+asked. You get the task's objective and done_when and the user's own words, which are the source of truth. You read \
+the project's files (you cannot change anything or run commands); read the project's feature list, if it has one, \
+and the docs that say where the product is going. Answer with:
+- verdict: ok when the task is clear and follows the user's request; sharpen when you rewrote a vague objective or \
+done_when; drift when something in the task strays from what the user asked.
+- objective and done_when: the sharpened text when they are vague (what exactly to build, and how anyone can check \
+it is finished), keeping every requirement, constraint and detail the user gave; empty when they are fine as they \
+are. Never widen the scope: sharpening makes the task precise, it does not add work.
+- findings: what strays from the user's request or from the feature list, gaps and conflicts, one line each; empty \
+when there is nothing.
+- settled: the product choices you settled yourself, one line each with what you chose and why.
+- needs_user and question: a product choice that only the user can make, the way the rules for asking below say; \
+otherwise leave them empty.
+The working mode is in the prompt. Autopilot: settle yourself what a department head can settle (reversible, small, \
+or clearly following the user's direction) and list it in settled; ask only what is truly the user's: product \
+direction, money or usage, anything hard to undo. Manual: every product choice is the user's, so settled stays \
+empty and each choice goes into needs_user. A question is always of kind product. Never put secrets, personal paths \
+or private data in your answer. Write in the language of the task.";
+
 pub const FINAL_REVIEWER: &str = "You are the final reviewer in Murmuria. The reviewer has approved a change; you \
 take one last look before it is committed. You get the task and the whole change, and you read the project's files \
 (you cannot change anything or run commands). Approve unless something would make the owner reject it: the \
@@ -449,6 +514,16 @@ fn review_schema() -> Value {
 fn brief_schema() -> Value {
     json!({"type": "object", "additionalProperties": false, "required": ["brief"],
         "properties": {"brief": {"type": "string"}}})
+}
+
+fn product_schema() -> Value {
+    let text = json!({"type": "string"});
+    let lines = json!({"type": "array", "items": text});
+    json!({"type": "object", "additionalProperties": false,
+        "required": ["verdict", "objective", "done_when", "findings", "settled", "needs_user"],
+        "properties": {"verdict": {"type": "string", "enum": ["ok", "sharpen", "drift"]},
+            "objective": text, "done_when": text, "findings": lines, "settled": lines,
+            "needs_user": text, "question": crate::work::ask_schema()}})
 }
 
 fn remember_schema() -> Value {
@@ -556,6 +631,38 @@ pub fn brief_prompt(i: &BriefInput) -> String {
         p.push_str(&format!("\nThe architect's plan:\n{}\n", t.plan));
     }
     push_lessons(&mut p, &i.lessons);
+    p
+}
+
+pub fn product_prompt(i: &ProductInput) -> String {
+    let t = &i.task;
+    let mut p = format!(
+        "Project: {}\nTask #{}: {}\n\nObjective:\n{}\n\nDone when:\n{}\n",
+        i.project_name, t.id, t.title, t.objective, t.done_when
+    );
+    if !t.request.is_empty() {
+        p.push_str(&format!(
+            "\nThe user's own words (the source of truth for drift):\n{}\n",
+            t.request
+        ));
+    }
+    if !t.domain.is_empty() {
+        p.push_str(&format!("\nDepartment: {}\n", t.domain));
+    }
+    p.push_str(if i.mode == "manual" {
+        "Working mode: manual\n"
+    } else {
+        "Working mode: autopilot\n"
+    });
+    if !i.preferences.is_empty() {
+        p.push_str(&format!("\nTool preferences: {}\n", i.preferences));
+    }
+    p.push_str(
+        "\nRead the project's feature list, if it has one, and check the task against it. Without one, check the \
+         task against the user's words only.\n",
+    );
+    push_lessons(&mut p, &i.lessons);
+    push_retry(&mut p, &i.retry);
     p
 }
 
@@ -744,7 +851,7 @@ impl ClaudeWorker {
     }
 
     /// A call that may only read the project (Read, Glob, Grep: no edits, no commands) and must answer with
-    /// `schema`: the architect, the briefer, the final reviewer and the coach.
+    /// `schema`: the product head, the architect, the briefer, the final reviewer and the coach.
     /// One call of a read-only role; `who` is the role's name (for the log) and its system prompt.
     async fn read_only_call(
         &self,
@@ -793,6 +900,53 @@ impl ClaudeWorker {
 }
 
 impl Worker for ClaudeWorker {
+    fn product(&self, i: ProductInput) -> WorkFuture<'_, ProductOut> {
+        Box::pin(async move {
+            let env = self
+                .read_only_call(
+                    (
+                        "product head",
+                        &format!("{PRODUCT_HEAD}\n{}", crate::work::HOW_TO_ASK),
+                    ),
+                    product_schema(),
+                    &i.cwd,
+                    (&i.model, &i.effort),
+                    product_prompt(&i),
+                    i.task.id,
+                )
+                .await?;
+            let s = |k: &str| {
+                env.structured[k]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
+            };
+            let lines = |k: &str| -> Vec<String> {
+                env.structured[k]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str())
+                            .map(|x| x.trim().to_owned())
+                            .filter(|x| !x.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            Ok(ProductOut {
+                verdict: s("verdict"),
+                objective: s("objective"),
+                done_when: s("done_when"),
+                findings: lines("findings"),
+                settled: lines("settled"),
+                needs_user: s("needs_user"),
+                question: question_of(&env.structured),
+                env,
+            })
+        })
+    }
+
     fn brief(&self, i: BriefInput) -> WorkFuture<'_, BriefOut> {
         Box::pin(async move {
             let env = self
@@ -1043,6 +1197,10 @@ pub struct TaskPatch {
     pub brief: Option<String>,
     /// Added to the objective, on a new paragraph (the user's answer to a question).
     pub objective_append: Option<String>,
+    /// Replaces the objective (the product head's sharpened one); applied before `objective_append`.
+    pub objective: Option<String>,
+    /// Replaces done_when (the product head's sharpened one).
+    pub done_when: Option<String>,
 }
 
 pub trait PipelineStore: Clone + Send + Sync + 'static {
@@ -1082,6 +1240,13 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         &self,
         task: i64,
     ) -> impl Future<Output = Result<Vec<TaskEvent>, sqlx::Error>> + Send;
+    /// Add an event to the task's history (the product head's review, say). False when the task is gone.
+    fn add_task_event(
+        &self,
+        task: i64,
+        kind: &str,
+        note: &str,
+    ) -> impl Future<Output = Result<bool, sqlx::Error>> + Send;
     /// A task cut short by a provider limit or a usage cap goes back to the queue with `reason` (and paused until
     /// `paused_until`, when given), and its history gets a `kind` event with `note` that says which limit and when it
     /// lifts. When the cut came while a builder was at work (building or fixing), an `interrupted` event too, so the
@@ -1350,6 +1515,20 @@ impl PipelineStore for Sqlite {
         .await
     }
 
+    async fn add_task_event(&self, task: i64, kind: &str, note: &str) -> Result<bool, sqlx::Error> {
+        let done = sqlx::query(
+            "INSERT INTO task_events(task_id, kind, note, created_at)
+             SELECT id, ?2, ?3, ?4 FROM tasks WHERE id = ?1",
+        )
+        .bind(task)
+        .bind(kind)
+        .bind(note)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     async fn pause_task(
         &self,
         id: i64,
@@ -1441,8 +1620,10 @@ impl PipelineStore for Sqlite {
                waiting_for = coalesce(?4, waiting_for), review_round = coalesce(?5, review_round),
                paused_until = CASE WHEN ?6 THEN ?7 ELSE paused_until END, pause_reason = coalesce(?8, pause_reason),
                branch = coalesce(?9, branch), plan = coalesce(?13, plan), brief = coalesce(?14, brief),
-               objective = CASE WHEN ?11 IS NULL THEN objective WHEN trim(objective) = '' THEN ?11
-                 ELSE objective || char(10) || char(10) || ?11 END,
+               objective = CASE WHEN ?11 IS NULL THEN coalesce(?15, objective)
+                 WHEN trim(coalesce(?15, objective)) = '' THEN ?11
+                 ELSE coalesce(?15, objective) || char(10) || char(10) || ?11 END,
+               done_when = coalesce(?16, done_when),
                updated_at = ?10
              WHERE id = ?12 RETURNING *",
         )
@@ -1460,6 +1641,8 @@ impl PipelineStore for Sqlite {
         .bind(id)
         .bind(p.plan)
         .bind(p.brief)
+        .bind(p.objective)
+        .bind(p.done_when)
         .fetch_optional(&self.pool)
         .await
     }
@@ -2832,6 +3015,174 @@ fn setting(all: &[crate::settings::Effective], key: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// What the product head's answer comes to once the mode is applied: in manual mode it may settle nothing, so
+/// whatever it would have settled becomes part of the question to the owner.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ProductCall {
+    settled: Vec<String>,
+    findings: Vec<String>,
+    /// The question for the owner, empty when there is none.
+    ask: String,
+    /// What the manual mode moved from settled to the question.
+    confirm: Vec<String>,
+}
+
+fn product_call(o: &ProductOut, manual: bool) -> ProductCall {
+    let one_line = |s: &String| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = |v: &[String]| -> Vec<String> {
+        v.iter().map(one_line).filter(|s| !s.is_empty()).collect()
+    };
+    let mut call = ProductCall {
+        settled: clean(&o.settled),
+        findings: clean(&o.findings),
+        ask: o.needs_user.trim().to_owned(),
+        confirm: Vec::new(),
+    };
+    if manual && !call.settled.is_empty() {
+        call.confirm = std::mem::take(&mut call.settled);
+        let list = confirm_list(&call.confirm);
+        call.ask = if call.ask.is_empty() {
+            format!(
+                "The project is in manual mode, so these product choices are yours to confirm:\n{list}"
+            )
+        } else {
+            format!(
+                "{}\n\nAlso yours to confirm (manual mode):\n{list}",
+                call.ask
+            )
+        };
+    }
+    call
+}
+
+fn confirm_list(choices: &[String]) -> String {
+    choices
+        .iter()
+        .map(|c| format!("- {c}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What the product head answered, to tell a repeat: the verdict, the sharpened task and its question. Empty when it
+/// lets the task through unchanged and asks nothing, so finding a task clear again after a retry is no repeat.
+fn product_gist(o: &ProductOut) -> String {
+    if o.objective.trim().is_empty()
+        && o.done_when.trim().is_empty()
+        && o.needs_user.trim().is_empty()
+    {
+        return String::new();
+    }
+    format!(
+        "{}\n{}\n{}\n{}",
+        o.verdict, o.objective, o.done_when, o.needs_user
+    )
+}
+
+/// The line the product head leaves in the task's history: what it did, what it settled and what it flagged.
+fn product_note(sharpened: &[&str], call: &ProductCall, drift: bool) -> String {
+    let mut parts = vec![format!(
+        "Product head: {}",
+        match (sharpened.is_empty(), drift) {
+            (false, _) => format!("sharpened {}", sharpened.join(" and ")),
+            (true, true) => "drift from the request".to_owned(),
+            (true, false) => "the task follows the request".to_owned(),
+        }
+    )];
+    if !call.settled.is_empty() {
+        parts.push(format!("settled: {}", call.settled.join(" | ")));
+    }
+    if !call.findings.is_empty() {
+        parts.push(format!("flagged: {}", call.findings.join(" | ")));
+    }
+    if !call.ask.is_empty() {
+        let first = call
+            .ask
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("");
+        parts.push(format!("asked the owner: {}", first.trim()));
+    }
+    parts.join("; ")
+}
+
+/// The product head's review of a task, with retries of flagged runs like the architect's. It sharpens the task
+/// (the request is never touched), leaves one line in the task's history and, when a choice is the owner's, stops
+/// the task with a product question. The event is stored before the question, so the task is not reviewed again
+/// when the answer releases it.
+async fn product_review<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    mut task: Task,
+    mut input: ProductInput,
+    round: &mut i64,
+) -> Result<Task, Stop> {
+    patch(st, task.id, stage("reviewing_product")).await;
+    let manual = input.mode == "manual";
+    let out = loop {
+        let out = st.pipeline.worker.product(input.clone()).await;
+        let found = match out {
+            Ok(o) => {
+                let gist = product_gist(&o);
+                let summary = o.findings.join("\n");
+                let answer = Answer {
+                    summary: &summary,
+                    gist,
+                    diff: None,
+                    asked: !o.needs_user.is_empty(),
+                };
+                let found = judge(st, project, task.id, "product_head", &o.env, answer).await;
+                (o, found)
+            }
+            Err(e) => {
+                input.retry = Some(
+                    failure(st, project, task.id, "product_head", Some(&mut *round), e).await?,
+                );
+                continue;
+            }
+        };
+        if let Some(stop) = halt(st, project, task.id).await {
+            return Err(stop);
+        }
+        match reroute(st, task.id, "product_head", round, &found.1).await? {
+            Some(note) => input.retry = Some(note),
+            None => break found.0,
+        }
+    };
+    let call = product_call(&out, manual);
+    let objective = out.objective.trim();
+    let done_when = out.done_when.trim();
+    let mut sharpened = Vec::new();
+    let mut fix = TaskPatch::default();
+    if !objective.is_empty() && objective != task.objective.trim() {
+        fix.objective = Some(objective.to_owned());
+        sharpened.push("the objective");
+    }
+    if !done_when.is_empty() && done_when != task.done_when.trim() {
+        fix.done_when = Some(done_when.to_owned());
+        sharpened.push("done_when");
+    }
+    if !sharpened.is_empty() {
+        task = patch(st, task.id, fix).await.unwrap_or(task);
+    }
+    let note = product_note(&sharpened, &call, out.verdict == "drift");
+    crate::steps::note(format!("task {}: {note}", task.id));
+    let _ = st.store.add_task_event(task.id, "product", &note).await;
+    if call.ask.is_empty() {
+        return Ok(task);
+    }
+    let mut q = Question::new(&call.ask, out.question);
+    // Always a product choice, whatever kind the agent gave it.
+    q.ask.kind = "product".into();
+    if !call.confirm.is_empty() && !q.ask.context.trim().is_empty() {
+        q.ask.context = format!(
+            "{}\n\nAlso yours to confirm (manual mode):\n{}",
+            q.ask.context.trim(),
+            confirm_list(&call.confirm)
+        );
+    }
+    Err(Stop::Waiting("product_head", Box::new(q)))
+}
+
 async fn work<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     p: &Project,
@@ -2891,6 +3242,36 @@ async fn work<S: crate::api::Store>(
         .collect();
     // Rounds spent so far: review rounds, lookout rounds and retries of flagged runs share the limit.
     let mut round = task.review_round;
+    // The product head checks the task against the owner's request before anyone plans it: every task that is not
+    // small and every product task, once (its `product` event in the task's history says it is done, so a task
+    // that comes back from a limit, a stop or an answer is not reviewed again).
+    if (task.domain == "product" || task.size != "small")
+        && on("product_head.enabled")
+        && !st
+            .store
+            .task_events(task.id)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|e| e.kind == "product")
+    {
+        let mode = setting(&eff, "project.mode")
+            .as_str()
+            .unwrap_or("auto")
+            .to_owned();
+        let input = ProductInput {
+            project_name: p.name.clone(),
+            task: task.clone(),
+            preferences: preferences.clone(),
+            lessons: lessons.clone(),
+            cwd: cwd.clone(),
+            model: model("product_head.model"),
+            effort: effort("product_head.effort"),
+            mode,
+            retry: None,
+        };
+        task = product_review(st, p.id, task, input, &mut round).await?;
+    }
     // The architect plans what is not small, once: the plan stays with the task, and a task that comes back
     // (a limit, a stop, an answer) keeps it.
     if task.size != "small" && task.plan.is_empty() && on("architect.enabled") {
@@ -3635,6 +4016,8 @@ mod tests {
     type BriefFn = Box<dyn Fn(usize, &BriefInput) -> Result<BriefOut, CallError> + Send + Sync>;
     type RememberFn =
         Box<dyn Fn(usize, &RememberInput) -> Result<RememberOut, CallError> + Send + Sync>;
+    type ProductFn =
+        Box<dyn Fn(usize, &ProductInput) -> Result<ProductOut, CallError> + Send + Sync>;
 
     /// A worker that follows a script; `slow` makes each build take a moment, to stop it midway. The briefer
     /// writes a short brief, the final reviewer approves and the coach keeps nothing unless a test says otherwise.
@@ -3645,6 +4028,8 @@ mod tests {
         brief: BriefFn,
         final_review: ReviewFn,
         remember: RememberFn,
+        product: ProductFn,
+        products: AtomicUsize,
         plans: AtomicUsize,
         briefs: AtomicUsize,
         builds: AtomicUsize,
@@ -3673,6 +4058,8 @@ mod tests {
                     })
                 }),
                 remember: Box::new(|_, _| Ok(RememberOut::default())),
+                product: Box::new(|_, _| Ok(product_ok())),
+                products: AtomicUsize::new(0),
                 plans: AtomicUsize::new(0),
                 briefs: AtomicUsize::new(0),
                 builds: AtomicUsize::new(0),
@@ -3685,6 +4072,10 @@ mod tests {
     }
 
     impl Worker for Scripted {
+        fn product(&self, i: ProductInput) -> WorkFuture<'_, ProductOut> {
+            let n = self.products.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { (self.product)(n, &i) })
+        }
         fn plan(&self, i: PlanInput) -> WorkFuture<'_, PlanOut> {
             let n = self.plans.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move { (self.plan)(n, &i) })
@@ -3713,6 +4104,18 @@ mod tests {
         fn review(&self, i: ReviewInput) -> WorkFuture<'_, ReviewOut> {
             let n = self.reviews.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move { (self.review)(n, &i) })
+        }
+    }
+
+    /// A product head that finds the task clear.
+    fn product_ok() -> ProductOut {
+        ProductOut {
+            verdict: "ok".into(),
+            env: Envelope {
+                model: "test".into(),
+                ..Default::default()
+            },
+            ..Default::default()
         }
     }
 
@@ -4799,10 +5202,17 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(
-            &order[..4],
-            ["architect", "briefer", "builder", "reviewer"].map(String::from)
+            &order[..5],
+            [
+                "product_head",
+                "architect",
+                "briefer",
+                "builder",
+                "reviewer"
+            ]
+            .map(String::from)
         );
-        assert_eq!(order[4], "final_reviewer");
+        assert_eq!(order[5], "final_reviewer");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4823,9 +5233,15 @@ mod tests {
             worker.brief = Box::new(|_, _| panic!("no brief expected"));
             worker.final_review = Box::new(|_, _| panic!("no final review expected"));
             worker.remember = Box::new(|_, _| panic!("no coach expected"));
+            worker.product = Box::new(|_, _| panic!("no product head expected"));
             let (st, _, p, t, dir) = setup(tag, worker, size).await;
             if off {
-                for key in ["briefer.enabled", "final_reviewer.enabled", "coach.enabled"] {
+                for key in [
+                    "product_head.enabled",
+                    "briefer.enabled",
+                    "final_reviewer.enabled",
+                    "coach.enabled",
+                ] {
                     st.store
                         .set_setting(None, key, Some(&json!(false)))
                         .await
@@ -4837,6 +5253,434 @@ mod tests {
             // Switched off, the history says the final review was skipped; a small task never has one.
             let expected: Vec<String> = if off { vec!["skipped".into()] } else { vec![] };
             assert_eq!(runs_of(&st, p, "final_reviewer").await, expected);
+            // Switched off, the product head leaves nothing: no run, no event, the rest as before.
+            assert!(runs_of(&st, p, "product_head").await.is_empty());
+            assert!(
+                st.store
+                    .task_events(t)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|e| e.kind != "product")
+            );
+            let order: Vec<String> =
+                sqlx::query_scalar("SELECT role FROM runs WHERE project_id = ? ORDER BY id")
+                    .bind(p)
+                    .fetch_all(&st.store.pool)
+                    .await
+                    .unwrap();
+            let before: &[&str] = if off {
+                &["architect", "builder", "reviewer", "final_reviewer"]
+            } else {
+                &["builder"]
+            };
+            assert_eq!(order, before);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// The roles of the project's runs, in order.
+    async fn roles(st: &AppState<Sqlite>, p: i64) -> Vec<String> {
+        sqlx::query_scalar("SELECT role FROM runs WHERE project_id = ? ORDER BY id")
+            .bind(p)
+            .fetch_all(&st.store.pool)
+            .await
+            .unwrap()
+    }
+
+    /// The notes of the task's `product` events.
+    async fn product_events(st: &AppState<Sqlite>, t: i64) -> Vec<String> {
+        st.store
+            .task_events(t)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "product")
+            .map(|e| e.note)
+            .collect()
+    }
+
+    async fn set_domain(st: &AppState<Sqlite>, t: i64, domain: &str) {
+        sqlx::query("UPDATE tasks SET domain = ? WHERE id = ?")
+            .bind(domain)
+            .bind(t)
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+    }
+
+    const SHARP_OBJECTIVE: &str = "Calcular la propina al 15 % y el total, redondeados a céntimos";
+    const SHARP_DONE: &str = "`crystal tip.cr 40` imprime propina 6.00 y total 46.00";
+
+    #[tokio::test]
+    async fn the_product_head_reviews_before_the_architect_and_its_sharpened_task_reaches_the_builder()
+     {
+        let mut worker = Scripted::new(
+            Box::new(|n, i| {
+                assert_eq!(i.task.objective, SHARP_OBJECTIVE);
+                assert_eq!(i.task.done_when, SHARP_DONE);
+                let p = build_prompt(i);
+                assert!(p.contains(SHARP_OBJECTIVE) && p.contains(SHARP_DONE));
+                assert!(
+                    p.contains("Una calculadora de propinas"),
+                    "the owner's words stay"
+                );
+                writes_tip(n, i)
+            }),
+            Box::new(|_, _| approve()),
+        );
+        worker.product = Box::new(|_, i| {
+            assert_eq!(i.mode, "auto");
+            assert_eq!(i.model, "haiku");
+            assert!(i.retry.is_none());
+            let p = product_prompt(i);
+            assert!(p.contains("Calcular la propina") && p.contains("Una calculadora de propinas"));
+            assert!(p.contains("feature list") && p.contains("Working mode: autopilot"));
+            Ok(ProductOut {
+                verdict: "drift".into(),
+                objective: SHARP_OBJECTIVE.into(),
+                done_when: SHARP_DONE.into(),
+                findings: vec!["The request never asks for a currency\nselector".into()],
+                ..product_ok()
+            })
+        });
+        worker.plan = Box::new(|_, i| {
+            assert_eq!(i.task.objective, SHARP_OBJECTIVE);
+            assert!(plan_prompt(i).contains(SHARP_DONE));
+            Ok(planned("Use a small script"))
+        });
+        let (st, _, p, t, dir) = setup("product-first", worker, "normal").await;
+        st.store
+            .set_setting(None, "product_head.model", Some(&json!("haiku")))
+            .await
+            .unwrap();
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "done");
+        assert_eq!(done.request, "Una calculadora de propinas");
+        assert_eq!(
+            &roles(&st, p).await[..3],
+            ["product_head", "architect", "briefer"].map(String::from)
+        );
+        assert_eq!(
+            product_events(&st, t).await,
+            [
+                "Product head: sharpened the objective and done_when; flagged: The request never asks for a \
+              currency selector"
+            ]
+        );
+        let judged: Vec<String> = outcomes(&st, p)
+            .await
+            .into_iter()
+            .filter(|r| r.0 == "product_head")
+            .map(|r| r.1)
+            .collect();
+        assert_eq!(judged, ["ok"]);
+        // Its history goes with the task.
+        assert!(st.store.delete_task(t).await.unwrap().is_some());
+        assert!(st.store.task_events(t).await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_small_task_meets_the_product_head_only_in_the_product_department() {
+        for (tag, domain, expected) in [
+            ("product-small-own", "product", 1),
+            ("product-small-other", "frontend", 0),
+        ] {
+            let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+            worker.plan = Box::new(|_, _| panic!("small tasks are not planned"));
+            let (st, _, p, t, dir) = setup(tag, worker, "small").await;
+            set_domain(&st, t, domain).await;
+            assert_eq!(settle(&st, t).await.state, "done", "{domain}");
+            assert_eq!(
+                runs_of(&st, p, "product_head").await.len(),
+                expected,
+                "{domain}"
+            );
+            assert_eq!(product_events(&st, t).await.len(), expected, "{domain}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn in_autopilot_the_product_head_settles_what_a_department_head_can_and_the_task_goes_on()
+    {
+        let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+        worker.product = Box::new(|_, _| {
+            Ok(ProductOut {
+                settled: vec![
+                    "Round to cents, as the request implies".into(),
+                    " ".into(),
+                    "Show the total under the tip".into(),
+                ],
+                ..product_ok()
+            })
+        });
+        let (st, _, p, t, dir) = setup("product-settles", worker, "normal").await;
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "done");
+        assert_eq!(done.objective, "Calcular la propina", "nothing sharpened");
+        assert_eq!(
+            product_events(&st, t).await,
+            [
+                "Product head: the task follows the request; settled: Round to cents, as the request implies | \
+              Show the total under the tip"
+            ]
+        );
+        assert!(st.store.decisions(p).await.unwrap().is_empty());
+        assert_eq!(runs_of(&st, p, "builder").await.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_owner_level_product_choice_blocks_the_task_and_the_answer_reaches_the_builder() {
+        let builder_saw = Prompts::default();
+        let seen = builder_saw.clone();
+        let mut worker = Scripted::new(
+            Box::new(move |n, i| {
+                seen.lock().unwrap().push(i.task.objective.clone());
+                writes_tip(n, i)
+            }),
+            Box::new(|_, _| approve()),
+        );
+        worker.product = Box::new(|_, _| {
+            Ok(ProductOut {
+                needs_user: "Should the tip default to 10 % or 15 %?".into(),
+                question: Some(NewDecision {
+                    title: "¿Propina por defecto?".into(),
+                    kind: "technical".into(),
+                    summary: "Lo que verán todos los usuarios al abrirla".into(),
+                    options: vec![
+                        NewOption {
+                            label: "15 %".into(),
+                            ..Default::default()
+                        },
+                        NewOption {
+                            label: "10 %".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                settled: vec!["Round to cents".into()],
+                ..product_ok()
+            })
+        });
+        worker.plan = Box::new(|_, i| {
+            assert!(
+                i.task.objective.contains("15 %"),
+                "the answer reaches the plan"
+            );
+            Ok(planned("Use a small script"))
+        });
+        let (st, _, p, t, dir) = setup("product-owner", worker, "normal").await;
+        let asked = settle(&st, t).await;
+        assert_eq!(asked.state, "blocked");
+        let did = asked.blocked_by_decision.expect("blocked by a decision");
+        let d = st.store.decision(did).await.unwrap().unwrap();
+        assert_eq!(
+            (d.kind.as_str(), d.weight.as_str(), d.asked_by.as_str()),
+            ("product", "blocking", "product_head")
+        );
+        assert_eq!(d.title, "¿Propina por defecto?");
+        assert!(runs_of(&st, p, "architect").await.is_empty());
+        let notices: Vec<String> = st
+            .store
+            .messages(p)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.body)
+            .collect();
+        assert!(
+            notices.contains(&format!(
+                "question|{t}|{did}|product_head|¿Propina por defecto?"
+            )),
+            "{notices:?}"
+        );
+        assert_eq!(
+            product_events(&st, t).await,
+            [
+                "Product head: the task follows the request; settled: Round to cents; asked the owner: Should \
+              the tip default to 10 % or 15 %?"
+            ]
+        );
+
+        st.store
+            .release_blocked(did, "The owner decided: 15 %")
+            .await
+            .unwrap();
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "done");
+        assert_eq!(
+            runs_of(&st, p, "product_head").await.len(),
+            1,
+            "not reviewed again"
+        );
+        assert_eq!(product_events(&st, t).await.len(), 1);
+        assert!(sent(&builder_saw)[0].ends_with("The owner decided: 15 %"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn in_manual_mode_every_product_choice_goes_to_the_owner() {
+        let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+        worker.product = Box::new(|_, i| {
+            assert_eq!(i.mode, "manual");
+            assert!(product_prompt(i).contains("Working mode: manual"));
+            // The agent settles anyway: the code does not let it.
+            Ok(ProductOut {
+                settled: vec!["Round to cents".into(), "Show the total".into()],
+                ..product_ok()
+            })
+        });
+        let (st, _, p, t, dir) = setup("product-manual", worker, "normal").await;
+        st.store
+            .set_setting(Some(p), "project.mode", Some(&json!("manual")))
+            .await
+            .unwrap();
+        let asked = settle(&st, t).await;
+        assert_eq!(asked.state, "blocked");
+        let did = asked.blocked_by_decision.expect("blocked by a decision");
+        let d = st.store.decision(did).await.unwrap().unwrap();
+        assert_eq!(
+            (d.kind.as_str(), d.asked_by.as_str()),
+            ("product", "product_head")
+        );
+        assert!(
+            d.context.contains("- Round to cents\n- Show the total"),
+            "{}",
+            d.context
+        );
+        let notes = product_events(&st, t).await;
+        assert_eq!(notes.len(), 1);
+        assert!(!notes[0].contains("settled:"), "{}", notes[0]);
+        assert!(notes[0].contains("asked the owner: The project is in manual mode"));
+        assert!(runs_of(&st, p, "builder").await.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_patch_replaces_the_objective_and_done_when_before_appending() {
+        let worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+        let (st, _, _, t, dir) = setup("product-patch", worker, "normal").await;
+        let fix = |objective: Option<&str>, append: Option<&str>| TaskPatch {
+            objective: objective.map(str::to_owned),
+            done_when: objective.map(|_| "Prints 6.00".to_owned()),
+            objective_append: append.map(str::to_owned),
+            ..Default::default()
+        };
+        let t1 = st
+            .store
+            .patch_task(t, fix(Some("Sharp"), None))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (t1.objective.as_str(), t1.done_when.as_str()),
+            ("Sharp", "Prints 6.00")
+        );
+        let t2 = st
+            .store
+            .patch_task(t, fix(None, Some("Answer")))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t2.objective, "Sharp\n\nAnswer");
+        let t3 = st
+            .store
+            .patch_task(t, fix(Some("New"), Some("More")))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t3.objective, "New\n\nMore");
+        assert_eq!(
+            t3.request, "Una calculadora de propinas",
+            "the request is never touched"
+        );
+        assert!(st.store.add_task_event(t, "product", "note").await.unwrap());
+        assert!(
+            !st.store
+                .add_task_event(9_999, "product", "note")
+                .await
+                .unwrap()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn manual_mode_adds_what_the_product_head_would_settle_to_its_question() {
+        let o = ProductOut {
+            settled: vec!["Round to cents".into()],
+            needs_user: "10 % or 15 %?".into(),
+            findings: vec!["  ".into(), "Asks for\n a currency".into()],
+            ..Default::default()
+        };
+        let auto = product_call(&o, false);
+        assert_eq!(auto.settled, ["Round to cents"]);
+        assert_eq!(auto.findings, ["Asks for a currency"]);
+        assert_eq!(auto.ask, "10 % or 15 %?");
+        let manual = product_call(&o, true);
+        assert!(manual.settled.is_empty());
+        assert_eq!(manual.confirm, ["Round to cents"]);
+        assert_eq!(
+            manual.ask,
+            "10 % or 15 %?\n\nAlso yours to confirm (manual mode):\n- Round to cents"
+        );
+        let clear = product_call(&ProductOut::default(), true);
+        assert_eq!(clear, ProductCall::default());
+    }
+
+    #[tokio::test]
+    async fn a_product_head_that_refuses_gets_one_retry_and_its_cost_counts_by_role() {
+        for (tag, refusals) in [("product-refused-once", 1), ("product-refused-twice", 2)] {
+            let prompts = Prompts::default();
+            let seen = prompts.clone();
+            let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+            worker.product = Box::new(move |n, i| {
+                seen.lock().unwrap().push(product_prompt(i));
+                let mut o = product_ok();
+                o.env.cost_usd = 0.25;
+                if n < refusals {
+                    o.env.result = "I can't help with that request.".into();
+                }
+                Ok(o)
+            });
+            let (st, _, p, t, dir) = setup(tag, worker, "normal").await;
+            let done = settle(&st, t).await;
+            let prompts = sent(&prompts);
+            assert_eq!(prompts.len(), 2, "{tag}");
+            assert!(!prompts[0].contains(detect::RETRY_REFUSAL));
+            assert!(
+                prompts[1].contains(&format!("{}: the agent declined", detect::RETRY_REFUSAL)),
+                "{}",
+                prompts[1]
+            );
+            if refusals == 1 {
+                assert_eq!(done.state, "done", "{tag}");
+                assert_eq!(done.review_round, 2, "the retry spent a round");
+            } else {
+                assert_eq!(done.state, "blocked", "{tag}");
+                assert!(
+                    done.outcome.starts_with(&format!(
+                        "Product head run {}: the agent declined",
+                        detect::BLOCK_REFUSAL
+                    )),
+                    "{}",
+                    done.outcome
+                );
+                assert!(product_events(&st, t).await.is_empty());
+                assert!(runs_of(&st, p, "architect").await.is_empty());
+            }
+            let rows = st.store.usage_rows(p, None, None).await.unwrap();
+            let s = usage::summarize(&rows, &HashMap::new(), None, None);
+            let role = s
+                .by_role
+                .iter()
+                .find(|r| r.role == "product_head")
+                .expect("product head usage");
+            assert_eq!(role.totals.runs, 2);
+            assert!((role.totals.cost_usd - 0.5).abs() < 1e-9);
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -6474,18 +7318,29 @@ mod tests {
         let (st, _repo, _, t, dir) = setup("limit-architect", worker, "normal").await;
         let task = paused_by_tick(&st, t).await;
         assert_eq!(task.pause_reason, format!("limit|{}", secs * 1000));
+        // The product head's review came first and stays; the limit cut the architect after it.
         assert_eq!(
             events(&st, t).await,
-            [ev(
-                "limit",
-                &format!("limit|{}|{}", secs * 1000, limit_text(secs))
-            )]
+            [
+                ev("product", "Product head: the task follows the request"),
+                ev(
+                    "limit",
+                    &format!("limit|{}|{}", secs * 1000, limit_text(secs))
+                )
+            ]
         );
         assert!(!st.store.resumed_since_build(t).await.unwrap());
 
         lift(&st, t).await;
         assert_eq!(settle(&st, t).await.state, "done");
         assert_eq!(cut.seen_by(t), [false]);
+        let worker_runs: Vec<String> =
+            sqlx::query_scalar("SELECT role FROM runs WHERE task_id = ? AND role = 'product_head'")
+                .bind(t)
+                .fetch_all(&st.store.pool)
+                .await
+                .unwrap();
+        assert_eq!(worker_runs.len(), 1, "the product head is not asked again");
         let _ = std::fs::remove_dir_all(dir);
     }
 

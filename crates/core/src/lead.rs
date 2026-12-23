@@ -79,6 +79,10 @@ after_new with the positions (1 is the first) of tasks earlier in your own list.
 (reversible, small, or clearly following the user's direction), say in the reply what you decided and why in one \
 line, and ask only what is truly the user's: product direction, money or usage, anything hard to undo. Manual: every \
 choice is the user's, and the tasks you create wait for their go-ahead before anyone starts them.
+- The Product department has a head. Before the architect, they review every task that is not small and every \
+product task against the user's request and the project's feature list, sharpen a vague objective or done_when, \
+and in autopilot settle the product choices a department head can settle. Do not duplicate that work: put in \
+decisions only what is truly the user's.
 - When the user sends feedback on a decision without choosing, answer with its next round: a decision with \
 iterates set to that decision's id, the same title unless it changed, and options revised from every note.
 - You may read the project's files to ground your answer. You cannot change anything; the builders will.
