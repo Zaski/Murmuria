@@ -1033,13 +1033,33 @@ pub struct TaskPatch {
 
 pub trait PipelineStore: Clone + Send + Sync + 'static {
     fn runnable_projects(&self) -> impl Future<Output = Result<Vec<Project>, sqlx::Error>> + Send;
-    /// Take the project's next task in one atomic step: it becomes working, and no other caller can take it, or
-    /// any task of the same project, until it leaves working.
-    fn claim_next(
+    /// Take the project's next task (or only the task `only`) in one atomic step: it becomes working, and no other
+    /// caller can take it, or any task of the same project, until it leaves working. A task named in `only` is not
+    /// held back by a short retry pause, but still by a provider limit's pause, its dependencies, a task already
+    /// working in the project and the owner's go-ahead.
+    fn claim_task(
         &self,
         project: i64,
         now: i64,
+        only: Option<i64>,
     ) -> impl Future<Output = Result<Option<Task>, sqlx::Error>> + Send;
+    /// Delete a task that is not working (nor has a working subtask), in one step so nothing can claim it in
+    /// between. Its dependencies and findings go with it; its runs, processes, lessons and backlog entries stay,
+    /// unlinked. None when there was no such task to delete.
+    fn delete_task(
+        &self,
+        id: i64,
+    ) -> impl Future<Output = Result<Option<Task>, sqlx::Error>> + Send;
+    /// The tasks that wait for this one: (id, title), by id.
+    fn dependents(
+        &self,
+        id: i64,
+    ) -> impl Future<Output = Result<Vec<(i64, String)>, sqlx::Error>> + Send;
+    /// The tasks this one waits for that are neither done nor cancelled, by id.
+    fn unmet_dependencies(
+        &self,
+        id: i64,
+    ) -> impl Future<Output = Result<Vec<i64>, sqlx::Error>> + Send;
     /// Tasks left working by a stop or a crash go back to the queue.
     fn requeue_working(&self) -> impl Future<Output = Result<u64, sqlx::Error>> + Send;
     fn task(&self, id: i64) -> impl Future<Output = Result<Option<Task>, sqlx::Error>> + Send;
@@ -1185,14 +1205,22 @@ impl PipelineStore for Sqlite {
             .await
     }
 
-    async fn claim_next(&self, project: i64, now: i64) -> Result<Option<Task>, sqlx::Error> {
+    async fn claim_task(
+        &self,
+        project: i64,
+        now: i64,
+        only: Option<i64>,
+    ) -> Result<Option<Task>, sqlx::Error> {
         // One statement, so SQLite runs the choice and the change as one write: two callers cannot both win.
         sqlx::query_as(
             "UPDATE tasks SET state = 'working', stage = 'preparing', paused_until = NULL, pause_reason = '',
                               updated_at = ?2, state_changed_at = ?2
              WHERE state = 'todo' AND id = (
                SELECT t.id FROM tasks t WHERE t.project_id = ?1 AND t.state = 'todo'
-                 AND t.stage <> 'proposed' AND (t.paused_until IS NULL OR t.paused_until <= ?2)
+                 AND (?3 IS NULL OR t.id = ?3)
+                 AND t.stage <> 'proposed'
+                 AND (t.paused_until IS NULL OR t.paused_until <= ?2
+                      OR (?3 IS NOT NULL AND t.pause_reason NOT LIKE 'limit|%'))
                  AND NOT EXISTS (SELECT 1 FROM tasks w WHERE w.project_id = t.project_id AND w.state = 'working')
                  AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks o ON o.id = d.depends_on
                                  WHERE d.task_id = t.id AND o.state NOT IN ('done', 'cancelled'))
@@ -1201,7 +1229,39 @@ impl PipelineStore for Sqlite {
         )
         .bind(project)
         .bind(now)
+        .bind(only)
         .fetch_optional(&self.pool)
+        .await
+    }
+
+    async fn delete_task(&self, id: i64) -> Result<Option<Task>, sqlx::Error> {
+        sqlx::query_as(
+            "DELETE FROM tasks WHERE id = ?1 AND state <> 'working'
+               AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = ?1 AND c.state = 'working')
+             RETURNING *",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    async fn dependents(&self, id: i64) -> Result<Vec<(i64, String)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT t.id, t.title FROM task_dependencies d JOIN tasks t ON t.id = d.task_id
+             WHERE d.depends_on = ? ORDER BY t.id",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    async fn unmet_dependencies(&self, id: i64) -> Result<Vec<i64>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT o.id FROM task_dependencies d JOIN tasks o ON o.id = d.depends_on
+             WHERE d.task_id = ? AND o.state NOT IN ('done', 'cancelled') ORDER BY o.id",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
         .await
     }
 
@@ -1658,6 +1718,76 @@ async fn worktree(
     Ok((path, branch))
 }
 
+/// Remove a task's worktree and its local branch (`-D`: a done task's branch may not be merged; the remote is
+/// never touched). Safe to repeat: a task that never had a worktree or a branch gives nothing to do. Returns what
+/// could not be cleaned, for the owner; never fails.
+pub async fn remove_worktree(
+    folder: Option<&Path>,
+    root: &Path,
+    project: i64,
+    task: &Task,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let path = root
+        .join(format!("p{project}"))
+        .join(format!("t{}", task.id));
+    let repo = match folder {
+        Some(f) if f.is_dir() && is_repo(f).await => Some(f),
+        _ => None,
+    };
+    if std::fs::symlink_metadata(&path).is_ok() {
+        let p = path.to_string_lossy().to_string();
+        let removed = match repo {
+            Some(f) => git(f, &["worktree", "remove", "--force", &p]).await.is_ok(),
+            None => false,
+        };
+        if !removed {
+            set_writable(&path);
+            if let Err(e) = std::fs::remove_dir_all(&path) {
+                warnings.push(format!(
+                    "The worktree folder {} could not be removed: {e}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let Some(folder) = repo else {
+        if !task.branch.is_empty() {
+            warnings.push(format!(
+                "The project folder is not a Git repository now, so the branch {} was left as it is",
+                task.branch
+            ));
+        }
+        return warnings;
+    };
+    let _ = git(folder, &["worktree", "prune"]).await;
+    let branch = if task.branch.is_empty() {
+        branch_name(task)
+    } else {
+        task.branch.clone()
+    };
+    let exists = git(
+        folder,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
+    .await
+    .is_ok();
+    if exists {
+        if let Err(e) = git(folder, &["branch", "-D", &branch]).await {
+            warnings.push(format!("The branch {branch} could not be deleted: {e}"));
+        }
+    } else if !task.branch.is_empty() {
+        // The task recorded a branch that is gone: someone removed it by hand.
+        warnings.push(format!("The branch {branch} no longer existed"));
+    }
+    warnings
+}
+
 /// A linked path as given in `worktree.links`, or None when it is empty or climbs out of the folder.
 fn clean_link(rel: &str) -> Option<&str> {
     let rel = rel.trim().trim_matches(['/', '\\']);
@@ -1837,7 +1967,7 @@ impl Pipeline {
         self.wake.notify_one();
     }
 
-    fn running_in(&self, project: i64) -> bool {
+    pub fn running_in(&self, project: i64) -> bool {
         self.running
             .lock()
             .map(|r| r.values().any(|p| *p == project))
@@ -1886,22 +2016,32 @@ pub async fn tick<S: crate::api::Store>(st: &crate::api::AppState<S>) {
         if hold_for_caps(st, p.id).await {
             continue;
         }
-        if let Ok(Some(task)) = st.store.claim_next(p.id, now_ms()).await {
-            crate::steps::note(format!("task {} claimed (project {})", task.id, p.id));
-            if let Ok(mut r) = st.pipeline.running.lock() {
-                r.insert(task.id, p.id);
-            }
-            let st2 = st.clone();
-            tokio::spawn(async move {
-                let id = task.id;
-                run_task(&st2, &p, task).await;
-                if let Ok(mut r) = st2.pipeline.running.lock() {
-                    r.remove(&id);
-                }
-                st2.pipeline.kick();
-            });
+        if let Ok(Some(task)) = st.store.claim_task(p.id, now_ms(), None).await {
+            launch(st, p, task);
         }
     }
+}
+
+/// Run a task just claimed: it counts as running until its agents are done, and the scheduler looks again then.
+pub fn launch<S: crate::api::Store>(st: &crate::api::AppState<S>, p: Project, task: Task) {
+    crate::steps::note(format!("task {} claimed (project {})", task.id, p.id));
+    if let Ok(mut r) = st.pipeline.running.lock() {
+        r.insert(task.id, p.id);
+    }
+    let st2 = st.clone();
+    tokio::spawn(async move {
+        let id = task.id;
+        run_task(&st2, &p, task).await;
+        if let Ok(mut r) = st2.pipeline.running.lock() {
+            r.remove(&id);
+        }
+        st2.pipeline.kick();
+    });
+}
+
+/// The scheduler's limit on tasks running at once, over all projects.
+pub fn parallel_full(pipeline: &Pipeline) -> bool {
+    pipeline.count() >= MAX_PARALLEL
 }
 
 /// Whether the project's usage cap stops its tasks now. Its waiting tasks carry the reason, so the panel shows it;
@@ -4266,20 +4406,20 @@ mod tests {
         })
         .await
         .unwrap();
-        let first = db.claim_next(p, now_ms()).await.unwrap().unwrap();
+        let first = db.claim_task(p, now_ms(), None).await.unwrap().unwrap();
         assert_eq!(first.title, "Primero");
         let did = db
             .ask_for_task(&first, "builder", &Question::new("¿Sí?", None))
             .await
             .unwrap();
         assert!(
-            db.claim_next(p, now_ms()).await.unwrap().is_none(),
+            db.claim_task(p, now_ms(), None).await.unwrap().is_none(),
             "the next task waits for the blocked one"
         );
         db.release_blocked(did, "The owner decided: Sí")
             .await
             .unwrap();
-        let again = db.claim_next(p, now_ms()).await.unwrap().unwrap();
+        let again = db.claim_task(p, now_ms(), None).await.unwrap().unwrap();
         assert_eq!(again.id, first.id);
         assert!(again.objective.ends_with("The owner decided: Sí"));
         assert!(
@@ -4579,7 +4719,7 @@ mod tests {
         let tries: Vec<_> = (0..8)
             .map(|_| {
                 let store = st.store.clone();
-                tokio::spawn(async move { store.claim_next(p, now).await.unwrap() })
+                tokio::spawn(async move { store.claim_task(p, now, None).await.unwrap() })
             })
             .collect();
         let mut won = Vec::new();
@@ -4595,7 +4735,7 @@ mod tests {
         );
         assert_eq!(st.store.task(t).await.unwrap().unwrap().state, "working");
         assert!(
-            st.store.claim_next(p, now).await.unwrap().is_none(),
+            st.store.claim_task(p, now, None).await.unwrap().is_none(),
             "nothing else in the project starts while one task works"
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -5004,6 +5144,471 @@ mod tests {
         );
         cap(&st, None, 100.0, None).await;
         assert_eq!(settle(&st, t).await.state, "done");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- deleting a task and starting one now ----
+
+    use axum::http::StatusCode;
+
+    /// One request to the real router.
+    async fn http(st: &AppState<Sqlite>, method: &str, uri: &str) -> (StatusCode, Value) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .expect("request");
+        let res = crate::api::router(st.clone())
+            .oneshot(req)
+            .await
+            .expect("response");
+        let status = res.status();
+        let bytes = res.into_body().collect().await.expect("body").to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// Another small task in the project, waiting for `after`.
+    async fn add_task(st: &AppState<Sqlite>, p: i64, title: &str, after: Vec<i64>) -> i64 {
+        st.store
+            .record_lead_turn(LeadTurn {
+                project_id: p,
+                reply: "Otra".into(),
+                request: "Otra cosa".into(),
+                tasks: vec![NewTask {
+                    title: title.into(),
+                    objective: "Otra".into(),
+                    done_when: "Hecha".into(),
+                    size: "small".into(),
+                    after_tasks: after,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        st.store
+            .tasks(p)
+            .await
+            .unwrap()
+            .iter()
+            .map(|t| t.id)
+            .max()
+            .unwrap()
+    }
+
+    /// Wait, without the scheduler, until the task leaves the pipeline.
+    async fn finish(st: &AppState<Sqlite>, t: i64) -> Task {
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let task = st.store.task(t).await.unwrap().unwrap();
+            let busy = st.pipeline.running.lock().unwrap().contains_key(&t);
+            if !busy && task.state != "working" {
+                return task;
+            }
+        }
+        panic!("the task did not finish");
+    }
+
+    fn task_branches(repo: &Path) -> String {
+        sh(
+            repo,
+            &["branch", "--list", "task/*", "--format=%(refname:short)"],
+        )
+    }
+
+    async fn count(st: &AppState<Sqlite>, sql: &'static str, id: i64) -> i64 {
+        sqlx::query_scalar(sql)
+            .bind(id)
+            .fetch_one(&st.store.pool)
+            .await
+            .unwrap()
+    }
+
+    /// A task built and committed on its own branch (unmerged), then put in `state`, with a task waiting for it,
+    /// is deleted with its worktree and branch; what waited is released and listed, its runs are kept.
+    async fn deletes_in_state(tag: &str, state: &str) {
+        let (st, repo, p, t, dir) = setup(tag, ok_build(), "small").await;
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "done");
+        let wt = dir
+            .join("worktrees")
+            .join(format!("p{p}"))
+            .join(format!("t{t}"));
+        assert!(wt.is_dir() && task_branches(&repo).contains(&done.branch));
+        let runs = count(&st, "SELECT count(*) FROM runs WHERE task_id = ?", t).await;
+        assert!(runs > 0);
+        let next = add_task(&st, p, "Después", vec![t]).await;
+        let mut decision = None;
+        if state == "blocked" {
+            let task = st.store.task(t).await.unwrap().unwrap();
+            decision = Some(
+                st.store
+                    .ask_for_task(&task, "builder", &Question::new("¿Sí?", None))
+                    .await
+                    .unwrap(),
+            );
+        } else {
+            st.store.set_task_state(t, state).await.unwrap();
+        }
+        assert_eq!(st.store.task(t).await.unwrap().unwrap().state, state);
+
+        let (status, body) = http(&st, "DELETE", &format!("/api/tasks/{t}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["deleted"], json!(t));
+        assert_eq!(
+            body["dependents"],
+            json!([{"id": next, "title": "Después"}])
+        );
+        assert_eq!(body["blocked_by_decision"], json!(decision));
+        assert_eq!(body["cleanup_warnings"], json!([]));
+        assert!(st.store.task(t).await.unwrap().is_none(), "the row is gone");
+        assert!(!wt.exists(), "the worktree is gone");
+        assert_eq!(task_branches(&repo), "", "the branch is gone");
+        assert!(
+            !sh(&repo, &["worktree", "list"]).contains(&format!("t{t}")),
+            "git forgot the worktree too"
+        );
+        assert!(
+            st.store.unmet_dependencies(next).await.unwrap().is_empty(),
+            "the task that waited for it is free"
+        );
+        assert_eq!(
+            count(
+                &st,
+                "SELECT count(*) FROM task_dependencies WHERE depends_on = ?",
+                t
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            count(&st, "SELECT count(*) FROM findings WHERE task_id = ?", t).await,
+            0
+        );
+        assert_eq!(
+            count(
+                &st,
+                "SELECT count(*) FROM runs WHERE task_id IS NULL AND project_id = ?",
+                p
+            )
+            .await,
+            runs,
+            "its runs stay, unlinked, so the cost history is kept"
+        );
+        if let Some(d) = decision {
+            assert!(
+                st.store.decision(d).await.unwrap().is_some(),
+                "the owner's decision is left for the owner"
+            );
+        }
+        let (again, body) = http(&st, "DELETE", &format!("/api/tasks/{t}")).await;
+        assert_eq!(
+            (again, body["code"].as_str()),
+            (StatusCode::NOT_FOUND, Some("not_found"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_queued_task_is_deleted_with_its_worktree_and_branch() {
+        deletes_in_state("del-todo", "todo").await;
+    }
+
+    #[tokio::test]
+    async fn a_paused_task_is_deleted_with_its_worktree_and_branch() {
+        deletes_in_state("del-paused", "paused").await;
+    }
+
+    #[tokio::test]
+    async fn a_blocked_task_is_deleted_and_its_decision_stays() {
+        deletes_in_state("del-blocked", "blocked").await;
+    }
+
+    #[tokio::test]
+    async fn a_task_waiting_for_the_user_is_deleted() {
+        deletes_in_state("del-waiting", "waiting_user").await;
+    }
+
+    #[tokio::test]
+    async fn a_done_task_is_deleted_even_with_its_branch_unmerged() {
+        deletes_in_state("del-done", "done").await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_task_is_deleted_with_its_worktree_and_branch() {
+        deletes_in_state("del-cancelled", "cancelled").await;
+    }
+
+    #[tokio::test]
+    async fn a_working_task_is_not_deleted_and_keeps_its_worktree_and_branch() {
+        let (st, repo, p, t, dir) = setup("del-working", ok_build(), "small").await;
+        // Claimed, with its worktree made, but no agent moves it on: the state stays working.
+        let task = st
+            .store
+            .claim_task(p, now_ms(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let (wt, branch) = worktree(&repo, &st.pipeline.worktrees, p, &task, &[])
+            .await
+            .unwrap();
+        let (status, body) = http(&st, "DELETE", &format!("/api/tasks/{t}")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "task_running");
+        assert!(!body["error"].as_str().unwrap().is_empty());
+        assert!(st.store.task(t).await.unwrap().is_some());
+        assert!(wt.is_dir() && task_branches(&repo).contains(&branch));
+
+        // Still in the pipeline's hands (finishing a commit, say) though no longer working: refused too.
+        st.store.set_task_state(t, "done").await.unwrap();
+        st.pipeline.running.lock().unwrap().insert(t, p);
+        let (status, body) = http(&st, "DELETE", &format!("/api/tasks/{t}")).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::CONFLICT, Some("task_running"))
+        );
+        assert!(wt.is_dir());
+        st.pipeline.running.lock().unwrap().clear();
+        let (status, _) = http(&st, "DELETE", &format!("/api/tasks/{t}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!wt.exists() && task_branches(&repo).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_task_that_never_started_is_deleted_without_warnings() {
+        let (st, repo, _, t, dir) = setup("del-fresh", ok_build(), "small").await;
+        let (status, body) = http(&st, "DELETE", &format!("/api/tasks/{t}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["cleanup_warnings"], json!([]));
+        assert_eq!(body["dependents"], json!([]));
+        assert_eq!(body["blocked_by_decision"], Value::Null);
+        assert_eq!(
+            sh(&repo, &["log", "--format=%s"]),
+            "Start",
+            "the project is untouched"
+        );
+        let (status, _) = http(&st, "DELETE", "/api/tasks/9999").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_branch_removed_by_hand_is_a_warning_not_a_failure() {
+        let (st, repo, p, t, dir) = setup("del-gone", ok_build(), "small").await;
+        let done = settle(&st, t).await;
+        let wt = dir
+            .join("worktrees")
+            .join(format!("p{p}"))
+            .join(format!("t{t}"));
+        sh(
+            &repo,
+            &["worktree", "remove", "--force", &wt.to_string_lossy()],
+        );
+        sh(&repo, &["branch", "-D", &done.branch]);
+        let (status, body) = http(&st, "DELETE", &format!("/api/tasks/{t}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let warnings = body["cleanup_warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{body}");
+        assert!(warnings[0].as_str().unwrap().contains(&done.branch));
+        assert!(
+            st.store.task(t).await.unwrap().is_none(),
+            "the deletion stands"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_queued_task_starts_now_ahead_of_the_queue() {
+        let (st, _, p, first, dir) = setup("run-now", ok_build(), "small").await;
+        let later = add_task(&st, p, "Segunda", vec![]).await;
+        assert!(later > first);
+        // The scheduler does not run here: only the endpoint starts it.
+        let (status, body) = http(&st, "POST", &format!("/api/tasks/{later}/run")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            (body["id"].as_i64(), body["state"].as_str()),
+            (Some(later), Some("working"))
+        );
+        let done = finish(&st, later).await;
+        assert_eq!(done.state, "done");
+        assert!(!done.branch.is_empty());
+        assert_eq!(
+            st.store.task(first).await.unwrap().unwrap().state,
+            "todo",
+            "the older task is still waiting its turn"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn starting_now_ignores_a_short_retry_pause_but_not_a_limit() {
+        let (st, _, p, t, dir) = setup("run-pause", ok_build(), "small").await;
+        let pause = |reason: &str| TaskPatch {
+            paused_until: Some(Some(now_ms() + 10 * 60_000)),
+            pause_reason: Some(reason.into()),
+            ..Default::default()
+        };
+        st.store.patch_task(t, pause("limit|1")).await.unwrap();
+        let (status, body) = http(&st, "POST", &format!("/api/tasks/{t}/run")).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::CONFLICT, Some("provider_limit"))
+        );
+        assert!(body["until"].as_i64().unwrap() > now_ms());
+        assert!(
+            st.store
+                .claim_task(p, now_ms(), Some(t))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        st.store.patch_task(t, pause("stalled")).await.unwrap();
+        assert!(
+            st.store
+                .claim_task(p, now_ms(), None)
+                .await
+                .unwrap()
+                .is_none(),
+            "the scheduler still waits out the pause"
+        );
+        let (status, body) = http(&st, "POST", &format!("/api/tasks/{t}/run")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(finish(&st, t).await.state, "done");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn refused(st: &AppState<Sqlite>, t: i64, code: &str) -> Value {
+        let (status, body) = http(st, "POST", &format!("/api/tasks/{t}/run")).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::CONFLICT, Some(code)),
+            "{body}"
+        );
+        assert!(!body["error"].as_str().unwrap_or_default().is_empty());
+        assert_ne!(st.store.task(t).await.unwrap().unwrap().state, "working");
+        body
+    }
+
+    #[tokio::test]
+    async fn starting_now_says_why_a_task_cannot_start() {
+        let (st, repo, p, t, dir) = setup("run-refused", ok_build(), "small").await;
+        let (status, _) = http(&st, "POST", "/api/tasks/9999/run").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        st.store.set_task_state(t, "paused").await.unwrap();
+        refused(&st, t, "not_queued").await;
+        st.store.set_task_state(t, "todo").await.unwrap();
+
+        st.store
+            .patch_task(
+                t,
+                TaskPatch {
+                    stage: Some("proposed".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        refused(&st, t, "awaiting_approval").await;
+        st.store.approve(t).await.unwrap().unwrap();
+
+        let waits = add_task(&st, p, "Después", vec![t]).await;
+        let body = refused(&st, waits, "dependencies").await;
+        assert_eq!(body["dependencies"], json!([t]));
+
+        let set_folder = |folder: PathBuf| {
+            let pool = st.store.pool.clone();
+            async move {
+                sqlx::query("UPDATE projects SET folder = ? WHERE id = ?")
+                    .bind(folder.to_string_lossy().to_string())
+                    .bind(p)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        };
+        set_folder(dir.join("missing")).await;
+        refused(&st, t, "no_folder").await;
+        set_folder(repo.clone()).await;
+
+        st.store.set_autorun(Some(p), false).await.unwrap();
+        refused(&st, t, "project_paused").await;
+        st.store.set_autorun(Some(p), true).await.unwrap();
+        panic(&st).await;
+        refused(&st, t, "project_paused").await;
+        st.store.set_autorun(Some(p), true).await.unwrap();
+
+        let (limit, _) = usage::hit(&st.limits, "claude", "rate limit", now_ms());
+        let body = refused(&st, t, "provider_limit").await;
+        assert_eq!(body["until"], json!(limit.until));
+        st.limits.lock().unwrap().clear();
+
+        spent(&st, p, 6.0).await;
+        budget(&st, None, Some(10.0)).await;
+        cap(&st, None, 50.0, None).await;
+        let body = refused(&st, t, "cap").await;
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("weekly|60|50|"),
+            "{body}"
+        );
+        cap(&st, None, 100.0, None).await;
+
+        // Another task of the project is working.
+        let other = add_task(&st, p, "Otra", vec![]).await;
+        st.store
+            .claim_task(p, now_ms(), Some(other))
+            .await
+            .unwrap()
+            .unwrap();
+        refused(&st, t, "project_busy").await;
+        st.store.set_task_state(other, "cancelled").await.unwrap();
+
+        // As many tasks as allowed run in other projects.
+        for fake in 0..MAX_PARALLEL as i64 {
+            st.pipeline
+                .running
+                .lock()
+                .unwrap()
+                .insert(90_000 + fake, 90_000);
+        }
+        refused(&st, t, "parallel_full").await;
+        st.pipeline.running.lock().unwrap().clear();
+
+        assert_eq!(st.pipeline.count(), 0, "nothing was started by a refusal");
+        let (status, body) = http(&st, "POST", &format!("/api/tasks/{t}/run")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(finish(&st, t).await.state, "done");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn two_owners_starting_one_task_at_once_start_it_once() {
+        let (st, _, _, t, dir) = setup("run-race", ok_build(), "small").await;
+        let uri = format!("/api/tasks/{t}/run");
+        let ((a, _), (b, body)) = tokio::join!(http(&st, "POST", &uri), http(&st, "POST", &uri));
+        let mut got = [a, b];
+        got.sort();
+        assert_eq!(got, [StatusCode::OK, StatusCode::CONFLICT], "{body}");
+        assert_eq!(finish(&st, t).await.state, "done");
+        let builds = count(
+            &st,
+            "SELECT count(*) FROM runs WHERE role = 'builder' AND task_id = ?",
+            t,
+        )
+        .await;
+        assert_eq!(builds, 1, "it ran once");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

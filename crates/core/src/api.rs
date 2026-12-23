@@ -146,7 +146,11 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
             get(list_messages::<S>).post(send_message::<S>),
         )
         .route("/api/projects/{id}/tasks", get(list_tasks::<S>))
-        .route("/api/tasks/{id}", patch(update_task::<S>))
+        .route(
+            "/api/tasks/{id}",
+            patch(update_task::<S>).delete(delete_task::<S>),
+        )
+        .route("/api/tasks/{id}/run", post(run_task_now::<S>))
         .route("/api/tasks/{id}/findings", get(task_findings::<S>))
         .route("/api/panic", post(panic::<S>))
         .route(
@@ -993,6 +997,235 @@ async fn update_task<S: Store>(
     st.emit("projects", t.project_id, json!({}));
     st.pipeline.kick();
     Ok(Json(t))
+}
+
+fn task_running() -> Failure {
+    fail(
+        StatusCode::CONFLICT,
+        "task_running",
+        "This task is running: pause or cancel it first, then delete it",
+        None,
+    )
+}
+
+/// Delete a task that is not running, with its worktree and local branch. What waited for it is listed (and no
+/// longer waits); the decision it waited for, if any, stays for the owner. A Git cleanup that fails does not undo
+/// the deletion: it comes back in `cleanup_warnings`.
+async fn delete_task<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, Failure> {
+    let task = st
+        .store
+        .task(id)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    let in_pipeline = st
+        .pipeline
+        .running
+        .lock()
+        .map(|r| r.contains_key(&id))
+        .unwrap_or(true);
+    if task.state == "working" || in_pipeline {
+        return Err(task_running());
+    }
+    let dependents = st.store.dependents(id).await.map_err(database)?;
+    crate::claude::kill_one(&st.pipeline.procs, id);
+    // The condition is checked again in the same statement that deletes, so a claim in between cannot slip through.
+    let Some(gone) = st.store.delete_task(id).await.map_err(database)? else {
+        return Err(match st.store.task(id).await.map_err(database)? {
+            Some(_) => task_running(),
+            None => not_found(),
+        });
+    };
+    let folder = st
+        .store
+        .project(gone.project_id)
+        .await
+        .map_err(database)?
+        .and_then(|p| p.folder)
+        .filter(|f| !f.trim().is_empty())
+        .map(std::path::PathBuf::from);
+    let warnings = pipeline::remove_worktree(
+        folder.as_deref(),
+        &st.pipeline.worktrees,
+        gone.project_id,
+        &gone,
+    )
+    .await;
+    crate::steps::note(format!("task {id} deleted (project {})", gone.project_id));
+    st.emit("tasks", gone.project_id, json!({}));
+    st.emit("projects", gone.project_id, json!({}));
+    if gone.blocked_by_decision.is_some() {
+        st.emit("decisions", gone.project_id, json!({}));
+    }
+    st.pipeline.kick();
+    Ok(Json(json!({
+        "deleted": id,
+        "dependents": dependents
+            .iter()
+            .map(|(id, title)| json!({"id": id, "title": title}))
+            .collect::<Vec<_>>(),
+        "blocked_by_decision": gone.blocked_by_decision,
+        "cleanup_warnings": warnings,
+    })))
+}
+
+/// Why a task cannot start now. Each reason has its own code, and the facts the panel shows beside it.
+#[derive(Debug, PartialEq)]
+enum NotNow {
+    NotQueued,
+    AwaitingApproval,
+    NoFolder,
+    ProjectPaused,
+    ProviderLimit { until: i64 },
+    Cap(crate::usage::Over),
+    Dependencies(Vec<i64>),
+    ProjectBusy,
+    ParallelFull,
+}
+
+impl NotNow {
+    fn code(&self) -> &'static str {
+        match self {
+            NotNow::NotQueued => "not_queued",
+            NotNow::AwaitingApproval => "awaiting_approval",
+            NotNow::NoFolder => "no_folder",
+            NotNow::ProjectPaused => "project_paused",
+            NotNow::ProviderLimit { .. } => "provider_limit",
+            NotNow::Cap(_) => "cap",
+            NotNow::Dependencies(_) => "dependencies",
+            NotNow::ProjectBusy => "project_busy",
+            NotNow::ParallelFull => "parallel_full",
+        }
+    }
+
+    fn message(&self) -> &'static str {
+        match self {
+            NotNow::NotQueued => "Only a task in the queue can start now",
+            NotNow::AwaitingApproval => "This task is waiting for the owner's go-ahead",
+            NotNow::NoFolder => "The project has no folder to work in",
+            NotNow::ProjectPaused => "The project is paused: switch it back on first",
+            NotNow::ProviderLimit { .. } => "The provider's usage limit is in force",
+            NotNow::Cap(_) => "The project has reached its usage cap",
+            NotNow::Dependencies(_) => "This task waits for other tasks that are not done",
+            NotNow::ProjectBusy => "Another task of this project is working",
+            NotNow::ParallelFull => "As many tasks as allowed are already running",
+        }
+    }
+}
+
+impl IntoResponse for NotNow {
+    fn into_response(self) -> Response {
+        let mut body = json!({"error": self.message(), "code": self.code()});
+        match &self {
+            NotNow::ProviderLimit { until } => body["until"] = json!(until),
+            NotNow::Cap(over) => {
+                body["detail"] = json!(over.detail());
+                body["resumes_at"] = json!(over.resumes_at);
+            }
+            NotNow::Dependencies(ids) => body["dependencies"] = json!(ids),
+            _ => {}
+        }
+        (StatusCode::CONFLICT, Json(body)).into_response()
+    }
+}
+
+/// Start a queued task now, ahead of the queue, when everything that would hold it back in the scheduler allows
+/// it: its go-ahead, the project's folder and switch, the provider's limit, the caps, its dependencies, the
+/// project's one task at a time and the overall limit. Otherwise a 409 says which.
+async fn run_task_now<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Task>, Response> {
+    let db = |e: sqlx::Error| database(e).into_response();
+    let task = st
+        .store
+        .task(id)
+        .await
+        .map_err(db)?
+        .ok_or_else(|| not_found().into_response())?;
+    let project = must_exist(&st, task.project_id)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let now = now_ms();
+    if let Some(why) = not_now(&st, &task, &project, now).await.map_err(db)? {
+        return Err(why.into_response());
+    }
+    let Some(claimed) = st
+        .store
+        .claim_task(project.id, now, Some(id))
+        .await
+        .map_err(db)?
+    else {
+        // Something changed since the checks (another claim, a dependency): say what holds it now.
+        let why = match st.store.task(id).await.map_err(db)? {
+            None => return Err(not_found().into_response()),
+            Some(t) => not_now(&st, &t, &project, now)
+                .await
+                .map_err(db)?
+                .unwrap_or(NotNow::ProjectBusy),
+        };
+        return Err(why.into_response());
+    };
+    crate::steps::note(format!("task {id} started now by the owner"));
+    pipeline::launch(&st, project, claimed.clone());
+    st.emit("tasks", claimed.project_id, json!({"task": claimed}));
+    st.emit("projects", claimed.project_id, json!({}));
+    Ok(Json(claimed))
+}
+
+/// The first reason, in a fixed order, why the task cannot start now; None when nothing holds it.
+async fn not_now<S: Store>(
+    st: &AppState<S>,
+    task: &Task,
+    project: &Project,
+    now: i64,
+) -> Result<Option<NotNow>, sqlx::Error> {
+    if task.state != "todo" {
+        return Ok(Some(NotNow::NotQueued));
+    }
+    if task.stage == "proposed" {
+        return Ok(Some(NotNow::AwaitingApproval));
+    }
+    let folder = project.folder.as_deref().unwrap_or_default().trim();
+    if folder.is_empty() || !std::path::Path::new(folder).is_dir() {
+        return Ok(Some(NotNow::NoFolder));
+    }
+    if !project.autorun {
+        return Ok(Some(NotNow::ProjectPaused));
+    }
+    if let Some(limit) = crate::usage::active(&st.limits, "claude", now) {
+        return Ok(Some(NotNow::ProviderLimit { until: limit.until }));
+    }
+    // A pause the task got from the provider's limit holds it even when the limit itself was not kept (a restart).
+    if task.pause_reason.starts_with("limit|")
+        && let Some(until) = task.paused_until.filter(|u| *u > now)
+    {
+        return Ok(Some(NotNow::ProviderLimit { until }));
+    }
+    if let Some(over) = crate::usage::check(st, project.id, now).await {
+        return Ok(Some(NotNow::Cap(over)));
+    }
+    let unmet = st.store.unmet_dependencies(task.id).await?;
+    if !unmet.is_empty() {
+        return Ok(Some(NotNow::Dependencies(unmet)));
+    }
+    let busy = st.pipeline.running_in(project.id)
+        || st
+            .store
+            .tasks(project.id)
+            .await?
+            .iter()
+            .any(|t| t.state == "working");
+    if busy {
+        return Ok(Some(NotNow::ProjectBusy));
+    }
+    if pipeline::parallel_full(&st.pipeline) {
+        return Ok(Some(NotNow::ParallelFull));
+    }
+    Ok(None)
 }
 
 /// What the owner said on a decision besides choosing: the general comment, then each starred or noted option.
@@ -2195,7 +2428,7 @@ mod tests {
             ("design", "lead")
         );
         // Proposed tasks are not claimed until the owner lets them go.
-        assert!(db.claim_next(id, now_ms()).await.unwrap().is_none());
+        assert!(db.claim_task(id, now_ms(), None).await.unwrap().is_none());
         let (status, _) = call(
             &app,
             "POST",
@@ -2205,7 +2438,10 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
-            db.claim_next(id, now_ms()).await.unwrap().map(|t| t.id),
+            db.claim_task(id, now_ms(), None)
+                .await
+                .unwrap()
+                .map(|t| t.id),
             Some(tasks[0].id)
         );
         // Back to autopilot: the rest go ahead.
