@@ -228,6 +228,8 @@ export class ApiFailure extends Error {
     public status: number,
     public code: string,
     public field: string | null,
+    /** The whole error body: some refusals carry their own facts beside the code. */
+    public body: Record<string, unknown> = {},
   ) {
     super(code);
   }
@@ -257,7 +259,7 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
   });
   if (!res.ok) {
     const e = await res.json().catch(() => ({}));
-    throw new ApiFailure(res.status, e.code ?? "internal", e.field ?? null);
+    throw new ApiFailure(res.status, e.code ?? "internal", e.field ?? null, e);
   }
   return res.status === 204 ? (undefined as T) : res.json();
 }
@@ -279,6 +281,10 @@ export const api = {
   /** Run again from the next round or from round 0. 409 `task_running` while it runs. */
   retryTask: (id: number, fromRoundZero = false) =>
     call<Task>("POST", `/api/tasks/${id}/retry`, { from_round_zero: fromRoundZero }),
+  /** Delete a task that is not running; what waited for it no longer waits. 409 `task_running` while it runs. */
+  deleteTask: (id: number) => call<{ deleted: number }>("DELETE", `/api/tasks/${id}`),
+  /** Start a queued task ahead of the queue. A 409 says why not: its `code` and the facts of that reason. */
+  runTaskNow: (id: number) => call<Task>("POST", `/api/tasks/${id}/run`),
   graph: (id: number) => call<Graph>("GET", `/api/projects/${id}/graph`),
   usageNow: () => call<Usage>("GET", "/api/usage"),
   panic: () => call<{ stopped: number }>("POST", "/api/panic"),

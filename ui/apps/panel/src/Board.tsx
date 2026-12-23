@@ -19,6 +19,8 @@ import {
   type Switches,
   switches,
 } from "./people";
+import { CardControls } from "./CardControls";
+import { dependentsOf, taskControls } from "./taskControls";
 
 type Column = TaskState | "proposed";
 const COLUMNS: Column[] = ["proposed", "todo", "working", "blocked", "paused", "done"];
@@ -362,15 +364,14 @@ export function TaskCard(props: { task: Task; links: Links; byId: Map<number, Ta
           <strong>{t("task.doneWhen")}:</strong> {task.done_when}
         </p>
       )}
-      {actions.length > 0 && (
-        <div className="actions">
-          {actions.map(([s, label]) => (
+      <CardControls task={task} controls={taskControls(task)} dependents={dependentsOf(task, l, byId)} refresh={refresh}>
+        {actions.length > 0 &&
+          actions.map(([s, label]) => (
             <button key={s} className="small" disabled={set.isPending} onClick={() => set.mutate(s)}>
               {label}
             </button>
           ))}
-        </div>
-      )}
+      </CardControls>
     </details>
   );
 }
