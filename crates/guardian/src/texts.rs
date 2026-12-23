@@ -46,6 +46,40 @@ pub struct Texts {
     pub low_memory: &'static str,
 }
 
+/// The tray menu's entries, top to bottom: the id its events use, or `None` for a separator.
+pub const MENU: [Option<&str>; 7] = [
+    Some("open"),
+    None,
+    Some("panic"),
+    Some("resume"),
+    Some("wait"),
+    None,
+    Some("quit"),
+];
+
+impl Texts {
+    /// The label of a tray menu item, by its id in [`MENU`].
+    pub fn label(&self, id: &str) -> Option<&'static str> {
+        Some(match id {
+            "open" => self.open,
+            "panic" => self.panic,
+            "resume" => self.resume,
+            "wait" => self.wait,
+            "quit" => self.quit,
+            _ => return None,
+        })
+    }
+
+    /// Every tray menu item with its label, in menu order without the separators: what the menu is built and
+    /// relabelled from.
+    pub fn menu_labels(&self) -> Vec<(&'static str, &'static str)> {
+        MENU.iter()
+            .flatten()
+            .filter_map(|id| Some((*id, self.label(id)?)))
+            .collect()
+    }
+}
+
 pub fn texts(lang: Lang) -> &'static Texts {
     match lang {
         Lang::Es => &ES,
@@ -102,6 +136,36 @@ mod tests {
             }
         }
         assert_ne!(texts(Lang::Es).panic, texts(Lang::En).panic);
+    }
+
+    #[test]
+    fn the_tray_menu_has_labels_in_spanish_and_english() {
+        let es = texts(Lang::Es).menu_labels();
+        let en = texts(Lang::En).menu_labels();
+        assert_eq!(
+            es,
+            [
+                ("open", "Abrir Murmuria"),
+                ("panic", "Pánico: congelar todo (Ctrl+Alt+Shift+M)"),
+                ("resume", "Reanudar"),
+                ("wait", "Esperar 10 minutos más"),
+                ("quit", "Salir (detiene todo lo que Murmuria lanzó)"),
+            ]
+        );
+        assert_eq!(
+            en,
+            [
+                ("open", "Open Murmuria"),
+                ("panic", "Panic: freeze everything (Ctrl+Alt+Shift+M)"),
+                ("resume", "Resume"),
+                ("wait", "Wait 10 more minutes"),
+                ("quit", "Quit (stops everything Murmuria started)"),
+            ]
+        );
+        // every menu item has a label, and switching the language changes each one
+        assert_eq!(es.len(), MENU.iter().flatten().count());
+        assert!(es.iter().zip(&en).all(|(e, n)| e.0 == n.0 && e.1 != n.1));
+        assert_eq!(texts(Lang::Es).label("separator"), None);
     }
 
     #[test]

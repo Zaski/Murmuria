@@ -20,10 +20,12 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, Wry};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
-use texts::{Lang, Texts, texts};
+use texts::{Lang, MENU, Texts, texts};
 
 /// How often the resource guard looks at memory.
 const TICK: Duration = Duration::from_secs(5);
+/// How often the tray asks the core for the panel's language.
+const LANGUAGE_TICK: Duration = Duration::from_secs(1);
 const TRAY: &str = "guardian";
 
 #[derive(Default)]
@@ -64,11 +66,8 @@ struct Guardian {
     texts: Mutex<&'static Texts>,
     /// The core, started as a child and started again if it dies; panic and the guard act on its work, never on it.
     core: Mutex<CoreSlot>,
-    open_item: MenuItem<Wry>,
-    panic_item: MenuItem<Wry>,
-    resume_item: MenuItem<Wry>,
-    wait_item: MenuItem<Wry>,
-    quit_item: MenuItem<Wry>,
+    /// The tray menu's items (separators left out), relabelled in place when the language changes.
+    items: Vec<MenuItem<Wry>>,
 }
 
 impl Guardian {
@@ -89,12 +88,23 @@ impl Guardian {
             }
             *current = t;
         }
-        let _ = self.open_item.set_text(t.open);
-        let _ = self.panic_item.set_text(t.panic);
-        let _ = self.resume_item.set_text(t.resume);
-        let _ = self.wait_item.set_text(t.wait);
-        let _ = self.quit_item.set_text(t.quit);
+        for (id, label) in t.menu_labels() {
+            if let Some(item) = self.item(id) {
+                let _ = item.set_text(label);
+            }
+        }
         true
+    }
+
+    fn item(&self, id: &str) -> Option<&MenuItem<Wry>> {
+        self.items.iter().find(|i| i.id().as_ref() == id)
+    }
+
+    /// Greys a tray menu item out, or back in.
+    fn enable(&self, id: &str, on: bool) {
+        if let Some(item) = self.item(id) {
+            let _ = item.set_enabled(on);
+        }
     }
 
     /// Locks taken together are always taken state first, then core.
@@ -151,7 +161,7 @@ fn press_panic(app: &AppHandle) {
         PanicAction::FreezeAll => {
             processes::freeze(&work);
             s.panic_frozen = work;
-            let _ = g.resume_item.set_enabled(true);
+            g.enable("resume", true);
             set_tooltip(app, g.texts().frozen);
         }
         PanicAction::KillAll => {
@@ -162,7 +172,7 @@ fn press_panic(app: &AppHandle) {
             let mode = s.guard.mode;
             s.guard = ResourceGuard::default(); // what was frozen is gone
             s.guard.mode = mode;
-            let _ = g.resume_item.set_enabled(false);
+            g.enable("resume", false);
             set_tooltip(app, g.texts().killed);
         }
     }
@@ -174,7 +184,7 @@ fn resume_after_panic(app: &AppHandle) {
     processes::resume(&s.panic_frozen);
     s.panic_frozen.clear();
     s.panic.resume();
-    let _ = g.resume_item.set_enabled(false);
+    g.enable("resume", false);
     set_tooltip(app, g.texts().idle);
 }
 
@@ -188,22 +198,9 @@ fn tick(app: &AppHandle) {
     keep_core_alive(app);
     watch_health(app);
     let g = app.state::<Guardian>();
-    let language_changed = panel_lang().is_some_and(|l| g.set_texts(texts(l)));
     let mut s = g.lock();
     if s.panic.is_active() {
-        // panic owns everything until the user resumes; only its words follow the language
-        if language_changed {
-            let t = g.texts();
-            set_tooltip(
-                app,
-                if s.panic_frozen.is_empty() {
-                    t.killed
-                } else {
-                    t.frozen
-                },
-            );
-        }
-        return;
+        return; // panic owns everything until the user resumes
     }
     let now = Instant::now();
     let roots = g.core_pid().map(processes::children).unwrap_or_default();
@@ -232,16 +229,41 @@ fn tick(app: &AppHandle) {
             }
         }
     }
-    let warning = s.guard.is_warning();
-    let _ = g.wait_item.set_enabled(warning);
-    let tip = if warning {
-        g.texts().low_memory
+    g.enable("wait", s.guard.is_warning());
+    set_tooltip(app, status_tip(g.texts(), &s));
+}
+
+/// What the tray's tooltip says about the guardian's state, in the menu's language.
+fn status_tip(t: &'static Texts, s: &State) -> &'static str {
+    if s.panic.is_active() {
+        if s.panic_frozen.is_empty() {
+            t.killed
+        } else {
+            t.frozen
+        }
+    } else if s.guard.is_warning() {
+        t.low_memory
     } else if !s.guard.frozen().is_empty() {
-        g.texts().guard_frozen
+        t.guard_frozen
     } else {
-        g.texts().idle
-    };
-    set_tooltip(app, tip);
+        t.idle
+    }
+}
+
+/// Follows the panel's language: a change in Settings relabels the tray menu and its tooltip in place within about
+/// a second, with nothing restarted. Apart from the resource guard's tick, so a slow look at memory or at the core's
+/// health never delays it.
+fn watch_language(app: &AppHandle) {
+    loop {
+        if let Some(lang) = panel_lang() {
+            let g = app.state::<Guardian>();
+            if g.set_texts(texts(lang)) {
+                let s = g.lock();
+                set_tooltip(app, status_tip(g.texts(), &s));
+            }
+        }
+        std::thread::sleep(LANGUAGE_TICK);
+    }
 }
 
 /// The core's port, from the `core.json` it writes in the data folder.
@@ -262,14 +284,19 @@ fn panel_lang() -> Option<Lang> {
     if status != 200 {
         return None;
     }
-    let settings: serde_json::Value = serde_json::from_str(&body).ok()?;
+    language_choice(&body).map(|c| Lang::from_choice(&c))
+}
+
+/// The `ui.language` value in the core's `GET /api/settings` answer (`es`, `en` or `system`).
+fn language_choice(body: &str) -> Option<String> {
+    let settings: serde_json::Value = serde_json::from_str(body).ok()?;
     let choice = settings
         .as_array()?
         .iter()
         .find(|s| s["key"] == "ui.language")?["value"]
         .as_str()?
         .to_owned();
-    Some(Lang::from_choice(&choice))
+    Some(choice)
 }
 
 /// A small request to the core on 127.0.0.1; the status code, when it answers.
@@ -478,23 +505,20 @@ fn main() {
             if let Err(e) = app.global_shortcut().register(shortcut) {
                 eprintln!("murmuria-guardian: Ctrl+Alt+Shift+M is taken by another program: {e}");
             }
-            let open = MenuItem::with_id(app, "open", t.open, true, None::<&str>)?;
-            let panic = MenuItem::with_id(app, "panic", t.panic, true, None::<&str>)?;
-            let resume_item = MenuItem::with_id(app, "resume", t.resume, false, None::<&str>)?;
-            let wait_item = MenuItem::with_id(app, "wait", t.wait, false, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", t.quit, true, None::<&str>)?;
-            let menu = Menu::with_items(
-                app,
-                &[
-                    &open,
-                    &PredefinedMenuItem::separator(app)?,
-                    &panic,
-                    &resume_item,
-                    &wait_item,
-                    &PredefinedMenuItem::separator(app)?,
-                    &quit,
-                ],
-            )?;
+            // Resume and Wait only light up when panic or the resource guard has something for them.
+            let menu = Menu::new(app)?;
+            let mut items = Vec::new();
+            for entry in MENU {
+                match entry.and_then(|id| Some((id, t.label(id)?))) {
+                    Some((id, label)) => {
+                        let on = !matches!(id, "resume" | "wait");
+                        let item = MenuItem::with_id(app, id, label, on, None::<&str>)?;
+                        menu.append(&item)?;
+                        items.push(item);
+                    }
+                    None => menu.append(&PredefinedMenuItem::separator(app)?)?,
+                }
+            }
             let icon = app
                 .default_window_icon()
                 .cloned()
@@ -522,11 +546,7 @@ fn main() {
                     started: Instant::now(),
                     misses: 0,
                 }),
-                open_item: open,
-                panic_item: panic,
-                resume_item,
-                wait_item,
-                quit_item: quit,
+                items,
             });
             // Opening Murmuria shows the panel; closing the window keeps the guardian in the tray.
             open_window(app.handle());
@@ -537,6 +557,8 @@ fn main() {
                     tick(&handle);
                 }
             });
+            let handle = app.handle().clone();
+            std::thread::spawn(move || watch_language(&handle));
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -551,4 +573,45 @@ fn main() {
             api.prevent_exit();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_language_comes_from_the_core_settings() {
+        let body = r#"[
+            {"key":"ui.theme","value":"dark","source":"global","inherited":"system"},
+            {"key":"ui.language","value":"en","source":"global","inherited":"system"}
+        ]"#;
+        assert_eq!(language_choice(body).as_deref(), Some("en"));
+        assert_eq!(
+            language_choice(r#"[{"key":"ui.theme","value":"dark"}]"#),
+            None
+        );
+        assert_eq!(language_choice("not json"), None);
+    }
+
+    #[test]
+    fn the_tooltip_follows_the_language() {
+        let s = State::default();
+        assert_eq!(status_tip(texts(Lang::Es), &s), texts(Lang::Es).idle);
+        let mut panicked = State::default();
+        panicked.panic.press(Instant::now());
+        panicked.panic_frozen = vec![1];
+        assert_eq!(
+            status_tip(texts(Lang::Es), &panicked),
+            texts(Lang::Es).frozen
+        );
+        assert_eq!(
+            status_tip(texts(Lang::En), &panicked),
+            texts(Lang::En).frozen
+        );
+        panicked.panic_frozen.clear();
+        assert_eq!(
+            status_tip(texts(Lang::En), &panicked),
+            texts(Lang::En).killed
+        );
+    }
 }
