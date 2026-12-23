@@ -206,6 +206,7 @@ impl ClaudeLead {
             idle_timeout: None,
             track: Some((&self.procs, -input.project_id)),
             what: format!("lead of project {}", input.project_id),
+            env: vec![],
         })
         .await?;
         let out = env_to_output(env);

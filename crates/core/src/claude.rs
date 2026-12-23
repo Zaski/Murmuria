@@ -344,6 +344,8 @@ pub struct Call<'a> {
     pub track: Option<(&'a Procs, i64)>,
     /// Who is called and for what, for the core's log ("builder for task 7").
     pub what: String,
+    /// Environment variables for the process, on top of the core's own.
+    pub env: Vec<(String, String)>,
 }
 
 /// Run a call and read its result.
@@ -356,6 +358,7 @@ pub async fn run(call: Call<'_>) -> Result<Envelope, CallError> {
         .arg("--strict-mcp-config")
         .args(&call.args)
         .current_dir(call.cwd)
+        .envs(call.env.iter().map(|(k, v)| (k, v)))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

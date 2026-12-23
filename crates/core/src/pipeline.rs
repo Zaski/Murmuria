@@ -353,6 +353,8 @@ leftover outside the current folder, run a command you are not allowed to) is ne
 and list the chore at the end of summary under «For the owner», ready to paste or run.
 - Never write secrets, tokens, personal paths or private data into files.
 - If you are given findings from a review, fix every one of them.
+- Rust builds go to the shared folder in CARGO_TARGET_DIR: leave that variable as it is and never build into a \
+`target` folder of the project.
 - summary: what you did, in the language of the task. checks: what you ran to verify it and the result. \
 commit_message: one short English line in the imperative mood, then optionally a blank line and a short body; no \
 attribution lines.";
@@ -685,9 +687,23 @@ pub struct ClaudeWorker {
     pub review_timeout: Duration,
     /// No output for this long stops a call as stalled.
     pub idle_timeout: Duration,
+    /// Where builds are shared between the worktrees of a project (one subfolder per project).
+    pub target_root: PathBuf,
 }
 
 impl ClaudeWorker {
+    /// The environment of a task's agents: one cargo target folder per project, outside every working copy.
+    /// Cargo locks it per build, so tasks running side by side wait for each other instead of clashing, and
+    /// nothing is ever compiled into the owner's own `target`.
+    fn env(&self, project: i64) -> Vec<(String, String)> {
+        let dir = self.target_root.join(format!("p{project}"));
+        let _ = std::fs::create_dir_all(&dir);
+        vec![(
+            "CARGO_TARGET_DIR".into(),
+            dir.to_string_lossy().into_owned(),
+        )]
+    }
+
     /// A call that may only read the project (Read, Glob, Grep: no edits, no commands) and must answer with
     /// `schema`: the architect, the briefer, the final reviewer and the coach.
     /// One call of a read-only role; `who` is the role's name (for the log) and its system prompt.
@@ -730,6 +746,8 @@ impl ClaudeWorker {
             trace: true,
             idle_timeout: Some(self.idle_timeout),
             track: Some((&self.procs, task)),
+            // Read-only: it never builds, so no shared target folder.
+            env: vec![],
         })
         .await
     }
@@ -893,6 +911,7 @@ impl Worker for ClaudeWorker {
                 trace: true,
                 idle_timeout: Some(self.idle_timeout),
                 track: Some((&self.procs, i.task.id)),
+                env: self.env(i.task.project_id),
             })
             .await?;
             let s = |k: &str| {
@@ -960,6 +979,7 @@ impl Worker for ClaudeWorker {
                 trace: true,
                 idle_timeout: Some(self.idle_timeout),
                 track: Some((&self.procs, i.task.id)),
+                env: self.env(i.task.project_id),
             })
             .await?;
             Ok(parse_review(env))
@@ -2754,6 +2774,31 @@ mod tests {
             title: title.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn builds_share_one_target_folder_per_project() {
+        let root = crate::db::tests::temp_dir("target-env");
+        let worker = ClaudeWorker {
+            exe: None,
+            procs: Procs::default(),
+            build_timeout: Duration::from_secs(1),
+            review_timeout: Duration::from_secs(1),
+            idle_timeout: Duration::from_secs(1),
+            target_root: root.clone(),
+        };
+        let dir = |project| {
+            let env = worker.env(project);
+            assert_eq!(env.len(), 1);
+            assert_eq!(env[0].0, "CARGO_TARGET_DIR");
+            PathBuf::from(&env[0].1)
+        };
+        let (a, b) = (dir(1), dir(2));
+        assert_eq!(a, root.join("p1"));
+        assert_eq!(b, root.join("p2"));
+        assert_eq!(dir(1), a, "the same project always gets the same folder");
+        assert!(a.is_dir() && b.is_dir());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
