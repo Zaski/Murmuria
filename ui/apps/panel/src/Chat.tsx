@@ -43,6 +43,10 @@ function noticeText(m: Message): string {
     const [, , role, ...title] = rest;
     return fmt("notice.question", { who: roleName(role), title: title.join("|") });
   }
+  if (code === "report") {
+    const [, author, ...title] = rest;
+    return fmt("notice.report", { who: roleName(author), title: title.join("|") });
+  }
   if (code === "answered") {
     const [id, , ...label] = rest;
     return label.join("|") ? fmt("notice.answered", { id, label: label.join("|") }) : fmt("notice.answeredNotes", { id });
@@ -271,10 +275,11 @@ function ChatMessage({ m, project, times = 1, first }: { m: Message; project: nu
 function Notice({ m, project, times, when }: { m: Message; project: number; times: number; when: string }) {
   const k = tone(m);
   const [code, ...rest] = m.body.split("|");
-  const asker = code === "question" && rest[2] in ROLES ? (rest[2] as Role) : null;
+  const who = code === "question" ? rest[2] : code === "report" ? rest[1] : "";
+  const asker = who in ROLES ? (who as Role) : null;
   const decision = noticeDecision(code, rest, m.body);
   return (
-    <div className={`event tone-${k}`} title={when}>
+    <div className={`event tone-${k}`} title={code === "task_done" && rest[2] ? `${when}\n${rest[2]}` : when}>
       {asker ? (
         <Avatar role={asker} size={26} />
       ) : (
@@ -296,6 +301,11 @@ function Notice({ m, project, times, when }: { m: Message; project: number; time
         )}
         {times > 1 && <span className="chip times">{fmt("msg.times", { n: times })}</span>}
         {decision !== null && code !== "answered" && <OpenDecision project={project} id={decision} />}
+        {code === "report" && Number(rest[0]) > 0 && (
+          <Link className="link-btn" to="/p/$projectId/docs/$docId" params={{ projectId: String(project), docId: rest[0] }}>
+            {t("notice.readReport")} <Icon name="arrow" size={15} />
+          </Link>
+        )}
         {code === "task_waiting" && decision === null && (
           <Link className="link-btn" to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "decisions" }}>
             {t("msg.toDecisions")} <Icon name="arrow" size={15} />

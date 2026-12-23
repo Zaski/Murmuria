@@ -1186,7 +1186,8 @@ impl PipelineStore for Sqlite {
                waiting_for = coalesce(?4, waiting_for), review_round = coalesce(?5, review_round),
                paused_until = CASE WHEN ?6 THEN ?7 ELSE paused_until END, pause_reason = coalesce(?8, pause_reason),
                branch = coalesce(?9, branch), plan = coalesce(?13, plan), brief = coalesce(?14, brief),
-               objective = CASE WHEN ?11 IS NULL THEN objective ELSE objective || char(10) || char(10) || ?11 END,
+               objective = CASE WHEN ?11 IS NULL THEN objective WHEN trim(objective) = '' THEN ?11
+                 ELSE objective || char(10) || char(10) || ?11 END,
                updated_at = ?10
              WHERE id = ?12 RETURNING *",
         )

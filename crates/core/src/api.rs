@@ -1412,6 +1412,19 @@ async fn add_doc<S: Store>(
     }
     let d = st.store.add_doc(id, d).await.map_err(database)?;
     st.emit("docs", id, json!({}));
+    // A report someone else leaves for the owner is announced in the chat, with a button to it.
+    if d.kind == "report" && d.author != "user" {
+        let _ = st
+            .store
+            .add_message(
+                id,
+                "lead",
+                "notice",
+                &format!("report|{}|{}|{}", d.id, d.author, d.title),
+            )
+            .await;
+        st.emit("messages", id, json!({}));
+    }
     Ok((StatusCode::CREATED, Json(d)))
 }
 
@@ -1788,13 +1801,26 @@ mod tests {
         )
         .await;
         assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
-        call(
+        let (_, report) = call(
             &app,
             "POST",
             &docs,
             Some(json!({"kind": "report", "title": "Overnight", "author": "claude"})),
         )
         .await;
+        let said = db.messages(id).await.unwrap();
+        assert_eq!(
+            said.last().map(|m| m.body.clone()),
+            Some(format!("report|{}|claude|Overnight", report["id"])),
+            "a report left for the owner is announced in the chat"
+        );
+        assert_eq!(
+            said.iter()
+                .filter(|m| m.body.starts_with("report|"))
+                .count(),
+            1,
+            "pages the owner writes are not announced"
+        );
         assert_eq!(
             crate::work::owner_rules(&db, id).await,
             vec!["Plain words: No jargon on screen."],
