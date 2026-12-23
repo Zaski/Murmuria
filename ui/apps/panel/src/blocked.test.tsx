@@ -1,11 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider, createMemoryHistory, createRootRoute, createRouter } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { afterEach, describe, expect, it } from "vitest";
-import type { Decision, Task } from "./api";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { api, type Decision, type Task } from "./api";
 import { BlocksTasks, waitedDecision, waitingText } from "./blocked";
-import { TaskCard } from "./Board";
+import { Board, TaskCard } from "./Board";
 import { count, fmt, t, tx, usd } from "./i18n";
 
 const task: Task = {
@@ -150,6 +150,114 @@ describe("the controls on a task card", () => {
     const sheet = document.querySelector("dialog")!;
     expect(sheet.textContent).toContain(t("task.delete.deps"));
     expect(sheet.textContent).toContain("#3 Pago");
+  });
+
+  const states: [string, Partial<Task>, string[]][] = [
+    ["done", { state: "done", stage: "done" }, ["task.redo", "task.reject", "task.delete"]],
+    ["cancelled", { state: "cancelled", stage: "cancelled" }, ["task.redo", "task.delete"]],
+    ["paused", { state: "paused", stage: "paused" }, ["task.resume", "task.cancel", "task.retry", "task.delete"]],
+    [
+      "blocked without a decision",
+      { state: "blocked", stage: "blocked" },
+      ["task.pause", "task.done", "task.cancel", "task.retry", "task.reject", "task.delete"],
+    ],
+    [
+      "blocked by a decision",
+      { state: "blocked", stage: "blocked", blocked_by_decision: 5 },
+      ["task.pause", "task.done", "task.cancel", "task.delete"],
+    ],
+    ["proposed", { state: "todo", stage: "proposed" }, ["task.pause", "task.done", "task.cancel", "task.delete"]],
+    ["queued", { state: "todo", stage: "queued" }, ["task.pause", "task.done", "task.cancel", "task.runNow", "task.delete"]],
+    ["working", { state: "working", stage: "building" }, []],
+  ];
+  for (const [name, over, want] of states) {
+    it(`offers on a ${name} card exactly its controls, and no way back to todo but redo`, async () => {
+      const card: Task = { ...queued, ...over };
+      const { container } = await show(<TaskCard task={card} links={noLinks} byId={new Map([[2, card]])} on={{}} open />, [
+        decision(5),
+      ]);
+      await screen.findByText(card.title);
+      const labels = [...container.querySelectorAll("details.task > .actions button")].map((b) => b.textContent);
+      expect(labels).toEqual(want.map((k) => tx(k)));
+      for (const word of ["Reabrir", "Reopen"]) expect(screen.queryByRole("button", { name: word })).toBeNull();
+    });
+  }
+
+  it("asks how to redo a done task in a sheet that exists only while open, continuing by default", async () => {
+    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
+      this.open = true;
+    };
+    HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
+      this.open = false;
+      this.dispatchEvent(new Event("close"));
+    };
+    const done: Task = { ...queued, state: "done", stage: "done", review_round: 1 };
+    const retry = vi.spyOn(api, "retryTask").mockResolvedValue({ ...done, state: "todo", stage: "queued" });
+    await show(<TaskCard task={done} links={noLinks} byId={new Map([[2, done]])} on={{}} open />, []);
+    const open = () => {
+      fireEvent.click(screen.getByRole("button", { name: t("task.redo") }));
+      const sheets = document.querySelectorAll("dialog");
+      expect(sheets.length).toBe(1);
+      return sheets[0];
+    };
+    const choice = (sheet: HTMLDialogElement, key: "task.redo.continue" | "task.redo.scratch") =>
+      within(sheet).getByRole("radio", { name: new RegExp(t(key)) }) as HTMLInputElement;
+
+    expect(document.querySelector("dialog")).toBeNull();
+    let sheet = open();
+    expect(sheet.querySelectorAll("input[type=radio]").length).toBe(2);
+    expect(choice(sheet, "task.redo.continue").checked).toBe(true);
+    expect(choice(sheet, "task.redo.scratch").checked).toBe(false);
+    // Picking from scratch and going back leaves nothing behind: the next opening continues again.
+    fireEvent.click(choice(sheet, "task.redo.scratch"));
+    expect(choice(sheet, "task.redo.scratch").checked).toBe(true);
+    fireEvent.click(within(sheet).getByRole("button", { name: t("task.back") }));
+    expect(document.querySelector("dialog")).toBeNull();
+    sheet = open();
+    expect(choice(sheet, "task.redo.continue").checked).toBe(true);
+
+    fireEvent.click(within(sheet).getByRole("button", { name: t("task.redo.send") }));
+    await waitFor(() => expect(retry).toHaveBeenLastCalledWith(2, false));
+    await waitFor(() => expect(document.querySelector("dialog")).toBeNull());
+
+    sheet = open();
+    fireEvent.click(choice(sheet, "task.redo.scratch"));
+    fireEvent.click(within(sheet).getByRole("button", { name: t("task.redo.send") }));
+    await waitFor(() => expect(retry).toHaveBeenLastCalledWith(2, true));
+    expect(retry).toHaveBeenCalledTimes(2);
+    retry.mockRestore();
+  });
+});
+
+describe("the cancelled column", () => {
+  it("lists cancelled tasks so they can be redone, and stays once they are gone", async () => {
+    const done: Task = { ...task, id: 7, state: "done", stage: "done", blocked_by_decision: null };
+    const cancelled: Task = { ...done, id: 8, title: "Cancelada", state: "cancelled", stage: "cancelled" };
+    let tasks = [done, cancelled];
+    const spies = [
+      vi.spyOn(api, "tasks").mockImplementation(async () => tasks),
+      vi.spyOn(api, "graph").mockResolvedValue({ dependencies: [], runs: [] }),
+      vi.spyOn(api, "settings").mockResolvedValue([]),
+      vi.spyOn(api, "lessons").mockResolvedValue([]),
+    ];
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRootRoute({ component: () => <Board id={1} /> });
+    const router = createRouter({ routeTree: root, history: createMemoryHistory({ initialEntries: ["/"] }) });
+    const { container } = render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router as never} />
+      </QueryClientProvider>,
+    );
+    await router.load();
+    await waitFor(() => expect(container.querySelector('section.column.cancelled details.task[data-task="8"]')).not.toBeNull());
+    const before = [...container.querySelectorAll("section.column")].map((s) => s.className);
+    // Redone: the column empties but keeps its place, so nothing after it slides.
+    tasks = [done, { ...cancelled, state: "todo", stage: "queued" }];
+    await client.invalidateQueries({ queryKey: ["tasks", 1] });
+    await waitFor(() => expect(container.querySelector('section.column.todo details.task[data-task="8"]')).not.toBeNull());
+    expect([...container.querySelectorAll("section.column")].map((s) => s.className)).toEqual(before);
+    expect(container.querySelector("section.column.cancelled details.task")).toBeNull();
+    for (const s of spies) s.mockRestore();
   });
 });
 

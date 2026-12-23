@@ -302,6 +302,7 @@ export const api = {
   messages: (id: number) => call<{ messages: Message[]; lead_busy: boolean }>("GET", `/api/projects/${id}/messages`),
   send: (id: number, text: string) => call<Message>("POST", `/api/projects/${id}/messages`, { text }),
   tasks: (id: number) => call<Task[]>("GET", `/api/projects/${id}/tasks`),
+  /** 409 `use_retry` from done or cancelled to todo: a finished task comes back only through `retryTask`. */
   setTaskState: (id: number, state: TaskState) => call<Task>("PATCH", `/api/tasks/${id}`, { state }),
   findings: (id: number) => call<Finding[]>("GET", `/api/tasks/${id}/findings`),
   setAutorun: (id: number, autorun: boolean) => call<Project>("PATCH", `/api/projects/${id}`, { autorun }),
@@ -309,7 +310,10 @@ export const api = {
   approveTask: (id: number) => call<Task>("POST", `/api/tasks/${id}/approve`),
   /** Back to building, with the owner's comment as a blocking finding. 409 `task_running` while it runs. */
   rejectTask: (id: number, comment: string) => call<Task>("POST", `/api/tasks/${id}/reject`, { comment }),
-  /** Run again from the next round or from round 0. 409 `task_running` while it runs. */
+  /**
+   * Run again from the next round or from round 0, clearing what held the task. 404 `not_found`; 409 `task_running`
+   * while it runs or `not_approved` while it waits for the go-ahead; 400 `invalid_json` for a bad body.
+   */
   retryTask: (id: number, fromRoundZero = false) =>
     call<Task>("POST", `/api/tasks/${id}/retry`, { from_round_zero: fromRoundZero }),
   /** Delete a task that is not running; what waited for it no longer waits. 409 `task_running` while it runs. */

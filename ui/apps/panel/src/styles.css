@@ -806,6 +806,7 @@
   dialog.sheet::backdrop { background: oklch(0.15 0.03 265 / 0.45); backdrop-filter: blur(2px); }
   dialog.sheet form { display: grid; gap: 0.9rem; }
   dialog.sheet label { display: grid; gap: 0.3rem; font-size: 0.9rem; font-weight: 550; }
+  dialog.sheet label .muted { font-weight: 400; }
   .scrim { display: none; }
 
   /* ---- Narrower windows -------------------------------------------------------------------------------------- */

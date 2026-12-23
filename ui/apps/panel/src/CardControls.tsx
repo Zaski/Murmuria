@@ -4,12 +4,13 @@ import { api, type Task } from "./api";
 import { fmt, t } from "./i18n";
 import { actionError, type Controls, runRefusal } from "./taskControls";
 
-type Sheet = "reject" | "retry" | "delete";
+type Sheet = "reject" | "retry" | "redo" | "delete";
 
 /**
- * The card's action bar: the state changes it is given, then the owner's controls valid for the task (reject, retry,
- * run now, delete). Reject, retry and delete ask first in a modal sheet, mounted only while it is open. Acting only
- * refreshes the board's data: nothing scrolls or moves on its own.
+ * The card's action bar: the state changes it is given, then the owner's controls valid for the task (run now, redo,
+ * retry, reject, delete). Redo, retry, reject and delete ask first in a modal sheet, mounted only while it is open.
+ * Redo is a done or cancelled task's one way back: it goes through retry, continuing from the existing work unless
+ * the owner picks starting from scratch. Acting only refreshes the board's data: nothing scrolls or moves on its own.
  */
 export function CardControls(props: {
   task: Task;
@@ -24,6 +25,7 @@ export function CardControls(props: {
   const [comment, setComment] = useState("");
   const [fromZero, setFromZero] = useState(false);
   const zeroId = useId();
+  const pick = useId();
   useEffect(() => {
     if (sheet && !box.current?.open) box.current?.showModal();
   }, [sheet]);
@@ -48,10 +50,12 @@ export function CardControls(props: {
   const runNow = useMutation({ mutationFn: () => api.runTaskNow(task.id), onSettled: refresh });
   const busy = reject.isPending || retry.isPending || remove.isPending || runNow.isPending;
   const ask = (s: Sheet) => {
-    ({ reject, retry, delete: remove })[s].reset();
+    ({ reject, retry, redo: retry, delete: remove })[s].reset();
+    // Each opening starts from the default: continue from the existing work.
+    setFromZero(false);
     setSheet(s);
   };
-  if (!props.children && !c.reject && !c.retry && !c.delete && !c.runNow) return null;
+  if (!props.children && !c.reject && !c.retry && !c.redo && !c.delete && !c.runNow) return null;
   return (
     <>
       {c.runNow && runNow.isError && <p className="why small">{runRefusal(runNow.error)}</p>}
@@ -60,6 +64,11 @@ export function CardControls(props: {
         {c.runNow && (
           <button className="small" disabled={busy} onClick={() => runNow.mutate()}>
             {t("task.runNow")}
+          </button>
+        )}
+        {c.redo && (
+          <button className="small" disabled={busy} onClick={() => ask("redo")}>
+            {t("task.redo")}
           </button>
         )}
         {c.retry && (
@@ -107,6 +116,25 @@ export function CardControls(props: {
                 {retry.isError && <p className="why small">{actionError(retry.error)}</p>}
                 <Buttons close={close} send={() => retry.mutate()} disabled={retry.isPending}>
                   {t("task.retry.send")}
+                </Buttons>
+              </>
+            )}
+            {sheet === "redo" && (
+              <>
+                <h2>{fmt("task.redo.title", { id: task.id })}</h2>
+                <p className="muted small">{t("task.redo.intro")}</p>
+                {([false, true] as const).map((zero) => (
+                  <label key={String(zero)}>
+                    <span className="toggle">
+                      <input type="radio" name={pick} checked={fromZero === zero} onChange={() => setFromZero(zero)} />
+                      {t(zero ? "task.redo.scratch" : "task.redo.continue")}
+                    </span>
+                    <span className="muted small">{t(zero ? "task.redo.scratchHint" : "task.redo.continueHint")}</span>
+                  </label>
+                ))}
+                {retry.isError && <p className="why small">{actionError(retry.error)}</p>}
+                <Buttons close={close} send={() => retry.mutate()} disabled={retry.isPending}>
+                  {t("task.redo.send")}
                 </Buttons>
               </>
             )}

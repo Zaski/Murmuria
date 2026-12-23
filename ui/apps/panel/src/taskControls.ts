@@ -2,11 +2,12 @@
 import { ApiFailure, type Task } from "./api";
 import { at, fmt, t, tx } from "./i18n";
 
-export type Controls = { reject: boolean; retry: boolean; delete: boolean; runNow: boolean };
+export type Controls = { reject: boolean; retry: boolean; redo: boolean; delete: boolean; runNow: boolean };
 
 /**
  * The controls valid for a task's state. Nothing on a running task; reject and retry never on a proposed task (it
  * waits for the go-ahead) nor on one waiting for a decision (that is answered in Decisions); run now only in the queue.
+ * A done or cancelled task comes back only through redo (the core's retry, choosing how), never through a state change.
  */
 export function taskControls(task: Task): Controls {
   const proposed = task.state === "todo" && task.stage === "proposed";
@@ -15,7 +16,8 @@ export function taskControls(task: Task): Controls {
   const reopenable = !proposed && task.state !== "working";
   return {
     reject: reopenable && (task.state === "done" || blocked),
-    retry: reopenable && (blocked || ["paused", "done", "cancelled"].includes(task.state)),
+    retry: reopenable && (blocked || task.state === "paused"),
+    redo: task.state === "done" || task.state === "cancelled",
     delete: task.state !== "working",
     runNow: task.state === "todo" && !proposed,
   };
@@ -57,8 +59,16 @@ export function runRefusal(err: unknown): string {
   }
 }
 
-/** Why reject, retry or delete did not go through. */
+/**
+ * Why a state change, reject, redo, retry or delete did not go through, in the owner's language, from the error's
+ * `code` (read by shape, so any error carrying one works). An unknown code gets the generic text, never the core's
+ * English sentence.
+ */
 export function actionError(err: unknown): string {
-  if (err instanceof ApiFailure && err.code === "task_running") return t("run.why.task_running");
-  return said(err) ?? t("task.failed");
+  const code = (err as { code?: unknown } | null | undefined)?.code;
+  if (typeof code === "string") {
+    const key = `run.why.${code}`;
+    if (tx(key) !== key) return tx(key);
+  }
+  return t("task.failed");
 }

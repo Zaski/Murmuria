@@ -904,9 +904,20 @@ pub enum Reopened {
     Missing,
 }
 
+/// What came of the owner setting a task's state.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StateChange {
+    /// The new state is set: the task as it is now.
+    Set(Box<Task>),
+    Missing,
+    /// A done or cancelled task asked to go back to todo: nothing changed, since only retry brings it back.
+    Finished,
+}
+
 /// Put a task that is not running back in the queue, in one transaction. The change is one statement conditioned on
 /// the task not being working, so a claim that wins the race is never overwritten. The next round is capped at
-/// `MAX_ROUNDS - 1`, so the task always gets at least one more pass before the round limit.
+/// `MAX_ROUNDS - 1`, so the task always gets at least one more pass before the round limit. Whatever held the task
+/// is cleared (outcome, pause reason and time, blocking decision, what it was waiting for), so it starts clean.
 async fn reopen(
     db: &Sqlite,
     id: i64,
@@ -916,7 +927,7 @@ async fn reopen(
     let now = now_ms();
     let mut tx = db.pool.begin().await?;
     let task: Option<Task> = sqlx::query_as(
-        "UPDATE tasks SET state = 'todo', stage = 'queued', outcome = '', paused_until = NULL,
+        "UPDATE tasks SET state = 'todo', stage = 'queued', outcome = '', pause_reason = '', paused_until = NULL,
            blocked_by_decision = NULL, waiting_for = '',
            review_round = CASE WHEN ?2 THEN 0 ELSE min(review_round + 1, ?3) END,
            state_changed_at = ?4, updated_at = ?4
@@ -1011,11 +1022,13 @@ pub trait WorkStore: Clone + Send + Sync + 'static {
         &self,
     ) -> impl Future<Output = Result<Vec<i64>, sqlx::Error>> + Send;
     fn tasks(&self, project: i64) -> impl Future<Output = Result<Vec<Task>, sqlx::Error>> + Send;
+    /// The owner sets a task's state. A done or cancelled task is never sent back to todo this way (one conditioned
+    /// statement, so a task the pipeline finishes meanwhile is refused too): that goes through `retry_task`.
     fn set_task_state(
         &self,
         id: i64,
         state: &str,
-    ) -> impl Future<Output = Result<Option<Task>, sqlx::Error>> + Send;
+    ) -> impl Future<Output = Result<StateChange, sqlx::Error>> + Send;
     /// The owner sends a task back to be built again with a comment, which becomes a blocking finding of the next
     /// round: the builder gets it with the other open findings, and it stays in the task's findings history.
     fn reject_task(
@@ -1270,19 +1283,30 @@ impl WorkStore for Sqlite {
             .await
     }
 
-    async fn set_task_state(&self, id: i64, state: &str) -> Result<Option<Task>, sqlx::Error> {
+    async fn set_task_state(&self, id: i64, state: &str) -> Result<StateChange, sqlx::Error> {
         let now = now_ms();
-        sqlx::query_as(
+        let task: Option<Task> = sqlx::query_as(
             "UPDATE tasks SET state = ?1, updated_at = ?2,
                state_changed_at = CASE WHEN state = ?1 THEN state_changed_at ELSE ?2 END,
                blocked_by_decision = CASE WHEN ?1 = 'blocked' THEN blocked_by_decision ELSE NULL END
-             WHERE id = ?3 RETURNING *",
+             WHERE id = ?3 AND NOT (?1 = 'todo' AND state IN ('done', 'cancelled')) RETURNING *",
         )
         .bind(state)
         .bind(now)
         .bind(id)
         .fetch_optional(&self.pool)
-        .await
+        .await?;
+        if let Some(task) = task {
+            return Ok(StateChange::Set(Box::new(task)));
+        }
+        let found: Option<(String,)> = sqlx::query_as("SELECT state FROM tasks WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(match found {
+            None => StateChange::Missing,
+            Some(_) => StateChange::Finished,
+        })
     }
 
     async fn reject_task(&self, id: i64, comment: &str) -> Result<Reopened, sqlx::Error> {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ApiFailure, type Task } from "./api";
 import { at, fmt, t } from "./i18n";
-import { actionError, dependentsOf, runRefusal, taskControls } from "./taskControls";
+import { actionError, type Controls, dependentsOf, runRefusal, taskControls } from "./taskControls";
 
 const base: Task = {
   id: 1,
@@ -33,15 +33,19 @@ const base: Task = {
 const task = (over: Partial<Task>): Task => ({ ...base, ...over });
 
 describe("the controls a card offers", () => {
-  const cases: [string, Partial<Task>, { reject: boolean; retry: boolean; delete: boolean; runNow: boolean }][] = [
-    ["queued", { state: "todo" }, { reject: false, retry: false, delete: true, runNow: true }],
-    ["proposed", { state: "todo", stage: "proposed" }, { reject: false, retry: false, delete: true, runNow: false }],
-    ["working", { state: "working", stage: "building" }, { reject: false, retry: false, delete: false, runNow: false }],
-    ["blocked", { state: "blocked" }, { reject: true, retry: true, delete: true, runNow: false }],
-    ["waiting for a decision", { state: "blocked", blocked_by_decision: 4 }, { reject: false, retry: false, delete: true, runNow: false }],
-    ["paused", { state: "paused" }, { reject: false, retry: true, delete: true, runNow: false }],
-    ["done", { state: "done" }, { reject: true, retry: true, delete: true, runNow: false }],
-    ["cancelled", { state: "cancelled" }, { reject: false, retry: true, delete: true, runNow: false }],
+  const cases: [string, Partial<Task>, Controls][] = [
+    ["queued", { state: "todo" }, { reject: false, retry: false, redo: false, delete: true, runNow: true }],
+    ["proposed", { state: "todo", stage: "proposed" }, { reject: false, retry: false, redo: false, delete: true, runNow: false }],
+    ["working", { state: "working", stage: "building" }, { reject: false, retry: false, redo: false, delete: false, runNow: false }],
+    ["blocked", { state: "blocked" }, { reject: true, retry: true, redo: false, delete: true, runNow: false }],
+    [
+      "waiting for a decision",
+      { state: "blocked", blocked_by_decision: 4 },
+      { reject: false, retry: false, redo: false, delete: true, runNow: false },
+    ],
+    ["paused", { state: "paused" }, { reject: false, retry: true, redo: false, delete: true, runNow: false }],
+    ["done", { state: "done" }, { reject: true, retry: false, redo: true, delete: true, runNow: false }],
+    ["cancelled", { state: "cancelled" }, { reject: false, retry: false, redo: true, delete: true, runNow: false }],
   ];
   for (const [name, over, want] of cases) {
     it(`on a task ${name}`, () => expect(taskControls(task(over))).toEqual(want));
@@ -90,5 +94,25 @@ describe("why a task cannot run now", () => {
 
   it("says a running task cannot be rejected, retried or deleted", () => {
     expect(actionError(refused({ code: "task_running", error: "…" }))).toBe(t("run.why.task_running"));
+  });
+});
+
+describe("why a card's action did not go through", () => {
+  const refused = (code: string) => new ApiFailure(409, code, null, { code, error: "An English sentence" });
+
+  it("has its own words for every code the state change and redo can give", () => {
+    for (const code of ["not_found", "invalid", "invalid_json", "task_running", "not_approved", "use_retry"] as const) {
+      expect(actionError(refused(code))).toBe(t(`run.why.${code}`));
+    }
+  });
+
+  it("reads the code by shape, not by class", () => {
+    expect(actionError({ code: "use_retry" })).toBe(t("run.why.use_retry"));
+  });
+
+  it("never shows the core's English sentence for a code it does not know", () => {
+    expect(actionError(refused("something_new"))).toBe(t("task.failed"));
+    expect(actionError(new Error("offline"))).toBe(t("task.failed"));
+    expect(actionError(null)).toBe(t("task.failed"));
   });
 });

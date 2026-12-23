@@ -6703,6 +6703,9 @@ mod tests {
                     .await
                     .unwrap(),
             );
+        } else if state == "todo" {
+            // A done task only goes back to todo through retry.
+            st.store.retry_task(t, false).await.unwrap();
         } else {
             st.store.set_task_state(t, state).await.unwrap();
         }

@@ -56,6 +56,14 @@ describe("the controls' words", () => {
       "task.delete.alone",
       "task.delete.deps",
       "task.delete.send",
+      "task.redo",
+      "task.redo.title",
+      "task.redo.intro",
+      "task.redo.continue",
+      "task.redo.continueHint",
+      "task.redo.scratch",
+      "task.redo.scratchHint",
+      "task.redo.send",
       ...[
         "not_queued",
         "awaiting_approval",
@@ -68,6 +76,11 @@ describe("the controls' words", () => {
         "project_busy",
         "parallel_full",
         "task_running",
+        "not_found",
+        "invalid",
+        "invalid_json",
+        "not_approved",
+        "use_retry",
       ].map((c) => `run.why.${c}`),
     ];
     for (const k of keys) {
@@ -78,5 +91,15 @@ describe("the controls' words", () => {
         expect(txIn(l, k)).not.toMatch(/\b[A-ZÁÉÍÓÚÑ]{3,}\b/);
       }
     }
+  });
+
+  it("say in each language that a finished task comes back with redo, and only the backlog keeps reopen", () => {
+    const es = txIn("es", "run.why.use_retry");
+    const en = txIn("en", "run.why.use_retry");
+    expect(es).not.toBe(en);
+    expect(es).toContain(txIn("es", "task.redo"));
+    expect(en).toContain(txIn("en", "task.redo"));
+    expect(tx("task.reopen")).toBe("task.reopen");
+    for (const l of ["es", "en"] as const) expect(txIn(l, "backlog.reopen")).not.toBe("backlog.reopen");
   });
 });

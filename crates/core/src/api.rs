@@ -26,7 +26,7 @@ use crate::work::{
     BACKLOG_EFFECTS, BACKLOG_KINDS, BACKLOG_STATES, BacklogComment, BacklogDecisionError,
     BacklogEntry, BacklogPatch, ContextLabels, Decision, DecisionOption, DecisionStore, DocStore,
     LeadTurn, Message, NewBacklog, NewComment, NewDecision, NewOption, ProjectSummary, Reopened,
-    Run, TASK_STATES, Task, WorkStore,
+    Run, StateChange, TASK_STATES, Task, WorkStore,
 };
 
 /// Everything a request handler can reach.
@@ -1070,6 +1070,8 @@ struct TaskPatch {
     state: String,
 }
 
+/// Set a task's state. `working` is refused (only the pipeline starts work), and so is sending a done or cancelled
+/// task back to todo (409 `use_retry`): retry is the one way back, and it clears what held the task.
 async fn update_task<S: Store>(
     State(st): State<AppState<S>>,
     Path(id): Path<i64>,
@@ -1085,12 +1087,25 @@ async fn update_task<S: Store>(
             "Tasks start on their own; put it back in the queue (todo) instead",
         ));
     }
-    let t = st
+    let t = match st
         .store
         .set_task_state(id, &p.state)
         .await
         .map_err(database)?
-        .ok_or_else(not_found)?;
+    {
+        StateChange::Set(t) => *t,
+        StateChange::Missing => return Err(not_found()),
+        StateChange::Finished => {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "use_retry",
+                &format!(
+                    "This task is done or cancelled: bring it back with retry (POST /api/tasks/{id}/retry)"
+                ),
+                Some("state"),
+            ));
+        }
+    };
     // If an agent is on it, it stops now; the pipeline sees the new state and leaves it as it is.
     crate::claude::kill_one(&st.pipeline.procs, id);
     st.emit("tasks", t.project_id, json!({}));
@@ -3351,6 +3366,143 @@ mod tests {
                 "deferred".into()
             )]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_finished_task_comes_back_only_through_retry() {
+        let (db, dir) = store("api-finished").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        for state in ["done", "cancelled"] {
+            let t = task_at(&db, &app, state, 2).await;
+            let uri = format!("/api/tasks/{}", t.id);
+            let (status, e) = call(&app, "PATCH", &uri, Some(json!({"state": "todo"}))).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{state}: {e}");
+            assert_eq!(
+                (e["code"].as_str(), e["field"].as_str()),
+                (Some("use_retry"), Some("state")),
+                "{state}"
+            );
+            assert!(e["error"].as_str().unwrap().contains("retry"), "{e}");
+            assert_eq!(
+                db.task(t.id).await.unwrap().unwrap(),
+                t,
+                "{state}: unchanged"
+            );
+
+            let (status, _) = call(&app, "PUT", &uri, Some(json!({"state": "todo"}))).await;
+            assert!(!status.is_success(), "{state}: PUT gives {status}");
+            assert_eq!(
+                db.task(t.id).await.unwrap().unwrap(),
+                t,
+                "{state}: unchanged"
+            );
+        }
+        // Other changes out of a finished task keep working.
+        let t = task_at(&db, &app, "done", 1).await;
+        let (status, got) = call(
+            &app,
+            "PATCH",
+            &format!("/api/tasks/{}", t.id),
+            Some(json!({"state": "cancelled"})),
+        )
+        .await;
+        assert_eq!(
+            (status, &got["state"]),
+            (StatusCode::OK, &json!("cancelled"))
+        );
+        assert_eq!(
+            call(
+                &app,
+                "PATCH",
+                "/api/tasks/9999",
+                Some(json!({"state": "todo"}))
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_redo_from_done_or_cancelled_clears_what_held_it() {
+        let (db, dir) = store("api-redo").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        for state in ["done", "cancelled"] {
+            for from_zero in [false, true] {
+                let task = task_at(&db, &app, state, 1).await;
+                let q = pipeline::Question::new("Which colour?", None);
+                let did = db.ask_for_task(&task, "builder", &q).await.unwrap();
+                sqlx::query(
+                    "UPDATE tasks SET state = ?1, stage = ?1, pause_reason = 'limit|1|x', paused_until = ?2,
+                       blocked_by_decision = ?3, waiting_for = 'Which colour?', outcome = 'It stopped.'
+                     WHERE id = ?4",
+                )
+                .bind(state)
+                .bind(now_ms() + 3_600_000)
+                .bind(did)
+                .bind(task.id)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+                let held = db.task(task.id).await.unwrap().unwrap();
+                assert_eq!(
+                    (held.state.as_str(), held.pause_reason.as_str()),
+                    (state, "limit|1|x")
+                );
+                assert!(held.paused_until.is_some() && held.blocked_by_decision == Some(did));
+
+                let (status, got) = call(
+                    &app,
+                    "POST",
+                    &format!("/api/tasks/{}/retry", task.id),
+                    Some(json!({"from_round_zero": from_zero})),
+                )
+                .await;
+                let case = format!("{state}, from round zero {from_zero}");
+                assert_eq!(status, StatusCode::OK, "{case}: {got}");
+                let round = if from_zero { 0 } else { 2 };
+                assert_eq!(
+                    (
+                        &got["state"],
+                        &got["stage"],
+                        &got["review_round"],
+                        &got["pause_reason"],
+                        &got["paused_until"],
+                        &got["blocked_by_decision"],
+                        &got["waiting_for"],
+                        &got["outcome"],
+                    ),
+                    (
+                        &json!("todo"),
+                        &json!("queued"),
+                        &json!(round),
+                        &json!(""),
+                        &Value::Null,
+                        &Value::Null,
+                        &json!(""),
+                        &json!(""),
+                    ),
+                    "{case}"
+                );
+                let now = db.task(task.id).await.unwrap().unwrap();
+                assert_eq!(
+                    (
+                        now.state.as_str(),
+                        now.stage.as_str(),
+                        now.review_round,
+                        now.pause_reason.as_str(),
+                        now.paused_until,
+                        now.blocked_by_decision,
+                        now.waiting_for.as_str(),
+                        now.outcome.as_str(),
+                    ),
+                    ("todo", "queued", round, "", None, None, "", ""),
+                    "{case}"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

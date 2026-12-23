@@ -22,11 +22,13 @@ import {
 import { CardControls } from "./CardControls";
 import { Details } from "./Decisions";
 import { Prose } from "./prose";
-import { dependentsOf, taskControls } from "./taskControls";
+import { actionError, dependentsOf, taskControls } from "./taskControls";
 import { showCost } from "./usageView";
 
 type Column = TaskState | "proposed";
-const COLUMNS: Column[] = ["proposed", "todo", "working", "blocked", "paused", "done"];
+const COLUMNS: Column[] = ["proposed", "todo", "working", "blocked", "paused", "done", "cancelled"];
+/** Columns shown only while they hold a task. Cancelled tasks are listed so they can be redone. */
+const SOMETIMES: Column[] = ["proposed", "blocked", "paused", "cancelled"];
 
 const isProposed = (x: Task) => x.state === "todo" && x.stage === "proposed";
 const columnOf = (x: Task): Column => (isProposed(x) ? "proposed" : x.state);
@@ -64,6 +66,14 @@ export function Board({ id, task: focus }: { id: number; task?: number }) {
     shown.current = focus;
     wrap.current?.querySelector(`[data-task="${focus}"]`)?.scrollIntoView({ block: "center" });
   }, [loaded, focus]);
+  // A column that only shows while it holds a task stays once shown, until the board is left: emptying it (the last
+  // cancelled task redone, the last paused one resumed) must not slide the columns after it or the board's scroll.
+  const kept = useRef<{ id: number; cols: Set<Column> }>({ id, cols: new Set() });
+  if (kept.current.id !== id) kept.current = { id, cols: new Set() };
+  const columns = COLUMNS.filter((c) => {
+    if (!SOMETIMES.includes(c) || tasks.some((x) => columnOf(x) === c)) kept.current.cols.add(c);
+    return kept.current.cols.has(c);
+  });
   if (q.isSuccess && tasks.length === 0) return <p className="empty-line">{t("board.empty")}</p>;
   return (
     <div className="board-wrap" ref={wrap}>
@@ -78,10 +88,10 @@ export function Board({ id, task: focus }: { id: number; task?: number }) {
       </div>
       {view === "columns" ? (
         <div className="board">
-          {COLUMNS.filter((c) => !["proposed", "blocked", "paused"].includes(c) || tasks.some((x) => columnOf(x) === c)).map((c) => {
+          {columns.map((c) => {
             const list = tasks.filter((x) => columnOf(x) === c);
             // What finished last comes first; the other columns keep the queue's order.
-            if (c === "done") list.sort((a, b) => b.state_changed_at - a.state_changed_at || b.id - a.id);
+            if (c === "done" || c === "cancelled") list.sort((a, b) => b.state_changed_at - a.state_changed_at || b.id - a.id);
             return (
               <section key={c} className={`column ${c}`}>
                 <h3>
@@ -217,8 +227,9 @@ export function TaskCard(props: { task: Task; links: Links; byId: Map<number, Ta
   const waits = finished ? [] : (l.waitsFor.get(task.id) ?? []).filter(open_);
   const unblocks = finished ? [] : (l.unblocks.get(task.id) ?? []).filter(open_);
   const actions: [TaskState, string][] =
-    task.state === "done" || task.state === "cancelled"
-      ? [["todo", t("task.reopen")]]
+    // A finished task comes back only through «redo» (retry), among the card's controls.
+    finished
+      ? []
       : task.state === "paused"
         ? [
             ["todo", t("task.resume")],
@@ -392,6 +403,7 @@ export function TaskCard(props: { task: Task; links: Links; byId: Map<number, Ta
           <strong>{t("task.doneWhen")}:</strong> {task.done_when}
         </p>
       )}
+      {set.isError && <p className="why small">{actionError(set.error)}</p>}
       <CardControls task={task} controls={taskControls(task)} dependents={dependentsOf(task, l, byId)} refresh={refresh}>
         {actions.length > 0 &&
           actions.map(([s, label]) => (
