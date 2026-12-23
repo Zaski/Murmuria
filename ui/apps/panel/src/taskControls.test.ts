@@ -27,6 +27,7 @@ const base: Task = {
   created_at: 0,
   updated_at: 0,
   state_changed_at: 0,
+  usage: { runs: 0, tokens_in: 0, tokens_out: 0, tokens_cache: 0, cost_usd: 0, duration_ms: 0 },
 };
 
 const task = (over: Partial<Task>): Task => ({ ...base, ...over });

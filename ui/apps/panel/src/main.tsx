@@ -38,9 +38,15 @@ const project = createRoute({
 const projectTab = createRoute({
   getParentRoute: () => root,
   path: "/p/$projectId/$tab",
+  // `?task=<id>` opens that task's card on the board.
+  validateSearch: (s: Record<string, unknown>): { task?: number } => {
+    const n = Number(s.task);
+    return s.task !== undefined && Number.isInteger(n) && n > 0 ? { task: n } : {};
+  },
   component: function ProjectRoute() {
     const { projectId, tab } = projectTab.useParams();
-    return <ProjectView id={Number(projectId)} tab={tab as Tab} />;
+    const { task } = projectTab.useSearch();
+    return <ProjectView id={Number(projectId)} tab={tab as Tab} task={task} />;
   },
 });
 const decisionPage = createRoute({

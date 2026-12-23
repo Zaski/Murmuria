@@ -67,6 +67,29 @@ export type Task = {
   created_at: number;
   updated_at: number;
   state_changed_at: number;
+  /** What the task's runs added up to so far. */
+  usage: UsageTotals;
+};
+
+/** What a set of runs added up to, as the core stored it with each run. */
+export type UsageTotals = {
+  runs: number;
+  tokens_in: number;
+  tokens_out: number;
+  tokens_cache: number;
+  cost_usd: number;
+  duration_ms: number;
+};
+export type RoleUsage = UsageTotals & { role: string };
+/** A task's runs; its title is empty when the task was deleted. */
+export type TaskUsage = UsageTotals & { task_id: number; title: string };
+/** A project's usage over a range (`from` inclusive, `to` exclusive, both optional), the costliest first. */
+export type UsageSummary = {
+  from: number | null;
+  to: number | null;
+  totals: UsageTotals;
+  by_role: RoleUsage[];
+  by_task: TaskUsage[];
 };
 
 export type BacklogKind = "idea" | "improvement" | "bug" | "feature";
@@ -312,6 +335,13 @@ export const api = {
     call<Setting[]>("GET", project ? `/api/settings?project_id=${project}` : "/api/settings"),
   putSetting: (key: string, value: unknown, project?: number) =>
     call<void>("PUT", "/api/settings", { key, value, project_id: project ?? null }),
+  usageSummary: (id: number, from?: number, to?: number) => {
+    const q = new URLSearchParams();
+    if (from !== undefined) q.set("from", String(from));
+    if (to !== undefined) q.set("to", String(to));
+    const qs = q.toString();
+    return call<UsageSummary>("GET", `/api/projects/${id}/usage/summary${qs ? `?${qs}` : ""}`);
+  },
   usage: (id: number) => call<{ weekly: WindowUse; five_hour: WindowUse }>("GET", `/api/projects/${id}/usage`),
   docs: (id: number) => call<Doc[]>("GET", `/api/projects/${id}/docs`),
   addDoc: (id: number, d: { kind: DocKind; title: string; body?: string }) =>

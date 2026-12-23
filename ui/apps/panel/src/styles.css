@@ -798,6 +798,51 @@
   }
 }
 
+/* ---- Usage view and task cost ------------------------------------------------------------------------------ */
+@layer components {
+  a.usage-line { border-radius: var(--r-sm); padding: 0.1rem 0.35rem; }
+  a.usage-line:hover { background: var(--surface-2); }
+  .usage { display: grid; gap: 1rem; max-width: 960px; }
+  .usage h2 { font-size: 1rem; font-weight: 650; }
+  .usage-windows, .usage-totals { display: grid; gap: 0.8rem; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+  .usage-window { display: grid; gap: 0.5rem; align-content: start; }
+  .usage-window-head { display: flex; gap: 0.5rem; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+  .usage-window-head h3 { font-size: 0.9rem; font-weight: 600; color: var(--text-2); }
+  .usage-big { font-size: 1.15rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .usage-meter { position: relative; height: 10px; border-radius: 999px; background: var(--surface-3); }
+  .usage-meter .fill { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: var(--ok); }
+  .usage-meter .fill.warn { background: var(--warn); }
+  .usage-meter .fill.bad { background: var(--bad); }
+  .usage-meter .cap { position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; border-radius: 1px; background: var(--text); }
+  .usage-bar { display: flex; gap: 0.6rem 1rem; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-top: 0.4rem; }
+  /* Rows that come and go with a new range must not drag the reader along: the browser follows no row in here. */
+  .usage-body { display: grid; gap: 0.8rem; align-content: start; overflow-anchor: none; transition: opacity 160ms var(--ease-out); }
+  .usage-body.loading { opacity: 0.6; }
+  .usage-stat { display: grid; gap: 0.15rem; align-content: start; }
+  .usage-stat strong { font-family: var(--font-display); font-size: 1.6rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .usage-breakdown { padding: 0.7rem 1.1rem; }
+  .usage-breakdown > summary { cursor: pointer; font-weight: 650; display: flex; gap: 0.5rem; align-items: center; }
+  .usage-breakdown > summary .count { color: var(--text-3); font-weight: 600; }
+  .usage-rows { list-style: none; display: grid; gap: 2px; margin-top: 0.6rem; }
+  .usage-row {
+    display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(60px, 1fr) auto; gap: 0.8rem; align-items: center;
+    padding: 0.45rem 0.5rem; border-radius: var(--r-sm);
+  }
+  .usage-row.link:hover { background: var(--surface-2); }
+  .usage-who { display: flex; gap: 0.5rem; align-items: center; min-width: 0; }
+  .usage-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .usage-share { height: 6px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
+  .usage-share > span { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
+  .usage-cost { display: grid; justify-items: end; font-variant-numeric: tabular-nums; }
+  .task-cost { font-size: 0.76rem; color: var(--text-3); font-variant-numeric: tabular-nums; }
+  @media (max-width: 640px) {
+    .usage-windows { grid-template-columns: 1fr; }
+    .usage-totals { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
+    .usage-row { grid-template-columns: minmax(0, 1fr) auto; }
+    .usage-share { grid-column: 1 / -1; grid-row: 2; }
+  }
+}
+
 @layer utilities {
   @keyframes rise { from { opacity: 0; translate: 0 6px; } }
   @keyframes pulse { 50% { opacity: 0.45; } }

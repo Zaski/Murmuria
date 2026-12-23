@@ -63,6 +63,8 @@ export function connect(client: QueryClient): () => void {
         case "usage":
           client.invalidateQueries({ queryKey: ["usage-now"] });
           client.invalidateQueries({ queryKey: ["usage", p] });
+          client.invalidateQueries({ queryKey: ["usage-summary", p] });
+          client.invalidateQueries({ queryKey: ["tasks", p] });
           break;
         case "settings":
           client.invalidateQueries({ queryKey: ["settings"] });

@@ -15,19 +15,22 @@ import { at, fmt, t, tx, usd } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { roleName, stageRole } from "./people";
 import { SettingsPanel } from "./Settings";
+import { Usage } from "./Usage";
 
-export type Tab = "chat" | "board" | "decisions" | "backlog" | "docs" | "settings";
-const TABS: Tab[] = ["chat", "decisions", "board", "backlog", "docs", "settings"];
+export type Tab = "chat" | "board" | "usage" | "decisions" | "backlog" | "docs" | "settings";
+const TABS: Tab[] = ["chat", "decisions", "board", "usage", "backlog", "docs", "settings"];
 const TAB_ICON: Record<Tab, IconName> = {
   chat: "chat",
   board: "board",
+  usage: "gauge",
   decisions: "decisions",
   backlog: "ideas",
   docs: "docs",
   settings: "settings",
 };
 
-export function ProjectView({ id, tab, decision, doc }: { id: number; tab: Tab; decision?: number; doc?: number }) {
+export function ProjectView(props: { id: number; tab: Tab; decision?: number; doc?: number; task?: number }) {
+  const { id, tab, decision, doc, task } = props;
   const client = useQueryClient();
   const projects = useQuery({ queryKey: ["projects"], queryFn: api.projects });
   const archive = useMutation({
@@ -86,7 +89,8 @@ export function ProjectView({ id, tab, decision, doc }: { id: number; tab: Tab; 
       <AwayDigest project={id} />
       <div className="tab-body" key={tab}>
         {tab === "chat" && <Chat id={id} />}
-        {tab === "board" && <Board id={id} />}
+        {tab === "board" && <Board id={id} task={task} />}
+        {tab === "usage" && <Usage id={id} />}
         {tab === "decisions" && (decision ? <DecisionPage project={id} id={decision} /> : <Decisions id={id} />)}
         {tab === "backlog" && <Backlog id={id} />}
         {tab === "docs" && <Docs id={id} doc={doc} />}
@@ -201,13 +205,19 @@ function ProjectStatus({ p }: { p: ProjectSummary }) {
         </span>
       ) : (
         usage.data && (
-          <span className="usage-line" title={`${t("status.usage")}. ${capsLine}`}>
+          <Link
+            className="usage-line"
+            title={`${t("status.usage")}. ${capsLine}`}
+            to="/p/$projectId/$tab"
+            params={{ projectId: String(id), tab: "usage" }}
+            resetScroll={false}
+          >
             {(["five_hour", "weekly"] as const).map((w) => (
               <span key={w}>
                 <span className="muted">{w === "five_hour" ? t("top.fiveHour") : t("top.weekly")}</span> <b>{usd(usage.data![w].project_usd)}</b>
               </span>
             ))}
-          </span>
+          </Link>
         )
       )}
     </div>

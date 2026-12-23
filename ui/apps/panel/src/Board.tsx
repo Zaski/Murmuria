@@ -1,11 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, type Graph, type Task, type TaskRun, type TaskState } from "./api";
 import { Avatar } from "./Avatar";
 import { waitedDecision, waitingText } from "./blocked";
 import { capText, parseCap } from "./caps";
-import { ago, at, fmt, t, tx } from "./i18n";
+import { ago, at, count, fmt, t, tx, usd } from "./i18n";
 import { Icon } from "./icons";
 import {
   deptHue,
@@ -23,6 +23,7 @@ import { CardControls } from "./CardControls";
 import { Details } from "./Decisions";
 import { Prose } from "./prose";
 import { dependentsOf, taskControls } from "./taskControls";
+import { showCost } from "./usageView";
 
 type Column = TaskState | "proposed";
 const COLUMNS: Column[] = ["proposed", "todo", "working", "blocked", "paused", "done"];
@@ -45,7 +46,7 @@ function links(g: Graph | undefined): Links {
   return { waitsFor, unblocks, runs };
 }
 
-export function Board({ id }: { id: number }) {
+export function Board({ id, task: focus }: { id: number; task?: number }) {
   const q = useQuery({ queryKey: ["tasks", id], queryFn: () => api.tasks(id) });
   const g = useQuery({ queryKey: ["graph", id], queryFn: () => api.graph(id) });
   const settings = useQuery({ queryKey: ["settings", id], queryFn: () => api.settings(id) });
@@ -54,9 +55,18 @@ export function Board({ id }: { id: number }) {
   const tasks = q.data ?? [];
   const l = links(g.data);
   const byId = new Map(tasks.map((x) => [x.id, x]));
+  // A link to one task (from the usage view) brings its card into view once, when the tasks have loaded.
+  const wrap = useRef<HTMLDivElement>(null);
+  const shown = useRef<number | undefined>(undefined);
+  const loaded = q.isSuccess;
+  useEffect(() => {
+    if (!loaded || focus === undefined || shown.current === focus) return;
+    shown.current = focus;
+    wrap.current?.querySelector(`[data-task="${focus}"]`)?.scrollIntoView({ block: "center" });
+  }, [loaded, focus]);
   if (q.isSuccess && tasks.length === 0) return <p className="empty-line">{t("board.empty")}</p>;
   return (
-    <div className="board-wrap">
+    <div className="board-wrap" ref={wrap}>
       <div className="board-bar">
         <div className="segmented" role="radiogroup">
           {(["columns", "graph"] as const).map((v) => (
@@ -78,7 +88,7 @@ export function Board({ id }: { id: number }) {
                   {c === "proposed" ? t("board.proposed") : tx(`state.${c}`)} <span className="count">{list.length}</span>
                 </h3>
                 {list.map((task) => (
-                  <TaskCard key={task.id} task={task} links={l} byId={byId} on={on} />
+                  <TaskCard key={task.id} task={task} links={l} byId={byId} on={on} open={task.id === focus || undefined} />
                 ))}
               </section>
             );
@@ -233,6 +243,7 @@ export function TaskCard(props: { task: Task; links: Links; byId: Map<number, Ta
     <details
       className={`card task ${task.state} ${isProposed(task) ? "proposed" : ""}`}
       style={hueStyle(hue)}
+      data-task={task.id}
       open={open}
       onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}
     >
@@ -262,6 +273,11 @@ export function TaskCard(props: { task: Task; links: Links; byId: Map<number, Ta
             </span>
           )}
         </span>
+        {showCost(task) && (
+          <span className="task-cost">
+            {fmt("task.cost", { usd: usd(task.usage.cost_usd), runs: count("task.runs", task.usage.runs) })}
+          </span>
+        )}
         {(waits.length > 0 || unblocks.length > 0 || task.parent_id) && (
           <span className="task-links">
             {task.parent_id && <span className="muted small">{fmt("board.childOf", { id: task.parent_id })}</span>}

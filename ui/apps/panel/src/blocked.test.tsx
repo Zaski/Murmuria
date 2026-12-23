@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { Decision, Task } from "./api";
 import { BlocksTasks, waitedDecision, waitingText } from "./blocked";
 import { TaskCard } from "./Board";
-import { fmt, t, tx } from "./i18n";
+import { count, fmt, t, tx, usd } from "./i18n";
 
 const task: Task = {
   id: 1,
@@ -32,6 +32,7 @@ const task: Task = {
   created_at: 0,
   updated_at: 0,
   state_changed_at: 0,
+  usage: { runs: 0, tokens_in: 0, tokens_out: 0, tokens_cache: 0, cost_usd: 0, duration_ms: 0 },
 };
 
 const decision = (id: number, over: Partial<Decision> = {}): Decision => ({
@@ -149,5 +150,24 @@ describe("the controls on a task card", () => {
     const sheet = document.querySelector("dialog")!;
     expect(sheet.textContent).toContain(t("task.delete.deps"));
     expect(sheet.textContent).toContain("#3 Pago");
+  });
+});
+
+describe("the cost on a task card", () => {
+  const queued: Task = { ...task, id: 4, state: "todo", stage: "queued", blocked_by_decision: null };
+  const card = (t: Task) => <TaskCard task={t} links={noLinks} byId={new Map([[4, t]])} on={{}} />;
+
+  it("shows what the task cost, quietly, once it cost something", async () => {
+    const paid: Task = { ...queued, usage: { ...queued.usage, runs: 3, cost_usd: 0.42 } };
+    const { container } = await show(card(paid), []);
+    const line = container.querySelector(".task-cost");
+    expect(line?.textContent).toBe(fmt("task.cost", { usd: usd(0.42), runs: count("task.runs", 3) }));
+  });
+
+  it("shows nothing while the cost is zero, even after runs", async () => {
+    const free: Task = { ...queued, usage: { ...queued.usage, runs: 2, tokens_in: 500 } };
+    const { container } = await show(card(free), []);
+    await screen.findByText(free.title);
+    expect(container.querySelector(".task-cost")).toBeNull();
   });
 });
