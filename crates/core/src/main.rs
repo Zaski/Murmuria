@@ -1,5 +1,5 @@
-//! The core's process. The guardian starts it. It serves the API on 127.0.0.1 only, on a port the system picks
-//! unless MURMURIA_PORT names one, and writes `core.json` (port and process id) in the data folder so the guardian
+//! The core's process. The guardian starts it. It serves the API on 127.0.0.1 only, on the port it had last time
+//! (or one the system picks) unless MURMURIA_PORT names one, and writes `core.json` (port and process id) in the data folder so the guardian
 //! and the interface can find it. The file is removed when the core stops. It also serves the interface: from
 //! MURMURIA_UI if set, else from a `ui` folder next to the core (an installed copy), else from the interface's build
 //! next to the sources (development).
@@ -56,18 +56,17 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let wanted: u16 = std::env::var("MURMURIA_PORT")
+    let fixed: Option<u16> = std::env::var("MURMURIA_PORT")
         .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(0);
-    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", wanted)).await {
+        .and_then(|p| p.parse().ok());
+    let listener = match murmuria_core::instance::listen(&data, fixed).await {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("murmuria-core: cannot listen on port {wanted}: {e}");
+            eprintln!("murmuria-core: cannot listen: {e}");
             return ExitCode::from(2);
         }
     };
-    let port = listener.local_addr().map(|a| a.port()).unwrap_or(wanted);
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     let runtime = data.join("core.json");
     let info = serde_json::json!({"port": port, "pid": std::process::id()});
     if let Err(e) = std::fs::write(&runtime, info.to_string()) {

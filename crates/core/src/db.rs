@@ -73,7 +73,9 @@ pub async fn backup_before_migrations(
         return Ok(None);
     };
     std::fs::create_dir_all(dir).map_err(sqlx::Error::Io)?;
-    let stamp = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S");
+    let stamp = jiff::Timestamp::now()
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .strftime("%Y%m%d-%H%M%S");
     let file = dir.join(format!("murmuria-{stamp}-before-{next:04}.db"));
     // `VACUUM INTO` writes a consistent copy even while the database is in WAL mode.
     sqlx::query("VACUUM INTO ?")
