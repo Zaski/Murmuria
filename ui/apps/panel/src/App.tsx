@@ -120,7 +120,7 @@ function ThemePick() {
 function Meter({ label, spend }: { label: string; spend: Spend }) {
   const pct = spend.used_pct;
   return (
-    <span className="meter">
+    <span className="meter" title={pct === null ? `${label}: ${usd(spend.used_usd)}` : `${label}: ${usd(spend.used_usd)} (${Math.round(pct)} %)`}>
       <span className="meter-label">{label}</span>
       {pct === null ? (
         <span className="muted">{usd(spend.used_usd)}</span>

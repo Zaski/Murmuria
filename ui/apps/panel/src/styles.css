@@ -745,8 +745,9 @@
   .scrim { display: none; }
 
   /* ---- Narrower windows -------------------------------------------------------------------------------------- */
+  @media (max-width: 900px) { .meter-label { display: none; } }
   @media (max-width: 1180px) {
-    .meter-label, .provider .bar { display: none; }
+    .provider .bar { display: none; }
     .graph-wrap { grid-template-columns: 1fr; }
     .graph-side { position: static; }
     .docs { grid-template-columns: 220px minmax(0, 1fr); }
