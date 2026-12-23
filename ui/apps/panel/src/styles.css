@@ -551,6 +551,10 @@
   .proposal > .icon-svg { color: var(--text-3); margin-top: 2px; }
   .proposal strong { font-weight: 600; }
   .proposal-actions { display: flex; gap: 0.35rem; flex-wrap: wrap; justify-content: flex-end; }
+  @media (hover: hover) {
+    .proposal .quick-idea > button:not(:last-child) { opacity: 0; transition: opacity 140ms var(--ease-out); }
+    .proposal:hover .quick-idea > button, .proposal:focus-within .quick-idea > button { opacity: 1; }
+  }
   .decision-section > h3 button { margin-left: auto; }
   details.more > summary {
     display: inline-flex; gap: 0.3rem; align-items: center; cursor: pointer; list-style: none; font-size: 0.82rem; font-weight: 550;

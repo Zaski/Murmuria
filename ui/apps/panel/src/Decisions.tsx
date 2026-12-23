@@ -4,7 +4,8 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { api, type BacklogEntry, type Decision, type DecisionOption, type Task } from "./api";
 import { Avatar } from "./Avatar";
 import { useDecideBacklog } from "./Backlog";
-import { ago, fmt, t } from "./i18n";
+import { decisionRequest } from "./backlogDecision";
+import { ago, fmt, t, tx } from "./i18n";
 import { Icon } from "./icons";
 import { ROLES, type Role, roleName } from "./people";
 import { isHtml, Rich } from "./rich";
@@ -350,6 +351,18 @@ function Proposals({ project, tasks, ideas }: { project: number; tasks: Task[]; 
   const approve = useMutation({ mutationFn: (task: number) => api.approveTask(task), onSettled: refresh });
   const reject = useMutation({ mutationFn: (task: number) => api.setTaskState(task, "cancelled"), onSettled: refresh });
   const idea = useDecideBacklog();
+  // Answered from the list: the decision is opened and taken in one go, and stays on record like any other.
+  const quick = useMutation({
+    mutationFn: async ({ e, effect }: { e: BacklogEntry; effect: string }) => {
+      const d = await api.decideBacklog(e.id, decisionRequest(e, tx));
+      const option = d.options.find((o) => o.effect === effect);
+      return option ? api.choose(d.id, option.id) : d;
+    },
+    onSettled: () => {
+      for (const key of ["backlog", "decisions"]) client.invalidateQueries({ queryKey: [key, project] });
+      client.invalidateQueries({ queryKey: ["projects"] });
+    },
+  });
   // The newest few ideas are enough to see what the team is proposing; the rest wait one click away.
   const [everyIdea, setEveryIdea] = useState(false);
   const newest = [...ideas].sort((a, b) => b.created_at - a.created_at);
@@ -401,9 +414,25 @@ function Proposals({ project, tasks, ideas }: { project: number; tasks: Task[]; 
                 </Details>
               )}
             </div>
-            <span className="proposal-actions">
-              <button className="small" title={t("backlog.decideHint")} disabled={idea.isPending} onClick={() => idea.mutate(e)}>
-                {t("backlog.decide")} <Icon name="arrow" size={15} />
+            <span className="proposal-actions quick-idea">
+              {(
+                [
+                  ["planned", "backlogDecision.accept", "check"],
+                  ["", "backlogDecision.later", "clock"],
+                  ["dropped", "backlogDecision.drop", "x"],
+                ] as const
+              ).map(([effect, word, icon]) => (
+                <button
+                  key={word}
+                  className={`small${effect === "planned" ? " primary" : ""}`}
+                  disabled={quick.isPending}
+                  onClick={() => quick.mutate({ e, effect })}
+                >
+                  <Icon name={icon} size={15} /> {tx(word)}
+                </button>
+              ))}
+              <button className="small ghost" title={t("backlog.decideHint")} disabled={idea.isPending} onClick={() => idea.mutate(e)}>
+                {t("decisions.quick.report")} <Icon name="arrow" size={15} />
               </button>
             </span>
           </li>
