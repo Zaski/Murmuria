@@ -2098,6 +2098,36 @@ async fn notice<S: crate::api::Store>(st: &crate::api::AppState<S>, project: i64
     }
 }
 
+/// What makes two notices of a task the same: the body (which starts with the kind) and what the body leaves out.
+pub(crate) fn notice_fingerprint(body: &str, detail: &str) -> String {
+    if detail.is_empty() {
+        body.to_string()
+    } else {
+        format!("{body}\n{detail}")
+    }
+}
+
+/// A notice about a task, posted only if it differs from the last notice of that task. `detail` is what tells
+/// two notices with the same body apart (why a task was blocked, the summary of a finished task).
+async fn task_notice<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    task: i64,
+    body: String,
+    detail: &str,
+) {
+    let fingerprint = notice_fingerprint(&body, detail);
+    match st
+        .store
+        .add_task_notice(project, task, &body, &fingerprint)
+        .await
+    {
+        Ok(Some(m)) => st.emit("messages", project, json!({"message": m})),
+        Ok(None) => crate::steps::note(format!("task {task}: notice not repeated: {body}")),
+        Err(_) => {}
+    }
+}
+
 async fn record<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     project: i64,
@@ -2358,7 +2388,14 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
             )
             .await;
             let _ = st.store.close_findings(id, "fixed").await;
-            notice(st, p.id, format!("task_done|{id}|{title}|{branch}")).await;
+            task_notice(
+                st,
+                p.id,
+                id,
+                format!("task_done|{id}|{title}|{branch}"),
+                &summary,
+            )
+            .await;
             // The task is done whatever the coach does: its errors stay inside.
             coach(st, p, done.unwrap_or(task), summary, cwd).await;
         }
@@ -2369,27 +2406,32 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
                     for kind in ["tasks", "decisions", "projects"] {
                         st.emit(kind, p.id, json!({}));
                     }
-                    notice(
+                    // The decision id is part of the fingerprint: a question asked again opens a new decision,
+                    // and only that one releases the task, so the chat must link to it.
+                    task_notice(
                         st,
                         p.id,
+                        id,
                         format!("question|{id}|{decision}|{role}|{}", q.title(&task.title)),
+                        "",
                     )
                     .await;
                 }
                 // The question could not be stored: the task is blocked with it as the reason, so it is not lost.
                 Err(e) => {
+                    let why = format!("{} ({e})", q.text);
                     patch(
                         st,
                         id,
                         TaskPatch {
                             state: Some("blocked".into()),
                             stage: Some("blocked".into()),
-                            outcome: Some(format!("{} ({e})", q.text)),
+                            outcome: Some(why.clone()),
                             ..Default::default()
                         },
                     )
                     .await;
-                    notice(st, p.id, format!("task_blocked|{id}|{title}")).await;
+                    task_notice(st, p.id, id, format!("task_blocked|{id}|{title}"), &why).await;
                 }
             }
         }
@@ -2400,12 +2442,12 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
                 TaskPatch {
                     state: Some("blocked".into()),
                     stage: Some("blocked".into()),
-                    outcome: Some(why),
+                    outcome: Some(why.clone()),
                     ..Default::default()
                 },
             )
             .await;
-            notice(st, p.id, format!("task_blocked|{id}|{title}")).await;
+            task_notice(st, p.id, id, format!("task_blocked|{id}|{title}"), &why).await;
         }
         Err(Stop::Pause(why)) => {
             patch(
@@ -3149,17 +3191,15 @@ async fn leave_shared<S: crate::api::Store>(
         )
         .await;
     if let Ok(d) = doc {
-        let _ = st
-            .store
-            .add_message(
-                project,
-                "lead",
-                "notice",
-                &format!("shared_left|{}|{}|{rel}", task.id, d.id),
-            )
-            .await;
         st.emit("docs", project, json!({}));
-        st.emit("messages", project, json!({}));
+        task_notice(
+            st,
+            project,
+            task.id,
+            format!("shared_left|{}|{}|{rel}", task.id, d.id),
+            "",
+        )
+        .await;
     }
 }
 
@@ -4845,6 +4885,14 @@ mod tests {
             said.iter()
                 .any(|m| m.body == format!("shared_left|{t}|{}|notes", docs[0].id))
         );
+        // A notice of the task, so it is never repeated right after itself.
+        assert_eq!(
+            task_notices(&st, t).await,
+            [
+                format!("shared_left|{t}|{}|notes", docs[0].id),
+                format!("task_done|{t}|Calculadora de propinas|{}", done.branch)
+            ]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4953,6 +5001,11 @@ mod tests {
             said.iter()
                 .any(|m| m.body == format!("question|{t}|{}|builder|¿Euros o dólares?", d.id))
         );
+        // A notice of the task: asking it again right after would not post it twice.
+        let question = format!("question|{t}|{}|builder|¿Euros o dólares?", d.id);
+        assert_eq!(task_notices(&st, t).await, [question.as_str()]);
+        task_notice(&st, p, t, question.clone(), "").await;
+        assert_eq!(task_notices(&st, t).await, [question]);
         let _ = std::fs::remove_dir_all(dir);
 
         let mut slow = Scripted::new(
@@ -5617,6 +5670,163 @@ mod tests {
         )
         .await;
         assert_eq!(builds, 1, "it ran once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The task's notices in the chat, oldest first.
+    async fn task_notices(st: &AppState<Sqlite>, t: i64) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT body FROM messages WHERE task_id = ? AND kind = 'notice' ORDER BY id",
+        )
+        .bind(t)
+        .fetch_all(&st.store.pool)
+        .await
+        .unwrap()
+    }
+
+    /// The same state over the same database and worktrees, as the core is after a restart.
+    async fn restarted(dir: &Path, worker: Scripted) -> AppState<Sqlite> {
+        let db = Sqlite {
+            pool: crate::db::open(&dir.join("murmuria.db")).await.unwrap(),
+        };
+        AppState::new(db, Arc::new(NoLead)).with_pipeline(Pipeline::new(
+            Arc::new(worker),
+            Procs::default(),
+            dir.join("worktrees"),
+        ))
+    }
+
+    fn refuser() -> Scripted {
+        Scripted::new(
+            Box::new(|_, _| refuses()),
+            Box::new(|_, _| Ok(ReviewOut::default())),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_same_block_is_announced_once_even_after_a_restart_and_another_reason_is_announced()
+    {
+        let (st, _repo, _, t, dir) = setup("notice-blocked", refuser(), "small").await;
+        let blocked = format!("task_blocked|{t}|Calculadora de propinas");
+        let first = settle(&st, t).await;
+        assert_eq!(first.state, "blocked");
+
+        // The owner retries and it is blocked again for the same reason: the chat already says so.
+        st.store.retry_task(t, true).await.unwrap();
+        let again = settle(&st, t).await;
+        assert_eq!(
+            (again.state.as_str(), &again.outcome),
+            ("blocked", &first.outcome)
+        );
+        assert_eq!(task_notices(&st, t).await, [blocked.as_str()]);
+
+        // After a restart the core still knows what it said last.
+        st.store.pool.close().await;
+        let st = restarted(&dir, refuser()).await;
+        st.store.retry_task(t, true).await.unwrap();
+        assert_eq!(settle(&st, t).await.outcome, first.outcome);
+        assert_eq!(task_notices(&st, t).await, [blocked.as_str()]);
+
+        // Blocked for another reason: that is news.
+        let half_done = Scripted::new(
+            Box::new(|n, i| {
+                std::fs::write(i.cwd.join("tip.cr"), format!("puts {n}\n")).unwrap();
+                Ok(built(
+                    &format!("I ran out of time ({n}); I will continue later."),
+                    "Add tip",
+                ))
+            }),
+            Box::new(|_, _| Ok(ReviewOut::default())),
+        );
+        st.store.pool.close().await;
+        let st = restarted(&dir, half_done).await;
+        st.store.retry_task(t, true).await.unwrap();
+        let other = settle(&st, t).await;
+        assert_eq!(other.state, "blocked");
+        assert_ne!(other.outcome, first.outcome);
+        assert_eq!(task_notices(&st, t).await, [blocked.clone(), blocked]);
+        st.store.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_task_done_again_with_a_new_result_is_announced_again_but_not_a_repeat() {
+        let worker = Scripted::new(
+            Box::new(writes_tip),
+            Box::new(|_, _| unreachable!("small tasks skip the reviewer")),
+        );
+        let (st, _repo, p, t, dir) = setup("notice-done", worker, "small").await;
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "done");
+        let body = format!("task_done|{t}|Calculadora de propinas|{}", done.branch);
+        // The same notice again (say the core stopped before the task was marked done): skipped.
+        task_notice(&st, p, t, body.clone(), &done.outcome).await;
+        assert_eq!(task_notices(&st, t).await, [body.as_str()]);
+        // The owner retries and the builder does it another way: that is news.
+        st.store.retry_task(t, true).await.unwrap();
+        let again = settle(&st, t).await;
+        assert_eq!(again.state, "done", "{}", again.outcome);
+        assert_ne!(again.outcome, done.outcome);
+        assert_eq!(task_notices(&st, t).await, [body.clone(), body]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn task_notices_skip_only_a_repeat_of_the_last_one() {
+        let (st, _repo, p, t, dir) = setup("notice-kinds", ok_build(), "small").await;
+        let question = format!("question|{t}|9|builder|¿Euros o dólares?");
+        let blocked = format!("task_blocked|{t}|Calculadora de propinas");
+        let shared = format!("shared_left|{t}|3|notes");
+        for (body, detail) in [
+            (question.clone(), ""),
+            (question.clone(), ""),
+            (blocked.clone(), "The builder declined"),
+            (blocked.clone(), "The builder declined"),
+            (blocked.clone(), "The builder repeated itself"),
+            (blocked.clone(), "The builder declined"),
+            (shared.clone(), ""),
+            (shared.clone(), ""),
+            (question.clone(), ""),
+        ] {
+            task_notice(&st, p, t, body, detail).await;
+        }
+        assert_eq!(
+            task_notices(&st, t).await,
+            [
+                question.clone(),
+                blocked.clone(),
+                blocked.clone(),
+                blocked,
+                shared,
+                question.clone()
+            ]
+        );
+
+        // The same question asked again opens a new decision: the chat links to the one that releases the task.
+        let reasked = format!("question|{t}|10|builder|¿Euros o dólares?");
+        task_notice(&st, p, t, reasked.clone(), "").await;
+        assert_eq!(task_notices(&st, t).await.last(), Some(&reasked));
+
+        // Deleting the task keeps what the chat said about it.
+        let before: Vec<String> = st
+            .store
+            .messages(p)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.body)
+            .collect();
+        assert!(st.store.delete_task(t).await.unwrap().is_some());
+        let after: Vec<String> = st
+            .store
+            .messages(p)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.body)
+            .collect();
+        assert_eq!(after, before);
+        assert!(after.contains(&reasked) && after.contains(&question));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

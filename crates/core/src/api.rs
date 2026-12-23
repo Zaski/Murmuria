@@ -1253,18 +1253,18 @@ fn owner_notes(d: &Decision) -> String {
 
 /// The chat's one line about an answer that went back to a task: `answered|<task>|<decision>|<label>`.
 async fn say_answered<S: Store>(st: &AppState<S>, d: &Decision, released: &[Task], label: &str) {
+    let mut posted = false;
     for t in released {
-        let _ = st
-            .store
-            .add_message(
-                d.project_id,
-                "lead",
-                "notice",
-                &format!("answered|{}|{}|{}", t.id, d.id, label),
-            )
-            .await;
+        let body = format!("answered|{}|{}|{}", t.id, d.id, label);
+        let fingerprint = pipeline::notice_fingerprint(&body, "");
+        posted |= matches!(
+            st.store
+                .add_task_notice(d.project_id, t.id, &body, &fingerprint)
+                .await,
+            Ok(Some(_))
+        );
     }
-    if !released.is_empty() {
+    if posted {
         st.emit("messages", d.project_id, json!({}));
     }
 }
@@ -2204,6 +2204,17 @@ mod tests {
             said.iter()
                 .any(|m| m.body == format!("answered|{}|{did}|", task.id))
         );
+        // The same answer said again right after (another path that settles the decision) is not repeated.
+        let st = AppState::new(db.clone(), Arc::new(Silent));
+        let decided = db.decision(did).await.unwrap().unwrap();
+        say_answered(&st, &decided, std::slice::from_ref(&t), "").await;
+        let answered: Vec<i64> = sqlx::query_scalar(
+            "SELECT task_id FROM messages WHERE body LIKE 'answered|%' AND kind = 'notice'",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(answered, [task.id]);
         assert!(
             said.iter().all(|m| m.author != "user"),
             "the lead is not asked to make another round"

@@ -971,6 +971,15 @@ pub trait WorkStore: Clone + Send + Sync + 'static {
         kind: &str,
         body: &str,
     ) -> impl Future<Output = Result<Message, sqlx::Error>> + Send;
+    /// The lead's notice about a task, unless the last notice of that task has the same fingerprint: then nothing
+    /// is posted and the result is `None`. One statement, so two callers never both post the same notice.
+    fn add_task_notice(
+        &self,
+        project: i64,
+        task: i64,
+        body: &str,
+        fingerprint: &str,
+    ) -> impl Future<Output = Result<Option<Message>, sqlx::Error>> + Send;
     /// The user's messages the lead has not answered yet (sent after the lead's last message).
     fn unanswered(
         &self,
@@ -1112,6 +1121,34 @@ impl WorkStore for Sqlite {
         .bind(body)
         .bind(now_ms())
         .fetch_one(&self.pool)
+        .await
+    }
+
+    async fn add_task_notice(
+        &self,
+        project: i64,
+        task: i64,
+        body: &str,
+        fingerprint: &str,
+    ) -> Result<Option<Message>, sqlx::Error> {
+        sqlx::query_as(
+            "INSERT INTO messages(project_id, author, kind, body, created_at, task_id, fingerprint)
+             SELECT ?, 'lead', 'notice', ?, ?, ?, ?
+             WHERE NOT EXISTS (
+               SELECT 1 FROM messages
+               WHERE id = (SELECT max(id) FROM messages WHERE task_id = ? AND kind = 'notice')
+                 AND fingerprint = ?
+             )
+             RETURNING *",
+        )
+        .bind(project)
+        .bind(body)
+        .bind(now_ms())
+        .bind(task)
+        .bind(fingerprint)
+        .bind(task)
+        .bind(fingerprint)
+        .fetch_optional(&self.pool)
         .await
     }
 
@@ -2018,6 +2055,82 @@ mod tests {
         assert_eq!(
             bodies(db.project_backlog_comments(p).await.unwrap()),
             ["first", "second", "on b"]
+        );
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_task_notice_is_never_posted_twice_in_a_row_even_after_a_restart() {
+        let (db, dir) = store("work-notice-dedupe").await;
+        let p = project(&db, "Alpha").await;
+        db.record_lead_turn(LeadTurn {
+            project_id: p,
+            reply: "Vale".into(),
+            tasks: ["One", "Two"]
+                .into_iter()
+                .map(|t| NewTask {
+                    title: t.into(),
+                    objective: t.into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let ids: Vec<i64> = db.tasks(p).await.unwrap().iter().map(|t| t.id).collect();
+        let (one, two) = (ids[0], ids[1]);
+        let post = |db: Sqlite, task: i64, body: &'static str, print: &'static str| async move {
+            db.add_task_notice(p, task, body, print)
+                .await
+                .unwrap()
+                .is_some()
+        };
+
+        assert!(post(db.clone(), one, "task_blocked|1|One", "A").await);
+        assert!(
+            !post(db.clone(), one, "task_blocked|1|One", "A").await,
+            "the same notice right after is skipped"
+        );
+        // A message in the chat, or another task's notice, does not count as the task's last notice.
+        db.add_message(p, "user", "text", "¿Qué pasa?")
+            .await
+            .unwrap();
+        assert!(post(db.clone(), two, "task_blocked|1|One", "A").await);
+        assert!(!post(db.clone(), one, "task_blocked|1|One", "A").await);
+        // A, B, A: each one differs from the one before it.
+        assert!(post(db.clone(), one, "task_blocked|1|One", "B").await);
+        assert!(post(db.clone(), one, "task_blocked|1|One", "A").await);
+
+        // A restart: a new connection to the same database still knows the last notice.
+        db.pool.close().await;
+        let db = Sqlite {
+            pool: crate::db::open(&dir.join("murmuria.db")).await.unwrap(),
+        };
+        assert!(
+            !post(db.clone(), one, "task_blocked|1|One", "A").await,
+            "the same notice after a restart is skipped"
+        );
+        assert!(post(db.clone(), one, "task_done|1|One|task/1-one", "done").await);
+
+        let notices: Vec<String> = db
+            .messages(p)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == "notice")
+            .map(|m| m.body)
+            .collect();
+        assert_eq!(
+            notices,
+            [
+                "task_blocked|1|One",
+                "task_blocked|1|One",
+                "task_blocked|1|One",
+                "task_blocked|1|One",
+                "task_done|1|One|task/1-one"
+            ]
         );
         db.pool.close().await;
         let _ = std::fs::remove_dir_all(dir);
