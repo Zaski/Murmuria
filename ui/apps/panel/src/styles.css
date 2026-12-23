@@ -594,7 +594,8 @@
   .decision-hero h2 { font-size: 1.4rem; }
   .lead-line { font-size: 1.02rem; color: var(--text-2); margin: 0; }
   /* How Murmuria works */
-  .how { display: grid; gap: 1rem; max-width: var(--page-max); margin-inline: auto; padding: 1.4rem 1.6rem 2.5rem; overflow: auto; }
+  /* Scrolls at the window's edge; the content keeps the same centred column as a project's pages. */
+  .how { display: grid; gap: 1rem; width: 100%; padding: 1.4rem max(1.6rem, calc((100% - var(--page-max)) / 2)) 2.5rem; overflow: auto; }
   .how-hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(200px, 380px); gap: 1.5rem; align-items: center; }
   .how-hero h1 { font-family: var(--font-display); font-size: 1.7rem; margin: 0 0 0.4rem; }
   .how-flock { width: 100%; height: auto; fill: none; stroke: var(--text-2); stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
