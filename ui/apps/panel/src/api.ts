@@ -356,6 +356,8 @@ export const api = {
     return call<UsageSummary>("GET", `/api/projects/${id}/usage/summary${qs ? `?${qs}` : ""}`);
   },
   usage: (id: number) => call<{ weekly: WindowUse; five_hour: WindowUse }>("GET", `/api/projects/${id}/usage`),
+  /** The id of the project's latest run (0 without runs): it changes whenever a run is recorded. */
+  usageVersion: (id: number) => call<{ version: number }>("GET", `/api/projects/${id}/usage/version`),
   docs: (id: number) => call<Doc[]>("GET", `/api/projects/${id}/docs`),
   addDoc: (id: number, d: { kind: DocKind; title: string; body?: string }) =>
     call<Doc>("POST", `/api/projects/${id}/docs`, d),

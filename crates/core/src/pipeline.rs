@@ -2568,27 +2568,25 @@ async fn record<S: crate::api::Store>(
         ),
         None => Default::default(),
     };
-    let _ = st
-        .store
-        .add_run(Run {
-            project_id: project,
-            task_id: Some(task),
-            role: role.into(),
-            provider: "claude-code".into(),
-            model: env.model.clone(),
-            effort: env.effort.clone(),
-            tokens_in: env.tokens_in,
-            tokens_out: env.tokens_out,
-            tokens_cache: env.tokens_cache,
-            cost_usd: env.cost_usd,
-            duration_ms: env.duration_ms,
-            ok,
-            note,
-            started_at: now_ms() - env.duration_ms,
-            outcome,
-            digest,
-        })
-        .await;
+    st.record_run(Run {
+        project_id: project,
+        task_id: Some(task),
+        role: role.into(),
+        provider: "claude-code".into(),
+        model: env.model.clone(),
+        effort: env.effort.clone(),
+        tokens_in: env.tokens_in,
+        tokens_out: env.tokens_out,
+        tokens_cache: env.tokens_cache,
+        cost_usd: env.cost_usd,
+        duration_ms: env.duration_ms,
+        ok,
+        note,
+        started_at: now_ms() - env.duration_ms,
+        outcome,
+        digest,
+    })
+    .await;
 }
 
 /// What a run of a judged role (architect, builder, reviewer, final reviewer) gave, for [`judge`].
@@ -2714,26 +2712,24 @@ async fn skipped<S: crate::api::Store>(
     task: i64,
     role: &str,
 ) {
-    let _ = st
-        .store
-        .add_run(Run {
-            project_id: project,
-            task_id: Some(task),
-            role: role.into(),
-            provider: String::new(),
-            model: String::new(),
-            effort: String::new(),
-            tokens_in: 0,
-            tokens_out: 0,
-            tokens_cache: 0,
-            cost_usd: 0.0,
-            duration_ms: 0,
-            ok: true,
-            note: "skipped".into(),
-            started_at: now_ms(),
-            ..Default::default()
-        })
-        .await;
+    st.record_run(Run {
+        project_id: project,
+        task_id: Some(task),
+        role: role.into(),
+        provider: String::new(),
+        model: String::new(),
+        effort: String::new(),
+        tokens_in: 0,
+        tokens_out: 0,
+        tokens_cache: 0,
+        cost_usd: 0.0,
+        duration_ms: 0,
+        ok: true,
+        note: "skipped".into(),
+        started_at: now_ms(),
+        ..Default::default()
+    })
+    .await;
 }
 
 /// The project's active lessons the agents read: the newest, oldest first.
@@ -5692,6 +5688,44 @@ mod tests {
             assert_eq!(product_events(&st, t).await.len(), expected, "{domain}");
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[tokio::test]
+    async fn every_recorded_run_says_usage_once_with_its_version() {
+        let worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+        let (st, _, p, t, dir) = setup("pipe-usage-emits", worker, "small").await;
+        let mut rx = st.events.subscribe();
+        assert_eq!(settle(&st, t).await.state, "done");
+        let mut versions = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(e) => {
+                    if e["kind"] == "usage"
+                        && let Some(v) = e["version"].as_i64()
+                    {
+                        assert_eq!(e["project_id"], p);
+                        assert_eq!(e["task_id"], t);
+                        versions.push(v);
+                    }
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                Err(e) => panic!("events were lost: {e}"),
+            }
+        }
+        let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM runs WHERE project_id = ?")
+            .bind(p)
+            .fetch_one(&st.store.pool)
+            .await
+            .unwrap();
+        assert!(runs > 0);
+        assert_eq!(versions.len() as i64, runs, "{versions:?}");
+        let distinct: std::collections::HashSet<_> = versions.iter().collect();
+        assert_eq!(distinct.len(), versions.len(), "{versions:?}");
+        assert_eq!(
+            versions.last().copied(),
+            Some(st.store.usage_version(p).await.unwrap())
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

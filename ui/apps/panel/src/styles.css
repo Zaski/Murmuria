@@ -912,6 +912,7 @@
   .usage-share > span { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
   .usage-cost { display: grid; justify-items: end; font-variant-numeric: tabular-nums; }
   .task-cost { font-size: 0.76rem; color: var(--text-3); font-variant-numeric: tabular-nums; }
+  .task-cost.risen { color: var(--text); }
   @media (max-width: 640px) {
     .usage-windows { grid-template-columns: 1fr; }
     .usage-totals { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }

@@ -23,6 +23,7 @@ import { CardControls } from "./CardControls";
 import { Details } from "./Decisions";
 import { Prose } from "./prose";
 import { actionError, dependentsOf, taskControls } from "./taskControls";
+import { useCostMarks } from "./costMarks";
 import { showCost } from "./usageView";
 
 type Column = TaskState | "proposed";
@@ -50,6 +51,7 @@ function links(g: Graph | undefined): Links {
 
 export function Board({ id, task: focus }: { id: number; task?: number }) {
   const q = useQuery({ queryKey: ["tasks", id], queryFn: () => api.tasks(id) });
+  const risen = useCostMarks(id, q);
   const g = useQuery({ queryKey: ["graph", id], queryFn: () => api.graph(id) });
   const settings = useQuery({ queryKey: ["settings", id], queryFn: () => api.settings(id) });
   const on = switches(settings.data);
@@ -98,7 +100,15 @@ export function Board({ id, task: focus }: { id: number; task?: number }) {
                   {c === "proposed" ? t("board.proposed") : tx(`state.${c}`)} <span className="count">{list.length}</span>
                 </h3>
                 {list.map((task) => (
-                  <TaskCard key={task.id} task={task} links={l} byId={byId} on={on} open={task.id === focus || undefined} />
+                  <TaskCard
+                    key={task.id}
+                    task={task}
+                    links={l}
+                    byId={byId}
+                    on={on}
+                    open={task.id === focus || undefined}
+                    risen={risen.has(task.id)}
+                  />
                 ))}
               </section>
             );
@@ -198,7 +208,15 @@ function LaneRow({ task, runs, on }: { task: Task; runs: TaskRun[]; on: Switches
   );
 }
 
-export function TaskCard(props: { task: Task; links: Links; byId: Map<number, Task>; on: Switches; open?: boolean }) {
+/** `risen`: its cost just went up; the cost line takes the text colour for a few seconds (see costMarks.ts). */
+export function TaskCard(props: {
+  task: Task;
+  links: Links;
+  byId: Map<number, Task>;
+  on: Switches;
+  open?: boolean;
+  risen?: boolean;
+}) {
   const { task, links: l, byId, on } = props;
   const client = useQueryClient();
   // The board never asks: a task an agent's question stops is blocked by a decision, answered in Decisions.
@@ -285,7 +303,7 @@ export function TaskCard(props: { task: Task; links: Links; byId: Map<number, Ta
           )}
         </span>
         {showCost(task) && (
-          <span className="task-cost">
+          <span className={`task-cost${props.risen ? " risen" : ""}`}>
             {fmt("task.cost", { usd: usd(task.usage.cost_usd), runs: count("task.runs", task.usage.runs) })}
           </span>
         )}

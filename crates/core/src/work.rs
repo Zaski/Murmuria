@@ -1109,7 +1109,10 @@ pub trait WorkStore: Clone + Send + Sync + 'static {
         &self,
         turn: LeadTurn,
     ) -> impl Future<Output = Result<Message, sqlx::Error>> + Send;
-    fn add_run(&self, run: Run) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+    /// Stores a run and returns its id.
+    fn add_run(&self, run: Run) -> impl Future<Output = Result<i64, sqlx::Error>> + Send;
+    /// The project's usage version: the id of its latest run, or 0 when it has none. One index seek, no sums.
+    fn usage_version(&self, project: i64) -> impl Future<Output = Result<i64, sqlx::Error>> + Send;
     /// The project's runs summed by role and task, started in `[from, to)` (either end open when None).
     fn usage_rows(
         &self,
@@ -1156,7 +1159,15 @@ const SUMMARY: &str = "SELECT p.*,
       coalesce((SELECT max(t.updated_at) FROM tasks t WHERE t.project_id = p.id), 0)) AS last_activity
 FROM projects p ORDER BY last_activity DESC";
 
-const UNANSWERED: &str = "SELECT * FROM messages WHERE project_id = ? AND author = 'user'
+/// The id of the project's latest run, or 0; served by the `runs_project_latest` index.
+macro_rules! usage_version_sql {
+    () => {
+        "SELECT COALESCE((SELECT id FROM runs WHERE project_id = ? ORDER BY id DESC LIMIT 1), 0)"
+    };
+}
+const USAGE_VERSION: &str = usage_version_sql!();
+
+const UNANSWERED: &str ="SELECT * FROM messages WHERE project_id = ? AND author = 'user'
   AND id > coalesce((SELECT max(id) FROM messages WHERE project_id = ? AND author = 'lead' AND kind = 'text'), 0) ORDER BY id";
 
 impl WorkStore for Sqlite {
@@ -1672,7 +1683,7 @@ impl WorkStore for Sqlite {
         Ok(message)
     }
 
-    async fn add_run(&self, r: Run) -> Result<(), sqlx::Error> {
+    async fn add_run(&self, r: Run) -> Result<i64, sqlx::Error> {
         sqlx::query(
             "INSERT INTO runs(project_id, task_id, role, provider, model, effort, tokens_in, tokens_out, tokens_cache,
                cost_usd, duration_ms, ok, note, started_at, outcome, digest)
@@ -1696,7 +1707,14 @@ impl WorkStore for Sqlite {
         .bind(r.digest)
         .execute(&self.pool)
         .await
-        .map(|_| ())
+        .map(|done| done.last_insert_rowid())
+    }
+
+    async fn usage_version(&self, project: i64) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar(USAGE_VERSION)
+            .bind(project)
+            .fetch_one(&self.pool)
+            .await
     }
 
     async fn usage_rows(
@@ -2326,6 +2344,67 @@ mod tests {
                 "task_done|1|One|task/1-one"
             ]
         );
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn run_in(project: i64) -> Run {
+        Run {
+            project_id: project,
+            role: "builder".into(),
+            cost_usd: 0.5,
+            ok: true,
+            started_at: 1,
+            ..Run::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_usage_version_moves_with_each_recorded_run_of_its_own_project() {
+        let (db, dir) = store("work-usage-version").await;
+        let (a, b) = (project(&db, "A").await, project(&db, "B").await);
+        assert_eq!(db.usage_version(a).await.unwrap(), 0);
+        assert_eq!(db.usage_version(b).await.unwrap(), 0);
+
+        let first = db.add_run(run_in(a)).await.unwrap();
+        assert!(first > 0);
+        assert_eq!(db.usage_version(a).await.unwrap(), first);
+        assert_eq!(
+            db.usage_version(a).await.unwrap(),
+            first,
+            "reading again changes nothing"
+        );
+        assert_eq!(
+            db.usage_version(b).await.unwrap(),
+            0,
+            "another project's run is not B's"
+        );
+
+        let second = db.add_run(run_in(a)).await.unwrap();
+        assert!(second > first);
+        assert_eq!(db.usage_version(a).await.unwrap(), second);
+
+        let other = db.add_run(run_in(b)).await.unwrap();
+        assert_eq!(db.usage_version(b).await.unwrap(), other);
+        assert_eq!(db.usage_version(a).await.unwrap(), second);
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_usage_version_is_one_index_seek() {
+        let (db, dir) = store("work-usage-version-plan").await;
+        let plan: Vec<String> = sqlx::query(concat!("EXPLAIN QUERY PLAN ", usage_version_sql!()))
+            .bind(1_i64)
+            .fetch_all(&db.pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| sqlx::Row::get::<String, _>(r, "detail"))
+            .collect();
+        let plan = plan.join("\n");
+        assert!(plan.contains("runs_project_latest"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
         db.pool.close().await;
         let _ = std::fs::remove_dir_all(dir);
     }

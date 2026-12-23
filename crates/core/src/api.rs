@@ -1,5 +1,6 @@
 //! The HTTP API. Every error is an [`ApiError`] with a stable code; the interface words it in the user's
-//! language. Changes are pushed to the interface over a WebSocket (`/api/events`), so it never polls.
+//! language. Changes are pushed to the interface over a WebSocket (`/api/events`); the only thing it polls is a
+//! project's usage version (`/api/projects/{id}/usage/version`), a cheap fallback for a missed push.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -85,6 +86,24 @@ impl<S> AppState<S> {
     }
 }
 
+impl<S: WorkStore> AppState<S> {
+    /// Store a run and tell the interfaces once, with the project's new usage version (the run's id).
+    /// A run that could not be stored is logged and announces nothing.
+    pub async fn record_run(&self, run: Run) -> Option<i64> {
+        let (project, task) = (run.project_id, run.task_id);
+        match self.store.add_run(run).await {
+            Ok(id) => {
+                self.emit("usage", project, json!({"version": id, "task_id": task}));
+                Some(id)
+            }
+            Err(e) => {
+                crate::steps::note(format!("run not recorded for project {project}: {e}"));
+                None
+            }
+        }
+    }
+}
+
 /// Only pages served from this computer may use the API. A browser always sends Host, and it must be a loopback
 /// name, which stops DNS rebinding; a browser's Origin, when sent, must be the page's own host, which stops other
 /// sites from calling the API or listening to its events. Clients that send neither (tests, the guardian) pass.
@@ -143,6 +162,7 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
         .route("/api/tasks/{id}/retry", post(retry_task::<S>))
         .route("/api/projects/{id}/usage", get(project_usage::<S>))
         .route("/api/projects/{id}/usage/summary", get(usage_summary::<S>))
+        .route("/api/projects/{id}/usage/version", get(usage_version::<S>))
         .route(
             "/api/projects/{id}/messages",
             get(list_messages::<S>).post(send_message::<S>),
@@ -520,6 +540,16 @@ fn millis(field: &str, value: Option<&str>) -> Result<Option<i64>, Failure> {
             .map(Some)
             .map_err(|_| invalid(field, "Not a time in milliseconds")),
     }
+}
+
+/// `{"version": n}`: the id of the project's latest run, or 0; it changes whenever a run is recorded.
+async fn usage_version<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, Failure> {
+    must_exist(&st, id).await?;
+    let v = st.store.usage_version(id).await.map_err(database)?;
+    Ok(Json(json!({"version": v})))
 }
 
 /// What the project's runs cost, started from `from` (included) to `to` (excluded), either end optional: totals,
@@ -990,7 +1020,7 @@ async fn lead_turn<S: Store>(
                 st.emit("messages", project, json!({}));
                 return Err(None);
             }
-            let _ = st.store.add_run(run).await;
+            st.record_run(run).await;
             for kind in ["messages", "tasks", "backlog", "decisions", "projects"] {
                 st.emit(kind, project, json!({}));
             }
@@ -1012,19 +1042,17 @@ async fn lead_turn<S: Store>(
                 LeadError::Failed(t) | LeadError::Stalled(t) => (format!("lead_failed|{t}"), None),
             };
             let _ = st.store.add_message(project, "lead", "notice", &code).await;
-            let _ = st
-                .store
-                .add_run(Run {
-                    project_id: project,
-                    role: "lead".into(),
-                    provider: "claude".into(),
-                    model,
-                    ok: false,
-                    note: code.chars().take(300).collect(),
-                    started_at: started,
-                    ..Run::default()
-                })
-                .await;
+            st.record_run(Run {
+                project_id: project,
+                role: "lead".into(),
+                provider: "claude".into(),
+                model,
+                ok: false,
+                note: code.chars().take(300).collect(),
+                started_at: started,
+                ..Run::default()
+            })
+            .await;
             st.emit("messages", project, json!({}));
             Err(wait)
         }
@@ -4173,6 +4201,77 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_recorded_run_says_usage_once_with_the_new_version() {
+        let (db, dir) = store("api-usage-version").await;
+        let st = AppState::new(db.clone(), Arc::new(Silent));
+        let app = router(st.clone());
+        let (pid, tasks) = usage_project(&db, &app, "Versioned").await;
+        let (other, _) = usage_project(&db, &app, "Other").await;
+        let version = |p: i64| {
+            let app = app.clone();
+            async move {
+                call(
+                    &app,
+                    "GET",
+                    &format!("/api/projects/{p}/usage/version"),
+                    None,
+                )
+                .await
+                .1
+            }
+        };
+        assert_eq!(version(pid).await, json!({"version": 0}));
+        let (status, _) = call(&app, "GET", "/api/projects/9999/usage/version", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let mut rx = st.events.subscribe();
+        let id = st
+            .record_run(Run {
+                project_id: pid,
+                task_id: Some(tasks[0].id),
+                role: "builder".into(),
+                cost_usd: 0.25,
+                ok: true,
+                started_at: now_ms(),
+                ..Run::default()
+            })
+            .await
+            .expect("stored");
+        let mut seen = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            seen.push(e);
+        }
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let e = &seen[0];
+        assert_eq!(e["kind"], "usage");
+        assert_eq!(e["project_id"], pid);
+        assert_eq!(e["task_id"], tasks[0].id);
+        assert_eq!(e["version"], id);
+        assert_eq!(version(pid).await, json!({"version": id}));
+
+        // A run elsewhere moves only that project's version.
+        let elsewhere = st
+            .record_run(Run {
+                project_id: other,
+                role: "lead".into(),
+                ok: true,
+                started_at: now_ms(),
+                ..Run::default()
+            })
+            .await
+            .expect("stored");
+        assert_eq!(version(pid).await, json!({"version": id}));
+        assert_eq!(version(other).await, json!({"version": elsewhere}));
+        let e = rx.try_recv().expect("one event for the other run");
+        assert_eq!(
+            (e["project_id"].as_i64(), e["task_id"].is_null()),
+            (Some(other), true)
+        );
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

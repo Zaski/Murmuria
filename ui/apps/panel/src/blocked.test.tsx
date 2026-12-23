@@ -270,6 +270,16 @@ describe("the cost on a task card", () => {
     const { container } = await show(card(paid), []);
     const line = container.querySelector(".task-cost");
     expect(line?.textContent).toBe(fmt("task.cost", { usd: usd(0.42), runs: count("task.runs", 3) }));
+    expect(line?.classList.contains("risen")).toBe(false);
+  });
+
+  it("marks the cost line only when its cost just went up", async () => {
+    const paid: Task = { ...queued, usage: { ...queued.usage, runs: 3, cost_usd: 0.42 } };
+    const { container } = await show(
+      <TaskCard task={paid} links={noLinks} byId={new Map([[4, paid]])} on={{}} risen />,
+      [],
+    );
+    expect(container.querySelector(".task-cost")?.className).toBe("task-cost risen");
   });
 
   it("shows nothing while the cost is zero, even after runs", async () => {

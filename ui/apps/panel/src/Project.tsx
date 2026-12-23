@@ -16,6 +16,7 @@ import { Icon, type IconName } from "./icons";
 import { roleName, stageRole } from "./people";
 import { SettingsPanel } from "./Settings";
 import { Usage } from "./Usage";
+import { useUsageVersion } from "./usageVersion";
 
 export type Tab = "chat" | "board" | "usage" | "decisions" | "backlog" | "docs" | "settings";
 const TABS: Tab[] = ["chat", "decisions", "board", "usage", "backlog", "docs", "settings"];
@@ -103,6 +104,7 @@ export function ProjectView(props: { id: number; tab: Tab; decision?: number; do
 /** What is happening in the project now: its state, who works, its mode, and what it spends against its caps. */
 function ProjectStatus({ p }: { p: ProjectSummary }) {
   const id = p.id;
+  useUsageVersion(id);
   const client = useQueryClient();
   const tasks = useQuery({ queryKey: ["tasks", id], queryFn: () => api.tasks(id) });
   const settings = useQuery({ queryKey: ["settings", id], queryFn: () => api.settings(id) });

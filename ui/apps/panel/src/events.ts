@@ -1,13 +1,24 @@
 // Live updates: the core pushes what changed over a WebSocket and the panel refetches only that. It reconnects on
-// its own, and reloads everything after a gap.
+// its own, and reloads everything after a gap. Usage also has a fallback: the panel polls the open project's usage
+// version (usageVersion.ts), so a missed push or a dropped socket still shows new costs within seconds.
 
 import type { QueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
+import { sawUsageVersion } from "./usageVersion";
 
-type Live = { connected: boolean; set: (connected: boolean) => void };
-export const useLive = create<Live>((set) => ({ connected: false, set: (connected) => set({ connected }) }));
+/**
+ * `resyncAt`: when live updates last broke or everything was reloaded (a dropped socket, a reconnect or a resync), 0
+ * before; the next answer after it is a fresh start, not news.
+ */
+type Live = { connected: boolean; set: (connected: boolean) => void; resyncAt: number; resynced: () => void };
+export const useLive = create<Live>((set) => ({
+  connected: false,
+  set: (connected) => set({ connected }),
+  resyncAt: 0,
+  resynced: () => set({ resyncAt: Date.now() }),
+}));
 
-type Event = { kind: string; project_id?: number; busy?: boolean };
+type Event = { kind: string; project_id?: number; busy?: boolean; version?: number };
 
 export function connect(client: QueryClient): () => void {
   let socket: WebSocket | null = null;
@@ -20,13 +31,17 @@ export function connect(client: QueryClient): () => void {
       const wasDown = !useLive.getState().connected;
       useLive.getState().set(true);
       delay = 500;
-      if (wasDown) client.invalidateQueries();
+      if (wasDown) {
+        useLive.getState().resynced();
+        client.invalidateQueries();
+      }
     };
     socket.onmessage = (m) => {
       const e: Event = JSON.parse(m.data);
       const p = e.project_id;
       switch (e.kind) {
         case "resync":
+          useLive.getState().resynced();
           client.invalidateQueries();
           break;
         case "projects":
@@ -61,6 +76,7 @@ export function connect(client: QueryClient): () => void {
           client.invalidateQueries({ queryKey: ["projects"] });
           break;
         case "usage":
+          if (p !== undefined && typeof e.version === "number") sawUsageVersion(p, e.version);
           client.invalidateQueries({ queryKey: ["usage-now"] });
           client.invalidateQueries({ queryKey: ["usage", p] });
           client.invalidateQueries({ queryKey: ["usage-summary", p] });
@@ -72,6 +88,8 @@ export function connect(client: QueryClient): () => void {
       }
     };
     socket.onclose = () => {
+      // A gap starts: what is fetched during it (the usage version poll keeps going) is not live news either.
+      if (useLive.getState().connected) useLive.getState().resynced();
       useLive.getState().set(false);
       if (!stopped) setTimeout(open, (delay = Math.min(delay * 2, 8000)));
     };
