@@ -458,6 +458,10 @@
   .lane-arrow { color: var(--muted); font-size: 0.75rem; }
   .lane-step.next { opacity: 0.35; filter: grayscale(0.6); }
   .lane-step.did { opacity: 0.9; }
+  .lessons { margin-top: 0.8rem; }
+  .lessons > summary { display: flex; gap: 0.4rem; align-items: center; cursor: pointer; font-weight: 650; }
+  .lessons ul { list-style: none; padding: 0; margin: 0.4rem 0 0; display: grid; gap: 0.35rem; }
+  .lessons li.off { opacity: 0.5; }
   .task-links { display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center; }
   .ref { font-size: 0.75rem; font-weight: 600; padding: 0 0.35rem; margin-left: 0.2rem; border-radius: 6px; background: var(--sky-2); border: 1px solid var(--line); }
   .ref.done { color: var(--ok); }

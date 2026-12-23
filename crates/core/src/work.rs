@@ -55,6 +55,8 @@ pub struct Task {
     pub branch: String,
     /// The architect's plan, as readable text; empty when none was made.
     pub plan: String,
+    /// The briefer's brief for the builder, as readable text; empty when none was made.
+    pub brief: String,
     /// The department the task belongs to (empty: not said).
     pub domain: String,
     /// Who created it: the lead, the architect, a builder.

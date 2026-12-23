@@ -54,6 +54,8 @@ export type Task = {
   size: "small" | "normal" | "large";
   branch: string;
   plan: string;
+  /** The briefer's brief for the builder; empty when none was made. */
+  brief: string;
   /** The department (see people.ts); empty when not said. */
   domain: string;
   created_by: string;
@@ -132,8 +134,20 @@ export type TaskRun = {
   ok: boolean;
   cost_usd: number;
   started_at: number;
+  /** "skipped": a review that did not run because its role is switched off. */
+  note: string;
 };
 export type Graph = { dependencies: [number, number][]; runs: TaskRun[] };
+
+/** A lesson of the team memory: only active ones reach the project's agents. */
+export type Lesson = {
+  id: number;
+  project_id: number;
+  text: string;
+  source_task: number | null;
+  created_at: number;
+  active: boolean;
+};
 
 export type Finding = { severity: "blocking" | "major" | "minor"; text: string };
 
@@ -207,6 +221,8 @@ export const api = {
     call<BacklogEntry>("POST", `/api/projects/${id}/backlog`, e),
   updateBacklog: (id: number, patch: Partial<Pick<BacklogEntry, "kind" | "title" | "details" | "state" | "trigger_note">>) =>
     call<BacklogEntry>("PATCH", `/api/backlog/${id}`, patch),
+  lessons: (id: number) => call<Lesson[]>("GET", `/api/projects/${id}/lessons`),
+  setLesson: (lesson: number, active: boolean) => call<Lesson>("PATCH", `/api/lessons/${lesson}`, { active }),
   decisions: (id: number) => call<Decision[]>("GET", `/api/projects/${id}/decisions`),
   choose: (decision: number, option: number) =>
     call<Decision>("POST", `/api/decisions/${decision}/choose`, { option_id: option }),

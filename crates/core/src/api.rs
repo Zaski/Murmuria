@@ -146,6 +146,8 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
             get(list_backlog::<S>).post(add_backlog::<S>),
         )
         .route("/api/backlog/{id}", patch(update_backlog::<S>))
+        .route("/api/projects/{id}/lessons", get(list_lessons::<S>))
+        .route("/api/lessons/{id}", patch(update_lesson::<S>))
         .route(
             "/api/projects/{id}/decisions",
             get(list_decisions::<S>).post(add_decision::<S>),
@@ -999,6 +1001,42 @@ async fn update_backlog<S: Store>(
     st.emit("backlog", e.project_id, json!({}));
     st.emit("projects", e.project_id, json!({}));
     Ok(Json(e))
+}
+
+// ---- Team memory ----------------------------------------------------------------------------------------------
+
+/// Every lesson the coach kept for the project, the newest first, active or not.
+async fn list_lessons<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<pipeline::Lesson>>, Failure> {
+    must_exist(&st, id).await?;
+    st.store
+        .lessons(id, false, 500)
+        .await
+        .map(Json)
+        .map_err(database)
+}
+
+#[derive(Deserialize)]
+struct LessonPatch {
+    active: bool,
+}
+
+/// The owner switches a lesson on or off: only active lessons reach the agents.
+async fn update_lesson<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(p): Json<LessonPatch>,
+) -> Result<Json<pipeline::Lesson>, Failure> {
+    let l = st
+        .store
+        .set_lesson_active(id, p.active)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    st.emit("lessons", l.project_id, json!({}));
+    Ok(Json(l))
 }
 
 // ---- Decisions ------------------------------------------------------------------------------------------------
@@ -1908,6 +1946,59 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    #[tokio::test]
+    async fn the_owner_lists_and_switches_the_coachs_lessons() {
+        let (db, dir) = store("api-lessons").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha"})),
+        )
+        .await;
+        let id = p["id"].as_i64().unwrap();
+        db.add_lessons(
+            id,
+            None,
+            &["Run the tests first".into(), "Keep it short".into()],
+        )
+        .await
+        .unwrap();
+        let (status, all) = call(&app, "GET", &format!("/api/projects/{id}/lessons"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(all[0]["text"], "Keep it short", "the newest first");
+        let lesson = all[1]["id"].as_i64().unwrap();
+        let (status, off) = call(
+            &app,
+            "PATCH",
+            &format!("/api/lessons/{lesson}"),
+            Some(json!({"active": false})),
+        )
+        .await;
+        assert_eq!(
+            (status, off["active"].clone()),
+            (StatusCode::OK, json!(false))
+        );
+        assert_eq!(db.lessons(id, true, 20).await.unwrap().len(), 1);
+        assert_eq!(
+            call(
+                &app,
+                "PATCH",
+                "/api/lessons/999",
+                Some(json!({"active": true}))
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&app, "GET", "/api/projects/999/lessons", None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

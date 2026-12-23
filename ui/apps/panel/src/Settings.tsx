@@ -50,7 +50,20 @@ const GROUPS: { title: string; keys: string[] }[] = [
   { title: "settings.usage", keys: ["usage.five_hour_budget_usd", "usage.weekly_budget_usd"] },
   {
     title: "settings.team",
-    keys: ["lead.model", "architect.enabled", "architect.model", "builder.model", "reviewer.model", "worktree.links"],
+    keys: [
+      "lead.model",
+      "architect.enabled",
+      "architect.model",
+      "briefer.enabled",
+      "briefer.model",
+      "builder.model",
+      "reviewer.model",
+      "final_reviewer.enabled",
+      "final_reviewer.model",
+      "coach.enabled",
+      "coach.model",
+      "worktree.links",
+    ],
   },
 ];
 

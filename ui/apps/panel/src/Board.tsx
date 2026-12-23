@@ -5,7 +5,18 @@ import { api, type Graph, type Task, type TaskRun, type TaskState } from "./api"
 import { Avatar } from "./Avatar";
 import { capText, parseCap } from "./caps";
 import { ago, at, fmt, t, tx } from "./i18n";
-import { deptHue, deptName, hueStyle, lane, ROLES, type Role, roleName, stageRole } from "./people";
+import {
+  deptHue,
+  deptName,
+  hueStyle,
+  lane,
+  ROLES,
+  type Role,
+  roleName,
+  stageRole,
+  type Switches,
+  switches,
+} from "./people";
 
 type Column = TaskState | "proposed";
 const COLUMNS: Column[] = ["proposed", "waiting_user", "todo", "working", "blocked", "paused", "done"];
@@ -32,7 +43,7 @@ export function Board({ id }: { id: number }) {
   const q = useQuery({ queryKey: ["tasks", id], queryFn: () => api.tasks(id) });
   const g = useQuery({ queryKey: ["graph", id], queryFn: () => api.graph(id) });
   const settings = useQuery({ queryKey: ["settings", id], queryFn: () => api.settings(id) });
-  const architect = settings.data?.find((s) => s.key === "architect.enabled")?.value !== false;
+  const on = switches(settings.data);
   const [view, setView] = useState<"columns" | "graph">("columns");
   const tasks = q.data ?? [];
   const l = links(g.data);
@@ -60,16 +71,61 @@ export function Board({ id }: { id: number }) {
                   {c === "proposed" ? t("board.proposed") : tx(`state.${c}`)} <span className="count">{list.length}</span>
                 </h3>
                 {list.map((task) => (
-                  <TaskCard key={task.id} task={task} links={l} byId={byId} architect={architect} />
+                  <TaskCard key={task.id} task={task} links={l} byId={byId} on={on} />
                 ))}
               </section>
             );
           })}
         </div>
       ) : (
-        <GraphView tasks={tasks} links={l} byId={byId} architect={architect} />
+        <GraphView tasks={tasks} links={l} byId={byId} on={on} />
       )}
+      <Lessons id={id} />
     </div>
+  );
+}
+
+/** The team memory: the lessons the coach kept for this project, each one switchable. */
+function Lessons({ id }: { id: number }) {
+  const q = useQuery({ queryKey: ["lessons", id], queryFn: () => api.lessons(id) });
+  const client = useQueryClient();
+  const set = useMutation({
+    mutationFn: ({ lesson, active }: { lesson: number; active: boolean }) => api.setLesson(lesson, active),
+    onSettled: () => client.invalidateQueries({ queryKey: ["lessons", id] }),
+  });
+  const all = q.data ?? [];
+  const active = all.filter((l) => l.active).length;
+  return (
+    <details className="card lessons" style={hueStyle(ROLES.coach.hue)}>
+      <summary>
+        <Avatar role="coach" size={20} /> {t("lessons.title")} <span className="count">{active}</span>
+      </summary>
+      <p className="muted small">{t("lessons.hint")}</p>
+      {all.length === 0 ? (
+        <p className="empty-line">{t("lessons.empty")}</p>
+      ) : (
+        <ul>
+          {all.map((l) => (
+            <li key={l.id} className={l.active ? "" : "off"}>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={l.active}
+                  disabled={set.isPending}
+                  onChange={(e) => set.mutate({ lesson: l.id, active: e.target.checked })}
+                  aria-label={l.active ? t("lessons.on") : t("lessons.off")}
+                />{" "}
+                {l.text}
+              </label>{" "}
+              <span className="muted small">
+                {l.source_task !== null && `${fmt("lessons.fromTask", { id: l.source_task })} · `}
+                {ago(l.created_at)}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </details>
   );
 }
 
@@ -101,15 +157,15 @@ function Ref({ id, byId }: { id: number; byId: Map<number, Task> }) {
 }
 
 /** The roles a task goes through, the current one lit and moving, the finished ones solid. */
-function LaneRow({ task, runs, architect }: { task: Task; runs: TaskRun[]; architect: boolean }) {
+function LaneRow({ task, runs, on }: { task: Task; runs: TaskRun[]; on: Switches }) {
   const now = task.state === "working" ? stageRole(task.stage) : null;
-  const did = new Set(runs.map((r) => r.role));
+  const did = new Set(runs.filter((r) => r.note !== "skipped").map((r) => r.role));
   if (task.state === "done") did.add("lookout");
   return (
     <span className="lane" aria-label={t("board.lane")}>
       <Avatar role={task.created_by in ROLES ? (task.created_by as Role) : "lead"} size={20} />
       <span className="lane-arrow">→</span>
-      {lane(task, architect).map((r) => (
+      {lane(task, on).map((r) => (
         <span key={r} className={`lane-step ${now === r ? "now" : did.has(r) ? "did" : "next"}`}>
           <Avatar role={r} size={20} busy={now === r} />
         </span>
@@ -118,8 +174,8 @@ function LaneRow({ task, runs, architect }: { task: Task; runs: TaskRun[]; archi
   );
 }
 
-function TaskCard(props: { task: Task; links: Links; byId: Map<number, Task>; architect: boolean; open?: boolean }) {
-  const { task, links: l, byId, architect } = props;
+function TaskCard(props: { task: Task; links: Links; byId: Map<number, Task>; on: Switches; open?: boolean }) {
+  const { task, links: l, byId, on } = props;
   const client = useQueryClient();
   const refresh = () => client.invalidateQueries();
   const set = useMutation({ mutationFn: (s: TaskState) => api.setTaskState(task.id, s), onSettled: refresh });
@@ -152,8 +208,9 @@ function TaskCard(props: { task: Task; links: Links; byId: Map<number, Task>; ar
   const hold = task.state === "todo" ? parseCap(task.pause_reason) : null;
   const limitUntil = task.pause_reason.startsWith("limit|") ? Number(task.pause_reason.split("|")[1]) : null;
   const hue = deptHue(task.domain);
+  const unreviewed = task.state === "done" && runs.some((r) => r.note === "skipped");
   const roles = new Map<string, { n: number; model: string }>();
-  for (const r of runs) roles.set(r.role, { n: (roles.get(r.role)?.n ?? 0) + 1, model: r.model });
+  for (const r of runs.filter((r) => r.note !== "skipped")) roles.set(r.role, { n: (roles.get(r.role)?.n ?? 0) + 1, model: r.model });
   return (
     <details
       className={`card task ${task.state} ${isProposed(task) ? "proposed" : ""}`}
@@ -165,12 +222,17 @@ function TaskCard(props: { task: Task; links: Links; byId: Map<number, Task>; ar
         <span className="task-top">
           <span className={`dept ${hue === null ? "none" : ""}`}>{deptName(task.domain)}</span>
           {task.size === "small" && <span className="chip">{t("task.small")}</span>}
+          {unreviewed && (
+            <span className="chip" title={t("task.unreviewedHint")}>
+              {t("task.unreviewed")}
+            </span>
+          )}
           {task.review_round > 0 && task.state !== "done" && <span className="chip">{fmt("task.round", { n: task.review_round })}</span>}
           <span className="muted small">#{task.id}</span>
         </span>
         <span className="title">{task.title}</span>
         <span className="task-people">
-          <LaneRow task={task} runs={runs} architect={architect} />
+          <LaneRow task={task} runs={runs} on={on} />
           {task.state === "working" && (
             <span className="chip busy">
               <span className="murmur" aria-hidden="true">
@@ -227,7 +289,7 @@ function TaskCard(props: { task: Task; links: Links; byId: Map<number, Task>; ar
       <dl className="task-facts">
         <dt>{t("board.lane")}</dt>
         <dd>
-          {fmt("board.by", { who: roleName(task.created_by) })} · {lane(task, architect).map(roleName).join(" → ")}
+          {fmt("board.by", { who: roleName(task.created_by) })} · {lane(task, on).map(roleName).join(" → ")}
         </dd>
         {roles.size > 0 && (
           <>
@@ -250,6 +312,12 @@ function TaskCard(props: { task: Task; links: Links; byId: Map<number, Task>; ar
         <details className="plan">
           <summary>{t("task.plan")}</summary>
           <p className="pre">{task.plan}</p>
+        </details>
+      )}
+      {task.brief && (
+        <details className="plan">
+          <summary>{t("task.brief")}</summary>
+          <p className="pre">{task.brief}</p>
         </details>
       )}
       {task.branch && (
@@ -322,7 +390,7 @@ export function layout(tasks: Task[], waitsFor: Map<number, number[]>) {
   return { pos, width: Math.max(width, NODE_W), height: Math.max(height, NODE_H) };
 }
 
-function GraphView(props: { tasks: Task[]; links: Links; byId: Map<number, Task>; architect: boolean }) {
+function GraphView(props: { tasks: Task[]; links: Links; byId: Map<number, Task>; on: Switches }) {
   const { links: l, byId } = props;
   const tasks = props.tasks.filter((x) => x.state !== "cancelled");
   const [picked, setPicked] = useState<number | null>(null);
@@ -410,7 +478,7 @@ function GraphView(props: { tasks: Task[]; links: Links; byId: Map<number, Task>
       </div>
       <aside className="graph-side">
         {chosen ? (
-          <TaskCard key={chosen.id} task={chosen} links={l} byId={byId} architect={props.architect} open />
+          <TaskCard key={chosen.id} task={chosen} links={l} byId={byId} on={props.on} open />
         ) : (
           <p className="hint">{t("board.pick")}</p>
         )}

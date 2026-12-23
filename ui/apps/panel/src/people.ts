@@ -4,15 +4,27 @@
 import { type Task } from "./api";
 import { tx } from "./i18n";
 
-export type Role = "lead" | "architect" | "builder" | "reviewer" | "lookout" | "user";
+export type Role =
+  | "lead"
+  | "architect"
+  | "briefer"
+  | "builder"
+  | "reviewer"
+  | "final_reviewer"
+  | "lookout"
+  | "coach"
+  | "user";
 
 /** A role's colour (a hue for oklch) and the mark shown in its avatar. */
 export const ROLES: Record<Role, { hue: number; mark: string }> = {
   lead: { hue: 48, mark: "T" },
   architect: { hue: 280, mark: "A" },
+  briefer: { hue: 240, mark: "E" },
   builder: { hue: 200, mark: "C" },
   reviewer: { hue: 150, mark: "R" },
+  final_reviewer: { hue: 120, mark: "F" },
   lookout: { hue: 330, mark: "V" },
+  coach: { hue: 80, mark: "M" },
   user: { hue: 265, mark: "" },
 };
 
@@ -60,6 +72,10 @@ export function stageRole(stage: string): Role | null {
   switch (stage) {
     case "planning":
       return "architect";
+    case "briefing":
+      return "briefer";
+    case "final_review":
+      return "final_reviewer";
     case "preparing":
     case "building":
     case "fixing":
@@ -74,10 +90,24 @@ export function stageRole(stage: string): Role | null {
   }
 }
 
-/** The path a task follows: small ones skip the architect and the reviewer (record 0003). */
-export function lane(task: Pick<Task, "size">, architect: boolean): Role[] {
+/** Which switchable roles are on (settings `<role>.enabled`); a missing one counts as on. */
+export type Switches = Partial<Record<"architect" | "briefer" | "final_reviewer", boolean>>;
+
+/** The roles that can be switched off, read from the effective settings. */
+export function switches(settings: { key: string; value: unknown }[] | undefined): Switches {
+  const on = (r: string) => settings?.find((s) => s.key === `${r}.enabled`)?.value !== false;
+  return { architect: on("architect"), briefer: on("briefer"), final_reviewer: on("final_reviewer") };
+}
+
+/** The path a task follows: small ones skip the architect, the briefer and both reviews (record 0003). */
+export function lane(task: Pick<Task, "size">, on: Switches = {}): Role[] {
   if (task.size === "small") return ["builder", "lookout"];
-  return architect ? ["architect", "builder", "lookout", "reviewer"] : ["builder", "lookout", "reviewer"];
+  const roles: Role[] = [];
+  if (on.architect !== false) roles.push("architect");
+  if (on.briefer !== false) roles.push("briefer");
+  roles.push("builder", "lookout", "reviewer");
+  if (on.final_reviewer !== false) roles.push("final_reviewer");
+  return roles;
 }
 
 export function hueStyle(hue: number | null): React.CSSProperties {

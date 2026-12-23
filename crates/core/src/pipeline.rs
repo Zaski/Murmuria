@@ -1,7 +1,11 @@
-//! The pipeline: the architect, builders and reviewers work the tasks the lead creates.
+//! The pipeline: the architect, the briefer, builders, reviewers, the final reviewer and the coach work the tasks
+//! the lead creates.
 //!
 //! Flow: lead -> architect (plans every task that is not small; the plan stays on the task and shows in the panel)
-//! -> builders -> reviewers. The architect reads the project but changes nothing.
+//! -> briefer (condenses the objective and the plan into the builder's brief, kept on the task too) -> builders ->
+//! lookout -> reviewers -> final reviewer (one last look before the commit) -> commit -> coach (keeps a few short
+//! lessons for the project's next tasks). The architect, the briefer, the final reviewer and the coach read the
+//! project but change nothing; small tasks go straight to the builder and skip every review by an agent.
 //!
 //! One task at a time per project (and a few at most overall). In a Git repository each task gets its own worktree
 //! and branch, `task/<id>-<slug>`, so the owner's working copy is never touched; Murmuria commits there after the
@@ -42,6 +46,10 @@ pub struct BuildInput {
     pub installs: String,
     /// The architect's plan for the task, empty when there is none.
     pub plan: String,
+    /// The briefer's brief for the task, empty when there is none.
+    pub brief: String,
+    /// The team's active lessons for the project (the coach's).
+    pub lessons: Vec<String>,
 }
 
 /// What the architect needs to plan one task.
@@ -54,7 +62,53 @@ pub struct PlanInput {
     pub may_choose: bool,
     pub cwd: PathBuf,
     pub model: String,
+    pub lessons: Vec<String>,
 }
+
+/// What the briefer needs to write the builder's brief.
+#[derive(Debug, Clone, Default)]
+pub struct BriefInput {
+    pub project_name: String,
+    pub task: Task,
+    pub preferences: String,
+    pub lessons: Vec<String>,
+    pub cwd: PathBuf,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BriefOut {
+    pub brief: String,
+    pub env: Envelope,
+}
+
+/// What the coach needs to take lessons from a finished task.
+#[derive(Debug, Clone, Default)]
+pub struct RememberInput {
+    pub project_name: String,
+    pub task: Task,
+    /// What the builder said it did.
+    pub summary: String,
+    /// Every finding of the task: (round, severity, text, state).
+    pub findings: Vec<(i64, String, String, String)>,
+    /// The agent calls made for it, as short lines.
+    pub runs: Vec<String>,
+    /// Lessons the project already has, so the coach does not repeat them.
+    pub lessons: Vec<String>,
+    pub cwd: PathBuf,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RememberOut {
+    pub lessons: Vec<String>,
+    pub env: Envelope,
+}
+
+/// The most lessons the coach keeps from one task.
+pub const MAX_LESSONS_PER_TASK: usize = 3;
+/// How many active lessons the agents read: the newest.
+pub const LESSONS_IN_PROMPT: i64 = 20;
 
 /// A technical decision of the plan: what was chosen and why.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -161,8 +215,11 @@ pub type WorkFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, CallError>> +
 
 pub trait Worker: Send + Sync + 'static {
     fn plan(&self, input: PlanInput) -> WorkFuture<'_, PlanOut>;
+    fn brief(&self, input: BriefInput) -> WorkFuture<'_, BriefOut>;
     fn build(&self, input: BuildInput) -> WorkFuture<'_, BuildOut>;
     fn review(&self, input: ReviewInput) -> WorkFuture<'_, ReviewOut>;
+    fn final_review(&self, input: ReviewInput) -> WorkFuture<'_, ReviewOut>;
+    fn remember(&self, input: RememberInput) -> WorkFuture<'_, RememberOut>;
 }
 
 /// A worker for when there is none: every call says the CLI is missing.
@@ -170,6 +227,15 @@ pub struct NoWorker;
 
 impl Worker for NoWorker {
     fn plan(&self, _: PlanInput) -> WorkFuture<'_, PlanOut> {
+        Box::pin(async { Err(CallError::NotInstalled) })
+    }
+    fn brief(&self, _: BriefInput) -> WorkFuture<'_, BriefOut> {
+        Box::pin(async { Err(CallError::NotInstalled) })
+    }
+    fn final_review(&self, _: ReviewInput) -> WorkFuture<'_, ReviewOut> {
+        Box::pin(async { Err(CallError::NotInstalled) })
+    }
+    fn remember(&self, _: RememberInput) -> WorkFuture<'_, RememberOut> {
         Box::pin(async { Err(CallError::NotInstalled) })
     }
     fn build(&self, _: BuildInput) -> WorkFuture<'_, BuildOut> {
@@ -213,6 +279,29 @@ Check that the change does what the objective asks, meets done_when, works (you 
 has no bugs, secrets or personal data. You cannot change files. Approve when it is right; otherwise list findings, \
 each one concrete and fixable, marked blocking, major or minor. Minor findings alone do not stop an approval.";
 
+pub const BRIEFER: &str = "You are the briefer in Murmuria, a studio where a team of AI agents (starlings) builds what \
+the user asks. Between the architect and the builder, you get one task with its objective, done_when and the \
+architect's plan, and write the builder's brief: the smallest text that says what to build, where, in which order \
+and how to check it. You read the project's files (you cannot change anything or run commands) to name the real \
+files and commands. Keep every requirement, constraint and detail the user gave: shorten the wording, never the \
+content, and add nothing the task does not ask for. The user's own words reach the builder unchanged, so do not \
+repeat them. Never put secrets, personal paths or private data in the brief. Write in the language of the task.";
+
+pub const FINAL_REVIEWER: &str = "You are the final reviewer in Murmuria. The reviewer has approved a change; you \
+take one last look before it is committed. You get the task and the whole change, and you read the project's files \
+(you cannot change anything or run commands). Approve unless something would make the owner reject it: the \
+objective or done_when not met, a bug, a regression, a secret, personal data, or work outside the task. Otherwise \
+list findings, each one concrete and fixable, marked blocking, major or minor. Minor findings alone do not stop an \
+approval.";
+
+pub const COACH: &str = "You are the coach in Murmuria, the team's memory. A task has just finished. You get what \
+it asked, what the builder did, the review findings and the agent calls it took, and you keep at most 3 short \
+lessons that will help the project's next tasks go right the first time: a convention of this project, a check \
+that caught a mistake, a pitfall to avoid. Each lesson is one or two sentences, general enough to reuse and \
+specific to this project; nothing that only matters to this task, nothing already in the lessons you are shown. \
+An empty list is fine when there is nothing worth keeping. Never put secrets, personal paths or private data in a \
+lesson. Write in the language of the task.";
+
 fn plan_schema() -> Value {
     let text = json!({"type": "string"});
     json!({"type": "object", "additionalProperties": false,
@@ -248,6 +337,17 @@ fn review_schema() -> Value {
             "required": ["severity", "text"],
             "properties": {"severity": {"type": "string", "enum": ["blocking", "major", "minor"]}, "text": text}}}
     }})
+}
+
+fn brief_schema() -> Value {
+    json!({"type": "object", "additionalProperties": false, "required": ["brief"],
+        "properties": {"brief": {"type": "string"}}})
+}
+
+fn remember_schema() -> Value {
+    json!({"type": "object", "additionalProperties": false, "required": ["lessons"],
+        "properties": {"lessons": {"type": "array", "maxItems": MAX_LESSONS_PER_TASK,
+            "items": {"type": "string"}}}})
 }
 
 /// Commands no agent may run: Murmuria and the owner handle history and remotes.
@@ -307,6 +407,61 @@ pub fn plan_prompt(i: &PlanInput) -> String {
     } else {
         "You may NOT choose tools outside the owner's list: plan with the list only.\n"
     });
+    push_lessons(&mut p, &i.lessons);
+    p
+}
+
+/// The team's lessons for the project, when it has any.
+fn push_lessons(p: &mut String, lessons: &[String]) {
+    if lessons.is_empty() {
+        return;
+    }
+    p.push_str("\nLessons the team learned in this project (keep to them unless the task says otherwise):\n");
+    for l in lessons {
+        p.push_str(&format!("- {l}\n"));
+    }
+}
+
+pub fn brief_prompt(i: &BriefInput) -> String {
+    let t = &i.task;
+    let mut p = format!(
+        "Project: {}\nTask #{}: {}\n\nObjective:\n{}\n\nDone when:\n{}\n",
+        i.project_name, t.id, t.title, t.objective, t.done_when
+    );
+    if !i.preferences.is_empty() {
+        p.push_str(&format!("\nTool preferences: {}\n", i.preferences));
+    }
+    if !t.plan.is_empty() {
+        p.push_str(&format!("\nThe architect's plan:\n{}\n", t.plan));
+    }
+    push_lessons(&mut p, &i.lessons);
+    p
+}
+
+pub fn remember_prompt(i: &RememberInput) -> String {
+    let t = &i.task;
+    let mut p = format!(
+        "Project: {}\nTask #{}: {}\n\nObjective:\n{}\n\nDone when:\n{}\n\nThe builder says:\n{}\n",
+        i.project_name, t.id, t.title, t.objective, t.done_when, i.summary
+    );
+    if !i.findings.is_empty() {
+        p.push_str("\nFindings on the way (round, severity, what happened to it):\n");
+        for (round, sev, text, state) in &i.findings {
+            p.push_str(&format!("- round {round}, {sev}, {state}: {text}\n"));
+        }
+    }
+    if !i.runs.is_empty() {
+        p.push_str("\nAgent calls:\n");
+        for r in &i.runs {
+            p.push_str(&format!("- {r}\n"));
+        }
+    }
+    if !i.lessons.is_empty() {
+        p.push_str("\nLessons the project already has (do not repeat them):\n");
+        for l in &i.lessons {
+            p.push_str(&format!("- {l}\n"));
+        }
+    }
     p
 }
 
@@ -337,6 +492,14 @@ pub fn build_prompt(i: &BuildInput) -> String {
             i.plan
         ));
     }
+    if !i.brief.is_empty() {
+        p.push_str(&format!(
+            "\nYour brief (the plan condensed; the objective, done_when and the user's own words above still \
+             stand in full):\n{}\n",
+            i.brief
+        ));
+    }
+    push_lessons(&mut p, &i.lessons);
     if !i.git {
         p.push_str("\nThis folder is not a Git repository: your changes are final as soon as you make them.\n");
     }
@@ -368,6 +531,52 @@ pub fn review_prompt(i: &ReviewInput) -> String {
     )
 }
 
+pub fn final_review_prompt(i: &ReviewInput) -> String {
+    let t = &i.task;
+    format!(
+        "Task #{}: {}\n\nObjective:\n{}\n\nDone when:\n{}\n\nThe builder says:\n{}\n\nChecks the builder ran:\n{}\n\nThe reviewer approved this change in round {} of {MAX_ROUNDS}. This is the final review before the commit.\n\nThe change:\n{}\n",
+        t.id,
+        t.title,
+        t.objective,
+        t.done_when,
+        i.build.summary,
+        i.build.checks,
+        i.round,
+        if i.diff.is_empty() {
+            "(no Git diff: read the files the builder names)"
+        } else {
+            &i.diff
+        }
+    )
+}
+
+/// A verdict as the reviewer's schema gives it.
+fn parse_review(env: Envelope) -> ReviewOut {
+    let findings = env.structured["findings"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|f| {
+                    (
+                        f["severity"].as_str().unwrap_or("major").to_owned(),
+                        f["text"].as_str().unwrap_or_default().to_owned(),
+                    )
+                })
+                .filter(|(_, t)| !t.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    ReviewOut {
+        approve: env.structured["verdict"] == "approve",
+        findings,
+        summary: env.structured["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        env,
+    }
+}
+
 pub struct ClaudeWorker {
     pub exe: Option<PathBuf>,
     pub procs: Procs,
@@ -375,36 +584,138 @@ pub struct ClaudeWorker {
     pub review_timeout: Duration,
 }
 
+impl ClaudeWorker {
+    /// A call that may only read the project (Read, Glob, Grep: no edits, no commands) and must answer with
+    /// `schema`: the architect, the briefer, the final reviewer and the coach.
+    async fn read_only_call(
+        &self,
+        system: &str,
+        schema: Value,
+        cwd: &Path,
+        model: &str,
+        prompt: String,
+        task: i64,
+        role: &str,
+    ) -> Result<Envelope, CallError> {
+        let exe = self.exe.as_ref().ok_or(CallError::NotInstalled)?;
+        let mut deny: Vec<&str> = NEVER.to_vec();
+        deny.extend(INSTALLERS);
+        deny.extend(["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"]);
+        let args = vec![
+            "--append-system-prompt".into(),
+            system.into(),
+            "--tools".into(),
+            "Read,Glob,Grep".into(),
+            "--allowedTools".into(),
+            "Read,Glob,Grep".into(),
+            "--disallowedTools".into(),
+            deny.join(","),
+            "--json-schema".into(),
+            schema.to_string(),
+        ];
+        claude::run(claude::Call {
+            exe,
+            cwd,
+            model,
+            args,
+            prompt,
+            what: format!("{role} for task {task}"),
+            timeout: self.review_timeout,
+            track: Some((&self.procs, task)),
+        })
+        .await
+    }
+}
+
 impl Worker for ClaudeWorker {
+    fn brief(&self, i: BriefInput) -> WorkFuture<'_, BriefOut> {
+        Box::pin(async move {
+            let env = self
+                .read_only_call(
+                    BRIEFER,
+                    brief_schema(),
+                    &i.cwd,
+                    &i.model,
+                    brief_prompt(&i),
+                    i.task.id,
+                    "briefer",
+                )
+                .await?;
+            Ok(BriefOut {
+                brief: if env.structured.is_null() {
+                    env.result.trim().to_owned()
+                } else {
+                    env.structured["brief"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_owned()
+                },
+                env,
+            })
+        })
+    }
+
+    fn final_review(&self, i: ReviewInput) -> WorkFuture<'_, ReviewOut> {
+        Box::pin(async move {
+            let env = self
+                .read_only_call(
+                    FINAL_REVIEWER,
+                    review_schema(),
+                    &i.cwd,
+                    &i.model,
+                    final_review_prompt(&i),
+                    i.task.id,
+                    "final reviewer",
+                )
+                .await?;
+            Ok(parse_review(env))
+        })
+    }
+
+    fn remember(&self, i: RememberInput) -> WorkFuture<'_, RememberOut> {
+        Box::pin(async move {
+            let env = self
+                .read_only_call(
+                    COACH,
+                    remember_schema(),
+                    &i.cwd,
+                    &i.model,
+                    remember_prompt(&i),
+                    i.task.id,
+                    "coach",
+                )
+                .await?;
+            Ok(RememberOut {
+                lessons: env.structured["lessons"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str())
+                            .map(|x| x.trim().to_owned())
+                            .filter(|x| !x.is_empty())
+                            .take(MAX_LESSONS_PER_TASK)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                env,
+            })
+        })
+    }
+
     fn plan(&self, i: PlanInput) -> WorkFuture<'_, PlanOut> {
         Box::pin(async move {
-            let exe = self.exe.as_ref().ok_or(CallError::NotInstalled)?;
-            let mut deny: Vec<&str> = NEVER.to_vec();
-            deny.extend(INSTALLERS);
-            deny.extend(["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"]);
-            let args = vec![
-                "--append-system-prompt".into(),
-                ARCHITECT.into(),
-                "--tools".into(),
-                "Read,Glob,Grep".into(),
-                "--allowedTools".into(),
-                "Read,Glob,Grep".into(),
-                "--disallowedTools".into(),
-                deny.join(","),
-                "--json-schema".into(),
-                plan_schema().to_string(),
-            ];
-            let env = claude::run(claude::Call {
-                exe,
-                cwd: &i.cwd,
-                model: &i.model,
-                args,
-                prompt: plan_prompt(&i),
-                what: format!("architect for task {}", i.task.id),
-                timeout: self.review_timeout,
-                track: Some((&self.procs, i.task.id)),
-            })
-            .await?;
+            let env = self
+                .read_only_call(
+                    ARCHITECT,
+                    plan_schema(),
+                    &i.cwd,
+                    &i.model,
+                    plan_prompt(&i),
+                    i.task.id,
+                    "architect",
+                )
+                .await?;
             let s = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().trim().to_owned();
             let list = |k: &str| env.structured[k].as_array().cloned().unwrap_or_default();
             Ok(PlanOut {
@@ -536,29 +847,7 @@ impl Worker for ClaudeWorker {
                 track: Some((&self.procs, i.task.id)),
             })
             .await?;
-            let findings = env.structured["findings"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .map(|f| {
-                            (
-                                f["severity"].as_str().unwrap_or("major").to_owned(),
-                                f["text"].as_str().unwrap_or_default().to_owned(),
-                            )
-                        })
-                        .filter(|(_, t)| !t.trim().is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-            Ok(ReviewOut {
-                approve: env.structured["verdict"] == "approve",
-                findings,
-                summary: env.structured["summary"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-                env,
-            })
+            Ok(parse_review(env))
         })
     }
 }
@@ -577,6 +866,7 @@ pub struct TaskPatch {
     pub pause_reason: Option<String>,
     pub branch: Option<String>,
     pub plan: Option<String>,
+    pub brief: Option<String>,
     /// Added to the objective, on a new paragraph (the user's answer to a question).
     pub objective_append: Option<String>,
 }
@@ -645,9 +935,34 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         &self,
         project: i64,
     ) -> impl Future<Output = Result<Vec<TaskRun>, sqlx::Error>> + Send;
+    /// Every finding of a task, whatever its state: (round, severity, text, state), oldest first.
+    fn findings_history(
+        &self,
+        task: i64,
+    ) -> impl Future<Output = Result<Vec<(i64, String, String, String)>, sqlx::Error>> + Send;
+    /// The project's lessons, newest first: all of them, or only the active ones up to `limit`.
+    fn lessons(
+        &self,
+        project: i64,
+        active_only: bool,
+        limit: i64,
+    ) -> impl Future<Output = Result<Vec<Lesson>, sqlx::Error>> + Send;
+    fn add_lessons(
+        &self,
+        project: i64,
+        task: Option<i64>,
+        texts: &[String],
+    ) -> impl Future<Output = Result<Vec<Lesson>, sqlx::Error>> + Send;
+    /// Switch a lesson on or off. None when it does not exist.
+    fn set_lesson_active(
+        &self,
+        id: i64,
+        active: bool,
+    ) -> impl Future<Output = Result<Option<Lesson>, sqlx::Error>> + Send;
 }
 
-/// One agent call for a task: who worked on it, with which model, and how it went.
+/// One agent call for a task: who worked on it, with which model, and how it went. A note of `skipped` marks a
+/// review that did not run because its role was switched off.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, sqlx::FromRow)]
 pub struct TaskRun {
     pub task_id: i64,
@@ -657,6 +972,19 @@ pub struct TaskRun {
     pub ok: bool,
     pub cost_usd: f64,
     pub started_at: i64,
+    pub note: String,
+}
+
+/// A lesson of the team's memory: what the coach learned from a task, read by the project's next agents while
+/// active.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, sqlx::FromRow)]
+pub struct Lesson {
+    pub id: i64,
+    pub project_id: i64,
+    pub text: String,
+    pub source_task: Option<i64>,
+    pub created_at: i64,
+    pub active: bool,
 }
 
 impl PipelineStore for Sqlite {
@@ -717,7 +1045,7 @@ impl PipelineStore for Sqlite {
                state = coalesce(?1, state), stage = coalesce(?2, stage), outcome = coalesce(?3, outcome),
                waiting_for = coalesce(?4, waiting_for), review_round = coalesce(?5, review_round),
                paused_until = CASE WHEN ?6 THEN ?7 ELSE paused_until END, pause_reason = coalesce(?8, pause_reason),
-               branch = coalesce(?9, branch), plan = coalesce(?13, plan),
+               branch = coalesce(?9, branch), plan = coalesce(?13, plan), brief = coalesce(?14, brief),
                objective = CASE WHEN ?11 IS NULL THEN objective ELSE objective || char(10) || char(10) || ?11 END,
                updated_at = ?10
              WHERE id = ?12 RETURNING *",
@@ -735,6 +1063,7 @@ impl PipelineStore for Sqlite {
         .bind(p.objective_append)
         .bind(id)
         .bind(p.plan)
+        .bind(p.brief)
         .fetch_optional(&self.pool)
         .await
     }
@@ -864,12 +1193,79 @@ impl PipelineStore for Sqlite {
 
     async fn task_runs(&self, project: i64) -> Result<Vec<TaskRun>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT task_id, role, provider, model, ok, cost_usd, started_at FROM runs
+            "SELECT task_id, role, provider, model, ok, cost_usd, started_at, note FROM runs
              WHERE project_id = ? AND task_id IS NOT NULL ORDER BY id",
         )
         .bind(project)
         .fetch_all(&self.pool)
         .await
+    }
+
+    async fn findings_history(
+        &self,
+        task: i64,
+    ) -> Result<Vec<(i64, String, String, String)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT round, severity, text, state FROM findings WHERE task_id = ? ORDER BY id",
+        )
+        .bind(task)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    async fn lessons(
+        &self,
+        project: i64,
+        active_only: bool,
+        limit: i64,
+    ) -> Result<Vec<Lesson>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT * FROM team_memory WHERE project_id = ?1 AND (?2 = 0 OR active = 1) ORDER BY id DESC LIMIT ?3",
+        )
+        .bind(project)
+        .bind(active_only)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    async fn add_lessons(
+        &self,
+        project: i64,
+        task: Option<i64>,
+        texts: &[String],
+    ) -> Result<Vec<Lesson>, sqlx::Error> {
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
+        let mut out = Vec::new();
+        for text in texts.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
+            out.push(
+                sqlx::query_as(
+                    "INSERT INTO team_memory(project_id, text, source_task, created_at) VALUES (?, ?, ?, ?)
+                     RETURNING *",
+                )
+                .bind(project)
+                .bind(text)
+                .bind(task)
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await?,
+            );
+        }
+        tx.commit().await?;
+        Ok(out)
+    }
+
+    async fn set_lesson_active(
+        &self,
+        id: i64,
+        active: bool,
+    ) -> Result<Option<Lesson>, sqlx::Error> {
+        sqlx::query_as("UPDATE team_memory SET active = ? WHERE id = ? RETURNING *")
+            .bind(active)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
     }
 }
 
@@ -1249,6 +1645,55 @@ async fn record<S: crate::api::Store>(
         .await;
 }
 
+/// A review that did not run because its role is switched off: the task's history says so (unreviewed).
+async fn skipped<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    task: i64,
+    role: &str,
+) {
+    let _ = st
+        .store
+        .add_run(Run {
+            project_id: project,
+            task_id: Some(task),
+            role: role.into(),
+            provider: String::new(),
+            model: String::new(),
+            tokens_in: 0,
+            tokens_out: 0,
+            tokens_cache: 0,
+            cost_usd: 0.0,
+            duration_ms: 0,
+            ok: true,
+            note: "skipped".into(),
+            started_at: now_ms(),
+        })
+        .await;
+}
+
+/// The project's active lessons the agents read: the newest, oldest first.
+async fn active_lessons<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+) -> Vec<String> {
+    st.store
+        .lessons(project, true, LESSONS_IN_PROMPT)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .map(|l| l.text)
+        .collect()
+}
+
+/// A task the pipeline finished: what the builder said, the branch it was committed on and where it was built.
+struct Done {
+    summary: String,
+    branch: String,
+    cwd: PathBuf,
+}
+
 async fn patch<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     id: i64,
@@ -1285,20 +1730,26 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
     let result = work(st, p, task.clone()).await;
     let title = task.title.replace('|', "/");
     match result {
-        Ok((summary, branch)) => {
-            patch(
+        Ok(Done {
+            summary,
+            branch,
+            cwd,
+        }) => {
+            let done = patch(
                 st,
                 id,
                 TaskPatch {
                     state: Some("done".into()),
                     stage: Some("done".into()),
-                    outcome: Some(summary),
+                    outcome: Some(summary.clone()),
                     ..Default::default()
                 },
             )
             .await;
             let _ = st.store.close_findings(id, "fixed").await;
             notice(st, p.id, format!("task_done|{id}|{title}|{branch}")).await;
+            // The task is done whatever the coach does: its errors stay inside.
+            coach(st, p, done.unwrap_or(task), summary, cwd).await;
         }
         Err(Stop::Waiting(q)) => {
             patch(
@@ -1390,6 +1841,89 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
     }
 }
 
+/// The coach keeps a few lessons from a finished task for the project's next agents. It runs after the task is
+/// marked done, while its slot is still held; nothing it does changes the task.
+async fn coach<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    p: &Project,
+    task: Task,
+    summary: String,
+    cwd: PathBuf,
+) {
+    let global = st.store.settings(None).await.unwrap_or_default();
+    let local = st.store.settings(Some(p.id)).await.unwrap_or_default();
+    let eff = crate::settings::effective(&global, &local);
+    if !setting(&eff, "coach.enabled").as_bool().unwrap_or(true) {
+        return;
+    }
+    let findings = st.store.findings_history(task.id).await.unwrap_or_default();
+    // A small task that went through without a finding has nothing to teach.
+    if task.size == "small" && findings.is_empty() {
+        return;
+    }
+    let now = now_ms();
+    if usage::active(&st.limits, "claude", now).is_some()
+        || usage::check(st, p.id, now).await.is_some()
+    {
+        return;
+    }
+    let runs = st
+        .store
+        .task_runs(p.id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.task_id == task.id)
+        .map(|r| match (r.note.is_empty(), r.ok) {
+            (false, _) => format!("{} ({})", r.role, r.note),
+            (true, true) => format!("{} ({})", r.role, r.model),
+            (true, false) => format!("{} ({}, failed)", r.role, r.model),
+        })
+        .collect();
+    let out = st
+        .pipeline
+        .worker
+        .remember(RememberInput {
+            project_name: p.name.clone(),
+            task: task.clone(),
+            summary,
+            findings,
+            runs,
+            lessons: active_lessons(st, p.id).await,
+            cwd,
+            model: setting(&eff, "coach.model")
+                .as_str()
+                .unwrap_or("sonnet")
+                .to_owned(),
+        })
+        .await;
+    match out {
+        Ok(o) => {
+            record(st, p.id, task.id, "coach", &o.env, true).await;
+            let texts: Vec<String> = o
+                .lessons
+                .into_iter()
+                .filter(|l| !l.trim().is_empty())
+                .take(MAX_LESSONS_PER_TASK)
+                .collect();
+            if !texts.is_empty()
+                && st
+                    .store
+                    .add_lessons(p.id, Some(task.id), &texts)
+                    .await
+                    .is_ok()
+            {
+                st.emit("lessons", p.id, json!({}));
+            }
+        }
+        Err(CallError::Limit(text)) => {
+            usage::hit(&st.limits, "claude", &text, now_ms());
+            st.emit("usage", p.id, json!({}));
+        }
+        Err(_) => {}
+    }
+}
+
 /// Whether the work must stop now: the owner moved the task out of working, or turned the project's autorun off.
 async fn halt<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
@@ -1419,7 +1953,7 @@ async fn work<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     p: &Project,
     mut task: Task,
-) -> Result<(String, String), Stop> {
+) -> Result<Done, Stop> {
     let folder = PathBuf::from(p.folder.clone().unwrap_or_default());
     let global = st.store.settings(None).await.unwrap_or_default();
     let local = st.store.settings(Some(p.id)).await.unwrap_or_default();
@@ -1462,12 +1996,12 @@ async fn work<S: crate::api::Store>(
         .unwrap_or("ask")
         .to_owned();
     let preferences = crate::api::preferences(&eff);
+    let on = |k: &str| setting(&eff, k).as_bool().unwrap_or(true);
+    // The team's active lessons for the project, oldest first among the newest.
+    let lessons = active_lessons(st, p.id).await;
     // The architect plans what is not small, once: the plan stays with the task, and a task that comes back
     // (a limit, a stop, an answer) keeps it.
-    if task.size != "small"
-        && task.plan.is_empty()
-        && setting(&eff, "architect.enabled").as_bool().unwrap_or(true)
-    {
+    if task.size != "small" && task.plan.is_empty() && on("architect.enabled") {
         patch(st, task.id, stage("planning")).await;
         let planned = st
             .pipeline
@@ -1479,6 +2013,7 @@ async fn work<S: crate::api::Store>(
                 may_choose,
                 cwd: cwd.clone(),
                 model: model("architect.model"),
+                lessons: lessons.clone(),
             })
             .await;
         let planned = match planned {
@@ -1501,6 +2036,44 @@ async fn work<S: crate::api::Store>(
                 task.id,
                 TaskPatch {
                     plan: Some(text),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or(task);
+        }
+    }
+    // The briefer condenses the objective and the plan into the builder's brief, once, for what is not small.
+    if task.size != "small" && task.brief.is_empty() && on("briefer.enabled") {
+        patch(st, task.id, stage("briefing")).await;
+        let briefed = st
+            .pipeline
+            .worker
+            .brief(BriefInput {
+                project_name: p.name.clone(),
+                task: task.clone(),
+                preferences: preferences.clone(),
+                lessons: lessons.clone(),
+                cwd: cwd.clone(),
+                model: model("briefer.model"),
+            })
+            .await;
+        let briefed = match briefed {
+            Ok(o) => {
+                record(st, p.id, task.id, "briefer", &o.env, true).await;
+                o
+            }
+            Err(e) => return Err(failure(st, p.id, task.id, e).await),
+        };
+        if let Some(stop) = halt(st, p.id, task.id).await {
+            return Err(stop);
+        }
+        if !briefed.brief.is_empty() {
+            task = patch(
+                st,
+                task.id,
+                TaskPatch {
+                    brief: Some(briefed.brief),
                     ..Default::default()
                 },
             )
@@ -1541,6 +2114,8 @@ async fn work<S: crate::api::Store>(
                 model: model("builder.model"),
                 installs: installs.clone(),
                 plan: task.plan.clone(),
+                brief: task.brief.clone(),
+                lessons: lessons.clone(),
             })
             .await;
         let built = match built {
@@ -1625,10 +2200,11 @@ async fn work<S: crate::api::Store>(
                 continue;
             }
             if diff.trim().is_empty() {
-                return Ok((
-                    format!("{}\n\n(no changes to commit)", built.summary),
-                    String::new(),
-                ));
+                return Ok(Done {
+                    summary: format!("{}\n\n(no changes to commit)", built.summary),
+                    branch: String::new(),
+                    cwd,
+                });
             }
             diff
         } else {
@@ -1698,9 +2274,62 @@ async fn work<S: crate::api::Store>(
                 let _ = st.store.add_findings(task.id, round, &minors).await;
                 let _ = st.store.close_findings(task.id, "deferred").await;
             }
+            // The final reviewer takes one last look before the commit; switched off, the task closes unreviewed.
+            if on("final_reviewer.enabled") {
+                patch(st, task.id, stage("final_review")).await;
+                let last = st
+                    .pipeline
+                    .worker
+                    .final_review(ReviewInput {
+                        task: task.clone(),
+                        diff: diff.clone(),
+                        build: built.clone(),
+                        cwd: cwd.clone(),
+                        model: model("final_reviewer.model"),
+                        round,
+                    })
+                    .await;
+                let last = match last {
+                    Ok(r) => {
+                        record(st, p.id, task.id, "final_reviewer", &r.env, true).await;
+                        r
+                    }
+                    Err(e) => return Err(failure(st, p.id, task.id, e).await),
+                };
+                if let Some(stop) = halt(st, p.id, task.id).await {
+                    return Err(stop);
+                }
+                let stopping = last.findings.iter().any(|(s, _)| s != "minor");
+                if !last.approve || stopping {
+                    if round >= MAX_ROUNDS {
+                        let _ = st.store.add_findings(task.id, round, &last.findings).await;
+                        return Err(Stop::Blocked(format!(
+                            "Not approved by the final review after {MAX_ROUNDS} rounds. Last review: {}",
+                            last.summary
+                        )));
+                    }
+                    let found = if last.findings.is_empty() {
+                        vec![("major".to_owned(), last.summary.clone())]
+                    } else {
+                        last.findings.clone()
+                    };
+                    let _ = st.store.add_findings(task.id, round, &found).await;
+                    continue;
+                }
+                if !last.findings.is_empty() {
+                    let _ = st.store.add_findings(task.id, round, &last.findings).await;
+                    let _ = st.store.close_findings(task.id, "deferred").await;
+                }
+            } else {
+                skipped(st, p.id, task.id, "final_reviewer").await;
+            }
         }
         if !git {
-            return Ok((built.summary, String::new()));
+            return Ok(Done {
+                summary: built.summary,
+                branch: String::new(),
+                cwd,
+            });
         }
         patch(st, task.id, stage("committing")).await;
         let msg = if built.commit_message.trim().is_empty() {
@@ -1709,7 +2338,11 @@ async fn work<S: crate::api::Store>(
             built.commit_message.clone()
         };
         git_commit(&cwd, &msg).await.map_err(Stop::Blocked)?;
-        return Ok((built.summary, branch));
+        return Ok(Done {
+            summary: built.summary,
+            branch,
+            cwd,
+        });
     }
 }
 
@@ -1842,15 +2475,25 @@ mod tests {
     type BuildFn = Box<dyn Fn(usize, &BuildInput) -> Result<BuildOut, CallError> + Send + Sync>;
     type PlanFn = Box<dyn Fn(usize, &PlanInput) -> Result<PlanOut, CallError> + Send + Sync>;
     type ReviewFn = Box<dyn Fn(usize, &ReviewInput) -> Result<ReviewOut, CallError> + Send + Sync>;
+    type BriefFn = Box<dyn Fn(usize, &BriefInput) -> Result<BriefOut, CallError> + Send + Sync>;
+    type RememberFn =
+        Box<dyn Fn(usize, &RememberInput) -> Result<RememberOut, CallError> + Send + Sync>;
 
-    /// A worker that follows a script; `slow` makes each build take a moment, to stop it midway.
+    /// A worker that follows a script; `slow` makes each build take a moment, to stop it midway. The briefer
+    /// writes a short brief, the final reviewer approves and the coach keeps nothing unless a test says otherwise.
     struct Scripted {
         build: BuildFn,
         review: ReviewFn,
         plan: PlanFn,
+        brief: BriefFn,
+        final_review: ReviewFn,
+        remember: RememberFn,
         plans: AtomicUsize,
+        briefs: AtomicUsize,
         builds: AtomicUsize,
         reviews: AtomicUsize,
+        final_reviews: AtomicUsize,
+        remembers: AtomicUsize,
         slow: bool,
     }
 
@@ -1860,9 +2503,25 @@ mod tests {
                 build,
                 review,
                 plan: Box::new(|_, _| Ok(planned("Use a small script"))),
+                brief: Box::new(|_, _| {
+                    Ok(BriefOut {
+                        brief: "Write tip.cr and run it".into(),
+                        env: Envelope::default(),
+                    })
+                }),
+                final_review: Box::new(|_, _| {
+                    Ok(ReviewOut {
+                        approve: true,
+                        ..Default::default()
+                    })
+                }),
+                remember: Box::new(|_, _| Ok(RememberOut::default())),
                 plans: AtomicUsize::new(0),
+                briefs: AtomicUsize::new(0),
                 builds: AtomicUsize::new(0),
                 reviews: AtomicUsize::new(0),
+                final_reviews: AtomicUsize::new(0),
+                remembers: AtomicUsize::new(0),
                 slow: false,
             }
         }
@@ -1872,6 +2531,18 @@ mod tests {
         fn plan(&self, i: PlanInput) -> WorkFuture<'_, PlanOut> {
             let n = self.plans.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move { (self.plan)(n, &i) })
+        }
+        fn brief(&self, i: BriefInput) -> WorkFuture<'_, BriefOut> {
+            let n = self.briefs.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { (self.brief)(n, &i) })
+        }
+        fn final_review(&self, i: ReviewInput) -> WorkFuture<'_, ReviewOut> {
+            let n = self.final_reviews.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { (self.final_review)(n, &i) })
+        }
+        fn remember(&self, i: RememberInput) -> WorkFuture<'_, RememberOut> {
+            let n = self.remembers.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { (self.remember)(n, &i) })
         }
         fn build(&self, i: BuildInput) -> WorkFuture<'_, BuildOut> {
             let n = self.builds.fetch_add(1, Ordering::SeqCst);
@@ -2211,6 +2882,235 @@ mod tests {
             ("waiting_user", "SQLite or files?")
         );
         assert!(w.plan.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn approve() -> Result<ReviewOut, CallError> {
+        Ok(ReviewOut {
+            approve: true,
+            summary: "ok".into(),
+            ..Default::default()
+        })
+    }
+
+    async fn runs_of(st: &AppState<Sqlite>, p: i64, role: &str) -> Vec<String> {
+        sqlx::query_scalar("SELECT note FROM runs WHERE project_id = ? AND role = ? ORDER BY id")
+            .bind(p)
+            .bind(role)
+            .fetch_all(&st.store.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_briefer_writes_the_brief_once_and_the_builder_keeps_the_users_words() {
+        let mut worker = Scripted::new(
+            Box::new(|n, i| {
+                assert_eq!(i.brief, "Write tip.cr and run it");
+                let p = build_prompt(i);
+                assert!(
+                    p.contains("Write tip.cr and run it")
+                        && p.contains("Una calculadora de propinas")
+                );
+                std::fs::write(i.cwd.join("tip.cr"), format!("puts {n}\n")).unwrap();
+                Ok(built("ok", "Add the tip calculator"))
+            }),
+            Box::new(|_, _| approve()),
+        );
+        worker.brief = Box::new(|n, i| {
+            assert_eq!(n, 0, "the brief is made once");
+            assert!(
+                i.task.plan.contains("Use a small script"),
+                "the briefer reads the plan"
+            );
+            assert!(brief_prompt(i).contains("Use a small script"));
+            assert_eq!(i.model, "haiku");
+            Ok(BriefOut {
+                brief: "Write tip.cr and run it".into(),
+                env: Envelope::default(),
+            })
+        });
+        // The final reviewer sends it back once: the builder works again and the brief is not made again.
+        worker.final_review = Box::new(|n, _| {
+            Ok(ReviewOut {
+                approve: n > 0,
+                findings: if n == 0 {
+                    vec![("major".into(), "print the total too".into())]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            })
+        });
+        let (st, _, p, t, dir) = setup("pipe-briefer", worker, "normal").await;
+        st.store
+            .set_setting(None, "briefer.model", Some(&json!("haiku")))
+            .await
+            .unwrap();
+        let done = settle(&st, t).await;
+        assert_eq!((done.state.as_str(), done.review_round), ("done", 2));
+        assert_eq!(done.brief, "Write tip.cr and run it");
+        assert_eq!(runs_of(&st, p, "briefer").await.len(), 1);
+        assert_eq!(runs_of(&st, p, "final_reviewer").await, vec!["", ""]);
+        let order: Vec<String> =
+            sqlx::query_scalar("SELECT role FROM runs WHERE project_id = ? ORDER BY id")
+                .bind(p)
+                .fetch_all(&st.store.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            &order[..4],
+            ["architect", "briefer", "builder", "reviewer"].map(String::from)
+        );
+        assert_eq!(order[4], "final_reviewer");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn small_tasks_and_switched_off_roles_skip_the_briefer_and_the_final_review() {
+        for (tag, size, off) in [
+            ("pipe-brief-small", "small", false),
+            ("pipe-brief-off", "normal", true),
+        ] {
+            let mut worker = Scripted::new(
+                Box::new(|_, i| {
+                    assert!(i.brief.is_empty());
+                    std::fs::write(i.cwd.join("a.txt"), "a\n").unwrap();
+                    Ok(built("ok", "Add a"))
+                }),
+                Box::new(|_, _| approve()),
+            );
+            worker.brief = Box::new(|_, _| panic!("no brief expected"));
+            worker.final_review = Box::new(|_, _| panic!("no final review expected"));
+            worker.remember = Box::new(|_, _| panic!("no coach expected"));
+            let (st, _, p, t, dir) = setup(tag, worker, size).await;
+            if off {
+                for key in ["briefer.enabled", "final_reviewer.enabled", "coach.enabled"] {
+                    st.store
+                        .set_setting(None, key, Some(&json!(false)))
+                        .await
+                        .unwrap();
+                }
+            }
+            let done = settle(&st, t).await;
+            assert_eq!((done.state.as_str(), done.brief.as_str()), ("done", ""));
+            // Switched off, the history says the final review was skipped; a small task never has one.
+            let expected: Vec<String> = if off { vec!["skipped".into()] } else { vec![] };
+            assert_eq!(runs_of(&st, p, "final_reviewer").await, expected);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_final_reviewer_that_never_approves_stops_at_the_round_limit() {
+        let mut worker = Scripted::new(
+            Box::new(|n, i| {
+                std::fs::write(i.cwd.join("a.txt"), format!("{n}\n")).unwrap();
+                Ok(built("ok", "Add a"))
+            }),
+            Box::new(|_, _| approve()),
+        );
+        worker.final_review = Box::new(|_, _| {
+            Ok(ReviewOut {
+                approve: false,
+                summary: "still wrong".into(),
+                ..Default::default()
+            })
+        });
+        let (st, _, p, t, dir) = setup("pipe-final-limit", worker, "normal").await;
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "blocked");
+        assert!(done.outcome.contains("final review") && done.outcome.contains("still wrong"));
+        assert_eq!(
+            runs_of(&st, p, "final_reviewer").await.len(),
+            MAX_ROUNDS as usize
+        );
+        assert_eq!(runs_of(&st, p, "builder").await.len(), MAX_ROUNDS as usize);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_coach_keeps_lessons_the_next_agents_read_and_its_failure_never_undoes_a_task() {
+        let mut worker = Scripted::new(
+            Box::new(|n, i| {
+                if n == 1 {
+                    assert_eq!(i.lessons, vec!["Run crystal spec before saying done"]);
+                    assert!(build_prompt(i).contains("Run crystal spec before saying done"));
+                }
+                std::fs::write(i.cwd.join("tip.cr"), format!("puts {n}\n")).unwrap();
+                Ok(built("ok", "Add the tip calculator"))
+            }),
+            Box::new(|_, _| approve()),
+        );
+        worker.plan = Box::new(|n, i| {
+            if n == 1 {
+                assert!(plan_prompt(i).contains("Run crystal spec before saying done"));
+            }
+            Ok(planned("Plan"))
+        });
+        worker.remember = Box::new(|n, i| {
+            if n == 0 {
+                assert!(i.runs.iter().any(|r| r.starts_with("builder")));
+                assert!(i.lessons.is_empty());
+                Ok(RememberOut {
+                    lessons: vec![
+                        "Run crystal spec before saying done".into(),
+                        "  ".into(),
+                        "b".into(),
+                        "c".into(),
+                        "d".into(),
+                    ],
+                    env: Envelope::default(),
+                })
+            } else {
+                Err(CallError::Failed("the coach broke".into()))
+            }
+        });
+        let (st, _, p, t, dir) = setup("pipe-coach", worker, "normal").await;
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "done");
+        // At most three per task, blanks dropped.
+        let kept = st.store.lessons(p, false, 100).await.unwrap();
+        assert_eq!(kept.len(), 3, "{kept:?}");
+        assert!(kept.iter().all(|l| l.text != "d"));
+        assert!(kept.iter().all(|l| l.source_task == Some(t) && l.active));
+        // Only the first reaches the next task once the others are switched off.
+        for l in &kept {
+            if l.text != "Run crystal spec before saying done" {
+                st.store.set_lesson_active(l.id, false).await.unwrap();
+            }
+        }
+        st.store
+            .record_lead_turn(LeadTurn {
+                project_id: p,
+                reply: "Vale".into(),
+                request: "Otra".into(),
+                tasks: vec![NewTask {
+                    title: "Segunda".into(),
+                    objective: "Otra".into(),
+                    done_when: "Hecho".into(),
+                    size: "normal".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let t2 = st
+            .store
+            .tasks(p)
+            .await
+            .unwrap()
+            .iter()
+            .find(|x| x.id != t)
+            .unwrap()
+            .id;
+        let second = settle(&st, t2).await;
+        assert_eq!(
+            second.state, "done",
+            "a failing coach does not undo the task"
+        );
+        assert_eq!(st.store.lessons(p, true, 100).await.unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

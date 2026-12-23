@@ -81,12 +81,45 @@ pub const KNOWN: &[Known] = &[
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
     },
     Known {
+        // The briefer turns the objective and the plan into the builder's brief, for tasks that are not small.
+        key: "briefer.enabled",
+        default: || json!(true),
+        valid: Value::is_boolean,
+    },
+    Known {
+        key: "briefer.model",
+        default: || json!("sonnet"),
+        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+    },
+    Known {
         key: "builder.model",
         default: || json!("sonnet"),
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
     },
     Known {
         key: "reviewer.model",
+        default: || json!("sonnet"),
+        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+    },
+    Known {
+        // The final reviewer looks at the whole change once more before it is committed (tasks that are not small).
+        key: "final_reviewer.enabled",
+        default: || json!(true),
+        valid: Value::is_boolean,
+    },
+    Known {
+        key: "final_reviewer.model",
+        default: || json!("sonnet"),
+        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+    },
+    Known {
+        // The coach keeps short lessons from finished tasks, which the next agents of the project read.
+        key: "coach.enabled",
+        default: || json!(true),
+        valid: Value::is_boolean,
+    },
+    Known {
+        key: "coach.model",
         default: || json!("sonnet"),
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
     },
