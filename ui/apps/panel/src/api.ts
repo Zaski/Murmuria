@@ -82,6 +82,14 @@ export type BacklogEntry = {
   updated_at: number;
 };
 
+export type BacklogComment = {
+  id: number;
+  backlog_id: number;
+  body: string;
+  author: string;
+  created_at: number;
+};
+
 export type DecisionOption = {
   id: number;
   decision_id: number;
@@ -221,6 +229,9 @@ export const api = {
     call<BacklogEntry>("POST", `/api/projects/${id}/backlog`, e),
   updateBacklog: (id: number, patch: Partial<Pick<BacklogEntry, "kind" | "title" | "details" | "state" | "trigger_note">>) =>
     call<BacklogEntry>("PATCH", `/api/backlog/${id}`, patch),
+  backlogComments: (id: number) => call<BacklogComment[]>("GET", `/api/backlog/${id}/comments`),
+  addBacklogComment: (id: number, body: string) =>
+    call<BacklogComment>("POST", `/api/backlog/${id}/comments`, { body }),
   lessons: (id: number) => call<Lesson[]>("GET", `/api/projects/${id}/lessons`),
   setLesson: (lesson: number, active: boolean) => call<Lesson>("PATCH", `/api/lessons/${lesson}`, { active }),
   decisions: (id: number) => call<Decision[]>("GET", `/api/projects/${id}/decisions`),

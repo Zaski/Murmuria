@@ -227,6 +227,12 @@
   .trigger { font-size: 0.85rem; color: var(--busy); }
   .entry-foot { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; }
   .entry-foot .actions { margin: 0; }
+  .comments { display: grid; gap: 0.4rem; justify-items: start; }
+  .comments > button.link { padding-left: 0; }
+  .comment-list { list-style: none; display: grid; gap: 0.4rem; width: 100%; margin: 0; padding: 0; }
+  .comment-list li { padding: 0.4rem 0.6rem; border-left: 2px solid var(--line); background: var(--sky-2); border-radius: 0 8px 8px 0; }
+  .comment-new { width: 100%; align-items: flex-end; }
+  .comment-new textarea { flex: 1; }
 
   .segmented { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 3px; background: var(--sky-1); border: 1px solid var(--line); border-radius: 12px; }
   .segmented button { background: transparent; border: none; padding: 0.3rem 0.75rem; border-radius: 9px; font-size: 0.88rem; color: var(--muted); }

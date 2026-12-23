@@ -587,6 +587,7 @@ pub struct ClaudeWorker {
 impl ClaudeWorker {
     /// A call that may only read the project (Read, Glob, Grep: no edits, no commands) and must answer with
     /// `schema`: the architect, the briefer, the final reviewer and the coach.
+    #[allow(clippy::too_many_arguments)]
     async fn read_only_call(
         &self,
         system: &str,

@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api, type BacklogEntry, type BacklogKind, type BacklogState } from "./api";
-import { ago, t, tx } from "./i18n";
+import { commentText, oldestFirst } from "./comments";
+import { ago, fmt, t, tx } from "./i18n";
 
 // ---- Backlog ------------------------------------------------------------------------------------------------------
 
@@ -160,6 +161,74 @@ function Entry({ e }: { e: BacklogEntry }) {
           ))}
         </span>
       </div>
+      <Comments entry={e.id} />
     </article>
+  );
+}
+
+/** The entry's comments, the oldest first, and a field to add one. Commenting never changes the entry's state. */
+function Comments({ entry }: { entry: number }) {
+  const client = useQueryClient();
+  const q = useQuery({ queryKey: ["backlog-comments", entry], queryFn: () => api.backlogComments(entry) });
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState("");
+  const add = useMutation({
+    mutationFn: (body: string) => api.addBacklogComment(entry, body),
+    onSuccess: () => {
+      setDraft("");
+      client.invalidateQueries({ queryKey: ["backlog-comments", entry] });
+    },
+  });
+  const list = oldestFirst(q.data ?? []);
+  const text = commentText(draft);
+  return (
+    <section className="comments">
+      <button type="button" className="link small" aria-expanded={open} onClick={() => setOpen(!open)}>
+        💬 {fmt("backlog.comments", { n: list.length })}
+      </button>
+      {open && (
+        <>
+          {q.isSuccess && list.length === 0 && <p className="muted small">{t("backlog.commentsNone")}</p>}
+          {list.length > 0 && (
+            <ol className="comment-list">
+              {list.map((c) => (
+                <li key={c.id}>
+                  <p className="pre">{c.body}</p>
+                  <span className="muted small">
+                    {t("backlog.by")}{" "}
+                    {c.author === "user" || c.author === "lead" ? tx(`author.${c.author}`) : c.author} ·{" "}
+                    {ago(c.created_at)}
+                  </span>
+                </li>
+              ))}
+            </ol>
+          )}
+          <form
+            className="row comment-new"
+            onSubmit={(ev) => {
+              ev.preventDefault();
+              if (text) add.mutate(text);
+            }}
+          >
+            <textarea
+              value={draft}
+              onChange={(ev) => setDraft(ev.target.value)}
+              onKeyDown={(ev) => {
+                if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
+                  ev.preventDefault();
+                  if (text) add.mutate(text);
+                }
+              }}
+              placeholder={t("backlog.commentPlaceholder")}
+              aria-label={t("backlog.commentPlaceholder")}
+              rows={2}
+            />
+            <button className="small" disabled={!text || add.isPending}>
+              {t("backlog.commentAdd")}
+            </button>
+          </form>
+        </>
+      )}
+    </section>
   );
 }

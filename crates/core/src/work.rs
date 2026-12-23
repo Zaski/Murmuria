@@ -153,6 +153,22 @@ pub struct BacklogPatch {
     pub trigger_note: Option<String>,
 }
 
+/// A comment on a backlog entry. Comments never change the entry's state.
+#[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
+pub struct BacklogComment {
+    pub id: i64,
+    pub backlog_id: i64,
+    pub body: String,
+    pub author: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct NewComment {
+    #[serde(default)]
+    pub body: String,
+}
+
 pub const BACKLOG_KINDS: &[&str] = &["idea", "improvement", "bug", "feature"];
 pub const BACKLOG_STATES: &[&str] = &["proposed", "open", "planned", "done", "dropped"];
 
@@ -474,6 +490,27 @@ pub trait WorkStore: Clone + Send + Sync + 'static {
         id: i64,
         patch: BacklogPatch,
     ) -> impl Future<Output = Result<Option<BacklogEntry>, sqlx::Error>> + Send;
+    fn backlog_entry(
+        &self,
+        id: i64,
+    ) -> impl Future<Output = Result<Option<BacklogEntry>, sqlx::Error>> + Send;
+    /// An entry's comments, the oldest first.
+    fn backlog_comments(
+        &self,
+        backlog_id: i64,
+    ) -> impl Future<Output = Result<Vec<BacklogComment>, sqlx::Error>> + Send;
+    /// Adds a comment, trimmed; None when the entry does not exist.
+    fn add_backlog_comment(
+        &self,
+        backlog_id: i64,
+        body: &str,
+        author: &str,
+    ) -> impl Future<Output = Result<Option<BacklogComment>, sqlx::Error>> + Send;
+    /// Every comment on the project's backlog, the oldest first.
+    fn project_backlog_comments(
+        &self,
+        project: i64,
+    ) -> impl Future<Output = Result<Vec<BacklogComment>, sqlx::Error>> + Send;
     fn decisions(
         &self,
         project: i64,
@@ -644,6 +681,53 @@ impl WorkStore for Sqlite {
         .bind(now_ms())
         .bind(id)
         .fetch_optional(&self.pool)
+        .await
+    }
+
+    async fn backlog_entry(&self, id: i64) -> Result<Option<BacklogEntry>, sqlx::Error> {
+        sqlx::query_as("SELECT * FROM backlog WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    async fn backlog_comments(&self, backlog_id: i64) -> Result<Vec<BacklogComment>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT * FROM backlog_comments WHERE backlog_id = ? ORDER BY created_at, id",
+        )
+        .bind(backlog_id)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    async fn add_backlog_comment(
+        &self,
+        backlog_id: i64,
+        body: &str,
+        author: &str,
+    ) -> Result<Option<BacklogComment>, sqlx::Error> {
+        sqlx::query_as(
+            "INSERT INTO backlog_comments(backlog_id, body, author, created_at)
+             SELECT id, ?, ?, ? FROM backlog WHERE id = ? RETURNING *",
+        )
+        .bind(body.trim())
+        .bind(author)
+        .bind(now_ms())
+        .bind(backlog_id)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    async fn project_backlog_comments(
+        &self,
+        project: i64,
+    ) -> Result<Vec<BacklogComment>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT c.* FROM backlog_comments c JOIN backlog b ON b.id = c.backlog_id
+             WHERE b.project_id = ? ORDER BY c.created_at, c.id",
+        )
+        .bind(project)
+        .fetch_all(&self.pool)
         .await
     }
 
@@ -1049,6 +1133,82 @@ mod tests {
             )
             .await
             .is_err()
+        );
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn comments_on_backlog_entries_keep_their_state_and_order() {
+        let (db, dir) = store("work-backlog-comments").await;
+        let p = project(&db, "Alpha").await;
+        let other = project(&db, "Beta").await;
+        let new = |title: &str| NewBacklog {
+            kind: "idea".into(),
+            title: title.into(),
+            details: String::new(),
+            trigger_note: String::new(),
+        };
+        let a = db.add_backlog(p, new("A"), "user", "open").await.unwrap();
+        let b = db.add_backlog(p, new("B"), "lead", "open").await.unwrap();
+        let c = db
+            .add_backlog(other, new("C"), "user", "open")
+            .await
+            .unwrap();
+        for (e, state) in [(&a, "done"), (&b, "dropped")] {
+            db.update_backlog(
+                e.id,
+                BacklogPatch {
+                    state: Some(state.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let before = db.backlog_entry(a.id).await.unwrap().unwrap();
+        let first = db
+            .add_backlog_comment(a.id, "  first  ", "user")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (first.body.as_str(), first.author.as_str()),
+            ("first", "user")
+        );
+        db.add_backlog_comment(a.id, "second", "user")
+            .await
+            .unwrap()
+            .unwrap();
+        db.add_backlog_comment(b.id, "on b", "user")
+            .await
+            .unwrap()
+            .unwrap();
+        db.add_backlog_comment(c.id, "elsewhere", "user")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            db.add_backlog_comment(9999, "nowhere", "user")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(db.add_backlog_comment(a.id, "   ", "user").await.is_err());
+        let after = db.backlog_entry(a.id).await.unwrap().unwrap();
+        assert_eq!(after, before);
+        assert_eq!(
+            db.backlog_entry(b.id).await.unwrap().unwrap().state,
+            "dropped"
+        );
+        let bodies = |l: Vec<BacklogComment>| l.into_iter().map(|c| c.body).collect::<Vec<_>>();
+        assert_eq!(
+            bodies(db.backlog_comments(a.id).await.unwrap()),
+            ["first", "second"]
+        );
+        assert_eq!(
+            bodies(db.project_backlog_comments(p).await.unwrap()),
+            ["first", "second", "on b"]
         );
         db.pool.close().await;
         let _ = std::fs::remove_dir_all(dir);

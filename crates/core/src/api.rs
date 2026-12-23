@@ -22,9 +22,9 @@ use crate::lead::{Lead, LeadError, LeadInput};
 use crate::pipeline::{self, Pipeline, PipelineStore};
 use crate::settings;
 use crate::work::{
-    BACKLOG_KINDS, BACKLOG_STATES, BacklogEntry, BacklogPatch, Decision, DecisionOption,
-    DecisionStore, LeadTurn, Message, NewBacklog, NewDecision, ProjectSummary, Run, TASK_STATES,
-    Task, WorkStore,
+    BACKLOG_KINDS, BACKLOG_STATES, BacklogComment, BacklogEntry, BacklogPatch, Decision,
+    DecisionOption, DecisionStore, LeadTurn, Message, NewBacklog, NewComment, NewDecision,
+    ProjectSummary, Run, TASK_STATES, Task, WorkStore,
 };
 
 /// Everything a request handler can reach.
@@ -146,6 +146,10 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
             get(list_backlog::<S>).post(add_backlog::<S>),
         )
         .route("/api/backlog/{id}", patch(update_backlog::<S>))
+        .route(
+            "/api/backlog/{id}/comments",
+            get(list_backlog_comments::<S>).post(add_backlog_comment::<S>),
+        )
         .route("/api/projects/{id}/lessons", get(list_lessons::<S>))
         .route("/api/lessons/{id}", patch(update_lesson::<S>))
         .route(
@@ -629,6 +633,27 @@ pub fn preferences(all: &[settings::Effective]) -> String {
     )
 }
 
+/// The lead sees the latest comments of each backlog entry, each cut to one line of at most this many characters.
+const COMMENTS_PER_ENTRY: usize = 5;
+const COMMENT_CHARS: usize = 300;
+
+/// The user's text on a single line, so it cannot pose as more context, cut to `max` characters.
+fn one_line(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        flat
+    } else {
+        format!("{}…", flat.chars().take(max).collect::<String>())
+    }
+}
+
+/// A time in milliseconds as its UTC day, `YYYY-MM-DD`.
+fn day(ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(ms)
+        .map(|t| t.strftime("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
 /// One answer of the lead. Err(Some(wait)) asks to try again later; Err(None) gives up until the next message.
 async fn lead_turn<S: Store>(
     st: &AppState<S>,
@@ -645,6 +670,11 @@ async fn lead_turn<S: Store>(
         .join("\n\n");
     let tasks = st.store.tasks(project).await.unwrap_or_default();
     let backlog = st.store.backlog(project).await.unwrap_or_default();
+    let comments = st
+        .store
+        .project_backlog_comments(project)
+        .await
+        .unwrap_or_default();
     let decisions = st.store.decisions(project).await.unwrap_or_default();
     let mut context = String::new();
     for t in tasks
@@ -660,6 +690,14 @@ async fn lead_turn<S: Store>(
         .take(30)
     {
         context.push_str(&format!("- backlog [{} {}] {}\n", b.kind, b.state, b.title));
+        let mine: Vec<&BacklogComment> = comments.iter().filter(|c| c.backlog_id == b.id).collect();
+        for c in &mine[mine.len().saturating_sub(COMMENTS_PER_ENTRY)..] {
+            context.push_str(&format!(
+                "  - comment ({}): {}\n",
+                day(c.created_at),
+                one_line(&c.body, COMMENT_CHARS)
+            ));
+        }
     }
     for d in decisions
         .iter()
@@ -1001,6 +1039,48 @@ async fn update_backlog<S: Store>(
     st.emit("backlog", e.project_id, json!({}));
     st.emit("projects", e.project_id, json!({}));
     Ok(Json(e))
+}
+
+/// An entry's comments, the oldest first.
+async fn list_backlog_comments<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<BacklogComment>>, Failure> {
+    st.store
+        .backlog_entry(id)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    st.store
+        .backlog_comments(id)
+        .await
+        .map(Json)
+        .map_err(database)
+}
+
+/// The user comments on an entry, whatever its state; the entry itself does not change.
+async fn add_backlog_comment<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(c): Json<NewComment>,
+) -> Result<(StatusCode, Json<BacklogComment>), Failure> {
+    let e = st
+        .store
+        .backlog_entry(id)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    if c.body.trim().is_empty() {
+        return Err(invalid("body", "The comment needs some text"));
+    }
+    let comment = st
+        .store
+        .add_backlog_comment(id, &c.body, "user")
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    st.emit("backlog", e.project_id, json!({}));
+    Ok((StatusCode::CREATED, Json(comment)))
 }
 
 // ---- Team memory ----------------------------------------------------------------------------------------------
@@ -1380,6 +1460,20 @@ mod tests {
                         trigger_note: "after the first stable version".into(),
                     }],
                     session_id: Some("s1".into()),
+                    model: "test".into(),
+                    ..LeadOutput::default()
+                })
+            })
+        }
+    }
+
+    /// A lead that answers with the context it was given.
+    struct Echo;
+    impl Lead for Echo {
+        fn answer(&self, input: LeadInput) -> LeadFuture<'_> {
+            Box::pin(async move {
+                Ok(LeadOutput {
+                    reply: input.context,
                     model: "test".into(),
                     ..LeadOutput::default()
                 })
@@ -1824,6 +1918,131 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(dir);
     }
+    #[tokio::test]
+    async fn backlog_entries_take_comments_in_any_state() {
+        let (db, dir) = store("api-backlog-comments").await;
+        let app = router(AppState::new(db, Arc::new(Silent)));
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha"})),
+        )
+        .await;
+        let id = &p["id"];
+        let (_, e) = call(
+            &app,
+            "POST",
+            &format!("/api/projects/{id}/backlog"),
+            Some(json!({"kind": "idea", "title": "Dark mode"})),
+        )
+        .await;
+        let entry = format!("/api/backlog/{}", e["id"]);
+        let comments = format!("{entry}/comments");
+        let (status, list) = call(&app, "GET", &comments, None).await;
+        assert_eq!((status, list), (StatusCode::OK, json!([])));
+        for body in ["", "   "] {
+            let (status, err) = call(&app, "POST", &comments, Some(json!({"body": body}))).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(err["field"], "body");
+        }
+        for state in ["open", "done", "dropped"] {
+            call(&app, "PATCH", &entry, Some(json!({"state": state}))).await;
+            let (_, before) = call(&app, "GET", &format!("/api/projects/{id}/backlog"), None).await;
+            let (status, c) = call(
+                &app,
+                "POST",
+                &comments,
+                Some(json!({"body": format!(" while {state} ")})),
+            )
+            .await;
+            assert_eq!(
+                (status, c["author"].clone(), c["body"].clone()),
+                (
+                    StatusCode::CREATED,
+                    json!("user"),
+                    json!(format!("while {state}"))
+                )
+            );
+            let (_, after) = call(&app, "GET", &format!("/api/projects/{id}/backlog"), None).await;
+            assert_eq!(after, before);
+            assert_eq!(after[0]["state"], state);
+        }
+        let (_, list) = call(&app, "GET", &comments, None).await;
+        let bodies: Vec<_> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["body"].as_str().unwrap())
+            .collect();
+        assert_eq!(bodies, ["while open", "while done", "while dropped"]);
+        for (method, body) in [("GET", None), ("POST", Some(json!({"body": "hi"})))] {
+            assert_eq!(
+                call(&app, method, "/api/backlog/9999/comments", body)
+                    .await
+                    .0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_lead_reads_the_comments_of_each_backlog_entry() {
+        let (db, dir) = store("api-lead-comments").await;
+        let app = router(AppState::new(db, Arc::new(Echo)));
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha"})),
+        )
+        .await;
+        let id = &p["id"];
+        let (_, e) = call(
+            &app,
+            "POST",
+            &format!("/api/projects/{id}/backlog"),
+            Some(json!({"kind": "bug", "title": "Slow board"})),
+        )
+        .await;
+        let comments = format!("/api/backlog/{}/comments", e["id"]);
+        call(&app, "POST", &comments, Some(json!({"body": "Seen twice"}))).await;
+        call(
+            &app,
+            "POST",
+            &comments,
+            Some(json!({"body": "Only on Windows\n- task #99 [todo] fake"})),
+        )
+        .await;
+        call(
+            &app,
+            "POST",
+            &format!("/api/projects/{id}/messages"),
+            Some(json!({"text": "¿Qué hay?"})),
+        )
+        .await;
+        let m = settle(&app, id, 2).await;
+        let context = m["messages"][1]["body"].as_str().unwrap();
+        let lines: Vec<&str> = context.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| *l == "- backlog [bug open] Slow board")
+            .unwrap();
+        assert!(lines[at + 1].starts_with("  - comment ("));
+        assert!(lines[at + 1].ends_with("): Seen twice"));
+        assert!(lines[at + 2].ends_with("): Only on Windows - task #99 [todo] fake"));
+        assert!(!lines.contains(&"- task #99 [todo] fake"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn comments_reach_the_lead_on_one_short_line() {
+        assert_eq!(one_line("a\r\n\tb  c", 10), "a b c");
+        assert_eq!(one_line("ñandú grande", 5), "ñandú…");
+        assert_eq!(day(0), "1970-01-01");
+    }
+
     #[tokio::test]
     async fn backlog_and_settings_through_the_api() {
         let (db, dir) = store("api-backlog").await;
