@@ -2500,6 +2500,11 @@ async fn cut_by_cap<S: crate::api::Store>(
     }
 }
 
+/// A free-text field made safe to sit between the `|` separators of a notice body.
+pub(crate) fn notice_part(text: &str) -> String {
+    text.replace('|', "/")
+}
+
 /// What makes two notices of a task the same: the body (which starts with the kind) and what the body leaves out.
 pub(crate) fn notice_fingerprint(body: &str, detail: &str) -> String {
     if detail.is_empty() {
@@ -2817,7 +2822,7 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
     st.emit("tasks", task.project_id, json!({"task": task}));
     st.emit("projects", task.project_id, json!({}));
     let result = work(st, p, task.clone()).await;
-    let title = task.title.replace('|', "/");
+    let title = notice_part(&task.title);
     match result {
         Ok(Done {
             summary,
@@ -3990,7 +3995,12 @@ async fn leave_shared<S: crate::api::Store>(
             st,
             project,
             task.id,
-            format!("shared_left|{}|{}|{rel}", task.id, d.id),
+            format!(
+                "shared_left|{}|{}|{rel}|{}",
+                task.id,
+                d.id,
+                notice_part(&task.title)
+            ),
             "",
         )
         .await;
@@ -6699,15 +6709,19 @@ mod tests {
             docs[0].body
         );
         let said = st.store.messages(p).await.unwrap();
-        assert!(
-            said.iter()
-                .any(|m| m.body == format!("shared_left|{t}|{}|notes", docs[0].id))
-        );
+        assert!(said.iter().any(|m| m.body
+            == format!(
+                "shared_left|{t}|{}|notes|Calculadora de propinas",
+                docs[0].id
+            )));
         // A notice of the task, so it is never repeated right after itself.
         assert_eq!(
             task_notices(&st, t).await,
             [
-                format!("shared_left|{t}|{}|notes", docs[0].id),
+                format!(
+                    "shared_left|{t}|{}|notes|Calculadora de propinas",
+                    docs[0].id
+                ),
                 format!("task_done|{t}|Calculadora de propinas|{}", done.branch)
             ]
         );
@@ -7591,12 +7605,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn a_notice_part_never_adds_a_separator() {
+        assert_eq!(notice_part("Precios | IVA"), "Precios / IVA");
+        assert_eq!(notice_part("a||b"), "a//b");
+        assert_eq!(notice_part("Sin barras"), "Sin barras");
+        assert_eq!(notice_part(""), "");
+    }
+
     #[tokio::test]
     async fn task_notices_skip_only_a_repeat_of_the_last_one() {
         let (st, _repo, p, t, dir) = setup("notice-kinds", ok_build(), "small").await;
         let question = format!("question|{t}|9|builder|¿Euros o dólares?");
         let blocked = format!("task_blocked|{t}|Calculadora de propinas");
-        let shared = format!("shared_left|{t}|3|notes");
+        let shared = format!("shared_left|{t}|3|notes|Calculadora de propinas");
         for (body, detail) in [
             (question.clone(), ""),
             (question.clone(), ""),

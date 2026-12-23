@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Message } from "./api";
-import { collapse, tone, waitingDecision } from "./Chat";
+import { collapse, tone } from "./Chat";
+import { waitingDecision } from "./notices";
 
 const msg = (id: number, author: "user" | "lead", kind: Message["kind"], body: string): Message => ({
   id,
@@ -48,6 +49,6 @@ describe("chat", () => {
 describe("questions in the chat", () => {
   it("a starling's question asks and the owner's answer reads as done", () => {
     expect(tone(msg(1, "lead", "notice", "question|7|12|builder|Which palette"))).toBe("ask");
-    expect(tone(msg(2, "lead", "notice", "answered|7|12|Ink"))).toBe("done");
+    expect(tone(msg(2, "lead", "notice", "answered|7|12|Ink|Which palette"))).toBe("done");
   });
 });

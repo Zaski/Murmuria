@@ -1,0 +1,167 @@
+import type { Message } from "./api";
+import { capText, parseCap } from "./caps";
+import { at, fmt, t, tx } from "./i18n";
+import { roleName } from "./people";
+
+/**
+ * The chat's notices, as the core stores them (`<kind>|<field>|…`), turned into one short line in the owner's
+ * language, the place its button leads to and the detail its tooltip holds.
+ */
+
+/** Where a notice's button leads, if it has one. */
+export type NoticeTarget =
+  | { to: "task"; id: number }
+  | { to: "decision"; id: number }
+  | { to: "doc"; id: number; label: string }
+  | { to: "tab"; tab: "board" | "usage" | "decisions"; label: string }
+  | { to: "plan"; number: number; label: string; primary: boolean }
+  | null;
+
+const split = (body: string) => {
+  const [code, ...rest] = body.split("|");
+  return { code, rest };
+};
+
+const positive = (s: string | undefined) => {
+  const n = Number(s);
+  return Number.isInteger(n) && n > 0 ? n : null;
+};
+
+const until = (s: string | undefined) => (/^\d+$/.test(s ?? "") && Number(s) > 0 ? Number(s) : null);
+
+/** A notice as one line of Trina's. Free text after a limit's time (the provider's own words) is never shown. */
+export function noticeText(m: Pick<Message, "body">): string {
+  const { code, rest } = split(m.body);
+  switch (code) {
+    case "task_done": {
+      const [, title, branch] = rest;
+      return fmt(branch ? "notice.task_done" : "notice.task_done_here", { title: title ?? "" });
+    }
+    case "task_waiting":
+    case "task_blocked":
+      return fmt(`notice.${code}`, { title: rest[1] ?? "" });
+    case "question": {
+      const [, , role, ...title] = rest;
+      return fmt("notice.question", { who: roleName(role ?? ""), title: title.join("|") });
+    }
+    case "shared_left": {
+      const [, , folder, ...title] = rest;
+      const name = title.join("|");
+      return fmt(name ? "notice.shared_left" : "notice.shared_left_plain", { folder: folder ?? "", title: name });
+    }
+    case "report": {
+      const [, author, ...title] = rest;
+      return fmt("notice.report", { who: roleName(author ?? ""), title: title.join("|") });
+    }
+    case "answered": {
+      const [, , label, ...title] = rest;
+      const name = title.join("|");
+      const key = (label ? "notice.answered" : "notice.answeredNotes") + (name ? "" : "Plain");
+      return fmt(key, { label: label ?? "", title: name });
+    }
+    case "limit": {
+      const ms = until(rest[0]);
+      return ms ? fmt("notice.limit", { when: at(ms) }) : t("notice.limit_plain");
+    }
+    case "lead_limit": {
+      const ms = until(rest[0]);
+      return ms ? fmt("notice.lead_limit_at", { when: at(ms) }) : t("notice.lead_limit");
+    }
+    case "task_cap":
+    case "lead_cap": {
+      const hold = parseCap(m.body);
+      if (!hold) return tx(`notice.${code}`);
+      const vars = { window: tx(`caps.window.${hold.window}`), cap: hold.cap, when: hold.resumesAt ? at(hold.resumesAt) : "" };
+      return fmt(`notice.${code}.${hold.resumesAt ? "until" : "raise"}`, vars);
+    }
+    case "lead_failed": {
+      const reason = rest.join("|").trim();
+      return reason === "session" || reason === "database" ? tx(`notice.lead_failed.${reason}`) : t("notice.lead_failed");
+    }
+    // Project direction's: `kickoff|n|decision|title`, `budget_warn|n|decision|pct|title`, `replanned|n|version|title`,
+    // `direction_failed|n|title` and `budget_over|n|title`.
+    case "kickoff":
+    case "replanned":
+      return fmt(`notice.${code}`, { title: rest.slice(2).join("|") });
+    case "budget_warn":
+      return fmt("notice.budget_warn", { pct: rest[2] ?? "", title: rest.slice(3).join("|") });
+    case "direction_failed":
+    case "budget_over":
+      return fmt(`notice.${code}`, { title: rest.slice(1).join("|") });
+  }
+  const key = `notice.${code}`;
+  return tx(key) === key ? t("msg.info") : tx(key);
+}
+
+/** What a failed answer's technical detail is, when it says more than one of the reasons the line already names. */
+export function noticeTechnical(m: Pick<Message, "body">): string {
+  const { code, rest } = split(m.body);
+  if (code !== "lead_failed") return "";
+  const reason = rest.join("|").trim();
+  return reason === "session" || reason === "database" ? "" : reason;
+}
+
+/** The decision a task's question became: `task_waiting|<task>|<title>|<decision>`; null in older notices. */
+export function waitingDecision(body: string): number | null {
+  return positive(body.split("|")[3]);
+}
+
+/**
+ * Where a notice's button leads: the task card, the decision, the doc, or a tab. Trina's notices about her own
+ * reply (`lead_*` other than a cap) have none: the action is writing again, in the composer right below.
+ */
+export function noticeTarget(m: Pick<Message, "body">): NoticeTarget {
+  const { code, rest } = split(m.body);
+  const decisions = { to: "tab", tab: "decisions", label: t("msg.toDecisions") } as const;
+  const task = (s: string | undefined): NoticeTarget => {
+    const id = positive(s);
+    return id ? { to: "task", id } : null;
+  };
+  const decision = (id: number | null): NoticeTarget => (id ? { to: "decision", id } : decisions);
+  const doc = (s: string | undefined, label: string): NoticeTarget => {
+    const id = positive(s);
+    return id ? { to: "doc", id, label } : null;
+  };
+  switch (code) {
+    case "task_done":
+    case "task_blocked":
+    case "answered":
+      return task(rest[0]);
+    case "question":
+      return decision(positive(rest[1]));
+    case "decision":
+      return decision(positive(rest[0]));
+    case "task_waiting":
+      return decision(waitingDecision(m.body));
+    case "report":
+      return doc(rest[0], t("notice.readReport"));
+    case "shared_left":
+      return doc(rest[1], t("notice.seeChanges"));
+    case "limit":
+      return { to: "tab", tab: "board", label: t("notice.toBoard") };
+    case "task_cap":
+    case "lead_cap":
+      return { to: "tab", tab: "usage", label: t("notice.toUsage") };
+    case "kickoff":
+    case "budget_warn":
+    case "replanned":
+    case "direction_failed":
+    case "budget_over": {
+      const number = positive(rest[0]);
+      const primary = code === "kickoff" || code === "budget_warn";
+      return number ? { to: "plan", number, label: primary ? t("notice.decideKickoff") : t("notice.seePlan"), primary } : null;
+    }
+  }
+  return null;
+}
+
+/** The detail a notice keeps for its tooltip: a finished task's branch, or how far a cap's usage went. */
+export function noticeHint(m: Pick<Message, "body">): string {
+  const { code, rest } = split(m.body);
+  if (code === "task_done") return rest[2] ?? "";
+  if (code === "task_cap" || code === "lead_cap") {
+    const hold = parseCap(m.body);
+    return hold ? capText(hold) : "";
+  }
+  return "";
+}

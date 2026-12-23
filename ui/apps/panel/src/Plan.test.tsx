@@ -4,7 +4,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiFailure, api, type Decision, type DirectionBrief, type PlanView, type RequestState, type RequestSummary } from "./api";
-import { noticePlan, noticeText, tone } from "./Chat";
+import { tone } from "./Chat";
+import { noticeTarget, noticeText } from "./notices";
 import { quickAnswers } from "./Decisions";
 import { fmt, t, tx, txIn } from "./i18n";
 import { kickoffOptions, memberName, pct, planLine, PlanPage, stateTone } from "./Plan";
@@ -351,10 +352,10 @@ describe("Project direction in the chat", () => {
       expect(text, body).not.toBe(`notice.${code}`);
       expect(text, body).toMatch(/Web/);
       expect(text, body).not.toMatch(/[{}#]|\|(?! con)/);
-      expect(noticePlan(body), body).toBe(3);
+      expect(noticeTarget({ body }), body).toMatchObject({ to: "plan", number: 3 });
     }
     expect(noticeText({ body: notices[1] })).toContain("125");
-    expect(noticePlan("task_done|3|x|y")).toBeNull();
+    expect(noticeTarget({ body: "task_done|3|x|y" })).not.toMatchObject({ to: "plan" });
     const m = (body: string) => ({ author: "lead" as const, kind: "notice" as const, body });
     expect(tone(m(notices[0]))).toBe("ask");
     expect(tone(m(notices[1]))).toBe("ask");

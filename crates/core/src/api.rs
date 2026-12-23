@@ -1538,11 +1538,17 @@ pub(crate) fn owner_notes(d: &Decision) -> String {
     text
 }
 
-/// The chat's one line about an answer that went back to a task: `answered|<task>|<decision>|<label>`.
+/// The chat's one line about an answer that went back to a task: `answered|<task>|<decision>|<label>|<title>`.
 async fn say_answered<S: Store>(st: &AppState<S>, d: &Decision, released: &[Task], label: &str) {
     let mut posted = false;
     for t in released {
-        let body = format!("answered|{}|{}|{}", t.id, d.id, label);
+        let body = format!(
+            "answered|{}|{}|{}|{}",
+            t.id,
+            d.id,
+            pipeline::notice_part(label),
+            pipeline::notice_part(&t.title)
+        );
         let fingerprint = pipeline::notice_fingerprint(&body, "");
         posted |= matches!(
             st.store
@@ -2759,7 +2765,7 @@ mod tests {
         let said = db.messages(pid).await.unwrap();
         assert!(
             said.iter()
-                .any(|m| m.body == format!("answered|{}|{did}|", task.id))
+                .any(|m| m.body == format!("answered|{}|{did}||Logo", task.id))
         );
         // The same answer said again right after (another path that settles the decision) is not repeated.
         let st = AppState::new(db.clone(), Arc::new(Silent));
@@ -2776,6 +2782,47 @@ mod tests {
             said.iter().all(|m| m.author != "user"),
             "the lead is not asked to make another round"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_answered_notice_names_the_task_and_keeps_its_separators_apart() {
+        let (db, dir) = store("api-answered-notice").await;
+        let pid = db
+            .create_project(crate::db::NewProject {
+                name: "Alpha".into(),
+                description: String::new(),
+                folder: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        db.record_lead_turn(LeadTurn {
+            project_id: pid,
+            reply: "Vale".into(),
+            tasks: vec![crate::work::NewTask {
+                title: "X|Y".into(),
+                objective: "Do it".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let task = db.tasks(pid).await.unwrap().remove(0);
+        let q = pipeline::Question::new("Which one?", None);
+        let did = db.ask_for_task(&task, "builder", &q).await.unwrap();
+        let d = db.decision(did).await.unwrap().unwrap();
+        let st = AppState::new(db.clone(), Arc::new(Silent));
+        say_answered(&st, &d, std::slice::from_ref(&task), "A|B").await;
+        say_answered(&st, &d, std::slice::from_ref(&task), "A|B").await;
+        let answered: Vec<String> = sqlx::query_scalar(
+            "SELECT body FROM messages WHERE body LIKE 'answered|%' AND kind = 'notice'",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(answered, [format!("answered|{}|{did}|A/B|X/Y", task.id)]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
