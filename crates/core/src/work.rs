@@ -981,6 +981,23 @@ pub trait WorkStore: Clone + Send + Sync + 'static {
         body: &str,
         fingerprint: &str,
     ) -> impl Future<Output = Result<Option<Message>, sqlx::Error>> + Send;
+    /// The lead's notice about the whole project (no task), of `kind` (the start of its body, before the first
+    /// `|`), unless the project's last notice of that kind has the same fingerprint: then nothing is posted and the
+    /// result is `None`. One statement, so two callers never both post the same notice.
+    fn add_project_notice(
+        &self,
+        project: i64,
+        kind: &str,
+        body: &str,
+        fingerprint: &str,
+    ) -> impl Future<Output = Result<Option<Message>, sqlx::Error>> + Send;
+    /// What the project notices of `kind` said is over (a cap lifted): their fingerprints no longer hold back the
+    /// next notice, so the next pause is announced even when it looks the same. The messages stay as they are.
+    fn end_project_notices(
+        &self,
+        project: i64,
+        kind: &str,
+    ) -> impl Future<Output = Result<u64, sqlx::Error>> + Send;
     /// The user's messages the lead has not answered yet (sent after the lead's last message).
     fn unanswered(
         &self,
@@ -1172,6 +1189,47 @@ impl WorkStore for Sqlite {
         .bind(fingerprint)
         .fetch_optional(&self.pool)
         .await
+    }
+
+    async fn add_project_notice(
+        &self,
+        project: i64,
+        kind: &str,
+        body: &str,
+        fingerprint: &str,
+    ) -> Result<Option<Message>, sqlx::Error> {
+        // A prefix compared as text, not with LIKE: kinds such as `task_cap` hold its wildcard.
+        sqlx::query_as(
+            "INSERT INTO messages(project_id, author, kind, body, created_at, fingerprint)
+             SELECT ?1, 'lead', 'notice', ?2, ?3, ?4
+             WHERE NOT EXISTS (
+               SELECT 1 FROM messages
+               WHERE id = (SELECT max(id) FROM messages WHERE project_id = ?1 AND kind = 'notice'
+                             AND substr(body, 1, length(?5)) = ?5)
+                 AND fingerprint = ?4
+             )
+             RETURNING *",
+        )
+        .bind(project)
+        .bind(body)
+        .bind(now_ms())
+        .bind(fingerprint)
+        .bind(format!("{kind}|"))
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    async fn end_project_notices(&self, project: i64, kind: &str) -> Result<u64, sqlx::Error> {
+        Ok(sqlx::query(
+            "UPDATE messages SET fingerprint = NULL
+             WHERE project_id = ?1 AND kind = 'notice' AND task_id IS NULL AND fingerprint IS NOT NULL
+               AND substr(body, 1, length(?2)) = ?2",
+        )
+        .bind(project)
+        .bind(format!("{kind}|"))
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
     }
 
     async fn unanswered(&self, project: i64) -> Result<Vec<Message>, sqlx::Error> {

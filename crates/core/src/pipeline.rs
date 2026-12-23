@@ -1082,7 +1082,21 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         &self,
         task: i64,
     ) -> impl Future<Output = Result<Vec<TaskEvent>, sqlx::Error>> + Send;
-    /// Whether the task was resumed after a restart since its last builder run started (or ever, before the first).
+    /// A task cut short by a provider limit or a usage cap goes back to the queue with `reason` (and paused until
+    /// `paused_until`, when given), and its history gets a `kind` event with `note` that says which limit and when it
+    /// lifts. When the cut came while a builder was at work (building or fixing), an `interrupted` event too, so the
+    /// next builder reviews what the attempt left in the worktree. One transaction. None, and nothing changed, when
+    /// the task is gone or no longer `working` (the owner moved it meanwhile).
+    fn pause_task(
+        &self,
+        id: i64,
+        paused_until: Option<i64>,
+        reason: &str,
+        kind: &str,
+        note: &str,
+    ) -> impl Future<Output = Result<Option<Task>, sqlx::Error>> + Send;
+    /// Whether the task was resumed after a restart, or a limit or a cap cut its builder short, since its last
+    /// builder run started (or ever, before the first).
     fn resumed_since_build(
         &self,
         task: i64,
@@ -1336,9 +1350,69 @@ impl PipelineStore for Sqlite {
         .await
     }
 
+    async fn pause_task(
+        &self,
+        id: i64,
+        paused_until: Option<i64>,
+        reason: &str,
+        kind: &str,
+        note: &str,
+    ) -> Result<Option<Task>, sqlx::Error> {
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
+        // Only a task still at work: if the owner moved it meanwhile (paused, cancelled, done), their state stands.
+        let stage: Option<String> =
+            sqlx::query_scalar("SELECT stage FROM tasks WHERE id = ? AND state = 'working'")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(stage) = stage else {
+            return Ok(None);
+        };
+        let task: Option<Task> = sqlx::query_as(
+            "UPDATE tasks SET state_changed_at = ?4,
+               state = 'todo', stage = 'queued', paused_until = coalesce(?2, paused_until), pause_reason = ?3,
+               updated_at = ?4
+             WHERE id = ?1 AND state = 'working' RETURNING *",
+        )
+        .bind(id)
+        .bind(paused_until)
+        .bind(reason)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if task.is_none() {
+            return Ok(None);
+        }
+        sqlx::query("INSERT INTO task_events(task_id, kind, note, created_at) VALUES (?, ?, ?, ?)")
+            .bind(id)
+            .bind(kind)
+            .bind(note)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        if stage == "building" || stage == "fixing" {
+            // Strictly after the start of the builder run before it, even within the same millisecond, so the next
+            // builder is told; that builder's run then spends it.
+            sqlx::query(
+                "INSERT INTO task_events(task_id, kind, note, created_at)
+                 VALUES (?1, 'interrupted', ?2, max(?3, coalesce(
+                   (SELECT max(started_at) FROM runs WHERE task_id = ?1 AND role = 'builder'), 0) + 1))",
+            )
+            .bind(id)
+            .bind(format!("{kind} while {stage}"))
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(task)
+    }
+
     async fn resumed_since_build(&self, task: i64) -> Result<bool, sqlx::Error> {
         sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM task_events e WHERE e.task_id = ?1 AND e.kind = 'resumed'
+            "SELECT EXISTS(SELECT 1 FROM task_events e WHERE e.task_id = ?1
+               AND e.kind IN ('resumed', 'interrupted')
                AND e.created_at > coalesce(
                  (SELECT max(started_at) FROM runs WHERE task_id = ?1 AND role = 'builder'), 0))",
         )
@@ -2132,31 +2206,49 @@ async fn hold_for_caps<S: crate::api::Store>(st: &crate::api::AppState<S>, proje
             && n > 0
         {
             st.emit("tasks", project, json!({}));
+            // That pause is over: the next one is news, even with the same cap.
+            if let Err(e) = st.store.end_project_notices(project, "task_cap").await {
+                crate::steps::note(format!("project {project}: cap notices not ended: {e}"));
+            }
         }
         return false;
     };
-    let fresh = !st
-        .store
-        .tasks(project)
-        .await
-        .unwrap_or_default()
-        .iter()
-        .any(|t| t.state == "todo" && t.pause_reason.starts_with("cap|"));
     if let Ok(n) = st.store.set_cap_pause(project, Some(&over.reason())).await
         && n > 0
     {
         st.emit("tasks", project, json!({}));
-        if fresh {
-            notice(st, project, format!("task_cap|{}", over.detail())).await;
-        }
+        cap_notice(st, project, &over).await;
     }
     true
 }
 
+/// What tells one cap pause from another: the window and the cap. The usage and the time it lifts are left out,
+/// since both grow while the pause lasts (a task that spends more before it stops); a pause ends when the cap lifts
+/// (`end_project_notices`), so the same cap reached again later is announced again.
+fn cap_fingerprint(over: &usage::Over) -> String {
+    format!("task_cap|{}|{}", over.window.as_str(), over.cap_pct.round())
+}
+
+/// The one chat notice of a cap pause, shared by the tasks held in the queue and those cut short mid-run.
+async fn cap_notice<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    over: &usage::Over,
+) {
+    project_notice(
+        st,
+        project,
+        "task_cap",
+        format!("task_cap|{}", over.detail()),
+        cap_fingerprint(over),
+    )
+    .await;
+}
+
 enum Stop {
     Cap(usage::Over),
-    /// The provider's own limit: the task waits until it lifts. True the first time it is seen.
-    Limit(usage::ProviderLimit, bool),
+    /// The provider's own limit: the task waits until it lifts.
+    Limit(usage::ProviderLimit),
     /// An agent (the role) asks the owner: the task is blocked by a decision until they choose.
     Waiting(&'static str, Box<Question>),
     Blocked(String),
@@ -2165,9 +2257,69 @@ enum Stop {
     Withdrawn,
 }
 
-async fn notice<S: crate::api::Store>(st: &crate::api::AppState<S>, project: i64, body: String) {
-    if let Ok(m) = st.store.add_message(project, "lead", "notice", &body).await {
-        st.emit("messages", project, json!({"message": m}));
+/// A notice about the whole project, posted only if the project's last notice of `kind` has another fingerprint.
+/// Kept in the database, so a restart does not post it again.
+async fn project_notice<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    kind: &str,
+    body: String,
+    fingerprint: String,
+) {
+    match st
+        .store
+        .add_project_notice(project, kind, &body, &fingerprint)
+        .await
+    {
+        Ok(Some(m)) => st.emit("messages", project, json!({"message": m})),
+        Ok(None) => crate::steps::note(format!("project {project}: notice not repeated: {body}")),
+        Err(e) => crate::steps::note(format!("project {project}: notice not stored: {e}")),
+    }
+}
+
+/// A task cut short by a limit or a cap waits in the queue, with what stopped it in its history. Not a failure: no
+/// run is marked failed and no round is spent. False when the task was not paused (gone, or the owner moved it).
+async fn pause<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    id: i64,
+    paused_until: Option<i64>,
+    reason: &str,
+    kind: &str,
+    note: &str,
+) -> bool {
+    match st
+        .store
+        .pause_task(id, paused_until, reason, kind, note)
+        .await
+    {
+        Ok(Some(t)) => {
+            crate::steps::note(format!("task {id}: todo / queued ({reason})"));
+            st.emit("tasks", t.project_id, json!({"task": t}));
+            st.emit("projects", t.project_id, json!({}));
+            true
+        }
+        Ok(None) => {
+            crate::steps::note(format!(
+                "task {id}: not paused ({reason}): no longer working"
+            ));
+            false
+        }
+        Err(e) => {
+            crate::steps::note(format!("task {id}: pause not stored: {e}"));
+            false
+        }
+    }
+}
+
+/// A task the project's cap cut short mid-run: paused with the cap in its history, and the pause's one notice.
+async fn cut_by_cap<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    id: i64,
+    over: &usage::Over,
+) {
+    if pause(st, id, None, &over.reason(), "cap", &over.reason()).await {
+        cap_notice(st, project, over).await;
     }
 }
 
@@ -2536,37 +2688,24 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
             )
             .await;
         }
-        Err(Stop::Limit(limit, news)) => {
-            patch(
+        Err(Stop::Limit(limit)) => {
+            let body = format!("limit|{}|{}", limit.until, limit.text);
+            let paused = pause(
                 st,
                 id,
-                TaskPatch {
-                    state: Some("todo".into()),
-                    stage: Some("queued".into()),
-                    paused_until: Some(Some(limit.until + 15_000)),
-                    pause_reason: Some(format!("limit|{}", limit.until)),
-                    ..Default::default()
-                },
+                Some(limit.until + 15_000),
+                &format!("limit|{}", limit.until),
+                "limit",
+                &body,
             )
             .await;
-            if news {
-                notice(st, p.id, format!("limit|{}|{}", limit.until, limit.text)).await;
+            // The time it lifts tells one pause from another, the provider's wording does not: every task the same
+            // limit stops shares one notice, while a new limit (another time) gets its own.
+            if paused {
+                project_notice(st, p.id, "limit", body, format!("limit|{}", limit.until)).await;
             }
         }
-        Err(Stop::Cap(over)) => {
-            patch(
-                st,
-                id,
-                TaskPatch {
-                    state: Some("todo".into()),
-                    stage: Some("queued".into()),
-                    pause_reason: Some(over.reason()),
-                    ..Default::default()
-                },
-            )
-            .await;
-            notice(st, p.id, format!("task_cap|{}", over.detail())).await;
-        }
+        Err(Stop::Cap(over)) => cut_by_cap(st, p.id, id, &over).await,
         Err(Stop::Stopped) => {
             patch(
                 st,
@@ -3330,9 +3469,9 @@ async fn failure<S: crate::api::Store>(
     }
     Err(match e {
         CallError::Limit(text) => {
-            let (limit, news) = usage::hit(&st.limits, "claude", &text, now_ms());
+            let (limit, _) = usage::hit(&st.limits, "claude", &text, now_ms());
             st.emit("usage", project, json!({}));
-            Stop::Limit(limit, news)
+            Stop::Limit(limit)
         }
         CallError::NotInstalled => Stop::Pause("not_installed"),
         CallError::LostSession => Stop::Pause("lost_session"),
@@ -6089,6 +6228,376 @@ mod tests {
         assert_eq!(all.len(), 2, "one refusal, one retry");
         assert!(all[0].contains("may hold changes"));
         assert!(!all[1].contains("may hold changes"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- a limit or a cap that cuts a task short ----
+
+    /// What the provider says when its limit hits, with the time it lifts (unix seconds).
+    fn limit_text(secs: i64) -> String {
+        format!("Claude AI usage limit reached|{secs}")
+    }
+
+    /// A reset `hours` from now, in unix seconds.
+    fn reset_in(hours: i64) -> i64 {
+        now_ms() / 1000 + hours * 3600
+    }
+
+    /// The limit the builder runs into while it is set, and what each builder call was given: (task, resumed).
+    #[derive(Default, Clone)]
+    struct Cut {
+        limit: Arc<Mutex<Option<String>>>,
+        seen: Arc<Mutex<Vec<(i64, bool)>>>,
+    }
+
+    impl Cut {
+        fn hit(&self, secs: Option<i64>) {
+            *self.limit.lock().unwrap() = secs.map(limit_text);
+        }
+
+        fn seen_by(&self, t: i64) -> Vec<bool> {
+            self.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(id, _)| *id == t)
+                .map(|(_, r)| *r)
+                .collect()
+        }
+
+        fn worker(&self) -> Scripted {
+            let (limit, seen) = (self.limit.clone(), self.seen.clone());
+            Scripted::new(
+                Box::new(move |n, i| {
+                    seen.lock().unwrap().push((i.task.id, i.resumed));
+                    match limit.lock().unwrap().clone() {
+                        Some(text) => Err(CallError::Limit(text)),
+                        None => writes_tip(n, i),
+                    }
+                }),
+                Box::new(|_, _| {
+                    Ok(ReviewOut {
+                        approve: true,
+                        ..Default::default()
+                    })
+                }),
+            )
+        }
+    }
+
+    /// Wait, without the scheduler, until the task is back in the queue with a pause reason and nothing runs it.
+    async fn wait_paused(st: &AppState<Sqlite>, t: i64) -> Task {
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let task = st.store.task(t).await.unwrap().unwrap();
+            let busy = st.pipeline.running.lock().unwrap().contains_key(&t);
+            if !busy && task.state == "todo" && !task.pause_reason.is_empty() {
+                return task;
+            }
+        }
+        panic!("the task was not paused");
+    }
+
+    /// One scheduler pass, then [`wait_paused`].
+    async fn paused_by_tick(st: &AppState<Sqlite>, t: i64) -> Task {
+        tick(st).await;
+        wait_paused(st, t).await
+    }
+
+    /// The limit is over: forgotten (as after a restart) and the task's pause is due.
+    async fn lift(st: &AppState<Sqlite>, t: i64) {
+        st.limits.lock().unwrap().clear();
+        sqlx::query("UPDATE tasks SET paused_until = 0 WHERE id = ?")
+            .bind(t)
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+    }
+
+    /// The project's chat notices that start with `prefix`, oldest first.
+    async fn notices_of(st: &AppState<Sqlite>, p: i64, prefix: &str) -> Vec<String> {
+        st.store
+            .messages(p)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == "notice" && m.body.starts_with(prefix))
+            .map(|m| m.body)
+            .collect()
+    }
+
+    fn ev(kind: &str, note: &str) -> (String, String) {
+        (kind.to_owned(), note.to_owned())
+    }
+
+    #[tokio::test]
+    async fn a_limit_mid_build_pauses_the_task_with_its_history_and_is_no_failure() {
+        let cut = Cut::default();
+        let secs = reset_in(2);
+        cut.hit(Some(secs));
+        let (st, _repo, p, t, dir) = setup("limit-mid-build", cut.worker(), "small").await;
+        let round = st.store.task(t).await.unwrap().unwrap().review_round;
+
+        let task = paused_by_tick(&st, t).await;
+        let until = secs * 1000;
+        let body = format!("limit|{until}|{}", limit_text(secs));
+        assert_eq!(
+            (task.state.as_str(), task.stage.as_str()),
+            ("todo", "queued")
+        );
+        assert_eq!(task.pause_reason, format!("limit|{until}"));
+        assert_eq!(task.paused_until, Some(until + 15_000));
+        // Which limit and when it lifts stay in the task's history, also once the pause is gone.
+        assert_eq!(
+            events(&st, t).await,
+            [
+                ev("limit", &body),
+                ev("interrupted", "limit while building")
+            ]
+        );
+        // Not a failure: no round spent, no failed run, no outcome, nothing blocked.
+        assert_eq!(task.review_round, round);
+        assert_eq!(task.outcome, "");
+        assert_eq!(
+            count(
+                &st,
+                "SELECT count(*) FROM runs WHERE task_id = ? AND (ok = 0 OR outcome NOT IN ('', 'ok'))",
+                t
+            )
+            .await,
+            0
+        );
+        assert!(task_notices(&st, t).await.is_empty(), "no task_blocked");
+        assert_eq!(
+            notices_of(&st, p, "limit|").await,
+            std::slice::from_ref(&body)
+        );
+
+        // Deleting the task deletes its history; the chat keeps the notice.
+        assert!(st.store.delete_task(t).await.unwrap().is_some());
+        assert_eq!(
+            count(&st, "SELECT count(*) FROM task_events WHERE task_id = ?", t).await,
+            0
+        );
+        assert_eq!(notices_of(&st, p, "limit|").await, [body]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn tasks_paused_by_one_limit_share_one_notice_even_after_a_restart() {
+        let cut = Cut::default();
+        let (first, second) = (reset_in(2), reset_in(3));
+        let (st, _repo, p, a, dir) = setup("limit-notice", cut.worker(), "small").await;
+        let b = add_task(&st, p, "Segunda", vec![]).await;
+        let c = add_task(&st, p, "Tercera", vec![]).await;
+        let d = add_task(&st, p, "Cuarta", vec![]).await;
+        let notice = |secs: i64| format!("limit|{}|{}", secs * 1000, limit_text(secs));
+
+        cut.hit(Some(first));
+        paused_by_tick(&st, a).await;
+        // The next task meets the same limit (the core forgot it, so it starts): no second notice.
+        st.limits.lock().unwrap().clear();
+        paused_by_tick(&st, b).await;
+        assert_eq!(notices_of(&st, p, "limit|").await, [notice(first)]);
+        // Another limit is another pause, and the first one coming back after it is news again.
+        cut.hit(Some(second));
+        st.limits.lock().unwrap().clear();
+        paused_by_tick(&st, c).await;
+        cut.hit(Some(first));
+        st.limits.lock().unwrap().clear();
+        paused_by_tick(&st, d).await;
+        let before = [notice(first), notice(second), notice(first)];
+        assert_eq!(notices_of(&st, p, "limit|").await, before);
+
+        // A restart forgets every limit in memory; only the database tells the notice was posted.
+        st.store.pool.close().await;
+        let st = restarted(&dir, cut.worker()).await;
+        let e = add_task(&st, p, "Quinta", vec![]).await;
+        paused_by_tick(&st, e).await;
+        assert_eq!(notices_of(&st, p, "limit|").await, before);
+        cut.hit(Some(second));
+        st.limits.lock().unwrap().clear();
+        let f = add_task(&st, p, "Sexta", vec![]).await;
+        paused_by_tick(&st, f).await;
+        assert_eq!(
+            notices_of(&st, p, "limit|").await,
+            [notice(first), notice(second), notice(first), notice(second)]
+        );
+        for t in [a, b, c, d, e, f] {
+            assert_eq!(events(&st, t).await[0].0, "limit");
+        }
+        st.store.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn after_a_limit_lifts_the_next_builder_is_told_the_worktree_may_hold_changes_once() {
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let seen = prompts.clone();
+        let secs = reset_in(2);
+        let worker = Scripted::new(
+            Box::new(move |n, i| {
+                seen.lock().unwrap().push((i.resumed, build_prompt(i)));
+                match n {
+                    0 => Err(CallError::Limit(limit_text(secs))),
+                    1 => refuses(),
+                    _ => writes_tip(n, i),
+                }
+            }),
+            Box::new(|_, _| unreachable!("small tasks skip the reviewer")),
+        );
+        let (st, _repo, _, t, dir) = setup("limit-resume", worker, "small").await;
+        paused_by_tick(&st, t).await;
+        assert!(st.store.resumed_since_build(t).await.unwrap());
+
+        lift(&st, t).await;
+        assert_eq!(settle(&st, t).await.state, "done");
+        let all = prompts.lock().unwrap().clone();
+        let resumed: Vec<bool> = all.iter().map(|(r, _)| *r).collect();
+        // The cut call, the first one after the pause (told), and its retry (not told again).
+        assert_eq!(resumed, [false, true, false]);
+        assert!(all[1].1.contains("may hold changes") && all[1].1.contains("`git diff`"));
+        assert!(!all[2].1.contains("may hold changes"));
+        assert!(!st.store.resumed_since_build(t).await.unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_limit_that_cuts_the_architect_short_leaves_no_note_for_the_builder() {
+        let cut = Cut::default();
+        let secs = reset_in(2);
+        let mut worker = cut.worker();
+        worker.plan = Box::new(move |n, _| match n {
+            0 => Err(CallError::Limit(limit_text(secs))),
+            _ => Ok(planned("Use a small script")),
+        });
+        let (st, _repo, _, t, dir) = setup("limit-architect", worker, "normal").await;
+        let task = paused_by_tick(&st, t).await;
+        assert_eq!(task.pause_reason, format!("limit|{}", secs * 1000));
+        assert_eq!(
+            events(&st, t).await,
+            [ev(
+                "limit",
+                &format!("limit|{}|{}", secs * 1000, limit_text(secs))
+            )]
+        );
+        assert!(!st.store.resumed_since_build(t).await.unwrap());
+
+        lift(&st, t).await;
+        assert_eq!(settle(&st, t).await.state, "done");
+        assert_eq!(cut.seen_by(t), [false]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_cap_reached_mid_task_is_in_its_history_and_a_later_pause_is_announced_again() {
+        let mut worker = Scripted::new(
+            Box::new(|n, i| {
+                std::fs::write(i.cwd.join("tip.txt"), "15%").unwrap();
+                let mut b = built(&format!("Hecho {n}"), "Add the tip");
+                b.env.cost_usd = if n == 0 { 6.0 } else { 0.0 };
+                Ok(b)
+            }),
+            Box::new(|_, _| unreachable!()),
+        );
+        // Each build takes a moment, so the cap can come down while the second task's builder works.
+        worker.slow = true;
+        let (st, _, p, a, dir) = setup("cap-mid-notice", worker, "small").await;
+        let b = add_task(&st, p, "Segunda", vec![]).await;
+        budget(&st, None, Some(10.0)).await;
+        cap(&st, None, 50.0, None).await;
+
+        let first = paused_by_tick(&st, a).await;
+        let reason = first.pause_reason.clone();
+        assert!(reason.starts_with("cap|weekly|60|50|"), "{reason}");
+        assert_eq!(
+            events(&st, a).await,
+            [ev("cap", &reason), ev("interrupted", "cap while building")]
+        );
+        let announced = notices_of(&st, p, "task_cap|").await;
+        assert_eq!(announced.len(), 1);
+
+        // The owner holds the first task back and raises the cap; the second starts and the cap comes down again
+        // while its builder works.
+        st.store.set_task_state(a, "paused").await.unwrap();
+        cap(&st, None, 100.0, None).await;
+        tick(&st).await;
+        for _ in 0..100 {
+            if st.store.task(b).await.unwrap().unwrap().stage == "building" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cap(&st, None, 50.0, None).await;
+        let second = wait_paused(&st, b).await;
+        assert_eq!(second.pause_reason, reason);
+        assert_eq!(events(&st, b).await[0], ev("cap", &reason));
+        // The raised cap ended the first pause, so this one is announced too.
+        assert_eq!(notices_of(&st, p, "task_cap|").await.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn one_cap_pause_has_one_notice_whatever_the_usage_and_the_path() {
+        let (st, _, p, a, dir) = setup("cap-one-notice", ok_build(), "small").await;
+        let b = add_task(&st, p, "Segunda", vec![]).await;
+        let c = add_task(&st, p, "Tercera", vec![]).await;
+        let d = add_task(&st, p, "Cuarta", vec![]).await;
+        spent(&st, p, 6.0).await;
+        budget(&st, None, Some(10.0)).await;
+        cap(&st, None, 50.0, None).await;
+        let at_work = |t: i64| {
+            let pool = st.store.pool.clone();
+            async move {
+                sqlx::query("UPDATE tasks SET state = 'working', stage = 'building' WHERE id = ?")
+                    .bind(t)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        };
+        let over = |used_pct: f64, resumes_in: i64| usage::Over {
+            window: Window::Weekly,
+            used_pct,
+            cap_pct: 50.0,
+            resumes_at: Some(now_ms() + resumes_in),
+        };
+
+        // The scheduler holds the waiting tasks first and says so.
+        assert!(hold_for_caps(&st, p).await);
+        let announced = notices_of(&st, p, "task_cap|").await;
+        assert_eq!(announced.len(), 1);
+        assert!(announced[0].starts_with("task_cap|weekly|60|50|"));
+
+        // Two running tasks the same cap stops later, each after spending more (so a higher usage and a later
+        // time it lifts): still that one notice.
+        at_work(b).await;
+        at_work(c).await;
+        cut_by_cap(&st, p, b, &over(64.0, 60_000)).await;
+        cut_by_cap(&st, p, c, &over(71.0, 120_000)).await;
+        assert_eq!(notices_of(&st, p, "task_cap|").await, announced);
+        for t in [b, c] {
+            let task = st.store.task(t).await.unwrap().unwrap();
+            assert_eq!(task.state, "todo");
+            assert_eq!(events(&st, t).await[0].0, "cap");
+        }
+
+        // A task the owner moved before the cut is left as they put it, with no history and no notice.
+        at_work(d).await;
+        st.store.set_task_state(d, "paused").await.unwrap();
+        cut_by_cap(&st, p, d, &over(80.0, 60_000)).await;
+        assert_eq!(st.store.task(d).await.unwrap().unwrap().state, "paused");
+        assert!(events(&st, d).await.is_empty());
+        assert_eq!(notices_of(&st, p, "task_cap|").await, announced);
+
+        // The cap lifts (a larger budget) and is reached again: another pause, another notice, again only one.
+        budget(&st, None, Some(100.0)).await;
+        assert!(!hold_for_caps(&st, p).await);
+        budget(&st, None, Some(10.0)).await;
+        assert!(hold_for_caps(&st, p).await);
+        at_work(a).await;
+        cut_by_cap(&st, p, a, &over(66.0, 60_000)).await;
+        assert_eq!(notices_of(&st, p, "task_cap|").await.len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
