@@ -6,6 +6,7 @@ import { tx } from "./i18n";
 
 export type Role =
   | "lead"
+  | "product_head"
   | "architect"
   | "briefer"
   | "builder"
@@ -19,6 +20,7 @@ export type Role =
 /** A role's colour (a hue for oklch) and the mark shown in its avatar. */
 export const ROLES: Record<Role, { hue: number; mark: string }> = {
   lead: { hue: 48, mark: "T" },
+  product_head: { hue: 20, mark: "P" },
   architect: { hue: 280, mark: "A" },
   briefer: { hue: 240, mark: "E" },
   builder: { hue: 200, mark: "C" },
@@ -72,6 +74,8 @@ export function roleName(r: string): string {
 /** Who works on a task at each stage. */
 export function stageRole(stage: string): Role | null {
   switch (stage) {
+    case "reviewing_product":
+      return "product_head";
     case "planning":
       return "architect";
     case "briefing":
@@ -93,18 +97,27 @@ export function stageRole(stage: string): Role | null {
 }
 
 /** Which switchable roles are on (settings `<role>.enabled`); a missing one counts as on. */
-export type Switches = Partial<Record<"architect" | "briefer" | "final_reviewer", boolean>>;
+export type Switches = Partial<Record<"product_head" | "architect" | "briefer" | "final_reviewer", boolean>>;
 
 /** The roles that can be switched off, read from the effective settings. */
 export function switches(settings: { key: string; value: unknown }[] | undefined): Switches {
   const on = (r: string) => settings?.find((s) => s.key === `${r}.enabled`)?.value !== false;
-  return { architect: on("architect"), briefer: on("briefer"), final_reviewer: on("final_reviewer") };
+  return {
+    product_head: on("product_head"),
+    architect: on("architect"),
+    briefer: on("briefer"),
+    final_reviewer: on("final_reviewer"),
+  };
 }
 
-/** The path a task follows: small ones skip the architect, the briefer and both reviews (record 0003). */
-export function lane(task: Pick<Task, "size">, on: Switches = {}): Role[] {
-  if (task.size === "small") return ["builder", "lookout"];
-  const roles: Role[] = [];
+/**
+ * The path a task follows: small ones skip the architect, the briefer and both reviews (record 0003). The product
+ * head sees every task that is not small, and every product task even when small.
+ */
+export function lane(task: Pick<Task, "size"> & { domain?: string }, on: Switches = {}): Role[] {
+  const product = on.product_head !== false && (task.size !== "small" || task.domain === "product");
+  if (task.size === "small") return product ? ["product_head", "builder", "lookout"] : ["builder", "lookout"];
+  const roles: Role[] = product ? ["product_head"] : [];
   if (on.architect !== false) roles.push("architect");
   if (on.briefer !== false) roles.push("briefer");
   roles.push("builder", "lookout", "reviewer");

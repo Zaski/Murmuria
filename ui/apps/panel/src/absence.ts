@@ -22,7 +22,8 @@ export function digest(since: number, tasks: Task[], decisions: Decision[], docs
     troubled: tasks.filter(
       (x) => (x.state === "blocked" && !x.blocked_by_decision) || (x.state === "cancelled" && after(x.state_changed_at)),
     ).filter((x) => after(x.state_changed_at)),
-    decided: decisions.filter((d) => d.state === "decided" && after(d.updated_at)),
+    // Only what the team settled on its own: the owner's own answers are no news to them.
+    decided: decisions.filter((d) => d.state === "decided" && d.decided_by !== "owner" && after(d.updated_at)),
     reports: docs.filter((d) => d.kind === "report" && d.author !== "user" && after(d.created_at)),
   };
 }

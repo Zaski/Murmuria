@@ -60,6 +60,7 @@ const GROUPS: { title: string; keys: string[] }[] = [
 /** The roles that think, in the order they work on a task; the ones with a switch can be left out. */
 const TEAM: { role: Role; key: string; switchable: boolean }[] = [
   { role: "lead", key: "lead", switchable: false },
+  { role: "product_head", key: "product_head", switchable: true },
   { role: "architect", key: "architect", switchable: true },
   { role: "briefer", key: "briefer", switchable: true },
   { role: "builder", key: "builder", switchable: false },
