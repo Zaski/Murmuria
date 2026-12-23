@@ -686,6 +686,9 @@
 
   /* ---- Documentation ----------------------------------------------------------------------------------------- */
   .docs { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 1.2rem; align-items: start; max-width: 1700px; }
+  .docs.reading { grid-template-columns: minmax(0, 1fr); max-width: none; }
+  .docs.reading .doc-list { display: none; }
+  .doc-page > .crumbs { justify-self: start; }
   .doc-list { display: grid; gap: 0.15rem; position: sticky; top: 0; align-content: start; }
   .doc-list ul { list-style: none; display: grid; gap: 1px; }
   .doc-list > .hint { padding: 0 0.5rem; }
@@ -730,6 +733,7 @@
   .doc-edit input { font-weight: 600; }
   .doc-edit .actions { margin-top: 0; }
   .only-narrow { display: none; }
+  .only-wide { display: inline-flex; }
 
   /* ---- Settings ---------------------------------------------------------------------------------------------- */
   .settings { display: grid; gap: 1rem; max-width: 1600px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 540px), 1fr)); align-items: start; }
@@ -822,6 +826,7 @@
     .doc-list { position: static; }
     .docs.has-doc .doc-list, .docs:not(.has-doc) .doc { display: none; }
     .only-narrow { display: inline-flex; }
+    .only-wide { display: none; }
   }
   @media (max-width: 640px) {
     :root { --topbar: 52px; }

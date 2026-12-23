@@ -32,8 +32,14 @@ export function Docs({ id, doc }: { id: number; doc?: number }) {
     { key: "note", docs: all.filter((d) => d.kind === "note") },
   ];
   const open = doc !== undefined || draft !== null;
+  // An open page takes the whole width (reports draw wide); the list stays one click away, as the owner left it.
+  const [listed, setListed] = useState(() => localStorage.getItem("docs.list") === "shown");
+  const list = () => {
+    localStorage.setItem("docs.list", listed ? "hidden" : "shown");
+    setListed(!listed);
+  };
   return (
-    <div className={`docs ${open ? "has-doc" : ""}`}>
+    <div className={`docs ${open ? "has-doc" : ""} ${open && !listed ? "reading" : ""}`}>
       <aside className="doc-list" aria-label={t("tab.docs")}>
         <p className="hint">{t("docs.intro")}</p>
         <button className="primary new-doc" onClick={() => setDraft("maxim")}>
@@ -69,7 +75,7 @@ export function Docs({ id, doc }: { id: number; doc?: number }) {
         {draft !== null ? (
           <DocEditor project={id} kind={draft} onDone={() => setDraft(null)} />
         ) : shown ? (
-          <DocPage key={shown.id} project={id} d={shown} />
+          <DocPage key={shown.id} project={id} d={shown} listed={listed} onList={list} />
         ) : doc !== undefined && q.isSuccess ? (
           <p className="empty-line">{t("docs.gone")}</p>
         ) : (
@@ -92,7 +98,7 @@ function Author({ a }: { a: string }) {
   );
 }
 
-function DocPage({ project, d }: { project: number; d: Doc }) {
+function DocPage({ project, d, listed, onList }: { project: number; d: Doc; listed: boolean; onList: () => void }) {
   const client = useQueryClient();
   const navigate = useNavigate();
   const [editing, setEditing] = useState(false);
@@ -110,6 +116,9 @@ function DocPage({ project, d }: { project: number; d: Doc }) {
       <Link className="crumbs link-btn only-narrow" to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "docs" }}>
         <Icon name="back" size={16} /> {t("docs.back")}
       </Link>
+      <button className="crumbs link-btn only-wide" aria-expanded={listed} onClick={onList}>
+        <Icon name={listed ? "back" : "menu"} size={16} /> {listed ? t("docs.hideList") : t("docs.back")}
+      </button>
       <header className="doc-head">
         <span className="chip">
           <Icon name={KIND_ICON[d.kind]} /> {tx(`docs.kind.${d.kind}`)}

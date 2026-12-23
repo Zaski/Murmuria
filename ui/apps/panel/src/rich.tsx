@@ -24,6 +24,8 @@ const VARS = [
 /** What a report can use: the theme's colours as variables and a few ready-made pieces (card, grid, pill, callout, flow). */
 const BASE = `
 html { color-scheme: inherit; }
+*, *::before, *::after { box-sizing: border-box; }
+img { max-width: 100%; }
 body { margin: 0; display: flow-root; font: 15px/1.55 var(--font); color: var(--text); background: transparent; overflow-wrap: anywhere; }
 h1, h2, h3, h4 { font-family: var(--font-display); line-height: 1.25; margin: 1.1em 0 0.45em; text-wrap: balance; }
 h1 { font-size: 1.45rem; } h2 { font-size: 1.2rem; } h3 { font-size: 1.02rem; } h4 { font-size: 0.92rem; color: var(--text-2); }
@@ -54,6 +56,10 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 1.2em 0; }
 .flow { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin: 0.8em 0; }
 .flow > * { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 0.4rem 0.7rem; }
 .flow > .arrow { border: 0; background: none; padding: 0; color: var(--text-3); }
+@media (max-width: 720px) {
+  .flow { flex-direction: column; align-items: stretch; }
+  .flow > .arrow { align-self: center; rotate: 90deg; }
+}
 .pros li::marker { content: "+  "; color: var(--ok); } .cons li::marker { content: "−  "; color: var(--bad); }
 `;
 
