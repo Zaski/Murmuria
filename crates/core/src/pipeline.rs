@@ -55,6 +55,8 @@ pub struct BuildInput {
     pub lessons: Vec<String>,
     /// Why the previous attempt is being retried, when it is.
     pub retry: Option<String>,
+    /// The task was resumed after a restart since its last builder run: the worktree may hold an earlier attempt.
+    pub resumed: bool,
 }
 
 /// What the architect needs to plan one task.
@@ -628,6 +630,18 @@ pub fn build_prompt(i: &BuildInput) -> String {
             p.push_str(&format!("- {f}\n"));
         }
     }
+    if i.resumed {
+        p.push_str(&format!(
+            "\nA previous attempt at this task was interrupted when Murmuria restarted. The worktree may hold changes \
+             from that attempt. Before you continue, review them: {}, keep what is right, and finish or redo the \
+             rest.\n",
+            if i.git {
+                "run `git status` and `git diff`"
+            } else {
+                "list and read the files"
+            }
+        ));
+    }
     push_retry(&mut p, &i.retry);
     p
 }
@@ -1060,8 +1074,19 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         &self,
         id: i64,
     ) -> impl Future<Output = Result<Vec<i64>, sqlx::Error>> + Send;
-    /// Tasks left working by a stop or a crash go back to the queue.
-    fn requeue_working(&self) -> impl Future<Output = Result<u64, sqlx::Error>> + Send;
+    /// Tasks left working by a stop or a crash go back to the queue, each with a `resumed` event in its history, in
+    /// one transaction. Returns their ids.
+    fn requeue_working(&self) -> impl Future<Output = Result<Vec<i64>, sqlx::Error>> + Send;
+    /// The task's history of events, oldest first.
+    fn task_events(
+        &self,
+        task: i64,
+    ) -> impl Future<Output = Result<Vec<TaskEvent>, sqlx::Error>> + Send;
+    /// Whether the task was resumed after a restart since its last builder run started (or ever, before the first).
+    fn resumed_since_build(
+        &self,
+        task: i64,
+    ) -> impl Future<Output = Result<bool, sqlx::Error>> + Send;
     fn task(&self, id: i64) -> impl Future<Output = Result<Option<Task>, sqlx::Error>> + Send;
     fn patch_task(
         &self,
@@ -1190,6 +1215,14 @@ pub struct TaskRun {
     pub outcome: String,
 }
 
+/// Something that happened to a task outside its agent runs, such as `resumed` (after a restart).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, sqlx::FromRow)]
+pub struct TaskEvent {
+    pub kind: String,
+    pub note: String,
+    pub created_at: i64,
+}
+
 /// A lesson of the team's memory: what the coach learned from a task, read by the project's next agents while
 /// active.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, sqlx::FromRow)]
@@ -1269,16 +1302,49 @@ impl PipelineStore for Sqlite {
         .await
     }
 
-    async fn requeue_working(&self) -> Result<u64, sqlx::Error> {
+    async fn requeue_working(&self) -> Result<Vec<i64>, sqlx::Error> {
         let now = now_ms();
-        Ok(sqlx::query(
-            "UPDATE tasks SET state = 'todo', stage = 'queued', updated_at = ?, state_changed_at = ? WHERE state = 'working'",
+        let mut tx = self.pool.begin().await?;
+        let mut ids: Vec<i64> = sqlx::query_scalar(
+            "UPDATE tasks SET state = 'todo', stage = 'queued', updated_at = ?1, state_changed_at = ?1
+             WHERE state = 'working' RETURNING id",
         )
         .bind(now)
-        .bind(now)
-        .execute(&self.pool)
-        .await?
-        .rows_affected())
+        .fetch_all(&mut *tx)
+        .await?;
+        ids.sort_unstable();
+        for id in &ids {
+            sqlx::query(
+                "INSERT INTO task_events(task_id, kind, note, created_at)
+                 VALUES (?, 'resumed', 'resumed after restart', ?)",
+            )
+            .bind(id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(ids)
+    }
+
+    async fn task_events(&self, task: i64) -> Result<Vec<TaskEvent>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT kind, note, created_at FROM task_events WHERE task_id = ? ORDER BY id",
+        )
+        .bind(task)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    async fn resumed_since_build(&self, task: i64) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM task_events e WHERE e.task_id = ?1 AND e.kind = 'resumed'
+               AND e.created_at > coalesce(
+                 (SELECT max(started_at) FROM runs WHERE task_id = ?1 AND role = 'builder'), 0))",
+        )
+        .bind(task)
+        .fetch_one(&self.pool)
+        .await
     }
 
     async fn task(&self, id: i64) -> Result<Option<Task>, sqlx::Error> {
@@ -1994,7 +2060,9 @@ impl Pipeline {
 /// Start the scheduler: it looks for work every few seconds and whenever something changes.
 pub fn spawn<S: crate::api::Store>(st: crate::api::AppState<S>) {
     tokio::spawn(async move {
-        let _ = st.store.requeue_working().await;
+        for id in st.store.requeue_working().await.unwrap_or_default() {
+            crate::steps::note(format!("task {id} resumed after restart"));
+        }
         loop {
             tick(&st).await;
             tokio::select! {
@@ -2817,6 +2885,8 @@ async fn work<S: crate::api::Store>(
             }),
         )
         .await;
+        // Asked each round: the first builder run after the restart ends it, so a retry does not repeat it.
+        let resumed = st.store.resumed_since_build(task.id).await.unwrap_or(false);
         let built = st
             .pipeline
             .worker
@@ -2834,6 +2904,7 @@ async fn work<S: crate::api::Store>(
                 brief: task.brief.clone(),
                 lessons: lessons.clone(),
                 retry: retry.take(),
+                resumed,
             })
             .await;
         let (built, found) = match built {
@@ -3342,6 +3413,35 @@ mod tests {
         assert!(p.contains("never install anything") && p.contains("fix the rounding"));
         i.installs = "ask".into();
         assert!(build_prompt(&i).contains("ask in needs_user"));
+    }
+
+    #[test]
+    fn a_resumed_builder_is_told_to_review_the_earlier_attempt() {
+        let mut i = BuildInput {
+            task: task("T"),
+            git: true,
+            findings: vec!["[major] fix the rounding".into()],
+            retry: Some("Previous attempt was cut short".into()),
+            ..Default::default()
+        };
+        let plain = build_prompt(&i);
+        assert!(!plain.contains("may hold changes") && !plain.contains("interrupted"));
+
+        i.resumed = true;
+        let p = build_prompt(&i);
+        assert!(
+            p.contains("interrupted when Murmuria restarted") && p.contains("may hold changes")
+        );
+        assert!(p.contains("`git status`") && p.contains("`git diff`"));
+        // Its own paragraph: the findings stay, and the retry reason still comes last.
+        let note = p.find("may hold changes").unwrap();
+        assert!(p.find("fix the rounding").unwrap() < note);
+        assert!(note < p.find("Previous attempt was cut short").unwrap());
+
+        i.git = false;
+        let p = build_prompt(&i);
+        assert!(p.contains("may hold changes") && p.contains("list and read the files"));
+        assert!(!p.contains("git status") && !p.contains("git diff"));
     }
 
     #[test]
@@ -5832,6 +5932,163 @@ mod tests {
             .collect();
         assert_eq!(after, before);
         assert!(after.contains(&reasked) && after.contains(&question));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Leave a task as a stop or a crash leaves it: working, halfway through.
+    async fn interrupt(st: &AppState<Sqlite>, t: i64) {
+        sqlx::query("UPDATE tasks SET state = 'working', stage = 'building' WHERE id = ?")
+            .bind(t)
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+    }
+
+    fn resumed_events(n: usize) -> Vec<(String, String)> {
+        vec![("resumed".to_owned(), "resumed after restart".to_owned()); n]
+    }
+
+    async fn events(st: &AppState<Sqlite>, t: i64) -> Vec<(String, String)> {
+        st.store
+            .task_events(t)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.kind, e.note))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn only_tasks_left_working_are_requeued_with_a_resumed_event() {
+        let (st, _repo, p, t, dir) = setup("resume-store", ok_build(), "small").await;
+        let waiting = add_task(&st, p, "Esperando", vec![]).await;
+        let blocked = add_task(&st, p, "Bloqueada", vec![]).await;
+        sqlx::query("UPDATE tasks SET state = 'blocked' WHERE id = ?")
+            .bind(blocked)
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        interrupt(&st, t).await;
+
+        assert_eq!(st.store.requeue_working().await.unwrap(), [t]);
+        let back = st.store.task(t).await.unwrap().unwrap();
+        assert_eq!(
+            (back.state.as_str(), back.stage.as_str()),
+            ("todo", "queued")
+        );
+        assert_eq!(events(&st, t).await, resumed_events(1));
+        assert!(st.store.resumed_since_build(t).await.unwrap());
+        for other in [waiting, blocked] {
+            assert!(events(&st, other).await.is_empty());
+            assert!(!st.store.resumed_since_build(other).await.unwrap());
+        }
+        assert_eq!(
+            st.store.task(blocked).await.unwrap().unwrap().state,
+            "blocked"
+        );
+        // Nothing is working any more: a second call changes nothing.
+        assert!(st.store.requeue_working().await.unwrap().is_empty());
+        assert_eq!(events(&st, t).await.len(), 1);
+
+        // The events are the task's own history: deleting the task deletes them.
+        assert!(st.store.delete_task(t).await.unwrap().is_some());
+        assert_eq!(
+            count(&st, "SELECT count(*) FROM task_events WHERE task_id = ?", t).await,
+            0
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A builder that writes the tip calculator and keeps, per task, the prompt it was given. Its rounds are counted
+    /// across restarts, so an answer after a restart is never a repeat of the one before.
+    fn recorder(prompts: Arc<Mutex<Vec<(i64, String)>>>) -> Scripted {
+        Scripted::new(
+            Box::new(move |_, i| {
+                let mut seen = prompts.lock().unwrap();
+                seen.push((i.task.id, build_prompt(i)));
+                writes_tip(seen.len(), i)
+            }),
+            Box::new(|_, _| unreachable!("small tasks skip the reviewer")),
+        )
+    }
+
+    fn prompts_of(prompts: &Mutex<Vec<(i64, String)>>, t: i64) -> Vec<String> {
+        prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| *id == t)
+            .map(|(_, p)| p.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_task_interrupted_by_a_restart_resumes_and_its_builder_reviews_the_worktree() {
+        let unused = Scripted::new(
+            Box::new(|_, _| unreachable!("nothing runs before the restart")),
+            Box::new(|_, _| unreachable!()),
+        );
+        let (st, _repo, p, t, dir) = setup("resume-run", unused, "small").await;
+        let other = add_task(&st, p, "Otra", vec![]).await;
+        interrupt(&st, t).await;
+
+        // The core restarts over the same database and, at startup, requeues what was left working.
+        st.store.pool.close().await;
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let st = restarted(&dir, recorder(prompts.clone())).await;
+        assert_eq!(st.store.requeue_working().await.unwrap(), [t]);
+        assert_eq!(events(&st, t).await, resumed_events(1));
+        assert!(events(&st, other).await.is_empty());
+
+        assert_eq!(settle(&st, t).await.state, "done");
+        assert_eq!(settle(&st, other).await.state, "done");
+        let first = prompts_of(&prompts, t);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].contains("may hold changes") && first[0].contains("`git diff`"));
+        let untouched = prompts_of(&prompts, other);
+        assert_eq!(untouched.len(), 1);
+        assert!(!untouched[0].contains("may hold changes"));
+        // A builder ran after the restart: the note is spent.
+        assert!(!st.store.resumed_since_build(t).await.unwrap());
+        assert!(!st.store.resumed_since_build(other).await.unwrap());
+
+        // The owner retries it and a restart cuts it short again: a second event, and the note again.
+        st.store.retry_task(t, true).await.unwrap();
+        interrupt(&st, t).await;
+        st.store.pool.close().await;
+        let st = restarted(&dir, recorder(prompts.clone())).await;
+        assert_eq!(st.store.requeue_working().await.unwrap(), [t]);
+        assert_eq!(events(&st, t).await, resumed_events(2));
+        assert!(st.store.resumed_since_build(t).await.unwrap());
+        assert_eq!(settle(&st, t).await.state, "done");
+        let all = prompts_of(&prompts, t);
+        assert_eq!(all.len(), 2);
+        assert!(all[1].contains("may hold changes"));
+        assert!(!st.store.resumed_since_build(t).await.unwrap());
+        assert!(events(&st, other).await.is_empty());
+        st.store.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_retried_builder_after_a_resume_is_not_told_again() {
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let seen = prompts.clone();
+        let worker = Scripted::new(
+            Box::new(move |n, i| {
+                seen.lock().unwrap().push((i.task.id, build_prompt(i)));
+                if n == 0 { refuses() } else { writes_tip(n, i) }
+            }),
+            Box::new(|_, _| unreachable!("small tasks skip the reviewer")),
+        );
+        let (st, _repo, _, t, dir) = setup("resume-retry", worker, "small").await;
+        interrupt(&st, t).await;
+        assert_eq!(st.store.requeue_working().await.unwrap(), [t]);
+        assert_eq!(settle(&st, t).await.state, "done");
+        let all = prompts_of(&prompts, t);
+        assert_eq!(all.len(), 2, "one refusal, one retry");
+        assert!(all[0].contains("may hold changes"));
+        assert!(!all[1].contains("may hold changes"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
