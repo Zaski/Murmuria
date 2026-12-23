@@ -1,6 +1,6 @@
 //! Failure detection for the pipeline's agent runs: a refusal, partial work, a loop of tool calls, the same answer
 //! as the round before, or a call that stalled. Pure functions, no I/O: the pipeline gathers the evidence of one
-//! run and records what [`classify`] finds. Detection only; nothing here changes the flow.
+//! run, records what [`classify`] finds and asks [`route`] where a flagged run goes.
 
 use crate::claude::ToolCall;
 
@@ -290,6 +290,91 @@ pub fn classify(role: &str, e: &Evidence) -> Finding {
     Finding::ok()
 }
 
+/// What the pipeline does with a flagged run: call again once with a note that says why, or block the task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// Call the agent again with this note at the end of its prompt.
+    Retry(String),
+    /// Block the task with this reason, shown on the board.
+    Block(String),
+}
+
+/// How a retry note opens, per outcome.
+pub const RETRY_REFUSAL: &str = "Previous attempt was refused";
+pub const RETRY_PARTIAL: &str = "Previous attempt was left unfinished";
+pub const RETRY_LOOP: &str = "Previous attempt looped on the same tool calls";
+pub const RETRY_STALLED: &str = "Previous attempt stalled";
+pub const RETRY_REPEATED: &str = "Previous attempt repeated the last answer";
+
+/// What closes a retry note: there is no second retry for the same failure.
+pub const RETRY_WARNING: &str = "This is the only retry for this: the same failure again blocks the task. Take a different approach.";
+
+/// What a block says the run did, per outcome, after the role's name.
+pub const BLOCK_REFUSAL: &str = "was refused twice";
+pub const BLOCK_PARTIAL: &str = "was left unfinished twice";
+pub const BLOCK_LOOP: &str = "looped on the same tool calls twice";
+pub const BLOCK_STALLED: &str = "stalled twice";
+pub const BLOCK_REPEATED: &str = "repeated the last answer";
+
+/// What a block says when a retry would go past the task's round limit.
+pub const BLOCK_NO_ROUNDS: &str = "with no rounds left";
+
+/// The retry and block phrases of an outcome; None for `Ok`.
+fn phrases(o: Outcome) -> Option<(&'static str, &'static str)> {
+    match o {
+        Outcome::Ok => None,
+        Outcome::Refusal => Some((RETRY_REFUSAL, BLOCK_REFUSAL)),
+        Outcome::Partial => Some((RETRY_PARTIAL, BLOCK_PARTIAL)),
+        Outcome::Loop => Some((RETRY_LOOP, BLOCK_LOOP)),
+        Outcome::Stalled => Some((RETRY_STALLED, BLOCK_STALLED)),
+        Outcome::Repeated => Some((RETRY_REPEATED, BLOCK_REPEATED)),
+    }
+}
+
+/// A role as the board names it: «Builder», «Final reviewer».
+pub fn role_name(role: &str) -> String {
+    let words = role.replace('_', " ");
+    let mut chars = words.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The note a retried agent reads at the end of its prompt: «Previous attempt was refused: <reason>».
+pub fn retry_note(f: &Finding) -> String {
+    let (open, _) = phrases(f.outcome).unwrap_or(("Previous attempt", ""));
+    format!("{open}: {}. {RETRY_WARNING}", f.reason)
+}
+
+/// Why a task is blocked after a flagged run: «Builder run was refused twice: <reason>».
+pub fn block_text(role: &str, f: &Finding) -> String {
+    let (_, done) = phrases(f.outcome).unwrap_or(("", "was flagged"));
+    format!("{} run {done}: {}", role_name(role), f.reason)
+}
+
+/// Why a task is blocked when a retry would pass the round limit.
+pub fn out_of_rounds(role: &str, f: &Finding, rounds: i64) -> String {
+    format!(
+        "{} run flagged as {} {BLOCK_NO_ROUNDS} ({rounds} used): {}",
+        role_name(role),
+        f.outcome.as_str(),
+        f.reason
+    )
+}
+
+/// Where a flagged run goes. `earlier` is how many earlier runs of the task had the same outcome, whatever their
+/// role. Never the same thing twice: a repeated answer blocks at once, any other failure gets one retry with its
+/// reason and blocks the second time. None for an `Ok` run.
+pub fn route(role: &str, f: &Finding, earlier: usize) -> Option<Route> {
+    match f.outcome {
+        Outcome::Ok => None,
+        Outcome::Repeated => Some(Route::Block(block_text(role, f))),
+        _ if earlier == 0 => Some(Route::Retry(retry_note(f))),
+        _ => Some(Route::Block(block_text(role, f))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,5 +604,63 @@ mod tests {
         assert_eq!(classify("builder", &fresh).outcome, Outcome::Partial);
         assert_eq!(classify("reviewer", &fresh).outcome, Outcome::Ok);
         assert_eq!(Outcome::Repeated.as_str(), "repeated");
+    }
+
+    const KINDS: [(Outcome, &str, &str); 4] = [
+        (Outcome::Refusal, RETRY_REFUSAL, BLOCK_REFUSAL),
+        (Outcome::Partial, RETRY_PARTIAL, BLOCK_PARTIAL),
+        (Outcome::Loop, RETRY_LOOP, BLOCK_LOOP),
+        (Outcome::Stalled, RETRY_STALLED, BLOCK_STALLED),
+    ];
+
+    #[test]
+    fn a_first_failure_is_retried_once_with_its_reason() {
+        for (outcome, open, _) in KINDS {
+            let f = Finding::new(outcome, "why it failed".into());
+            let Some(Route::Retry(note)) = route("builder", &f, 0) else {
+                panic!("{outcome:?} is retried the first time");
+            };
+            assert!(
+                note.starts_with(&format!("{open}: why it failed")),
+                "{note}"
+            );
+            assert!(note.contains(RETRY_WARNING));
+        }
+        let phrases: std::collections::HashSet<_> = KINDS.iter().map(|k| k.1).collect();
+        assert_eq!(phrases.len(), KINDS.len(), "each kind has its own phrase");
+    }
+
+    #[test]
+    fn a_second_failure_of_the_same_kind_or_a_repeat_blocks() {
+        for (outcome, _, done) in KINDS {
+            let f = Finding::new(outcome, "why".into());
+            assert_eq!(
+                route("final_reviewer", &f, 1),
+                Some(Route::Block(format!("Final reviewer run {done}: why")))
+            );
+        }
+        let same = Finding::new(Outcome::Repeated, "the same answer".into());
+        for earlier in [0, 1, 5] {
+            assert_eq!(
+                route("builder", &same, earlier),
+                Some(Route::Block(format!(
+                    "Builder run {BLOCK_REPEATED}: the same answer"
+                )))
+            );
+        }
+    }
+
+    #[test]
+    fn an_ok_run_is_not_routed() {
+        assert_eq!(route("builder", &Finding::ok(), 0), None);
+        assert_eq!(route("reviewer", &Finding::ok(), 3), None);
+        let f = Finding::new(Outcome::Loop, "Read called 3 times".into());
+        assert_eq!(
+            out_of_rounds("architect", &f, 3),
+            format!(
+                "Architect run flagged as loop {BLOCK_NO_ROUNDS} (3 used): Read called 3 times"
+            )
+        );
+        assert_eq!(role_name(""), "");
     }
 }

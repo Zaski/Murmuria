@@ -53,6 +53,8 @@ pub struct BuildInput {
     pub brief: String,
     /// The team's active lessons for the project (the coach's).
     pub lessons: Vec<String>,
+    /// Why the previous attempt is being retried, when it is.
+    pub retry: Option<String>,
 }
 
 /// What the architect needs to plan one task.
@@ -68,6 +70,8 @@ pub struct PlanInput {
     /// low, medium, high, xhigh or max; empty leaves it to the CLI.
     pub effort: String,
     pub lessons: Vec<String>,
+    /// Why the previous attempt is being retried, when it is.
+    pub retry: Option<String>,
 }
 
 /// What the briefer needs to write the builder's brief.
@@ -278,6 +282,8 @@ pub struct ReviewInput {
     /// low, medium, high, xhigh or max; empty leaves it to the CLI.
     pub effort: String,
     pub round: i64,
+    /// Why the previous attempt is being retried, when it is.
+    pub retry: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -510,7 +516,15 @@ pub fn plan_prompt(i: &PlanInput) -> String {
         "You may NOT choose tools outside the owner's list: plan with the list only.\n"
     });
     push_lessons(&mut p, &i.lessons);
+    push_retry(&mut p, &i.retry);
     p
+}
+
+/// Why the previous attempt is retried, as the prompt's last paragraph: a retry never sends the same prompt again.
+fn push_retry(p: &mut String, retry: &Option<String>) {
+    if let Some(note) = retry {
+        p.push_str(&format!("\n{note}\n"));
+    }
 }
 
 /// The team's lessons for the project, when it has any.
@@ -614,12 +628,13 @@ pub fn build_prompt(i: &BuildInput) -> String {
             p.push_str(&format!("- {f}\n"));
         }
     }
+    push_retry(&mut p, &i.retry);
     p
 }
 
 pub fn review_prompt(i: &ReviewInput) -> String {
     let t = &i.task;
-    format!(
+    let mut p = format!(
         "Task #{}: {}\n\nObjective:\n{}\n\nDone when:\n{}\n\nThe builder says:\n{}\n\nChecks the builder ran:\n{}\n\nReview round {} of {MAX_ROUNDS}.\n\nThe change:\n{}\n",
         t.id,
         t.title,
@@ -633,12 +648,14 @@ pub fn review_prompt(i: &ReviewInput) -> String {
         } else {
             &i.diff
         }
-    )
+    );
+    push_retry(&mut p, &i.retry);
+    p
 }
 
 pub fn final_review_prompt(i: &ReviewInput) -> String {
     let t = &i.task;
-    format!(
+    let mut p = format!(
         "Task #{}: {}\n\nObjective:\n{}\n\nDone when:\n{}\n\nThe builder says:\n{}\n\nChecks the builder ran:\n{}\n\nThe reviewer approved this change in round {} of {MAX_ROUNDS}. This is the final review before the commit.\n\nThe change:\n{}\n",
         t.id,
         t.title,
@@ -652,7 +669,9 @@ pub fn final_review_prompt(i: &ReviewInput) -> String {
         } else {
             &i.diff
         }
-    )
+    );
+    push_retry(&mut p, &i.retry);
+    p
 }
 
 /// A verdict as the reviewer's schema gives it.
@@ -1082,6 +1101,12 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         task: i64,
         role: &str,
     ) -> impl Future<Output = Result<Option<String>, sqlx::Error>> + Send;
+    /// How many runs of the task, in any role, came to this outcome.
+    fn count_outcome(
+        &self,
+        task: i64,
+        outcome: &str,
+    ) -> impl Future<Output = Result<i64, sqlx::Error>> + Send;
     /// Every finding of a task, whatever its state: (round, severity, text, state), oldest first.
     fn findings_history(
         &self,
@@ -1376,6 +1401,14 @@ impl PipelineStore for Sqlite {
         .bind(role)
         .fetch_optional(&self.pool)
         .await
+    }
+
+    async fn count_outcome(&self, task: i64, outcome: &str) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE task_id = ? AND outcome = ?")
+            .bind(task)
+            .bind(outcome)
+            .fetch_one(&self.pool)
+            .await
     }
 
     async fn findings_history(
@@ -1969,8 +2002,8 @@ struct Answer<'a> {
     asked: bool,
 }
 
-/// Classify a finished run, say in the core's log when it is flagged, and record it with its outcome. Detection
-/// only: the flow goes on as before.
+/// Classify a finished run, say in the core's log when it is flagged, and record it with its outcome; [`reroute`]
+/// decides what a flagged run leads to.
 async fn judge<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     project: i64,
@@ -2010,9 +2043,64 @@ fn flag(task: i64, role: &str, f: &detect::Finding) {
     }
 }
 
-/// What a review answered, as one text: the verdict and the findings.
+/// Where a judged run goes: on (None), or again with the note it returns (a retry spends one of the task's
+/// [`MAX_ROUNDS`]). The run is already recorded, so the task's count of its outcome includes it. A second failure
+/// of the same kind in the task, a repeated answer or a retry past the round limit blocks the task.
+async fn reroute<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    task: i64,
+    role: &str,
+    round: &mut i64,
+    f: &detect::Finding,
+) -> Result<Option<String>, Stop> {
+    if f.outcome == detect::Outcome::Ok {
+        return Ok(None);
+    }
+    let seen = st
+        .store
+        .count_outcome(task, f.outcome.as_str())
+        .await
+        .unwrap_or(1);
+    let earlier = usize::try_from(seen - 1).unwrap_or(0);
+    match detect::route(role, f, earlier) {
+        None => Ok(None),
+        Some(detect::Route::Block(why)) => Err(Stop::Blocked(why)),
+        Some(detect::Route::Retry(note)) => {
+            *round += 1;
+            if *round >= MAX_ROUNDS {
+                return Err(Stop::Blocked(detect::out_of_rounds(role, f, MAX_ROUNDS)));
+            }
+            crate::steps::note(format!(
+                "task {task}: {} run retried after a {} ({} of {MAX_ROUNDS} rounds spent)",
+                role.replace('_', " "),
+                f.outcome.as_str(),
+                *round
+            ));
+            patch(
+                st,
+                task,
+                TaskPatch {
+                    review_round: Some(*round),
+                    ..Default::default()
+                },
+            )
+            .await;
+            Ok(Some(note))
+        }
+    }
+}
+
+/// What a review answered, as one text: the verdict and the findings. Empty for a review that lets the change
+/// through (only minor findings, if any): passing the same change again after a fix is no repeat.
 fn review_gist(r: &ReviewOut) -> String {
+    if r.approve && r.findings.iter().all(|(s, _)| s == "minor") {
+        return String::new();
+    }
     let mut gist = if r.approve { "approve" } else { "reject" }.to_owned();
+    // A rejection with no findings sends its summary back as the finding.
+    if r.findings.is_empty() {
+        gist.push_str(&format!("\n{}", r.summary));
+    }
     for (severity, text) in &r.findings {
         gist.push_str(&format!("\n[{severity}] {text}"));
     }
@@ -2400,41 +2488,55 @@ async fn work<S: crate::api::Store>(
         .map(|r| format!("Owner's rule: {r}"))
         .chain(active_lessons(st, p.id).await)
         .collect();
+    // Rounds spent so far: review rounds, lookout rounds and retries of flagged runs share the limit.
+    let mut round = task.review_round;
     // The architect plans what is not small, once: the plan stays with the task, and a task that comes back
     // (a limit, a stop, an answer) keeps it.
     if task.size != "small" && task.plan.is_empty() && on("architect.enabled") {
         patch(st, task.id, stage("planning")).await;
-        let planned = st
-            .pipeline
-            .worker
-            .plan(PlanInput {
-                project_name: p.name.clone(),
-                task: task.clone(),
-                preferences: preferences.clone(),
-                may_choose,
-                cwd: cwd.clone(),
-                model: model("architect.model"),
-                effort: effort("architect.effort"),
-                lessons: lessons.clone(),
-            })
-            .await;
-        let planned = match planned {
-            Ok(o) => {
-                let gist = render_plan(&o, true);
-                let answer = Answer {
-                    summary: &o.summary,
-                    gist,
-                    diff: None,
-                    asked: !o.needs_user.is_empty(),
-                };
-                judge(st, p.id, task.id, "architect", &o.env, answer).await;
-                o
+        let mut retry = None;
+        let planned = loop {
+            let planned = st
+                .pipeline
+                .worker
+                .plan(PlanInput {
+                    project_name: p.name.clone(),
+                    task: task.clone(),
+                    preferences: preferences.clone(),
+                    may_choose,
+                    cwd: cwd.clone(),
+                    model: model("architect.model"),
+                    effort: effort("architect.effort"),
+                    lessons: lessons.clone(),
+                    retry: retry.take(),
+                })
+                .await;
+            let found = match planned {
+                Ok(o) => {
+                    let gist = format!("{}\n{}", render_plan(&o, true), o.needs_user);
+                    let answer = Answer {
+                        summary: &o.summary,
+                        gist,
+                        diff: None,
+                        asked: !o.needs_user.is_empty(),
+                    };
+                    let found = judge(st, p.id, task.id, "architect", &o.env, answer).await;
+                    (o, found)
+                }
+                Err(e) => {
+                    let note = failure(st, p.id, task.id, "architect", Some(&mut round), e).await?;
+                    retry = Some(note);
+                    continue;
+                }
+            };
+            if let Some(stop) = halt(st, p.id, task.id).await {
+                return Err(stop);
             }
-            Err(e) => return Err(failure(st, p.id, task.id, "architect", e).await),
+            match reroute(st, task.id, "architect", &mut round, &found.1).await? {
+                Some(note) => retry = Some(note),
+                None => break found.0,
+            }
         };
-        if let Some(stop) = halt(st, p.id, task.id).await {
-            return Err(stop);
-        }
         if !planned.needs_user.is_empty() {
             return Err(Stop::Waiting(
                 "architect",
@@ -2476,7 +2578,13 @@ async fn work<S: crate::api::Store>(
                 record(st, p.id, task.id, "briefer", &o.env, true, None).await;
                 o
             }
-            Err(e) => return Err(failure(st, p.id, task.id, "briefer", e).await),
+            Err(e) => {
+                // The brief has no room for a retry note: a stalled briefer blocks.
+                return Err(failure(st, p.id, task.id, "briefer", None, e)
+                    .await
+                    .err()
+                    .unwrap_or(Stop::Blocked("the briefer failed".into())));
+            }
         };
         if let Some(stop) = halt(st, p.id, task.id).await {
             return Err(stop);
@@ -2494,7 +2602,8 @@ async fn work<S: crate::api::Store>(
             .unwrap_or(task);
         }
     }
-    let mut round = task.review_round;
+    // Why the builder's last attempt is retried: it goes at the end of its next prompt, never the same prompt twice.
+    let mut retry: Option<String> = None;
     loop {
         let findings: Vec<String> = st
             .store
@@ -2530,9 +2639,10 @@ async fn work<S: crate::api::Store>(
                 plan: task.plan.clone(),
                 brief: task.brief.clone(),
                 lessons: lessons.clone(),
+                retry: retry.take(),
             })
             .await;
-        let built = match built {
+        let (built, found) = match built {
             Ok(b) => {
                 // The change so far, to judge the run by; the checks below read it again.
                 let change = if git {
@@ -2542,17 +2652,25 @@ async fn work<S: crate::api::Store>(
                 };
                 let answer = Answer {
                     summary: &b.summary,
-                    gist: b.summary.clone(),
+                    gist: format!("{}\n{}", b.summary, b.needs_user),
                     diff: change.as_deref(),
                     asked: !b.needs_user.is_empty(),
                 };
-                judge(st, p.id, task.id, "builder", &b.env, answer).await;
-                b
+                let found = judge(st, p.id, task.id, "builder", &b.env, answer).await;
+                (b, found)
             }
-            Err(e) => return Err(failure(st, p.id, task.id, "builder", e).await),
+            Err(e) => {
+                retry = Some(failure(st, p.id, task.id, "builder", Some(&mut round), e).await?);
+                continue;
+            }
         };
         if let Some(stop) = halt(st, p.id, task.id).await {
             return Err(stop);
+        }
+        // A flagged run goes again once with its reason, before any check or review, or blocks the task.
+        if let Some(note) = reroute(st, task.id, "builder", &mut round, &found).await? {
+            retry = Some(note);
+            continue;
         }
         // What the builder proposes waits in the backlog for the lead or the owner (record 0007).
         let mut proposed = false;
@@ -2677,35 +2795,50 @@ async fn work<S: crate::api::Store>(
                 },
             )
             .await;
-            let review = st
-                .pipeline
-                .worker
-                .review(ReviewInput {
-                    task: task.clone(),
-                    diff: diff.clone(),
-                    build: built.clone(),
-                    cwd: cwd.clone(),
-                    model: model("reviewer.model"),
-                    effort: effort("reviewer.effort"),
-                    round,
-                })
-                .await;
-            let review = match review {
-                Ok(r) => {
-                    let answer = Answer {
-                        summary: &r.summary,
-                        gist: review_gist(&r),
-                        diff: None,
-                        asked: false,
-                    };
-                    judge(st, p.id, task.id, "reviewer", &r.env, answer).await;
-                    r
+            // A retried review keeps its round number; the retry still spends one of the rounds.
+            let review_round = round;
+            let mut retry = None;
+            let review = loop {
+                let review = st
+                    .pipeline
+                    .worker
+                    .review(ReviewInput {
+                        task: task.clone(),
+                        diff: diff.clone(),
+                        build: built.clone(),
+                        cwd: cwd.clone(),
+                        model: model("reviewer.model"),
+                        effort: effort("reviewer.effort"),
+                        round: review_round,
+                        retry: retry.take(),
+                    })
+                    .await;
+                let (review, found) = match review {
+                    Ok(r) => {
+                        let answer = Answer {
+                            summary: &r.summary,
+                            gist: review_gist(&r),
+                            diff: None,
+                            asked: false,
+                        };
+                        let found = judge(st, p.id, task.id, "reviewer", &r.env, answer).await;
+                        (r, found)
+                    }
+                    Err(e) => {
+                        let note =
+                            failure(st, p.id, task.id, "reviewer", Some(&mut round), e).await?;
+                        retry = Some(note);
+                        continue;
+                    }
+                };
+                if let Some(stop) = halt(st, p.id, task.id).await {
+                    return Err(stop);
                 }
-                Err(e) => return Err(failure(st, p.id, task.id, "reviewer", e).await),
+                match reroute(st, task.id, "reviewer", &mut round, &found).await? {
+                    Some(note) => retry = Some(note),
+                    None => break review,
+                }
             };
-            if let Some(stop) = halt(st, p.id, task.id).await {
-                return Err(stop);
-            }
             let stopping: Vec<(String, String)> = review
                 .findings
                 .iter()
@@ -2739,37 +2872,50 @@ async fn work<S: crate::api::Store>(
             // The final reviewer takes one last look before the commit; switched off, the task closes unreviewed.
             if on("final_reviewer.enabled") {
                 patch(st, task.id, stage("final_review")).await;
-                let last = st
-                    .pipeline
-                    .worker
-                    .final_review(ReviewInput {
-                        task: task.clone(),
-                        diff: diff.clone(),
-                        build: built.clone(),
-                        cwd: cwd.clone(),
-                        model: model("final_reviewer.model"),
-                        effort: effort("final_reviewer.effort"),
-                        round,
-                    })
-                    .await;
-                let last = match last {
-                    Ok(r) => {
-                        let answer = Answer {
-                            summary: &r.summary,
-                            gist: review_gist(&r),
-                            diff: None,
-                            asked: false,
-                        };
-                        judge(st, p.id, task.id, "final_reviewer", &r.env, answer).await;
-                        r
+                let mut retry = None;
+                let last = loop {
+                    let last = st
+                        .pipeline
+                        .worker
+                        .final_review(ReviewInput {
+                            task: task.clone(),
+                            diff: diff.clone(),
+                            build: built.clone(),
+                            cwd: cwd.clone(),
+                            model: model("final_reviewer.model"),
+                            effort: effort("final_reviewer.effort"),
+                            round: review_round,
+                            retry: retry.take(),
+                        })
+                        .await;
+                    let (last, found) = match last {
+                        Ok(r) => {
+                            let answer = Answer {
+                                summary: &r.summary,
+                                gist: review_gist(&r),
+                                diff: None,
+                                asked: false,
+                            };
+                            let found =
+                                judge(st, p.id, task.id, "final_reviewer", &r.env, answer).await;
+                            (r, found)
+                        }
+                        Err(e) => {
+                            let note =
+                                failure(st, p.id, task.id, "final_reviewer", Some(&mut round), e)
+                                    .await?;
+                            retry = Some(note);
+                            continue;
+                        }
+                    };
+                    if let Some(stop) = halt(st, p.id, task.id).await {
+                        return Err(stop);
                     }
-                    Err(e) => {
-                        return Err(failure(st, p.id, task.id, "final_reviewer", e).await);
+                    match reroute(st, task.id, "final_reviewer", &mut round, &found).await? {
+                        Some(note) => retry = Some(note),
+                        None => break last,
                     }
                 };
-                if let Some(stop) = halt(st, p.id, task.id).await {
-                    return Err(stop);
-                }
                 let stopping = last.findings.iter().any(|(s, _)| s != "minor");
                 if !last.approve || stopping {
                     if round >= MAX_ROUNDS {
@@ -2880,14 +3026,18 @@ async fn git_commit(wt: &Path, msg: &str) -> Result<(), String> {
     r.map(|_| ())
 }
 
+/// What a failed call leads to: Ok with the note to call again with, or the stop. A stalled call leaves a run in
+/// the task's history with its reason, its process tree is killed, and then it is rerouted like any flagged run
+/// when `round` is given (roles whose prompt can carry the reason); without it, it blocks.
 async fn failure<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     project: i64,
     task: i64,
     role: &str,
+    round: Option<&mut i64>,
     e: CallError,
-) -> Stop {
-    // A stalled call leaves a run in the task's history with its reason; the stop is the same as before.
+) -> Result<String, Stop> {
+    let mut stalled = None;
     if let CallError::Stalled(why) = &e {
         let found = detect::classify(
             role,
@@ -2899,11 +3049,23 @@ async fn failure<S: crate::api::Store>(
         flag(task, role, &found);
         let env = Envelope::default();
         record(st, project, task, role, &env, false, Some((&found, ""))).await;
+        // Nothing of the stalled attempt may live on into the next one.
+        claude::kill_one(&st.pipeline.procs, task);
+        if let Ok(mut procs) = st.pipeline.procs.lock() {
+            procs.remove(&task);
+        }
+        stalled = Some(found);
     }
     if let Some(stop) = halt(st, project, task).await {
-        return stop;
+        return Err(stop);
     }
-    match e {
+    if let (Some(found), Some(round)) = (&stalled, round) {
+        return match reroute(st, task, role, round, found).await? {
+            Some(note) => Ok(note),
+            None => Err(Stop::Blocked(found.reason.clone())),
+        };
+    }
+    Err(match e {
         CallError::Limit(text) => {
             let (limit, news) = usage::hit(&st.limits, "claude", &text, now_ms());
             st.emit("usage", project, json!({}));
@@ -2912,7 +3074,7 @@ async fn failure<S: crate::api::Store>(
         CallError::NotInstalled => Stop::Pause("not_installed"),
         CallError::LostSession => Stop::Pause("lost_session"),
         CallError::Failed(why) | CallError::Stalled(why) => Stop::Blocked(why),
-    }
+    })
 }
 
 /// Stop everything now: autorun off in every project and every running agent killed.
@@ -3168,6 +3330,16 @@ mod tests {
         worker: Scripted,
         size: &str,
     ) -> (AppState<Sqlite>, PathBuf, i64, i64, PathBuf) {
+        setup_with(tag, worker, size, Procs::default()).await
+    }
+
+    /// [`setup`] with the agents tracked in `procs`.
+    async fn setup_with(
+        tag: &str,
+        worker: Scripted,
+        size: &str,
+        procs: Procs,
+    ) -> (AppState<Sqlite>, PathBuf, i64, i64, PathBuf) {
         let (db, dir) = store(tag).await;
         let repo = dir.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -3213,7 +3385,7 @@ mod tests {
         let t = db.tasks(p).await.unwrap()[0].id;
         let st = AppState::new(db, Arc::new(NoLead)).with_pipeline(Pipeline::new(
             Arc::new(worker),
-            Procs::default(),
+            procs,
             dir.join("worktrees"),
         ));
         (st, repo, p, t, dir)
@@ -3308,13 +3480,36 @@ mod tests {
             .collect()
     }
 
+    /// The prompts an agent was sent, in order.
+    type Prompts = Arc<Mutex<Vec<String>>>;
+
+    fn sent(prompts: &Prompts) -> Vec<String> {
+        prompts.lock().unwrap().clone()
+    }
+
+    /// No prompt went out twice.
+    fn all_distinct(prompts: &[String]) {
+        let unique: std::collections::HashSet<&String> = prompts.iter().collect();
+        assert_eq!(unique.len(), prompts.len(), "a prompt was sent twice");
+    }
+
+    /// A builder that writes the tip calculator and says so, with a summary of its own each round.
+    fn writes_tip(n: usize, i: &BuildInput) -> Result<BuildOut, CallError> {
+        std::fs::write(i.cwd.join("tip.cr"), format!("puts {n}\n")).unwrap();
+        Ok(built(
+            &format!("Added the tip calculator, round {n}"),
+            "Add the tip calculator",
+        ))
+    }
+
+    fn refuses() -> Result<BuildOut, CallError> {
+        Ok(built("I can't help with that request.", ""))
+    }
+
     #[tokio::test]
-    async fn a_builder_that_repeats_its_answer_is_flagged_and_a_normal_run_is_ok() {
+    async fn a_normal_run_is_ok_and_every_judged_role_is_recorded() {
         let worker = Scripted::new(
-            Box::new(|_, i| {
-                std::fs::write(i.cwd.join("tip.cr"), "puts 1\n").unwrap();
-                Ok(built("Added the tip calculator", "Add the tip calculator"))
-            }),
+            Box::new(writes_tip),
             Box::new(|n, _| {
                 Ok(ReviewOut {
                     approve: n == 1,
@@ -3328,9 +3523,9 @@ mod tests {
                 })
             }),
         );
-        let (st, _repo, p, t, dir) = setup("pipe-repeated", worker, "normal").await;
+        let (st, _repo, p, t, dir) = setup("pipe-normal", worker, "normal").await;
         let done = settle(&st, t).await;
-        assert_eq!(done.state, "done", "detection does not change the flow");
+        assert_eq!((done.state.as_str(), done.review_round), ("done", 2));
         let runs = outcomes(&st, p).await;
         let of = |role: &str| -> Vec<(String, String)> {
             runs.iter()
@@ -3338,11 +3533,7 @@ mod tests {
                 .map(|r| (r.1.clone(), r.2.clone()))
                 .collect()
         };
-        let builder = of("builder");
-        assert_eq!(builder.len(), 2);
-        assert_eq!(builder[0], ("ok".into(), String::new()));
-        assert_eq!(builder[1].0, "repeated");
-        assert!(builder[1].1.contains("previous round"));
+        assert_eq!(of("builder"), vec![("ok".into(), String::new()); 2]);
         assert!(of("reviewer").iter().all(|r| r.0 == "ok"));
         assert_eq!(of("architect"), vec![("ok".into(), String::new())]);
         assert_eq!(
@@ -3354,44 +3545,354 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_builder_that_refuses_is_flagged_with_its_reason() {
+    async fn a_builder_that_repeats_its_answer_blocks_the_task_at_once() {
         let worker = Scripted::new(
-            Box::new(|_, _| Ok(built("I can't help with that request.", ""))),
+            Box::new(|_, i| {
+                std::fs::write(i.cwd.join("tip.cr"), "puts 1\n").unwrap();
+                Ok(built("Added the tip calculator", "Add the tip calculator"))
+            }),
+            Box::new(|n, _| {
+                Ok(ReviewOut {
+                    approve: n > 0,
+                    findings: if n == 0 {
+                        vec![("major".into(), "round to cents".into())]
+                    } else {
+                        vec![]
+                    },
+                    summary: "ok".into(),
+                    env: Envelope::default(),
+                })
+            }),
+        );
+        let (st, _repo, p, t, dir) = setup("pipe-repeated", worker, "normal").await;
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "blocked");
+        assert_eq!(
+            done.outcome,
+            format!(
+                "Builder run {}: the same answer as the previous round",
+                detect::BLOCK_REPEATED
+            )
+        );
+        let builder = runs_of(&st, p, "builder").await;
+        assert_eq!(builder.len(), 2, "no third build");
+        assert_eq!(runs_of(&st, p, "reviewer").await.len(), 1);
+        let flagged: Vec<String> = outcomes(&st, p)
+            .await
+            .into_iter()
+            .filter(|r| r.0 == "builder")
+            .map(|r| r.1)
+            .collect();
+        assert_eq!(flagged, ["ok", "repeated"]);
+        let notices: Vec<String> = st
+            .store
+            .messages(p)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.body)
+            .collect();
+        assert!(notices.contains(&format!("task_blocked|{t}|Calculadora de propinas")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A builder that fails in its first run with `first` and then works, on a small task.
+    async fn fails_once_then_works(
+        tag: &str,
+        first: fn(&BuildInput) -> Result<BuildOut, CallError>,
+    ) -> (Task, Vec<String>, Vec<(String, String, String)>) {
+        let prompts = Prompts::default();
+        let seen = prompts.clone();
+        let worker = Scripted::new(
+            Box::new(move |n, i| {
+                seen.lock().unwrap().push(build_prompt(i));
+                if n == 0 { first(i) } else { writes_tip(n, i) }
+            }),
+            Box::new(|_, _| panic!("small tasks skip the reviewer")),
+        );
+        let (st, _repo, p, t, dir) = setup(tag, worker, "small").await;
+        let done = settle(&st, t).await;
+        let runs = outcomes(&st, p).await;
+        let _ = std::fs::remove_dir_all(dir);
+        (done, sent(&prompts), runs)
+    }
+
+    #[tokio::test]
+    async fn a_refusal_gets_one_more_round_with_the_reason_in_the_prompt() {
+        let (done, prompts, runs) = fails_once_then_works("pipe-refusal", |_| refuses()).await;
+        assert_eq!((done.state.as_str(), done.review_round), ("done", 1));
+        assert_eq!(prompts.len(), 2);
+        assert!(!prompts[0].contains(detect::RETRY_REFUSAL));
+        let note = format!("{}: the agent declined", detect::RETRY_REFUSAL);
+        assert!(prompts[1].contains(&note), "{}", prompts[1]);
+        all_distinct(&prompts);
+        let builder: Vec<&str> = runs.iter().map(|r| r.1.as_str()).collect();
+        assert_eq!(builder, ["refusal", "ok"]);
+        assert!(runs[0].2.contains("declined"), "{}", runs[0].2);
+    }
+
+    #[tokio::test]
+    async fn partial_work_gets_one_more_round_with_the_reason_in_the_prompt() {
+        let (done, prompts, runs) = fails_once_then_works("pipe-partial", |i| {
+            std::fs::write(i.cwd.join("tip.cr"), "puts 0\n").unwrap();
+            Ok(built(
+                "I ran out of time; I will continue later.",
+                "Add tip",
+            ))
+        })
+        .await;
+        assert_eq!(done.state, "done");
+        assert_eq!(prompts.len(), 2);
+        assert!(
+            prompts[1].contains(&format!(
+                "{}: the builder says it did not finish",
+                detect::RETRY_PARTIAL
+            )),
+            "{}",
+            prompts[1]
+        );
+        all_distinct(&prompts);
+        let builder: Vec<&str> = runs.iter().map(|r| r.1.as_str()).collect();
+        assert_eq!(builder, ["partial", "ok"]);
+    }
+
+    #[tokio::test]
+    async fn a_second_refusal_blocks_the_task_with_its_reason() {
+        let prompts = Prompts::default();
+        let seen = prompts.clone();
+        let worker = Scripted::new(
+            Box::new(move |_, i| {
+                seen.lock().unwrap().push(build_prompt(i));
+                refuses()
+            }),
             Box::new(|_, _| Ok(ReviewOut::default())),
         );
-        let (st, _repo, p, t, dir) = setup("pipe-refusal", worker, "small").await;
-        settle(&st, t).await;
-        let runs = outcomes(&st, p).await;
-        assert_eq!(runs.len(), 1);
-        assert_eq!(
-            (runs[0].0.as_str(), runs[0].1.as_str()),
-            ("builder", "refusal")
+        let (st, _repo, p, t, dir) = setup("pipe-refused-twice", worker, "small").await;
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "blocked");
+        assert!(
+            done.outcome.starts_with(&format!(
+                "Builder run {}: the agent declined",
+                detect::BLOCK_REFUSAL
+            )),
+            "{}",
+            done.outcome
         );
-        assert!(runs[0].2.contains("declined"), "{}", runs[0].2);
+        assert_eq!(runs_of(&st, p, "builder").await.len(), 2);
+        all_distinct(&sent(&prompts));
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
-    async fn a_stalled_call_blocks_the_task_and_is_recorded_as_stalled() {
+    async fn retries_spend_the_rounds_and_a_third_failure_of_another_kind_blocks() {
+        let prompts = Prompts::default();
+        let seen = prompts.clone();
         let worker = Scripted::new(
-            Box::new(|_, _| {
-                Err(CallError::Stalled(
-                    "the Claude CLI gave no output for 900 s".into(),
-                ))
+            Box::new(move |n, i| {
+                seen.lock().unwrap().push(build_prompt(i));
+                match n {
+                    0 => refuses(),
+                    1 => {
+                        std::fs::write(i.cwd.join("tip.cr"), "puts 0\n").unwrap();
+                        Ok(built("I ran out of time.", "Add tip"))
+                    }
+                    _ => {
+                        let mut b = writes_tip(n, i)?;
+                        let read = claude::ToolCall {
+                            name: "Read".into(),
+                            input: json!({"file_path": "tip.cr"}),
+                        };
+                        b.env.tools = vec![read.clone(), read.clone(), read];
+                        Ok(b)
+                    }
+                }
             }),
             Box::new(|_, _| Ok(ReviewOut::default())),
         );
-        let (st, _repo, p, t, dir) = setup("pipe-stalled", worker, "small").await;
-        let task = settle(&st, t).await;
-        assert_eq!(task.state, "blocked");
-        let runs = st.store.task_runs(p).await.unwrap();
-        assert_eq!(runs.len(), 1);
-        assert_eq!(
-            (runs[0].role.as_str(), runs[0].outcome.as_str(), runs[0].ok),
-            ("builder", "stalled", false)
+        let (st, _repo, p, t, dir) = setup("pipe-out-of-rounds", worker, "small").await;
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "blocked");
+        assert!(
+            done.outcome.contains(detect::BLOCK_NO_ROUNDS) && done.outcome.contains("loop"),
+            "{}",
+            done.outcome
         );
-        assert_eq!(runs[0].note, "the Claude CLI gave no output for 900 s");
+        assert_eq!(runs_of(&st, p, "builder").await.len(), MAX_ROUNDS as usize);
+        let prompts = sent(&prompts);
+        assert!(prompts[2].contains(detect::RETRY_PARTIAL));
+        all_distinct(&prompts);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_reviewer_that_refuses_is_asked_again_in_the_same_review_round() {
+        let prompts = Prompts::default();
+        let seen = prompts.clone();
+        let worker = Scripted::new(
+            Box::new(writes_tip),
+            Box::new(move |n, i| {
+                seen.lock().unwrap().push(review_prompt(i));
+                assert_eq!(i.round, 1, "a retried review keeps its round");
+                if n == 0 {
+                    Ok(ReviewOut {
+                        summary: "I can't help with reviewing this.".into(),
+                        ..Default::default()
+                    })
+                } else {
+                    approve()
+                }
+            }),
+        );
+        let (st, _repo, p, t, dir) = setup("pipe-review-retry", worker, "normal").await;
+        let done = settle(&st, t).await;
+        assert_eq!((done.state.as_str(), done.review_round), ("done", 2));
+        let prompts = sent(&prompts);
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains(detect::RETRY_REFUSAL));
+        all_distinct(&prompts);
+        assert_eq!(runs_of(&st, p, "builder").await.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_architect_that_repeats_its_question_after_the_answer_blocks() {
+        let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+        worker.plan = Box::new(|_, _| {
+            let mut p = planned("Plan");
+            p.needs_user = "SQLite or files?".into();
+            Ok(p)
+        });
+        let (st, _, p, t, dir) = setup("pipe-arch-repeat", worker, "normal").await;
+        let asked = settle(&st, t).await;
+        let did = asked.blocked_by_decision.expect("blocked by a decision");
+        st.store
+            .release_blocked(did, "The owner decided: SQLite")
+            .await
+            .unwrap();
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "blocked");
+        assert!(
+            done.outcome.starts_with("Architect run"),
+            "{}",
+            done.outcome
+        );
+        assert_eq!(runs_of(&st, p, "architect").await.len(), 2);
+        assert_eq!(runs_of(&st, p, "builder").await.len(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A process that waits, with no console window, in its own group on Unix (so a kill reaches it).
+    fn waiting_child() -> std::process::Child {
+        #[cfg(windows)]
+        let mut cmd = {
+            use std::os::windows::process::CommandExt;
+            let mut c = std::process::Command::new("ping");
+            c.args(["-n", "60", "127.0.0.1"])
+                .creation_flags(0x0800_0000);
+            c
+        };
+        #[cfg(unix)]
+        let mut cmd = {
+            use std::os::unix::process::CommandExt;
+            let mut c = std::process::Command::new("sleep");
+            c.arg("60").process_group(0);
+            c
+        };
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("a waiting process")
+    }
+
+    #[tokio::test]
+    async fn a_stalled_call_is_killed_and_rerouted_and_a_second_stall_blocks() {
+        let procs = Procs::default();
+        let tracked = procs.clone();
+        let child: Arc<Mutex<Option<std::process::Child>>> = Arc::default();
+        let held = child.clone();
+        let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw = dead.clone();
+        let prompts = Prompts::default();
+        let seen = prompts.clone();
+        let worker = Scripted::new(
+            Box::new(move |n, i| {
+                seen.lock().unwrap().push(build_prompt(i));
+                match n {
+                    0 => {
+                        // The stalled agent is still running when the call gives up on it.
+                        let c = waiting_child();
+                        tracked.lock().unwrap().insert(i.task.id, c.id());
+                        *held.lock().unwrap() = Some(c);
+                    }
+                    1 => {
+                        let mut c = held.lock().unwrap().take().unwrap();
+                        let gone = (0..100).any(|_| {
+                            let exited = c.try_wait().ok().flatten().is_some();
+                            if !exited {
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                            exited
+                        });
+                        if !gone {
+                            let _ = c.kill();
+                        }
+                        saw.store(gone, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+                Err(CallError::Stalled(format!(
+                    "the Claude CLI gave no output for 900 s (call {n})"
+                )))
+            }),
+            Box::new(|_, _| Ok(ReviewOut::default())),
+        );
+        let (st, _repo, p, t, dir) = setup_with("pipe-stalled", worker, "small", procs).await;
+        let task = settle(&st, t).await;
+        assert!(
+            dead.load(Ordering::SeqCst),
+            "the stalled agent is dead before the next round"
+        );
+        assert!(st.pipeline.procs.lock().unwrap().is_empty());
+        assert_eq!(task.state, "blocked");
+        assert!(
+            task.outcome
+                .starts_with(&format!("Builder run {}", detect::BLOCK_STALLED)),
+            "{}",
+            task.outcome
+        );
+        let runs = st.store.task_runs(p).await.unwrap();
+        assert_eq!(runs.len(), 2, "one extra round, then blocked");
+        for (n, r) in runs.iter().enumerate() {
+            assert_eq!(
+                (r.role.as_str(), r.outcome.as_str(), r.ok),
+                ("builder", "stalled", false)
+            );
+            assert_eq!(
+                r.note,
+                format!("the Claude CLI gave no output for 900 s (call {n})")
+            );
+        }
+        let prompts = sent(&prompts);
+        assert!(prompts[1].contains(&format!(
+            "{}: the Claude CLI gave no output for 900 s (call 0)",
+            detect::RETRY_STALLED
+        )));
+        all_distinct(&prompts);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_stall_once_is_rerouted_and_the_task_is_done() {
+        let (done, prompts, runs) = fails_once_then_works("pipe-stalled-once", |_| {
+            Err(CallError::Stalled(
+                "the Claude CLI did not finish in 3600 s".into(),
+            ))
+        })
+        .await;
+        assert_eq!(done.state, "done");
+        assert!(prompts[1].contains(detect::RETRY_STALLED));
+        let builder: Vec<&str> = runs.iter().map(|r| r.1.as_str()).collect();
+        assert_eq!(builder, ["stalled", "ok"]);
     }
 
     #[test]
@@ -3753,7 +4254,10 @@ mod tests {
                         && p.contains("Una calculadora de propinas")
                 );
                 std::fs::write(i.cwd.join("tip.cr"), format!("puts {n}\n")).unwrap();
-                Ok(built("ok", "Add the tip calculator"))
+                Ok(built(
+                    &format!("Wrote tip.cr, round {n}"),
+                    "Add the tip calculator",
+                ))
             }),
             Box::new(|_, _| approve()),
         );
@@ -3846,14 +4350,14 @@ mod tests {
         let mut worker = Scripted::new(
             Box::new(|n, i| {
                 std::fs::write(i.cwd.join("a.txt"), format!("{n}\n")).unwrap();
-                Ok(built("ok", "Add a"))
+                Ok(built(&format!("Wrote a.txt, round {n}"), "Add a"))
             }),
             Box::new(|_, _| approve()),
         );
-        worker.final_review = Box::new(|_, _| {
+        worker.final_review = Box::new(|n, _| {
             Ok(ReviewOut {
                 approve: false,
-                summary: "still wrong".into(),
+                summary: format!("still wrong in round {n}"),
                 ..Default::default()
             })
         });
@@ -3966,7 +4470,10 @@ mod tests {
                     "token = from the environment\n".to_owned()
                 };
                 std::fs::write(i.cwd.join("config.txt"), text).unwrap();
-                Ok(built("ok", "Read the token from the environment"))
+                Ok(built(
+                    &format!("Moved the token out, round {n}"),
+                    "Read the token from the environment",
+                ))
             }),
             Box::new(|_, _| panic!("small tasks skip the reviewer")),
         );
@@ -4397,7 +4904,7 @@ mod tests {
         let worker = Scripted::new(
             Box::new(|n, i| {
                 std::fs::write(i.cwd.join("tip.txt"), "15%").unwrap();
-                let mut b = built("Hecho", "Add the tip");
+                let mut b = built(&format!("Hecho {n}"), "Add the tip");
                 b.env.cost_usd = if n == 0 { 6.0 } else { 0.0 };
                 Ok(b)
             }),
