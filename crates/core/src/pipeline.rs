@@ -60,6 +60,8 @@ pub struct BuildInput {
     pub retry: Option<String>,
     /// The task was resumed after a restart since its last builder run: the worktree may hold an earlier attempt.
     pub resumed: bool,
+    /// What could not be installed in the worktree (npm dependencies), so the checks that need it are unavailable.
+    pub deps_note: Option<String>,
 }
 
 /// What the architect needs to plan one task.
@@ -730,6 +732,9 @@ pub fn build_prompt(i: &BuildInput) -> String {
     push_lessons(&mut p, &i.lessons);
     if !i.git {
         p.push_str("\nThis folder is not a Git repository: your changes are final as soon as you make them.\n");
+    }
+    if let Some(note) = &i.deps_note {
+        p.push_str(&format!("\n{note}\n"));
     }
     if !i.findings.is_empty() {
         p.push_str("\nFix these findings from the last review:\n");
@@ -1913,7 +1918,7 @@ impl PipelineStore for Sqlite {
 
 // ------------------------------------------------------------------------------------------------- Git
 
-async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut line = args.join(" ");
     if line.len() > 160 {
         line = format!("{}…", line.chars().take(160).collect::<String>());
@@ -2281,6 +2286,9 @@ pub struct Pipeline {
     pub procs: Procs,
     /// Where task worktrees live.
     pub worktrees: PathBuf,
+    /// The package managers that install a worktree's dependencies; None looks for them when a task starts
+    /// ([`crate::deps::Tools::find`]). A path that is not a file counts as not found.
+    pub deps: Option<crate::deps::Tools>,
 }
 
 impl Pipeline {
@@ -2291,7 +2299,14 @@ impl Pipeline {
             wake: Arc::default(),
             procs,
             worktrees,
+            deps: None,
         }
+    }
+
+    /// The same, with these package managers.
+    pub fn with_deps(mut self, tools: crate::deps::Tools) -> Self {
+        self.deps = Some(tools);
+        self
     }
 
     pub fn idle() -> Self {
@@ -3183,6 +3198,79 @@ async fn product_review<S: crate::api::Store>(
     Err(Stop::Waiting("product_head", Box::new(q)))
 }
 
+/// Install the JavaScript dependencies of the task's worktree ([`crate::deps`]), put what happened in its history
+/// and the core's log, and return what its builder must be told, if anything. Never fails the task.
+async fn install_deps<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    task: i64,
+    wt: &Path,
+    links: &[String],
+) -> Option<String> {
+    let tools = st
+        .pipeline
+        .deps
+        .clone()
+        .unwrap_or_else(crate::deps::Tools::find);
+    let skip: Vec<&str> = links.iter().filter_map(|r| clean_link(r)).collect();
+    // Next to the core's own log.
+    let logs = st
+        .pipeline
+        .worktrees
+        .parent()
+        .unwrap_or(&st.pipeline.worktrees)
+        .join("logs");
+    let reports = crate::deps::install_all(wt, &tools, &skip, &logs, task).await;
+    for r in &reports {
+        crate::steps::note(match &r.outcome {
+            crate::deps::Outcome::Installed => {
+                format!(
+                    "task {task}: JavaScript dependencies installed in {}",
+                    r.dir
+                )
+            }
+            crate::deps::Outcome::UpToDate => {
+                format!(
+                    "task {task}: JavaScript dependencies up to date in {}",
+                    r.dir
+                )
+            }
+            crate::deps::Outcome::Failed(why) => format!(
+                "task {task}: JavaScript dependencies not installed in {}: {}",
+                r.dir,
+                why.lines().next().unwrap_or_default()
+            ),
+        });
+    }
+    let (history, prompt) = crate::deps::notes(&reports);
+    // A failure already in the history since the last other event is not repeated on every pass.
+    let earlier: Vec<TaskEvent> = match st.store.task_events(task).await {
+        Ok(all) => all
+            .into_iter()
+            .rev()
+            .take_while(|e| e.kind.starts_with("deps"))
+            .collect(),
+        Err(e) => {
+            crate::steps::note(format!("task {task}: cannot read its history: {e}"));
+            Vec::new()
+        }
+    };
+    let mut wrote = false;
+    for (kind, note) in history {
+        if kind == "deps_failed" && earlier.iter().any(|e| e.kind == kind && e.note == note) {
+            continue;
+        }
+        match st.store.add_task_event(task, kind, &note).await {
+            Ok(_) => wrote = true,
+            Err(e) => crate::steps::note(format!("task {task}: cannot record a {kind} event: {e}")),
+        }
+    }
+    if wrote {
+        st.emit("tasks", project, json!({}));
+    }
+    prompt
+}
+
 async fn work<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     p: &Project,
@@ -3220,6 +3308,17 @@ async fn work<S: crate::api::Store>(
         (wt, branch)
     } else {
         (folder.clone(), String::new())
+    };
+    // The worktree's npm dependencies, before any agent: in the core, so no agent's idle clock runs meanwhile. Told
+    // once to every builder round.
+    let deps_note = if git {
+        let note = install_deps(st, task.project_id, task.id, &cwd, &links).await;
+        if let Some(stop) = halt(st, p.id, task.id).await {
+            return Err(stop);
+        }
+        note
+    } else {
+        None
     };
     let may_choose = setting(&eff, "tools.architect_may_choose")
         .as_bool()
@@ -3425,6 +3524,7 @@ async fn work<S: crate::api::Store>(
                 lessons: lessons.clone(),
                 retry: retry.take(),
                 resumed,
+                deps_note: deps_note.clone(),
             })
             .await;
         let (built, found) = match built {
@@ -4241,6 +4341,198 @@ mod tests {
             }
         }
         panic!("the task did not settle");
+    }
+
+    /// Per builder run: whether the panel had node_modules, and the deps note it was given.
+    type Seen = Arc<Mutex<Vec<(bool, Option<String>)>>>;
+
+    /// A builder that checks the worktree's panel install and says what its prompt told it.
+    fn deps_builder(seen: Seen) -> Scripted {
+        Scripted::new(
+            Box::new(move |_, i| {
+                let nm = i.cwd.join("ui/apps/panel/node_modules");
+                seen.lock()
+                    .unwrap()
+                    .push((nm.is_dir(), i.deps_note.clone()));
+                std::fs::write(i.cwd.join("tip.cr"), "puts 1\n").unwrap();
+                Ok(built("v0", "Add the tip calculator"))
+            }),
+            Box::new(|_, _| {
+                Ok(ReviewOut {
+                    approve: true,
+                    ..Default::default()
+                })
+            }),
+        )
+    }
+
+    /// [`setup`] for a project with a panel lockfile (unless `lock` is false) and this npm.
+    async fn deps_setup(
+        tag: &str,
+        worker: Scripted,
+        npm: PathBuf,
+        lock: bool,
+    ) -> (AppState<Sqlite>, PathBuf, i64, i64, PathBuf) {
+        let (mut st, repo, p, t, dir) = setup(tag, worker, "small").await;
+        if lock {
+            crate::deps::testing::package(&repo, "ui/apps/panel", "{\"lockfileVersion\":3}");
+            sh(&repo, &["add", "-A"]);
+            sh(&repo, &["commit", "-q", "-m", "Panel"]);
+        }
+        st.pipeline.deps = Some(crate::deps::Tools {
+            npm: Some(npm),
+            pnpm: None,
+        });
+        (st, repo, p, t, dir)
+    }
+
+    fn deps_events(events: &[TaskEvent]) -> Vec<(String, String)> {
+        events
+            .iter()
+            .filter(|e| e.kind.starts_with("deps"))
+            .map(|e| (e.kind.clone(), e.note.clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_panel_dependencies_are_installed_before_the_builder_starts() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (db, bin) = store("deps-ok-bin").await;
+        drop(db);
+        let npm = crate::deps::testing::fake_npm(&bin, 0);
+        let (st, repo, p, t, dir) =
+            deps_setup("deps-ok", deps_builder(seen.clone()), npm, true).await;
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "done");
+        assert_eq!(*seen.lock().unwrap(), vec![(true, None)]);
+        assert_eq!(crate::deps::testing::runs(&bin), 1);
+        let events = deps_events(&st.store.task_events(t).await.unwrap());
+        assert_eq!(
+            events,
+            vec![(
+                "deps".to_owned(),
+                "installed ui/apps/panel (npm ci)".to_owned()
+            )]
+        );
+        assert!(dir.join("logs").join("install-t1.log").is_file());
+        // The install never reaches the commit, nor the owner's working copy.
+        let files = sh(&repo, &["ls-tree", "-r", "--name-only", &done.branch]);
+        assert!(
+            files.contains("tip.cr") && !files.contains("node_modules"),
+            "{files}"
+        );
+        assert!(!repo.join("ui/apps/panel/node_modules").exists());
+
+        // The next pass over the same worktree, with the lockfile unchanged, runs nothing and says nothing.
+        let wt = st
+            .pipeline
+            .worktrees
+            .join(format!("p{p}"))
+            .join(format!("t{t}"));
+        assert_eq!(install_deps(&st, p, t, &wt, &[]).await, None);
+        assert_eq!(crate::deps::testing::runs(&bin), 1);
+        assert_eq!(
+            deps_events(&st.store.task_events(t).await.unwrap()).len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_install_is_in_the_history_and_the_prompt_and_the_task_goes_on() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (db, bin) = store("deps-fail-bin").await;
+        drop(db);
+        let npm = crate::deps::testing::fake_npm(&bin, 1);
+        let (st, _repo, p, t, _dir) =
+            deps_setup("deps-fail", deps_builder(seen.clone()), npm, true).await;
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "done", "the task is not failed by it");
+        let note = seen.lock().unwrap()[0]
+            .1
+            .clone()
+            .expect("the builder is told");
+        assert!(note.contains("could not be installed") && note.contains("exit code 1"));
+        assert!(note.contains("as unavailable") && note.contains("ui/apps/panel"));
+        let events = deps_events(&st.store.task_events(t).await.unwrap());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "deps_failed");
+        assert!(
+            events[0].1.starts_with(
+                "npm ci failed in ui/apps/panel (exit code 1); see logs/install-t1.log"
+            ),
+            "{}",
+            events[0].1
+        );
+        // Another pass tries again, but the same failure is not written twice in a row.
+        let wt = st
+            .pipeline
+            .worktrees
+            .join(format!("p{p}"))
+            .join(format!("t{t}"));
+        assert!(install_deps(&st, p, t, &wt, &[]).await.is_some());
+        assert_eq!(crate::deps::testing::runs(&bin), 2);
+        assert_eq!(
+            deps_events(&st.store.task_events(t).await.unwrap()).len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_npm_is_in_the_history_and_the_prompt() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (st, _repo, _p, t, _dir) = deps_setup(
+            "deps-none",
+            deps_builder(seen.clone()),
+            PathBuf::from("no-such-npm"),
+            true,
+        )
+        .await;
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "done");
+        let (installed, note) = seen.lock().unwrap()[0].clone();
+        assert!(!installed);
+        let note = note.unwrap();
+        assert!(note.contains("npm was not found") && note.contains("as unavailable"));
+        let events = deps_events(&st.store.task_events(t).await.unwrap());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "deps_failed");
+        assert!(events[0].1.starts_with("npm was not found"));
+    }
+
+    #[tokio::test]
+    async fn a_project_without_a_lockfile_installs_nothing() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (db, bin) = store("deps-nolock-bin").await;
+        drop(db);
+        let npm = crate::deps::testing::fake_npm(&bin, 0);
+        let (st, _repo, _p, t, _dir) =
+            deps_setup("deps-nolock", deps_builder(seen.clone()), npm, false).await;
+        assert_eq!(settle(&st, t).await.state, "done");
+        assert_eq!(*seen.lock().unwrap(), vec![(false, None)]);
+        assert_eq!(crate::deps::testing::runs(&bin), 0);
+        assert!(deps_events(&st.store.task_events(t).await.unwrap()).is_empty());
+    }
+
+    #[test]
+    fn the_builder_prompt_is_unchanged_without_a_deps_note() {
+        let mut i = BuildInput {
+            task: task("T"),
+            git: true,
+            findings: vec!["[major] fix the rounding".into()],
+            ..Default::default()
+        };
+        let plain = build_prompt(&i);
+        assert!(!plain.contains("could not be installed"));
+        i.deps_note = Some("The npm dependencies of ui/apps/panel could not be installed.".into());
+        let p = build_prompt(&i);
+        assert_eq!(
+            p.replace(
+                "\nThe npm dependencies of ui/apps/panel could not be installed.\n",
+                ""
+            ),
+            plain
+        );
+        assert!(p.find("could not be installed").unwrap() < p.find("fix the rounding").unwrap());
     }
 
     #[tokio::test]
