@@ -111,6 +111,10 @@ pub const DEPARTMENTS: &[&str] = &[
 /// The kinds of decision, for filtering.
 pub const DECISION_KINDS: &[&str] = &["product", "design", "technical", "process", "cost"];
 
+/// A point of the parity review against the first Murmuria: the owner answers and comments on each, and the
+/// answers are gathered into one recovery plan, so choosing one does not call the lead. Not offered to agents.
+pub const PARITY: &str = "parity";
+
 fn normal() -> String {
     "normal".into()
 }
@@ -495,7 +499,7 @@ pub(crate) async fn insert_decision(
     )
     .bind(project)
     .bind(d.title.trim())
-    .bind(if DECISION_KINDS.contains(&d.kind.as_str()) {
+    .bind(if DECISION_KINDS.contains(&d.kind.as_str()) || d.kind == PARITY {
         d.kind.as_str()
     } else {
         "product"
@@ -1124,7 +1128,8 @@ const SUMMARY: &str = "SELECT p.*,
   (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'blocked' AND t.blocked_by_decision IS NOT NULL) AS waiting,
   (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'blocked' AND t.blocked_by_decision IS NULL) AS blocked,
   (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'done') AS done,
-  (SELECT count(*) FROM decisions d WHERE d.project_id = p.id AND d.state <> 'decided') AS pending_decisions,
+  (SELECT count(*) FROM decisions d WHERE d.project_id = p.id AND d.state <> 'decided' AND d.kind <> 'parity')
+     AS pending_decisions,
   (SELECT count(*) FROM backlog b WHERE b.project_id = p.id AND b.state IN ('proposed', 'open', 'planned')) AS open_backlog,
   max(p.updated_at,
       coalesce((SELECT max(m.created_at) FROM messages m WHERE m.project_id = p.id), 0),

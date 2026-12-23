@@ -115,7 +115,10 @@ export function Decisions({ id }: { id: number }) {
   const tasks = useQuery({ queryKey: ["tasks", id], queryFn: () => api.tasks(id) });
   const backlog = useQuery({ queryKey: ["backlog", id], queryFn: () => api.backlog(id) });
   const [history, setHistory] = useState(false);
-  const chains = threads(q.data ?? []);
+  const all = threads(q.data ?? []);
+  // The parity review has its own section, so it never buries what is waiting for the owner.
+  const chains = all.filter((c) => c[0].kind !== "parity");
+  const parity = all.filter((c) => c[0].kind === "parity");
   const pending = waitingFirst(chains);
   const sent = chains.filter((c) => status(c[0]) === "sent");
   const taken = chains.filter((c) => status(c[0]) === "taken").sort((a, b) => b[0].updated_at - a[0].updated_at);
@@ -124,7 +127,7 @@ export function Decisions({ id }: { id: number }) {
   // An idea with its decision open already shows as that decision.
   const proposedIdeas = (backlog.data ?? []).filter((e) => e.state === "proposed" && !e.open_decision_id);
   const loading = q.isPending || tasks.isPending || backlog.isPending;
-  const nothing = pending.length + sent.length + proposedTasks.length + proposedIdeas.length === 0;
+  const nothing = pending.length + sent.length + proposedTasks.length + proposedIdeas.length + parity.length === 0;
   return (
     <div className="decisions">
       {!loading && nothing && (
@@ -143,6 +146,7 @@ export function Decisions({ id }: { id: number }) {
           </div>
         </section>
       )}
+      {parity.length > 0 && <Parity project={id} chains={parity} />}
       {(proposedTasks.length > 0 || proposedIdeas.length > 0) && (
         <Proposals project={id} tasks={proposedTasks} ideas={proposedIdeas} />
       )}
@@ -191,7 +195,11 @@ export function Decisions({ id }: { id: number }) {
 /** What a waiting decision can be answered with from its card: the recommendation, a no, or Murmuria's call. */
 export function quickAnswers(d: Decision): { accept?: DecisionOption; decline?: DecisionOption } {
   const accept = d.options.find((o) => o.recommended);
-  const decline = d.options.find((o) => o.effect === "dropped" && o !== accept);
+  const last = d.options[d.options.length - 1];
+  // A parity point's last option is to leave it as it is.
+  const decline =
+    d.options.find((o) => o.effect === "dropped" && o !== accept) ??
+    (d.kind === "parity" && last !== accept ? last : undefined);
   return { accept, decline };
 }
 
@@ -283,6 +291,51 @@ function PendingCard({ project, chain }: { project: number; chain: Decision[] })
         </Link>
       </div>
     </article>
+  );
+}
+
+/**
+ * The parity review against the first Murmuria: one point per feature, by area, each answered and commented on by
+ * the owner. The answers are gathered into one recovery plan.
+ */
+function Parity({ project, chains }: { project: number; chains: Decision[][] }) {
+  const done = chains.filter((c) => c[0].state !== "pending").length;
+  const areas = new Map<string, Decision[][]>();
+  for (const c of chains) {
+    const area = c[0].group_title || t("decisions.parity");
+    areas.set(area, [...(areas.get(area) ?? []), c]);
+  }
+  return (
+    <section className="decision-section parity">
+      <h3>
+        {t("decisions.parity")}{" "}
+        <span className="faint">{fmt("decisions.parityProgress", { done, n: chains.length })}</span>
+      </h3>
+      <p className="hint">{t("decisions.parityHint")}</p>
+      {[...areas].map(([area, list]) => {
+        const open = waitingFirst(list.filter((c) => c[0].state === "pending"));
+        const answered = list.filter((c) => c[0].state !== "pending");
+        return (
+          <div key={area} className="parity-area">
+            <h4>{area}</h4>
+            {open.length > 0 && (
+              <div className="decision-cards">
+                {open.map((c) => (
+                  <PendingCard key={c[0].id} project={project} chain={c} />
+                ))}
+              </div>
+            )}
+            {answered.length > 0 && (
+              <ul className="threads">
+                {answered.map((c) => (
+                  <Row key={c[0].id} project={project} chain={c} />
+                ))}
+              </ul>
+            )}
+          </div>
+        );
+      })}
+    </section>
   );
 }
 

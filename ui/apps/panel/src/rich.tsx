@@ -45,7 +45,7 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 1.2em 0; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); padding: 0.85rem 1rem; }
 .card > :first-child { margin-top: 0; } .card > :last-child { margin-bottom: 0; }
 .card.recommended { border-color: var(--accent); }
-.pill { display: inline-block; padding: 0.1em 0.6em; border-radius: 999px; font-size: 0.82em; background: var(--surface-2); color: var(--text-2); }
+.pill { display: inline-block; white-space: nowrap; padding: 0.1em 0.6em; border-radius: 999px; font-size: 0.82em; background: var(--surface-2); color: var(--text-2); }
 .pill.ok { background: var(--ok-soft); color: var(--ok); } .pill.warn { background: var(--warn-soft); color: var(--warn); }
 .pill.bad { background: var(--bad-soft); color: var(--bad); } .pill.info { background: var(--info-soft); color: var(--info); }
 .pill.accent { background: var(--accent-soft); color: var(--accent-text); }
@@ -117,7 +117,8 @@ function HtmlFrame({ html, title }: { html: string; title: string }) {
       className="rich-frame"
       title={title}
       // No scripts: same origin only lets the panel measure the report's height.
-      sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+      // A link with target="_top" opens a page of the panel itself, on the owner's click.
+      sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation"
       srcDoc={doc}
       style={{ height }}
     />

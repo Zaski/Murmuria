@@ -1710,7 +1710,9 @@ async fn choose<S: Store>(
         .release_blocked(d.id, &decided_text(&d))
         .await
         .map_err(database)?;
-    if released.is_empty() {
+    if d.kind == crate::work::PARITY {
+        // Gathered for the recovery plan: nobody is called for each answer.
+    } else if released.is_empty() {
         let label = d
             .options
             .iter()
@@ -3486,6 +3488,51 @@ mod tests {
             status("localhost.evil.example", None).await,
             StatusCode::FORBIDDEN
         );
+    }
+
+    #[tokio::test]
+    async fn a_parity_point_is_answered_without_calling_the_lead() {
+        let (db, dir) = store("api-parity").await;
+        let folder = dir.join("alpha");
+        std::fs::create_dir_all(&folder).unwrap();
+        let app = router(AppState::new(db, Arc::new(Silent)));
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha", "folder": folder.to_string_lossy()})),
+        )
+        .await;
+        let id = &p["id"];
+        let (status, d) = call(
+            &app,
+            "POST",
+            &format!("/api/projects/{id}/decisions"),
+            Some(json!({"title": "Local models", "kind": "parity", "group": "Models",
+                "options": [{"label": "Now", "recommended": true}, {"label": "Later"}, {"label": "Leave it"}]})),
+        )
+        .await;
+        assert_eq!(
+            (status, d["kind"].as_str()),
+            (StatusCode::CREATED, Some("parity"))
+        );
+        // Not urgent: it does not count as waiting for the owner in the project's badges.
+        let (_, all) = call(&app, "GET", "/api/projects", None).await;
+        assert_eq!(all[0]["pending_decisions"].as_i64(), Some(0));
+        let (status, chosen) = call(
+            &app,
+            "POST",
+            &format!("/api/decisions/{}/choose", d["id"]),
+            Some(json!({"option_id": d["options"][0]["id"]})),
+        )
+        .await;
+        assert_eq!(
+            (status, chosen["state"].as_str()),
+            (StatusCode::OK, Some("decided"))
+        );
+        // Nothing in the chat, so the lead has nothing to answer.
+        let (_, chat) = call(&app, "GET", &format!("/api/projects/{id}/messages"), None).await;
+        assert_eq!(chat["messages"].as_array().map(Vec::len), Some(0));
     }
 
     #[tokio::test]

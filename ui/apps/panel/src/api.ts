@@ -184,7 +184,7 @@ export type Decision = {
 
 export type BlockedTask = { task_id: number; title: string };
 
-export type DecisionKind = "product" | "design" | "technical" | "process" | "cost";
+export type DecisionKind = "product" | "design" | "technical" | "process" | "cost" | "parity";
 
 export type ProviderLimit = { provider: string; until: number; known: boolean; text: string; since: number };
 export type Spend = { used_usd: number; budget_usd: number; used_pct: number | null };

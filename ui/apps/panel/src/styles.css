@@ -503,6 +503,8 @@
   .filters { display: flex; gap: 0.35rem; flex-wrap: wrap; align-items: center; }
   .filters select { width: auto; min-height: 30px; padding: 0.2rem 0.6rem; border-radius: 999px; }
   .decision-section { display: grid; gap: 0.6rem; }
+  .parity-area { display: grid; gap: 0.5rem; margin-top: 0.4rem; }
+  .parity-area h4 { font-size: 0.9rem; font-weight: 650; color: var(--text-2); }
   .decision-section > h3 { font-size: 0.82rem; font-weight: 600; color: var(--text-2); display: flex; gap: 0.5rem; align-items: center; }
   .decision-section.yours > h3 { color: var(--warn); }
   .decision-section.ours > h3 { color: var(--info); }
