@@ -15,6 +15,7 @@ import { api } from "./api";
 import { chosenLang, lang } from "./i18n";
 import { ProjectView, type Tab } from "./Project";
 import { GlobalSettings } from "./Settings";
+import { HowItWorks } from "./HowItWorks";
 import "./styles.css";
 
 document.documentElement.lang = lang;
@@ -66,8 +67,9 @@ const docPage = createRoute({
   },
 });
 const settings = createRoute({ getParentRoute: () => root, path: "/settings", component: GlobalSettings });
+const how = createRoute({ getParentRoute: () => root, path: "/how", component: HowItWorks });
 
-const router = createRouter({ routeTree: root.addChildren([home, project, decisionPage, docPage, projectTab, settings]) });
+const router = createRouter({ routeTree: root.addChildren([home, project, decisionPage, docPage, projectTab, settings, how]) });
 
 declare module "@tanstack/react-router" {
   interface Register {

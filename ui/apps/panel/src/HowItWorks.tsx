@@ -1,0 +1,308 @@
+// "How Murmuria works": the whole company on one page, drawn rather than told. What can be read from the settings
+// (who is on, with which model and effort) is read, so the page stays true; what is planned but not built is marked.
+import { useQuery } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
+import { api } from "./api";
+import { Avatar } from "./Avatar";
+import { brain } from "./Board";
+import { lang, tx } from "./i18n";
+import { Icon, type IconName } from "./icons";
+import { DEPARTMENTS, deptName, type Role, roleName } from "./people";
+
+type Words = typeof ES;
+
+const ES = {
+  title: "Cómo funciona Murmuria",
+  lead: "Una empresa entera a tu servicio. Tú hablas con una sola voz, en tu idioma; detrás, un equipo de estorninos se reparte el trabajo y se coordina solo, como una murmuración al atardecer.",
+  who: "Quién es quién",
+  you: "Tú",
+  youDo: "Pides como te salga, decides lo importante y tienes siempre la última palabra.",
+  trinaDo: "La única voz: convierte lo que pides en tareas, te pregunta solo lo crítico y te cuenta cómo va.",
+  heads: "Jefes",
+  headsDo: "Conocen el porqué completo, preparan el encargo y revisan la entrega.",
+  starlings: "Estorninos",
+  starlingsDo: "Hacen el trabajo con un encargo concreto.",
+  path: "Cómo viaja una tarea",
+  pathHint: "Cada paso lo hace un estornino con su modelo y su esfuerzo. Si la revisión encuentra fallos, vuelve al builder con la lista: como mucho 3 rondas.",
+  small: "Las tareas pequeñas van directas: builder y vigía de secretos.",
+  off: "Apagado",
+  always: "Siempre activo",
+  rounds: "hasta 3 rondas",
+  lookoutDo: "Revisa cada cambio antes de guardarlo y de subirlo: ningún secreto sale.",
+  departments: "Departamentos",
+  departmentsHint: "Cada tarea lleva su departamento. La primera Murmuria tenía 14 bandadas, cada una con su guía; las que faltan están en el informe de paridad.",
+  planned: "Planeado",
+  missingFlocks: ["Investigación", "UI/UX", "Contenido y marketing", "Documentación", "Game design", "Mejora continua", "Servicios recurrentes", "Analítica"],
+  songs: "Canciones",
+  songsHint: "Una canción es un saber que se enseña a un estornino: Python, tono de marca, accesibilidad… El jefe elige cuáles lleva cada encargo, para no cargar contexto de más.",
+  songNow: "Vigía de secretos, en todas las tareas",
+  songLibrary: "Biblioteca de canciones elegidas por encargo",
+  models: "Modelos",
+  modelsHint: "Cada papel trabaja con un modelo y un esfuerzo; los cambias en Ajustes.",
+  modelsCloud: "Claude: Fable, Opus, Sonnet y Haiku",
+  modelsLocal: "Modelos locales en tu PC (llama.cpp, Ollama, LM Studio)",
+  modelsOther: "Otros proveedores (OpenAI, Gemini, Grok, OpenRouter…)",
+  boards: "Los tableros",
+  boardsHint: "El equipo se comunica por los tableros, no pasándose todo de mano en mano.",
+  board: [
+    ["chat", "Trina", "Tu conversación con el equipo."],
+    ["board", "Tablero", "Las tareas, por estado y departamento."],
+    ["decisions", "Decisiones", "Lo que necesita tu respuesta y lo que el equipo decidió solo."],
+    ["ideas", "Backlog", "Ideas, mejoras y fallos conocidos; tú y el equipo proponéis."],
+    ["docs", "Docs", "Máximas, reglas e informes; el equipo los recibe en cada tarea."],
+    ["gauge", "Uso", "Cuánto cuesta cada tarea y cuánto queda de cada tope."],
+  ] as [IconName, string, string][],
+  decide: "Tú decides",
+  decideItems: [
+    ["Piloto automático", "El equipo decide lo que le toca, te lo cuenta y sigue. En manual, las tareas esperan tu visto bueno."],
+    ["Topes de uso en tres capas", "Global, por proyecto y temporales (por ejemplo, un reset gratis)."],
+    ["Botón del pánico", "Congela todo; una segunda pulsación lo para. También en la bandeja."],
+    ["Tu PC es tuyo", "Siempre queda una reserva de memoria para ti."],
+  ],
+  plannedNote: "Lo marcado como planeado está en Decisiones, sección Paridad, para que decidas cuándo se recupera.",
+  toParity: "Ver la paridad",
+};
+
+const EN: Words = {
+  ...ES,
+  title: "How Murmuria works",
+  lead: "A whole company at your service. You talk to one voice, in your language; behind it, a team of starlings shares out the work and coordinates itself, like a murmuration at dusk.",
+  who: "Who is who",
+  you: "You",
+  youDo: "Ask however it comes out, decide what matters and always have the last word.",
+  trinaDo: "The one voice: turns what you ask into tasks, asks you only what is critical and tells you how it goes.",
+  heads: "Heads",
+  headsDo: "Know the whole why, prepare the brief and review the delivery.",
+  starlings: "Starlings",
+  starlingsDo: "Do the work from a concrete brief.",
+  path: "How a task travels",
+  pathHint: "Each step is a starling with its model and effort. If the review finds faults, it goes back to the builder with the list: 3 rounds at most.",
+  small: "Small tasks go straight through: builder and secrets lookout.",
+  off: "Off",
+  always: "Always on",
+  rounds: "up to 3 rounds",
+  lookoutDo: "Checks every change before it is saved and pushed: no secret gets out.",
+  departments: "Departments",
+  departmentsHint: "Every task carries its department. The first Murmuria had 14 flocks, each with its guide; the missing ones are in the parity report.",
+  planned: "Planned",
+  missingFlocks: ["Research", "UI/UX", "Content and marketing", "Documentation", "Game design", "Continuous improvement", "Recurring services", "Analytics"],
+  songs: "Songs",
+  songsHint: "A song is know-how taught to a starling: Python, brand tone, accessibility… The head picks which ones each brief carries, so no context is loaded for nothing.",
+  songNow: "Secrets lookout, on every task",
+  songLibrary: "A library of songs picked per brief",
+  models: "Models",
+  modelsHint: "Each role works with a model and an effort; change them in Settings.",
+  modelsCloud: "Claude: Fable, Opus, Sonnet and Haiku",
+  modelsLocal: "Local models on your PC (llama.cpp, Ollama, LM Studio)",
+  modelsOther: "Other providers (OpenAI, Gemini, Grok, OpenRouter…)",
+  boards: "The boards",
+  boardsHint: "The team talks through the boards instead of handing everything down the line.",
+  board: [
+    ["chat", "Trina", "Your conversation with the team."],
+    ["board", "Board", "The tasks, by state and department."],
+    ["decisions", "Decisions", "What needs your answer and what the team decided alone."],
+    ["ideas", "Backlog", "Ideas, improvements and known bugs; you and the team propose."],
+    ["docs", "Docs", "Maxims, rules and reports; the team gets them with every task."],
+    ["gauge", "Usage", "What each task costs and how much is left of each cap."],
+  ],
+  decide: "You decide",
+  decideItems: [
+    ["Autopilot", "The team decides its share, tells you and goes on. In manual, tasks wait for your go-ahead."],
+    ["Usage caps in three layers", "Global, per project and temporary (a free reset, for example)."],
+    ["Panic button", "Freezes everything; a second press stops it. Also in the tray."],
+    ["Your PC is yours", "A memory reserve is always left for you."],
+  ],
+  plannedNote: "What is marked planned is in Decisions, Parity section, for you to decide when it comes back.",
+  toParity: "See parity",
+};
+
+const PATH: Role[] = ["product_head", "architect", "briefer", "builder", "lookout", "reviewer", "final_reviewer", "coach"];
+const SWITCHABLE = new Set<Role>(["product_head", "architect", "briefer", "final_reviewer", "coach"]);
+
+/** A murmuration drawn as marks along two crossing curves: the house's picture of a team that moves as one. */
+function Flock() {
+  // A fixed sequence, so the flock is the same on every visit: dense in two lobes, thinning at the edges.
+  let seed = 7;
+  const next = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+  const birds = Array.from({ length: 70 }, (_, i) => {
+    const t = next() * Math.PI * 2;
+    const k = Math.sqrt(next());
+    const lobe = Math.cos(t) * 150;
+    const x = 200 + lobe * k + Math.sin(t * 3) * 12;
+    const y = 62 + Math.sin(t * 2) * 34 * k - (lobe / 150) * 14;
+    const r = 1.9 + (1 - k) * 1.7;
+    return <path key={i} d={`M${(x - 4 * r).toFixed(1)} ${y.toFixed(1)} q${2 * r} ${-2.4 * r} ${4 * r} 0 q${2 * r} ${-2.4 * r} ${4 * r} 0`} />;
+  });
+  return (
+    <svg className="how-flock" viewBox="0 0 400 120" aria-hidden="true">
+      {birds}
+    </svg>
+  );
+}
+
+function Planned({ w }: { w: Words }) {
+  return <span className="chip planned">{w.planned}</span>;
+}
+
+export function HowItWorks() {
+  const w = lang === "es" ? ES : EN;
+  const settings = useQuery({ queryKey: ["settings", "global"], queryFn: () => api.settings() });
+  // The parity review lives in a project: the first one that has it, Murmuria's own.
+  const projects = useQuery({ queryKey: ["projects"], queryFn: () => api.projects() });
+  const home = projects.data?.[0]?.id;
+  const get = (key: string) => settings.data?.find((s) => s.key === key)?.value;
+  const on = (r: Role) => !SWITCHABLE.has(r) || get(`${r}.enabled`) !== false;
+  const model = (r: Role) => {
+    const m = get(`${r}.model`);
+    return typeof m === "string" ? brain(m, String(get(`${r}.effort`) ?? "")) : null;
+  };
+  const step = (r: Role) => (
+    <li key={r} className={`how-step${on(r) ? "" : " off"}`}>
+      <Avatar role={r} size={30} />
+      <strong>{roleName(r)}</strong>
+      <span className="muted">{r === "lookout" ? w.lookoutDo : tx(`team.does.${r}`)}</span>
+      <span className="faint">{on(r) ? (model(r) ?? w.always) : w.off}</span>
+    </li>
+  );
+  return (
+    <section className="how">
+      <header className="how-hero">
+        <div>
+          <h1>{w.title}</h1>
+          <p className="lead-line">{w.lead}</p>
+        </div>
+        <Flock />
+      </header>
+
+      <section className="how-card">
+        <h2>{w.who}</h2>
+        <ol className="how-chain">
+          <li>
+            <span className="how-you" aria-hidden="true">
+              <Icon name="hand" size={18} />
+            </span>
+            <strong>{w.you}</strong>
+            <span className="muted">{w.youDo}</span>
+          </li>
+          <li>
+            <Avatar role="lead" size={34} />
+            <strong>Trina</strong>
+            <span className="muted">{w.trinaDo}</span>
+            <span className="faint">{model("lead")}</span>
+          </li>
+          <li>
+            <span className="how-pair">
+              <Avatar role="product_head" size={28} />
+              <Avatar role="architect" size={28} />
+            </span>
+            <strong>{w.heads}</strong>
+            <span className="muted">{w.headsDo}</span>
+          </li>
+          <li>
+            <span className="how-pair">
+              <Avatar role="briefer" size={28} />
+              <Avatar role="builder" size={28} />
+              <Avatar role="reviewer" size={28} />
+            </span>
+            <strong>{w.starlings}</strong>
+            <span className="muted">{w.starlingsDo}</span>
+          </li>
+        </ol>
+      </section>
+
+      <section className="how-card">
+        <h2>{w.path}</h2>
+        <p className="hint">{w.pathHint}</p>
+        <ol className="how-path">{PATH.map(step)}</ol>
+        <p className="faint how-loop">
+          <Icon name="retry" size={15} /> {roleName("reviewer")} → {roleName("builder")}: {w.rounds}. {w.small}
+        </p>
+      </section>
+
+      <div className="how-grid">
+        <section className="how-card">
+          <h2>{w.departments}</h2>
+          <p className="hint">{w.departmentsHint}</p>
+          <div className="chips">
+            {DEPARTMENTS.map((d) => (
+              <span key={d} className="chip">
+                {deptName(d)}
+              </span>
+            ))}
+            {w.missingFlocks.map((d) => (
+              <span key={d} className="chip planned">
+                {d}
+              </span>
+            ))}
+          </div>
+        </section>
+
+        <section className="how-card">
+          <h2>{w.songs}</h2>
+          <p className="hint">{w.songsHint}</p>
+          <ul className="how-list">
+            <li>
+              <Icon name="song" size={16} /> {w.songNow}
+            </li>
+            <li>
+              <Icon name="song" size={16} /> {w.songLibrary} <Planned w={w} />
+            </li>
+          </ul>
+        </section>
+
+        <section className="how-card">
+          <h2>{w.models}</h2>
+          <p className="hint">{w.modelsHint}</p>
+          <ul className="how-list">
+            <li>
+              <Icon name="sparkle" size={16} /> {w.modelsCloud}
+            </li>
+            <li>
+              <Icon name="layers" size={16} /> {w.modelsLocal} <Planned w={w} />
+            </li>
+            <li>
+              <Icon name="open" size={16} /> {w.modelsOther} <Planned w={w} />
+            </li>
+          </ul>
+        </section>
+
+        <section className="how-card">
+          <h2>{w.decide}</h2>
+          <ul className="how-list">
+            {w.decideItems.map(([a, b]) => (
+              <li key={a}>
+                <Icon name="check" size={16} />
+                <span>
+                  <strong>{a}</strong> <span className="muted">{b}</span>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      </div>
+
+      <section className="how-card">
+        <h2>{w.boards}</h2>
+        <p className="hint">{w.boardsHint}</p>
+        <div className="how-boards">
+          {w.board.map(([icon, name, what]) => (
+            <div key={name} className="how-board">
+              <Icon name={icon} size={20} />
+              <strong>{name}</strong>
+              <span className="muted">{what}</span>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <p className="hint how-foot">
+        {w.plannedNote}{" "}
+        {home !== undefined && (
+          <Link to="/p/$projectId/$tab" params={{ projectId: String(home), tab: "decisions" }} className="link-btn">
+            {w.toParity} <Icon name="arrow" size={15} />
+          </Link>
+        )}
+      </p>
+    </section>
+  );
+}

@@ -301,7 +301,8 @@ function PendingCard({ project, chain }: { project: number; chain: Decision[] })
 function Parity({ project, chains }: { project: number; chains: Decision[][] }) {
   const done = chains.filter((c) => c[0].state !== "pending").length;
   const areas = new Map<string, Decision[][]>();
-  for (const c of chains) {
+  // In the order the review was written: its areas and points read top to bottom.
+  for (const c of [...chains].sort((x, y) => x[0].id - y[0].id)) {
     const area = c[0].group_title || t("decisions.parity");
     areas.set(area, [...(areas.get(area) ?? []), c]);
   }

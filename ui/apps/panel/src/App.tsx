@@ -82,6 +82,10 @@ function TopBar({ usage, nav, onNav }: { usage?: Usage; nav: boolean; onNav: () 
       <div className="top-actions">
         <ThemePick />
         <Panic />
+        <Link to="/how" className="nav-link" activeProps={{ className: "nav-link active" }} title={t("app.how")}>
+          <Icon name="layers" size={18} />
+          <span className="label">{t("app.how")}</span>
+        </Link>
         <Link to="/settings" className="nav-link" activeProps={{ className: "nav-link active" }}>
           <Icon name="settings" size={18} />
           <span className="label">{t("app.settings")}</span>
