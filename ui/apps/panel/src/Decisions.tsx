@@ -161,10 +161,15 @@ function PendingCard({ project, chain }: { project: number; chain: Decision[] })
       {d.options.length > 0 && (
         <ul className="option-preview">
           {d.options.map((o) => (
-            <li key={o.id} className={o.recommended ? "recommended" : ""}>
-              {o.recommended ? <Icon name="star" size={14} /> : <span className="dot" />}
+            <li key={o.id} className={o.recommended ? "recommended" : ""} title={o.recommended ? t("decisions.recommended") : undefined}>
+              {o.recommended ? (
+                <span role="img" aria-label={t("decisions.recommended")}>
+                  <Icon name="star" size={14} />
+                </span>
+              ) : (
+                <span className="dot" />
+              )}
               <span>{o.label}</span>
-              {o.recommended && <span className="faint">{t("decisions.recommended")}</span>}
             </li>
           ))}
         </ul>

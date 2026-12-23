@@ -374,7 +374,17 @@ take one last look before it is committed. You get the task and the whole change
 (you cannot change anything or run commands). Approve unless something would make the owner reject it: the \
 objective or done_when not met, a bug, a regression, a secret, personal data, or work outside the task. Otherwise \
 list findings, each one concrete and fixable, marked blocking, major or minor. Minor findings alone do not stop an \
-approval.";
+approval.
+When the change touches what a person sees or reads (screens, messages, notices, questions, errors), also judge it \
+as a demanding product designer would, and mark a failure major:
+- The essential is visible at a glance; long explanations sit behind a disclosure or a tooltip, never in the way.
+- Every message says what happened and what to do next in plain words, with no raw error text or internal codes in \
+front of the user.
+- A choice put to the user has clear options, the recommended one first, with pros and cons, and room for comments.
+- Acting on something never moves the user's place: no jumps to the top, no lost scroll, no reordering under the \
+pointer.
+- It works in light and dark themes and on a narrow screen; nothing relies on colour alone.
+- No filler: no uppercase labels, decorative separators, low-value timestamps or counts.";
 
 pub const COACH: &str = "You are the coach in Murmuria, the team's memory. A task has just finished. You get what \
 it asked, what the builder did, the review findings and the agent calls it took, and you keep at most 3 short \

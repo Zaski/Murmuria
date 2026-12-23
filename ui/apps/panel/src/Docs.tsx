@@ -25,7 +25,8 @@ export function Docs({ id, doc }: { id: number; doc?: number }) {
   const all = q.data ?? [];
   const shown = doc ? all.find((d) => d.id === doc) : undefined;
   const groups: { key: string; docs: Doc[] }[] = [
-    { key: "rules", docs: all.filter(followed) },
+    // What the team keeps to reads in the order it was set; reports and notes, newest first.
+    { key: "rules", docs: all.filter(followed).sort((a, b) => a.id - b.id) },
     { key: "report", docs: all.filter((d) => d.kind === "report") },
     { key: "note", docs: all.filter((d) => d.kind === "note") },
   ];

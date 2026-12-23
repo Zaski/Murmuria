@@ -13,7 +13,8 @@ export type Role =
   | "final_reviewer"
   | "lookout"
   | "coach"
-  | "user";
+  | "user"
+  | "claude";
 
 /** A role's colour (a hue for oklch) and the mark shown in its avatar. */
 export const ROLES: Record<Role, { hue: number; mark: string }> = {
@@ -26,6 +27,7 @@ export const ROLES: Record<Role, { hue: number; mark: string }> = {
   lookout: { hue: 330, mark: "V" },
   coach: { hue: 80, mark: "M" },
   user: { hue: 265, mark: "" },
+  claude: { hue: 35, mark: "" },
 };
 
 export const DEPARTMENTS = [
