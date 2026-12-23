@@ -33,8 +33,76 @@ pub async fn open(path: &Path) -> Result<SqlitePool, sqlx::Error> {
         .max_connections(8)
         .connect_with(options)
         .await?;
+    if let Some(dir) = path.parent() {
+        backup_before_migrations(&pool, &dir.join("backups")).await?;
+    }
     MIGRATOR.run(&pool).await?;
     Ok(pool)
+}
+
+/// How many copies made before a migration are kept; older ones are removed.
+const BACKUPS_KEPT: usize = 5;
+
+/// Copy the database to `dir` when it has data and a migration is about to change it, so an update that goes
+/// wrong never costs the owner their history. A new, empty database is not copied. Returns the copy's path.
+pub async fn backup_before_migrations(
+    pool: &SqlitePool,
+    dir: &Path,
+) -> Result<Option<std::path::PathBuf>, sqlx::Error> {
+    let has_table: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !has_table {
+        return Ok(None);
+    }
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success = 1")
+            .fetch_all(pool)
+            .await?;
+    if applied.is_empty() {
+        return Ok(None);
+    }
+    let Some(next) = MIGRATOR
+        .iter()
+        .map(|m| m.version)
+        .filter(|v| !applied.contains(v))
+        .max()
+    else {
+        return Ok(None);
+    };
+    std::fs::create_dir_all(dir).map_err(sqlx::Error::Io)?;
+    let stamp = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S");
+    let file = dir.join(format!("murmuria-{stamp}-before-{next:04}.db"));
+    // `VACUUM INTO` writes a consistent copy even while the database is in WAL mode.
+    sqlx::query("VACUUM INTO ?")
+        .bind(file.to_string_lossy().to_string())
+        .execute(pool)
+        .await?;
+    prune_backups(dir, BACKUPS_KEPT);
+    Ok(Some(file))
+}
+
+/// Keep the `keep` newest copies in `dir` (their names sort by time) and remove the rest.
+fn prune_backups(dir: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut copies: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("murmuria-") && n.ends_with(".db"))
+        })
+        .collect();
+    copies.sort();
+    let extra = copies.len().saturating_sub(keep);
+    for old in copies.into_iter().take(extra) {
+        let _ = std::fs::remove_file(old);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
@@ -449,5 +517,64 @@ pub mod tests {
         );
         db.pool.close().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_database_with_history_is_copied_before_a_migration_changes_it() {
+        let dir = temp_dir("backup");
+        let pool = open(&dir.join("murmuria.db")).await.expect("open");
+        let backups = dir.join("backups");
+        // Up to date: nothing to copy, and a new database was never copied either.
+        assert_eq!(
+            backup_before_migrations(&pool, &backups).await.unwrap(),
+            None
+        );
+        assert!(!backups.exists());
+
+        // The last migration looks pending again.
+        let last = MIGRATOR.iter().map(|m| m.version).max().unwrap();
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = ?")
+            .bind(last)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let copy = backup_before_migrations(&pool, &backups)
+            .await
+            .unwrap()
+            .expect("a copy");
+        let name = copy.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.ends_with(&format!("-before-{last:04}.db")), "{name}");
+        let copied = SqlitePool::connect_with(SqliteConnectOptions::new().filename(&copy))
+            .await
+            .unwrap();
+        let tables: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE name = 'projects'")
+                .fetch_one(&copied)
+                .await
+                .unwrap();
+        assert_eq!(tables, 1);
+    }
+
+    #[test]
+    fn only_the_newest_copies_are_kept() {
+        let dir = temp_dir("prune");
+        for day in 1..=7 {
+            std::fs::write(
+                dir.join(format!("murmuria-202612{day:02}-000000-before-0013.db")),
+                "x",
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.join("notes.txt"), "keep me").unwrap();
+        prune_backups(&dir, 5);
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        left.sort();
+        assert_eq!(left.len(), 6);
+        assert_eq!(left[0], "murmuria-20261203-000000-before-0013.db");
+        assert!(left.contains(&"notes.txt".to_string()));
     }
 }
