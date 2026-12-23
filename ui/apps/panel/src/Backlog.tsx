@@ -1,6 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { type ReactNode, useState } from "react";
 import { api, type BacklogEntry, type BacklogKind, type BacklogState } from "./api";
+import { decisionRequest, entryActions } from "./backlogDecision";
 import { commentText, oldestFirst } from "./comments";
 import { ago, fmt, t, tx } from "./i18n";
 import { Icon, type IconName } from "./icons";
@@ -121,8 +123,39 @@ function NewEntry({ id }: { id: number }) {
   );
 }
 
+/** Opens the decision on a proposed entry (or the one already open) and goes to it. */
+export function useDecideBacklog() {
+  const client = useQueryClient();
+  const navigate = useNavigate();
+  return useMutation({
+    mutationFn: (e: BacklogEntry) => api.decideBacklog(e.id, decisionRequest(e, tx)),
+    onSuccess: (d) => {
+      for (const key of ["backlog", "decisions"]) client.invalidateQueries({ queryKey: [key, d.project_id] });
+      client.invalidateQueries({ queryKey: ["projects"] });
+      navigate({
+        to: "/p/$projectId/decisions/$decisionId",
+        params: { projectId: String(d.project_id), decisionId: String(d.id) },
+      });
+    },
+  });
+}
+
+/** A link to one of the project's decisions. */
+function ToDecision({ project, id, className, children }: { project: number; id: number; className: string; children: ReactNode }) {
+  return (
+    <Link
+      to="/p/$projectId/decisions/$decisionId"
+      params={{ projectId: String(project), decisionId: String(id) }}
+      className={className}
+    >
+      {children}
+    </Link>
+  );
+}
+
 function Entry({ e, onClosed, settled }: { e: BacklogEntry; onClosed: () => void; settled: boolean }) {
   const client = useQueryClient();
+  const decide = useDecideBacklog();
   const set = useMutation({
     mutationFn: (state: BacklogState) => api.updateBacklog(e.id, { state }),
     onMutate: async (state) => {
@@ -136,18 +169,14 @@ function Entry({ e, onClosed, settled }: { e: BacklogEntry; onClosed: () => void
       client.invalidateQueries({ queryKey: ["projects"] });
     },
   });
-  const actions: [BacklogState, string][] = closed(e)
-    ? [["open", settled ? t("backlog.undo") : t("backlog.reopen")]]
-    : e.state === "proposed"
-      ? [
-          ["open", t("backlog.accept")],
-          ["dropped", t("backlog.drop")],
-        ]
-      : [
-        ...(e.state === "open" ? ([["planned", t("backlog.plan")]] as [BacklogState, string][]) : []),
-        ["done", t("backlog.markDone")],
-          ["dropped", t("backlog.drop")],
-        ];
+  const can = entryActions(e);
+  const label: Record<BacklogState, string> = {
+    proposed: "",
+    open: settled ? t("backlog.undo") : t("backlog.reopen"),
+    planned: t("backlog.plan"),
+    done: t("backlog.markDone"),
+    dropped: t("backlog.drop"),
+  };
   const author = e.author === "user" || e.author === "lead" ? tx(`author.${e.author}`) : e.author;
   return (
     <article className={`card entry ${e.state} ${settled ? "settled" : ""}`}>
@@ -170,14 +199,29 @@ function Entry({ e, onClosed, settled }: { e: BacklogEntry; onClosed: () => void
           {fmt("backlog.byWhen", { who: author, when: ago(e.created_at) })}
         </span>
         <span className="actions">
-          {actions.map(([s, label], i) => (
+          {can.last !== null && (
+            <ToDecision project={e.project_id} id={can.last} className="link-btn">
+              {t("backlog.seeDecision")}
+            </ToDecision>
+          )}
+          {can.open !== null && (
+            <ToDecision project={e.project_id} id={can.open} className="button small">
+              <Icon name="question" size={15} /> {t("backlog.openDecision")} <Icon name="arrow" size={15} />
+            </ToDecision>
+          )}
+          {can.decide && (
+            <button className="small" title={t("backlog.decideHint")} disabled={decide.isPending} onClick={() => decide.mutate(e)}>
+              {t("backlog.decide")} <Icon name="arrow" size={15} />
+            </button>
+          )}
+          {can.states.map((s, i) => (
             <button
               key={s}
               className={`small ${i > 0 || s === "dropped" ? "ghost" : ""}`}
               disabled={set.isPending}
               onClick={() => set.mutate(s)}
             >
-              {label}
+              {label[s]}
             </button>
           ))}
         </span>

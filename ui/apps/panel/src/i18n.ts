@@ -64,7 +64,31 @@ const es = {
   "backlog.state.planned": "Planificada",
   "backlog.state.done": "Hecha",
   "backlog.state.dropped": "Descartada",
-  "backlog.accept": "Aceptar",
+  "backlog.decide": "Decidir",
+  "backlog.decideHint": "Aceptarla o descartarla es una decisión: queda el motivo",
+  "backlog.openDecision": "Decisión abierta",
+  "backlog.seeDecision": "Ver decisión",
+  "backlogDecision.title": "¿Qué hacemos con «{title}»?",
+  "backlogDecision.group": "Ideas y pendientes",
+  "backlogDecision.summary": "Si entra en el plan del equipo, se descarta o espera a otro momento.",
+  "backlogDecision.recommendation":
+    "Si alguien la propuso es porque aporta algo; aceptarla la deja planificada y luego puedes cambiarla.",
+  "backlogDecision.accept": "Aceptar",
+  "backlogDecision.accept.summary": "Pasa a planificada.",
+  "backlogDecision.accept.pros": "Queda en el plan; Trina la tiene en cuenta al repartir el trabajo",
+  "backlogDecision.accept.cons": "Suma trabajo y uso al proyecto",
+  "backlogDecision.drop": "Descartar",
+  "backlogDecision.drop.summary": "Se cierra, con el motivo guardado.",
+  "backlogDecision.drop.pros": "La lista queda más limpia; el motivo queda en esta decisión",
+  "backlogDecision.drop.cons": "Si vuelve a hacer falta, hay que reabrirla",
+  "backlogDecision.later": "Dejar para más tarde",
+  "backlogDecision.later.summary": "Sigue propuesta y la decides otro día.",
+  "backlogDecision.later.pros": "No te comprometes ahora; puedes comentarla antes de decidir",
+  "backlogDecision.later.cons": "Sigue pendiente en Ideas y pendientes",
+  "backlogDecision.trigger": "Cuándo revisarlo",
+  "backlogDecision.comments": "Comentarios",
+  "backlogDecision.you": "Tú",
+  "backlogDecision.from": "Sale de Ideas y pendientes: «{title}»",
   "backlog.drop": "Descartar",
   "backlog.plan": "Planificar",
   "backlog.markDone": "Hecha",
@@ -393,7 +417,6 @@ const es = {
   "decisions.whatItDoes": "Qué haría",
   "decisions.whatItIs": "De qué va",
   "decisions.notNow": "Ahora no",
-  "decisions.keepIdea": "Guardar en ideas",
   "decisions.answeredFree": "Respondida",
   "decisions.gone": "Esta decisión ya no está.",
   "decisions.youChose": "Elegiste «{label}»",
@@ -502,7 +525,31 @@ const en: Record<Key, string> = {
   "backlog.state.planned": "Planned",
   "backlog.state.done": "Done",
   "backlog.state.dropped": "Dropped",
-  "backlog.accept": "Accept",
+  "backlog.decide": "Decide",
+  "backlog.decideHint": "Accepting or dropping it is a decision: the reason stays",
+  "backlog.openDecision": "Open decision",
+  "backlog.seeDecision": "See decision",
+  "backlogDecision.title": "What do we do with “{title}”?",
+  "backlogDecision.group": "Backlog",
+  "backlogDecision.summary": "Whether it goes into the team's plan, is dropped or waits for another time.",
+  "backlogDecision.recommendation":
+    "Someone proposed it because it adds something; accepting it plans it, and you can change that later.",
+  "backlogDecision.accept": "Accept",
+  "backlogDecision.accept.summary": "It becomes planned.",
+  "backlogDecision.accept.pros": "It is in the plan; Trina counts it when sharing out the work",
+  "backlogDecision.accept.cons": "Adds work and usage to the project",
+  "backlogDecision.drop": "Drop",
+  "backlogDecision.drop.summary": "It is closed, with the reason kept.",
+  "backlogDecision.drop.pros": "A cleaner list; the reason stays in this decision",
+  "backlogDecision.drop.cons": "If it is needed again, it must be reopened",
+  "backlogDecision.later": "Leave it for later",
+  "backlogDecision.later.summary": "It stays proposed and you decide another day.",
+  "backlogDecision.later.pros": "No commitment now; you can comment on it before deciding",
+  "backlogDecision.later.cons": "It stays pending in the backlog",
+  "backlogDecision.trigger": "When to revisit",
+  "backlogDecision.comments": "Comments",
+  "backlogDecision.you": "You",
+  "backlogDecision.from": "From the backlog: “{title}”",
   "backlog.drop": "Drop",
   "backlog.plan": "Plan",
   "backlog.markDone": "Done",
@@ -831,7 +878,6 @@ const en: Record<Key, string> = {
   "decisions.whatItDoes": "What it would do",
   "decisions.whatItIs": "What it is about",
   "decisions.notNow": "Not now",
-  "decisions.keepIdea": "Keep in ideas",
   "decisions.answeredFree": "Answered",
   "decisions.gone": "This decision is gone.",
   "decisions.youChose": "You chose “{label}”",
@@ -900,6 +946,11 @@ export function tx(key: string): string {
 /** A counted sentence: `<key>.one` for one, `<key>.other` for any other number, with {n} filled in. */
 export function count(key: string, n: number, vars: Record<string, string | number> = {}): string {
   return fmt(`${key}.${n === 1 ? "one" : "other"}`, { ...vars, n });
+}
+
+/** A word in a given language, whatever the panel shows: for texts sent to the core, and for tests. */
+export function txIn(l: "es" | "en", key: string): string {
+  return ((l === "es" ? es : en) as Record<string, string>)[key] ?? key;
 }
 
 /** A sentence with {placeholders} filled in. */

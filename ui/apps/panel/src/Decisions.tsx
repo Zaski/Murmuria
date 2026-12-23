@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { api, type BacklogEntry, type Decision, type DecisionOption, type Task } from "./api";
 import { Avatar } from "./Avatar";
+import { useDecideBacklog } from "./Backlog";
 import { ago, fmt, t } from "./i18n";
 import { Icon } from "./icons";
 import { ROLES, type Role, roleName } from "./people";
@@ -65,7 +66,8 @@ export function Decisions({ id }: { id: number }) {
   const taken = chains.filter((c) => status(c[0]) === "taken").sort((a, b) => b[0].updated_at - a[0].updated_at);
   const decided = chains.filter((c) => status(c[0]) === "decided").sort((a, b) => b[0].updated_at - a[0].updated_at);
   const proposedTasks = (tasks.data ?? []).filter(isProposed);
-  const proposedIdeas = (backlog.data ?? []).filter((e) => e.state === "proposed");
+  // An idea with its decision open already shows as that decision.
+  const proposedIdeas = (backlog.data ?? []).filter((e) => e.state === "proposed" && !e.open_decision_id);
   const loading = q.isPending || tasks.isPending || backlog.isPending;
   const nothing = pending.length + sent.length + proposedTasks.length + proposedIdeas.length === 0;
   return (
@@ -193,10 +195,7 @@ function Proposals({ project, tasks, ideas }: { project: number; tasks: Task[]; 
   };
   const approve = useMutation({ mutationFn: (task: number) => api.approveTask(task), onSettled: refresh });
   const reject = useMutation({ mutationFn: (task: number) => api.setTaskState(task, "cancelled"), onSettled: refresh });
-  const idea = useMutation({
-    mutationFn: ({ entry, state }: { entry: number; state: "open" | "dropped" }) => api.updateBacklog(entry, { state }),
-    onSettled: refresh,
-  });
+  const idea = useDecideBacklog();
   const all = useMutation({
     mutationFn: async () => {
       for (const x of tasks) await api.approveTask(x.id);
@@ -245,11 +244,8 @@ function Proposals({ project, tasks, ideas }: { project: number; tasks: Task[]; 
               )}
             </div>
             <span className="proposal-actions">
-              <button className="small ghost" disabled={idea.isPending} onClick={() => idea.mutate({ entry: e.id, state: "dropped" })}>
-                {t("backlog.drop")}
-              </button>
-              <button className="small" disabled={idea.isPending} onClick={() => idea.mutate({ entry: e.id, state: "open" })}>
-                <Icon name="plus" /> {t("decisions.keepIdea")}
+              <button className="small" title={t("backlog.decideHint")} disabled={idea.isPending} onClick={() => idea.mutate(e)}>
+                {t("backlog.decide")} <Icon name="arrow" size={15} />
               </button>
             </span>
           </li>
@@ -324,12 +320,14 @@ function useAutosave(initial: string, save: (v: string) => void) {
 
 export function DecisionPage({ project, id }: { project: number; id: number }) {
   const q = useQuery({ queryKey: ["decisions", project], queryFn: () => api.decisions(project) });
+  const backlog = useQuery({ queryKey: ["backlog", project], queryFn: () => api.backlog(project) });
   const client = useQueryClient();
   const [shownId, setShownId] = useState<number | null>(null);
   const chain = threads(q.data ?? []).find((c) => c.some((d) => d.id === id));
+  const linked = chain?.find((d) => d.backlog_id !== null)?.backlog_id;
+  const entry = linked ? (backlog.data ?? []).find((e) => e.id === linked) : undefined;
   const refresh = () => {
-    client.invalidateQueries({ queryKey: ["decisions", project] });
-    client.invalidateQueries({ queryKey: ["tasks", project] });
+    for (const key of ["decisions", "tasks", "backlog"]) client.invalidateQueries({ queryKey: [key, project] });
     client.invalidateQueries({ queryKey: ["projects"] });
   };
   const choose = useMutation({ mutationFn: (o: number) => api.choose(chain![0].id, o), onSettled: refresh });
@@ -359,6 +357,11 @@ export function DecisionPage({ project, id }: { project: number; id: number }) {
         <h2>{shown.title}</h2>
         {shown.summary && <p className="lead-line">{shown.summary}</p>}
         <div className="hero-facts">
+          {entry && (
+            <Link className="chip info" to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "backlog" }}>
+              <Icon name="ideas" /> {fmt("backlogDecision.from", { title: entry.title })}
+            </Link>
+          )}
           {blocks.map((b) => (
             <Link key={b.task_id} className="chip warn" to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "board" }}>
               <Icon name="pause" /> {fmt("decisions.holdsTask", { id: b.task_id, title: b.title })}

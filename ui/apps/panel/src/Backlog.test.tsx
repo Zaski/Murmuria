@@ -1,23 +1,34 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BacklogComment, BacklogEntry } from "./api";
 import { fmt, t } from "./i18n";
 
-const { api } = vi.hoisted(() => ({
+const { api, navigate } = vi.hoisted(() => ({
   api: {
     backlog: vi.fn(),
     backlogComments: vi.fn(),
     addBacklogComment: vi.fn(),
     updateBacklog: vi.fn(),
     addBacklog: vi.fn(),
+    decideBacklog: vi.fn(),
   },
+  navigate: vi.fn(),
 }));
 vi.mock("./api", () => ({ api }));
+vi.mock("@tanstack/react-router", () => ({
+  useNavigate: () => navigate,
+  Link: ({ params, className, children }: { params: Record<string, string>; className: string; children: ReactNode }) => (
+    <a href={`/p/${params.projectId}/decisions/${params.decisionId}`} className={className}>
+      {children}
+    </a>
+  ),
+}));
 
 import { Backlog } from "./Backlog";
 
-const entry = (id: number, state: BacklogEntry["state"]): BacklogEntry => ({
+const entry = (id: number, state: BacklogEntry["state"], over: Partial<BacklogEntry> = {}): BacklogEntry => ({
   id,
   project_id: 1,
   kind: "idea",
@@ -28,6 +39,9 @@ const entry = (id: number, state: BacklogEntry["state"]): BacklogEntry => ({
   author: "lead",
   created_at: 1,
   updated_at: 1,
+  open_decision_id: null,
+  last_decision_id: null,
+  ...over,
 });
 
 function show() {
@@ -92,6 +106,52 @@ describe("backlog comments in the panel", () => {
     fireEvent.click(screen.getByRole("button", { name: t("backlog.commentAdd") }));
     await waitFor(() => expect(api.addBacklogComment).toHaveBeenCalledWith(8, "Why"));
     expect(api.updateBacklog).not.toHaveBeenCalled();
+  });
+});
+
+describe("deciding a proposed entry in the panel", () => {
+  const buttons = () => screen.getAllByRole("button").map((b) => b.textContent?.trim());
+
+  it("offers a decision instead of accepting or dropping it, and goes to that decision", async () => {
+    api.backlog.mockResolvedValue([entry(7, "proposed", { kind: "bug", title: "Slow board" })]);
+    api.backlogComments.mockResolvedValue([]);
+    api.decideBacklog.mockResolvedValue({ id: 42, project_id: 1 });
+    show();
+    const decide = await screen.findByRole("button", { name: t("backlog.decide") });
+    expect(buttons()).not.toContain(t("backlog.drop"));
+    expect(buttons()).not.toContain(t("backlog.markDone"));
+    fireEvent.click(decide);
+    await waitFor(() => expect(navigate).toHaveBeenCalled());
+    const [id, body] = api.decideBacklog.mock.calls[0];
+    expect(id).toBe(7);
+    expect(body.title).toContain("Slow board");
+    expect(body.options.map((o: { effect: string }) => o.effect)).toEqual(["planned", "dropped", ""]);
+    expect(body.options[0].recommended).toBe(true);
+    expect(body.labels.kind).toBe(t("backlog.kind.bug"));
+    expect(navigate).toHaveBeenCalledWith({
+      to: "/p/$projectId/decisions/$decisionId",
+      params: { projectId: "1", decisionId: "42" },
+    });
+    expect(api.updateBacklog).not.toHaveBeenCalled();
+  });
+
+  it("shows an open decision as a link to it, and no second one", async () => {
+    api.backlog.mockResolvedValue([entry(7, "proposed", { open_decision_id: 42 })]);
+    api.backlogComments.mockResolvedValue([]);
+    show();
+    const link = await screen.findByRole("link", { name: new RegExp(escape(t("backlog.openDecision"))) });
+    expect(link.getAttribute("href")).toBe("/p/1/decisions/42");
+    expect(screen.queryByRole("button", { name: t("backlog.decide") })).toBeNull();
+  });
+
+  it("keeps the usual buttons for a decided entry, with the decision as its record", async () => {
+    api.backlog.mockResolvedValue([entry(7, "planned", { last_decision_id: 42 })]);
+    api.backlogComments.mockResolvedValue([]);
+    show();
+    const link = await screen.findByRole("link", { name: t("backlog.seeDecision") });
+    expect(link.getAttribute("href")).toBe("/p/1/decisions/42");
+    expect(buttons()).toEqual(expect.arrayContaining([t("backlog.markDone"), t("backlog.drop")]));
+    expect(screen.queryByRole("button", { name: t("backlog.decide") })).toBeNull();
   });
 });
 

@@ -22,9 +22,10 @@ use crate::lead::{Lead, LeadError, LeadInput};
 use crate::pipeline::{self, Pipeline, PipelineStore};
 use crate::settings;
 use crate::work::{
-    BACKLOG_KINDS, BACKLOG_STATES, BacklogComment, BacklogEntry, BacklogPatch, Decision,
-    DecisionOption, DecisionStore, DocStore, LeadTurn, Message, NewBacklog, NewComment,
-    NewDecision, ProjectSummary, Run, TASK_STATES, Task, WorkStore,
+    BACKLOG_EFFECTS, BACKLOG_KINDS, BACKLOG_STATES, BacklogComment, BacklogDecisionError,
+    BacklogEntry, BacklogPatch, ContextLabels, Decision, DecisionOption, DecisionStore, DocStore,
+    LeadTurn, Message, NewBacklog, NewComment, NewDecision, NewOption, ProjectSummary, Run,
+    TASK_STATES, Task, WorkStore,
 };
 
 /// Everything a request handler can reach.
@@ -155,6 +156,7 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
             "/api/backlog/{id}/comments",
             get(list_backlog_comments::<S>).post(add_backlog_comment::<S>),
         )
+        .route("/api/backlog/{id}/decision", post(decide_backlog::<S>))
         .route("/api/projects/{id}/lessons", get(list_lessons::<S>))
         .route("/api/lessons/{id}", patch(update_lesson::<S>))
         .route(
@@ -1050,6 +1052,23 @@ async fn update_backlog<S: Store>(
     if p.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
         return Err(invalid("title", "The entry needs a title"));
     }
+    if let Some(state) = p.state.as_deref().filter(|s| *s != "proposed") {
+        let current = st
+            .store
+            .backlog_entry(id)
+            .await
+            .map_err(database)?
+            .ok_or_else(not_found)?;
+        if current.state == "proposed" {
+            // A proposed entry is accepted or dropped through a decision (POST /api/backlog/{id}/decision).
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "needs_decision",
+                &format!("A proposed entry becomes {state} through a decision"),
+                Some("state"),
+            ));
+        }
+    }
     let e = st
         .store
         .update_backlog(id, p)
@@ -1101,6 +1120,110 @@ async fn add_backlog_comment<S: Store>(
         .ok_or_else(not_found)?;
     st.emit("backlog", e.project_id, json!({}));
     Ok((StatusCode::CREATED, Json(comment)))
+}
+
+/// A backlog decision as the panel asks it, already in the owner's language.
+#[derive(Deserialize)]
+struct BacklogDecisionBody {
+    title: String,
+    #[serde(default)]
+    group: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    recommendation: String,
+    options: Vec<BacklogDecisionOption>,
+    #[serde(default)]
+    labels: ContextLabels,
+}
+
+#[derive(Deserialize)]
+struct BacklogDecisionOption {
+    label: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    pros: String,
+    #[serde(default)]
+    cons: String,
+    #[serde(default, alias = "details")]
+    body: String,
+    #[serde(default)]
+    recommended: bool,
+    /// What choosing it does to the entry (see BACKLOG_EFFECTS).
+    #[serde(default)]
+    effect: String,
+}
+
+/// The owner wants to accept or drop a proposed entry: it opens a decision linked to the entry, or gives back the
+/// one already open. Choosing an option changes the entry (see `choose` in the store).
+async fn decide_backlog<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(b): Json<BacklogDecisionBody>,
+) -> Result<(StatusCode, Json<Decision>), Failure> {
+    if b.title.trim().is_empty() {
+        return Err(invalid("title", "Give the decision a title"));
+    }
+    if b.options.len() < 2 || b.options.iter().any(|o| o.label.trim().is_empty()) {
+        return Err(invalid(
+            "options",
+            "A decision needs at least two labelled options",
+        ));
+    }
+    if b.options
+        .iter()
+        .any(|o| !BACKLOG_EFFECTS.contains(&o.effect.as_str()))
+    {
+        return Err(invalid("effect", "Unknown effect"));
+    }
+    let d = NewDecision {
+        title: b.title,
+        group: b.group,
+        summary: b.summary,
+        recommendation: b.recommendation,
+        kind: "process".into(),
+        asked_by: "user".into(),
+        options: b
+            .options
+            .into_iter()
+            .map(|o| NewOption {
+                label: o.label,
+                summary: o.summary,
+                pros: o.pros,
+                cons: o.cons,
+                body: o.body,
+                recommended: o.recommended,
+                effect: o.effect,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let (d, created) = match st.store.add_backlog_decision(id, d, &b.labels).await {
+        Ok(r) => r,
+        Err(BacklogDecisionError::NotFound) => return Err(not_found()),
+        Err(BacklogDecisionError::NotProposed) => {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "not_proposed",
+                "Only a proposed entry is decided this way",
+                Some("state"),
+            ));
+        }
+        Err(BacklogDecisionError::Db(e)) => return Err(database(e)),
+    };
+    if created {
+        for kind in ["decisions", "backlog", "projects"] {
+            st.emit(kind, d.project_id, json!({}));
+        }
+    }
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(d)))
 }
 
 // ---- Team memory ----------------------------------------------------------------------------------------------
@@ -1227,6 +1350,9 @@ async fn choose<S: Store>(
         st.pipeline.kick();
     }
     st.emit("decisions", d.project_id, json!({}));
+    if d.backlog_id.is_some() {
+        st.emit("backlog", d.project_id, json!({}));
+    }
     st.emit("projects", d.project_id, json!({}));
     let d = st
         .store
@@ -2446,6 +2572,168 @@ mod tests {
                 installs["inherited"].clone()
             ),
             (json!("allowed"), json!("project"), json!("never"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_proposed_entry_is_accepted_or_dropped_only_through_a_decision() {
+        let (db, dir) = store("api-backlog-decision").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha"})),
+        )
+        .await;
+        let id = p["id"].as_i64().unwrap();
+        let e = db
+            .add_backlog(
+                id,
+                NewBacklog {
+                    kind: "feature".into(),
+                    title: "Export to PDF".into(),
+                    details: "From the board".into(),
+                    trigger_note: String::new(),
+                },
+                "builder",
+                "proposed",
+            )
+            .await
+            .unwrap();
+        let entry = format!("/api/backlog/{}", e.id);
+        call(
+            &app,
+            "POST",
+            &format!("{entry}/comments"),
+            Some(json!({"body": "Only if it is cheap"})),
+        )
+        .await;
+        // No direct way out of proposed.
+        for state in ["open", "planned", "done", "dropped"] {
+            let (status, err) = call(&app, "PATCH", &entry, Some(json!({"state": state}))).await;
+            assert_eq!(
+                (status, err["code"].clone()),
+                (StatusCode::CONFLICT, json!("needs_decision"))
+            );
+        }
+        let (status, _) = call(
+            &app,
+            "PATCH",
+            &entry,
+            Some(json!({"title": "Export to PDF files"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let body = json!({
+            "title": "¿Aceptamos «Export to PDF files»?",
+            "group": "Ideas y pendientes",
+            "summary": "Si entra en el plan o se descarta.",
+            "labels": {"kind": "Funcionalidad futura", "comments": "Comentarios", "user": "Tú"},
+            "options": [
+                {"label": "Aceptar", "pros": "a", "cons": "b", "recommended": true, "effect": "planned"},
+                {"label": "Descartar", "pros": "a", "cons": "b", "effect": "dropped"},
+                {"label": "Más tarde", "pros": "a", "cons": "b", "effect": ""}
+            ]
+        });
+        let decide = format!("{entry}/decision");
+        let mut bad = body.clone();
+        bad["options"][0]["effect"] = json!("done");
+        assert_eq!(
+            call(&app, "POST", &decide, Some(bad)).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let mut one = body.clone();
+        one["options"] = json!([body["options"][0]]);
+        assert_eq!(
+            call(&app, "POST", &decide, Some(one)).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let (status, d) = call(&app, "POST", &decide, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(
+            (
+                d["backlog_id"].clone(),
+                d["kind"].clone(),
+                d["asked_by"].clone(),
+                d["group_title"].clone()
+            ),
+            (
+                json!(e.id),
+                json!("process"),
+                json!("user"),
+                json!("Ideas y pendientes")
+            )
+        );
+        let context = d["context"].as_str().unwrap();
+        assert!(
+            context.starts_with("Export to PDF files (Funcionalidad futura)\n\nFrom the board")
+        );
+        assert!(context.contains("Comentarios:\n- Tú, "));
+        assert!(context.ends_with(": Only if it is cheap"));
+        // Idempotent: a second click gives the same decision back.
+        let (status, again) = call(&app, "POST", &decide, Some(body.clone())).await;
+        assert_eq!(
+            (status, again["id"].clone()),
+            (StatusCode::OK, d["id"].clone())
+        );
+        let (_, list) = call(&app, "GET", &format!("/api/projects/{id}/decisions"), None).await;
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["id"], d["id"]);
+        let (_, backlog) = call(&app, "GET", &format!("/api/projects/{id}/backlog"), None).await;
+        assert_eq!(
+            (
+                backlog[0]["open_decision_id"].clone(),
+                backlog[0]["state"].clone()
+            ),
+            (d["id"].clone(), json!("proposed"))
+        );
+
+        let accept = d["options"][0]["id"].clone();
+        assert_eq!(d["options"][0]["effect"], "planned");
+        let (status, chosen) = call(
+            &app,
+            "POST",
+            &format!("/api/decisions/{}/choose", d["id"]),
+            Some(json!({"option_id": accept})),
+        )
+        .await;
+        assert_eq!(
+            (status, chosen["state"].clone()),
+            (StatusCode::OK, json!("decided"))
+        );
+        let (_, backlog) = call(&app, "GET", &format!("/api/projects/{id}/backlog"), None).await;
+        assert_eq!(
+            (
+                backlog[0]["state"].clone(),
+                backlog[0]["open_decision_id"].clone(),
+                backlog[0]["last_decision_id"].clone()
+            ),
+            (json!("planned"), Value::Null, d["id"].clone())
+        );
+        // Not proposed any more: no new decision, and the usual buttons work again.
+        let (status, err) = call(&app, "POST", &decide, Some(body)).await;
+        assert_eq!(
+            (status, err["code"].clone()),
+            (StatusCode::CONFLICT, json!("not_proposed"))
+        );
+        let (status, done) = call(&app, "PATCH", &entry, Some(json!({"state": "done"}))).await;
+        assert_eq!(
+            (status, done["last_decision_id"].clone()),
+            (StatusCode::OK, d["id"].clone())
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/backlog/9999/decision",
+                Some(json!({"title": "x", "options": [{"label": "a"}, {"label": "b"}]}))
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
         );
         let _ = std::fs::remove_dir_all(dir);
     }

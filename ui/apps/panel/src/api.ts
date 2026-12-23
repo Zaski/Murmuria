@@ -83,6 +83,23 @@ export type BacklogEntry = {
   author: string;
   created_at: number;
   updated_at: number;
+  /** The decision on this entry waiting for the owner (its newest round). */
+  open_decision_id: number | null;
+  /** The latest decision made on this entry: why it changed. */
+  last_decision_id: number | null;
+};
+
+/** What choosing an option of a backlog decision does to its entry: "" leaves it proposed. */
+export type BacklogEffect = "" | "planned" | "dropped";
+
+/** A decision on a proposed entry, already in the owner's language; the core adds the context. */
+export type BacklogDecisionRequest = {
+  title: string;
+  group: string;
+  summary: string;
+  recommendation: string;
+  options: { label: string; summary: string; pros: string; cons: string; recommended: boolean; effect: BacklogEffect }[];
+  labels: { kind: string; trigger: string; comments: string; user: string; lead: string };
 };
 
 export type BacklogComment = {
@@ -107,6 +124,8 @@ export type DecisionOption = {
   summary: string;
   /** The one the asker recommends. */
   recommended: boolean;
+  /** What choosing it does to the decision's backlog entry. */
+  effect: BacklogEffect;
 };
 
 export type Decision = {
@@ -133,6 +152,8 @@ export type Decision = {
   summary: string;
   /** Why the recommended option. */
   recommendation: string;
+  /** The backlog entry this decision accepts or drops. */
+  backlog_id: number | null;
   options: DecisionOption[];
   /** The tasks blocked until this decision is made. */
   blocks: BlockedTask[];
@@ -264,6 +285,8 @@ export const api = {
   backlogComments: (id: number) => call<BacklogComment[]>("GET", `/api/backlog/${id}/comments`),
   addBacklogComment: (id: number, body: string) =>
     call<BacklogComment>("POST", `/api/backlog/${id}/comments`, { body }),
+  /** Opens the decision that accepts or drops a proposed entry, or gives back the one already open. */
+  decideBacklog: (id: number, d: BacklogDecisionRequest) => call<Decision>("POST", `/api/backlog/${id}/decision`, d),
   lessons: (id: number) => call<Lesson[]>("GET", `/api/projects/${id}/lessons`),
   setLesson: (lesson: number, active: boolean) => call<Lesson>("PATCH", `/api/lessons/${lesson}`, { active }),
   decisions: (id: number) => call<Decision[]>("GET", `/api/projects/${id}/decisions`),

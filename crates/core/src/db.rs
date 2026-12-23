@@ -400,6 +400,89 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A database as it was before migration 0014: entries in every state and a decision keep everything.
+    #[tokio::test]
+    async fn migration_0014_keeps_entries_and_decisions_as_they_were() {
+        let dir = temp_dir("migrate-0014");
+        let options = SqliteConnectOptions::new()
+            .filename(dir.join("old.db"))
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        for sql in [
+            include_str!("../migrations/0001_schema.sql"),
+            include_str!("../migrations/0002_lead_and_backlog.sql"),
+            include_str!("../migrations/0003_pipeline_and_decision_rounds.sql"),
+            include_str!("../migrations/0004_runs_by_time.sql"),
+            include_str!("../migrations/0005_architect_plan.sql"),
+            include_str!("../migrations/0006_people_and_modes.sql"),
+            include_str!("../migrations/0007_team_roles.sql"),
+            include_str!("../migrations/0008_backlog_comments.sql"),
+            include_str!("../migrations/0009_task_questions_as_decisions.sql"),
+            include_str!("../migrations/0010_run_effort.sql"),
+            include_str!("../migrations/0011_decision_questions.sql"),
+            include_str!("../migrations/0012_docs.sql"),
+            include_str!("../migrations/0013_run_outcome.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        }
+        sqlx::raw_sql(
+            "INSERT INTO projects(id, name, created_at, updated_at) VALUES (1, 'Murmuria', 0, 0);
+             INSERT INTO backlog(id, project_id, kind, title, state, author, created_at, updated_at)
+               VALUES (1, 1, 'idea', 'A', 'proposed', 'builder', 0, 5), (2, 1, 'bug', 'B', 'open', 'user', 0, 6),
+                      (3, 1, 'feature', 'C', 'dropped', 'lead', 0, 7);
+             INSERT INTO backlog_comments(backlog_id, body, author, created_at) VALUES (1, 'why', 'user', 1);
+             INSERT INTO decisions(id, project_id, title, created_at, updated_at) VALUES (1, 1, 'D', 0, 0);
+             INSERT INTO decision_options(decision_id, label) VALUES (1, 'X'), (1, 'Y');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!("../migrations/0014_backlog_decisions.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let entries: Vec<(i64, String, i64)> =
+            sqlx::query_as("SELECT id, state, updated_at FROM backlog ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            entries,
+            [
+                (1, "proposed".into(), 5),
+                (2, "open".into(), 6),
+                (3, "dropped".into(), 7)
+            ]
+        );
+        let comments: i64 = sqlx::query_scalar("SELECT count(*) FROM backlog_comments")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(comments, 1);
+        let decision: (String, Option<i64>) =
+            sqlx::query_as("SELECT title, backlog_id FROM decisions WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(decision, ("D".into(), None));
+        let effects: Vec<String> =
+            sqlx::query_scalar("SELECT effect FROM decision_options ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(effects, ["", ""]);
+        assert!(
+            sqlx::query("UPDATE decision_options SET effect = 'done'")
+                .execute(&pool)
+                .await
+                .is_err(),
+            "only the known effects"
+        );
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn projects_are_created_listed_and_names_are_unique() {
         let (db, dir) = store("projects").await;

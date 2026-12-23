@@ -137,6 +137,39 @@ pub struct BacklogEntry {
     pub author: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// The decision on this entry waiting for the owner, if any (its newest round).
+    pub open_decision_id: Option<i64>,
+    /// The latest decision made on this entry: the record of why it changed.
+    pub last_decision_id: Option<i64>,
+}
+
+/// An entry with the decisions on it (a literal, for `concat!`).
+macro_rules! backlog_select {
+    () => {
+        "SELECT b.*,
+           (SELECT max(d.id) FROM decisions d WHERE d.backlog_id = b.id AND d.state <> 'decided'
+              AND NOT EXISTS (SELECT 1 FROM decisions n WHERE n.previous_id = d.id)) AS open_decision_id,
+           (SELECT max(d.id) FROM decisions d WHERE d.backlog_id = b.id AND d.state = 'decided') AS last_decision_id
+         FROM backlog b"
+    };
+}
+
+/// What a backlog decision's option does to its entry.
+pub const BACKLOG_EFFECTS: &[&str] = &["", "planned", "dropped"];
+
+/// Why a decision on a backlog entry could not be opened.
+#[derive(Debug)]
+pub enum BacklogDecisionError {
+    NotFound,
+    /// Only proposed entries are decided this way.
+    NotProposed,
+    Db(sqlx::Error),
+}
+
+impl From<sqlx::Error> for BacklogDecisionError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Db(e)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -194,6 +227,8 @@ pub struct DecisionOption {
     pub summary: String,
     /// The one the asker recommends.
     pub recommended: bool,
+    /// What choosing it does to the decision's backlog entry (see BACKLOG_EFFECTS).
+    pub effect: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
@@ -226,6 +261,8 @@ pub struct Decision {
     pub summary: String,
     /// Why the recommended option, in one sentence.
     pub recommendation: String,
+    /// The backlog entry this decision accepts or drops.
+    pub backlog_id: Option<i64>,
     #[sqlx(skip)]
     pub options: Vec<DecisionOption>,
     /// The tasks blocked until this decision is made.
@@ -277,6 +314,9 @@ pub struct NewOption {
     pub summary: String,
     #[serde(default)]
     pub recommended: bool,
+    /// What choosing it does to the decision's backlog entry; only a backlog decision sets it.
+    #[serde(skip)]
+    pub effect: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -305,6 +345,9 @@ pub struct NewDecision {
     /// in the history and can still choose another.
     #[serde(default)]
     pub decided: Option<usize>,
+    /// The backlog entry the decision is about; only a backlog decision sets it, and a new round inherits it.
+    #[serde(skip)]
+    pub backlog_id: Option<i64>,
 }
 
 /// The JSON shape of a question for the owner, shared by the lead and every starling that may ask.
@@ -382,18 +425,52 @@ pub(crate) async fn insert_decision(
     d: &NewDecision,
     now: i64,
 ) -> Result<i64, sqlx::Error> {
-    // A new round: only of a decision of the same project; it keeps that decision's group.
-    let previous: Option<(i64, i64, Option<i64>)> = match d.iterates.filter(|i| *i > 0) {
-        Some(prev) => {
-            sqlx::query_as(
-                "SELECT id, round, group_id FROM decisions WHERE id = ? AND project_id = ?",
-            )
-            .bind(prev)
-            .bind(project)
-            .fetch_optional(&mut **tx)
-            .await?
+    // A new round: only of a decision of the same project; it keeps that decision's group and backlog entry.
+    let previous: Option<(i64, i64, Option<i64>, Option<i64>)> = match d.iterates.filter(|i| *i > 0)
+    {
+        Some(prev) => sqlx::query_as(
+            "SELECT id, round, group_id, backlog_id FROM decisions WHERE id = ? AND project_id = ?",
+        )
+        .bind(prev)
+        .bind(project)
+        .fetch_optional(&mut **tx)
+        .await?,
+        None => None,
+    };
+    // Only an entry of the same project.
+    let backlog: Option<i64> = match d.backlog_id.or(previous.and_then(|p| p.3)) {
+        Some(entry) => {
+            sqlx::query_scalar("SELECT id FROM backlog WHERE id = ? AND project_id = ?")
+                .bind(entry)
+                .bind(project)
+                .fetch_optional(&mut **tx)
+                .await?
         }
         None => None,
+    };
+    // A round's options take what the previous round's options of the same label did to the entry.
+    let inherited: Vec<(String, String)> =
+        match (previous, backlog) {
+            (Some((prev, ..)), Some(_)) => sqlx::query_as(
+                "SELECT label, effect FROM decision_options WHERE decision_id = ? AND effect <> ''",
+            )
+            .bind(prev)
+            .fetch_all(&mut **tx)
+            .await?,
+            _ => Vec::new(),
+        };
+    let effect_of = |o: &NewOption| -> String {
+        if backlog.is_none() {
+            return String::new();
+        }
+        if BACKLOG_EFFECTS.contains(&o.effect.as_str()) && !o.effect.is_empty() {
+            return o.effect.clone();
+        }
+        inherited
+            .iter()
+            .find(|(label, _)| label.trim().to_lowercase() == o.label.trim().to_lowercase())
+            .map(|(_, e)| e.clone())
+            .unwrap_or_default()
     };
     let group = if d.group.trim().is_empty() {
         previous.and_then(|p| p.2)
@@ -412,8 +489,8 @@ pub(crate) async fn insert_decision(
     };
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO decisions(project_id, title, kind, group_id, context, round, previous_id, created_at, updated_at,
-           asked_by, summary, recommendation)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+           asked_by, summary, recommendation, backlog_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(project)
     .bind(d.title.trim())
@@ -435,12 +512,13 @@ pub(crate) async fn insert_decision(
     })
     .bind(d.summary.trim())
     .bind(d.recommendation.trim())
+    .bind(backlog)
     .fetch_one(&mut **tx)
     .await?;
     for (i, o) in d.options.iter().enumerate() {
         let option: i64 = sqlx::query_scalar(
-            "INSERT INTO decision_options(decision_id, label, pros, cons, body, media, summary, recommended)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            "INSERT INTO decision_options(decision_id, label, pros, cons, body, media, summary, recommended, effect)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         )
         .bind(id)
         .bind(o.label.trim())
@@ -450,6 +528,7 @@ pub(crate) async fn insert_decision(
         .bind(o.media.trim())
         .bind(o.summary.trim())
         .bind(o.recommended)
+        .bind(effect_of(o))
         .fetch_one(&mut **tx)
         .await?;
         if d.decided == Some(i) {
@@ -461,7 +540,7 @@ pub(crate) async fn insert_decision(
         }
     }
     // A new round takes over the tasks the previous one blocked.
-    if let Some((prev, _, _)) = previous {
+    if let Some((prev, ..)) = previous {
         sqlx::query("UPDATE tasks SET blocked_by_decision = ? WHERE blocked_by_decision = ?")
             .bind(id)
             .bind(prev)
@@ -618,6 +697,70 @@ pub trait DecisionStore: Clone + Send + Sync + 'static {
     fn feedback_sent(&self, id: i64) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
     /// The owner answered in words without choosing: settled, with no option chosen.
     fn answer_freely(&self, id: i64) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+    /// Opens the decision that accepts or drops a proposed backlog entry, linked to it. When one is open already,
+    /// that one comes back instead (false: not created now). The context is built here from the entry.
+    fn add_backlog_decision(
+        &self,
+        entry: i64,
+        d: NewDecision,
+        labels: &ContextLabels,
+    ) -> impl Future<Output = Result<(Decision, bool), BacklogDecisionError>> + Send;
+}
+
+/// The words of a backlog decision's context, in the owner's language (the panel sends them).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ContextLabels {
+    /// The entry's kind, as the owner reads it.
+    pub kind: String,
+    pub trigger: String,
+    pub comments: String,
+    pub user: String,
+    pub lead: String,
+}
+
+impl Default for ContextLabels {
+    fn default() -> Self {
+        Self {
+            kind: String::new(),
+            trigger: "When to revisit".into(),
+            comments: "Comments".into(),
+            user: "You".into(),
+            lead: "Trina".into(),
+        }
+    }
+}
+
+/// The context of a backlog decision: the entry whole, with its comments, the oldest first.
+pub fn backlog_context(e: &BacklogEntry, comments: &[BacklogComment], l: &ContextLabels) -> String {
+    let kind = if l.kind.trim().is_empty() {
+        e.kind.as_str()
+    } else {
+        l.kind.trim()
+    };
+    let mut parts = vec![format!("{} ({kind})", e.title.trim())];
+    if !e.details.trim().is_empty() {
+        parts.push(e.details.trim().to_owned());
+    }
+    if !e.trigger_note.trim().is_empty() {
+        parts.push(format!("{}: {}", l.trigger.trim(), e.trigger_note.trim()));
+    }
+    if !comments.is_empty() {
+        let mut c = format!("{}:", l.comments.trim());
+        for comment in comments {
+            let who = match comment.author.as_str() {
+                "user" => l.user.trim(),
+                "lead" => l.lead.trim(),
+                other => other,
+            };
+            let day = jiff::Timestamp::from_millisecond(comment.created_at)
+                .map(|t| t.strftime("%Y-%m-%d").to_string())
+                .unwrap_or_default();
+            c.push_str(&format!("\n- {who}, {day}: {}", comment.body.trim()));
+        }
+        parts.push(c);
+    }
+    parts.join("\n\n")
 }
 
 impl DecisionStore for Sqlite {
@@ -689,6 +832,47 @@ impl DecisionStore for Sqlite {
         .execute(&self.pool)
         .await
         .map(|_| ())
+    }
+
+    async fn add_backlog_decision(
+        &self,
+        entry: i64,
+        mut d: NewDecision,
+        labels: &ContextLabels,
+    ) -> Result<(Decision, bool), BacklogDecisionError> {
+        // Immediate: two clicks at once cannot both find no open decision and open two.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let e: BacklogEntry = sqlx::query_as(concat!(backlog_select!(), " WHERE b.id = ?"))
+            .bind(entry)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(BacklogDecisionError::NotFound)?;
+        if let Some(open) = e.open_decision_id {
+            tx.rollback().await?;
+            let d = self.decision(open).await?.ok_or(sqlx::Error::RowNotFound)?;
+            return Ok((d, false));
+        }
+        if e.state != "proposed" {
+            return Err(BacklogDecisionError::NotProposed);
+        }
+        let comments: Vec<BacklogComment> = sqlx::query_as(
+            "SELECT * FROM backlog_comments WHERE backlog_id = ? ORDER BY created_at, id",
+        )
+        .bind(entry)
+        .fetch_all(&mut *tx)
+        .await?;
+        d.context = backlog_context(&e, &comments, labels);
+        d.backlog_id = Some(entry);
+        d.kind = "process".into();
+        if d.asked_by.trim().is_empty() {
+            d.asked_by = "user".into();
+        }
+        d.iterates = None;
+        d.decided = None;
+        let id = insert_decision(&mut tx, e.project_id, &d, now_ms()).await?;
+        tx.commit().await?;
+        let d = self.decision(id).await?.ok_or(sqlx::Error::RowNotFound)?;
+        Ok((d, true))
     }
 
     async fn feedback_sent(&self, id: i64) -> Result<(), sqlx::Error> {
@@ -888,10 +1072,13 @@ impl WorkStore for Sqlite {
     }
 
     async fn backlog(&self, project: i64) -> Result<Vec<BacklogEntry>, sqlx::Error> {
-        sqlx::query_as("SELECT * FROM backlog WHERE project_id = ? ORDER BY id DESC")
-            .bind(project)
-            .fetch_all(&self.pool)
-            .await
+        sqlx::query_as(concat!(
+            backlog_select!(),
+            " WHERE b.project_id = ? ORDER BY b.id DESC"
+        ))
+        .bind(project)
+        .fetch_all(&self.pool)
+        .await
     }
 
     async fn add_backlog(
@@ -902,9 +1089,9 @@ impl WorkStore for Sqlite {
         state: &str,
     ) -> Result<BacklogEntry, sqlx::Error> {
         let now = now_ms();
-        sqlx::query_as(
+        let id: i64 = sqlx::query_scalar(
             "INSERT INTO backlog(project_id, kind, title, details, state, trigger_note, author, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         )
         .bind(project)
         .bind(e.kind)
@@ -916,7 +1103,10 @@ impl WorkStore for Sqlite {
         .bind(now)
         .bind(now)
         .fetch_one(&self.pool)
-        .await
+        .await?;
+        self.backlog_entry(id)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)
     }
 
     async fn update_backlog(
@@ -924,10 +1114,10 @@ impl WorkStore for Sqlite {
         id: i64,
         p: BacklogPatch,
     ) -> Result<Option<BacklogEntry>, sqlx::Error> {
-        sqlx::query_as(
+        let updated: Option<i64> = sqlx::query_scalar(
             "UPDATE backlog SET kind = coalesce(?, kind), title = coalesce(?, title), details = coalesce(?, details),
                state = coalesce(?, state), trigger_note = coalesce(?, trigger_note), updated_at = ?
-             WHERE id = ? RETURNING *",
+             WHERE id = ? RETURNING id",
         )
         .bind(p.kind)
         .bind(p.title.map(|t| t.trim().to_owned()))
@@ -937,11 +1127,15 @@ impl WorkStore for Sqlite {
         .bind(now_ms())
         .bind(id)
         .fetch_optional(&self.pool)
-        .await
+        .await?;
+        match updated {
+            Some(id) => self.backlog_entry(id).await,
+            None => Ok(None),
+        }
     }
 
     async fn backlog_entry(&self, id: i64) -> Result<Option<BacklogEntry>, sqlx::Error> {
-        sqlx::query_as("SELECT * FROM backlog WHERE id = ?")
+        sqlx::query_as(concat!(backlog_select!(), " WHERE b.id = ?"))
             .bind(id)
             .fetch_optional(&self.pool)
             .await
@@ -1017,18 +1211,47 @@ impl WorkStore for Sqlite {
         Ok(all)
     }
 
+    /// Choosing an option of a backlog decision also does what that option says to the entry, in the same
+    /// transaction: while the entry is proposed, or still where an earlier choice of this decision left it.
     async fn choose(&self, decision: i64, option: i64) -> Result<Option<Decision>, sqlx::Error> {
-        let updated = sqlx::query_scalar::<_, i64>(
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
+        // Where the option chosen before (if any) left the entry.
+        let before: Option<String> = sqlx::query_scalar(
+            "SELECT CASE o.effect WHEN '' THEN 'proposed' ELSE o.effect END
+             FROM decisions d JOIN decision_options o ON o.id = d.chosen WHERE d.id = ?",
+        )
+        .bind(decision)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let updated = sqlx::query_as::<_, (i64, Option<i64>)>(
             "UPDATE decisions SET state = 'decided', decided_by = 'owner', chosen = ?, updated_at = ?
-             WHERE id = ? AND EXISTS (SELECT 1 FROM decision_options WHERE id = ? AND decision_id = ?) RETURNING project_id",
+             WHERE id = ? AND EXISTS (SELECT 1 FROM decision_options WHERE id = ? AND decision_id = ?)
+             RETURNING project_id, backlog_id",
         )
         .bind(option)
-        .bind(now_ms())
+        .bind(now)
         .bind(decision)
         .bind(option)
         .bind(decision)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        if let Some((_, Some(entry))) = updated {
+            sqlx::query(
+                "UPDATE backlog SET updated_at = ?1,
+                   state = (SELECT CASE effect WHEN '' THEN 'proposed' ELSE effect END FROM decision_options WHERE id = ?2)
+                 WHERE id = ?3 AND (state = 'proposed' OR state = ?4)
+                   AND state <> (SELECT CASE effect WHEN '' THEN 'proposed' ELSE effect END FROM decision_options WHERE id = ?2)",
+            )
+            .bind(now)
+            .bind(option)
+            .bind(entry)
+            .bind(before.as_deref().unwrap_or("proposed"))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        let updated = updated.map(|(project, _)| project);
         match updated {
             Some(project) => Ok(self
                 .decisions(project)
@@ -1402,6 +1625,234 @@ mod tests {
         );
         db.pool.close().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn backlog_decision() -> NewDecision {
+        let option = |label: &str, effect: &str| NewOption {
+            label: label.into(),
+            pros: "p".into(),
+            cons: "c".into(),
+            effect: effect.into(),
+            ..Default::default()
+        };
+        NewDecision {
+            title: "Accept it?".into(),
+            group: "Ideas".into(),
+            options: vec![
+                option("Accept", "planned"),
+                option("Drop", "dropped"),
+                option("Later", ""),
+            ],
+            ..Default::default()
+        }
+    }
+
+    async fn proposed(db: &Sqlite, p: i64, title: &str) -> BacklogEntry {
+        db.add_backlog(
+            p,
+            NewBacklog {
+                kind: "idea".into(),
+                title: title.into(),
+                details: "Some details".into(),
+                trigger_note: "after v1".into(),
+            },
+            "builder",
+            "proposed",
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_backlog_decision_moves_its_entry_by_the_chosen_option_and_stays_linked() {
+        let (db, dir) = store("work-backlog-decision").await;
+        let p = project(&db, "Alpha").await;
+        for (pick, state) in [(0, "planned"), (1, "dropped"), (2, "proposed")] {
+            let e = proposed(&db, p, &format!("Entry {pick}")).await;
+            assert_eq!((e.open_decision_id, e.last_decision_id), (None, None));
+            db.add_backlog_comment(e.id, "Seen in the board", "user")
+                .await
+                .unwrap();
+            let (d, created) = db
+                .add_backlog_decision(e.id, backlog_decision(), &ContextLabels::default())
+                .await
+                .unwrap();
+            assert!(created);
+            assert_eq!(d.backlog_id, Some(e.id));
+            assert_eq!(
+                (d.kind.as_str(), d.group_title.as_deref()),
+                ("process", Some("Ideas"))
+            );
+            assert!(d.context.contains("Some details"), "{}", d.context);
+            assert!(d.context.contains("When to revisit: after v1"));
+            assert!(d.context.contains("- You, "));
+            assert!(d.context.ends_with(": Seen in the board"));
+            let effects: Vec<&str> = d.options.iter().map(|o| o.effect.as_str()).collect();
+            assert_eq!(effects, ["planned", "dropped", ""]);
+            // Asking again gives the same open decision back.
+            let (again, created) = db
+                .add_backlog_decision(e.id, backlog_decision(), &ContextLabels::default())
+                .await
+                .unwrap();
+            assert_eq!((again.id, created), (d.id, false));
+            let open = db.backlog_entry(e.id).await.unwrap().unwrap();
+            assert_eq!(
+                (open.state.as_str(), open.open_decision_id),
+                ("proposed", Some(d.id))
+            );
+            db.choose(d.id, d.options[pick].id).await.unwrap().unwrap();
+            let after = db.backlog_entry(e.id).await.unwrap().unwrap();
+            assert_eq!(
+                (
+                    after.state.as_str(),
+                    after.open_decision_id,
+                    after.last_decision_id
+                ),
+                (state, None, Some(d.id))
+            );
+        }
+        // Choosing another option of the same decision moves the entry it had moved.
+        let e = proposed(&db, p, "Changed mind").await;
+        let (d, _) = db
+            .add_backlog_decision(e.id, backlog_decision(), &ContextLabels::default())
+            .await
+            .unwrap();
+        db.choose(d.id, d.options[0].id).await.unwrap();
+        db.choose(d.id, d.options[1].id).await.unwrap();
+        assert_eq!(
+            db.backlog_entry(e.id).await.unwrap().unwrap().state,
+            "dropped"
+        );
+        // An entry no longer proposed takes no new decision, and one moved by hand is not moved back.
+        assert!(matches!(
+            db.add_backlog_decision(e.id, backlog_decision(), &ContextLabels::default())
+                .await,
+            Err(BacklogDecisionError::NotProposed)
+        ));
+        db.update_backlog(
+            e.id,
+            BacklogPatch {
+                state: Some("open".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        db.choose(d.id, d.options[0].id).await.unwrap();
+        assert_eq!(db.backlog_entry(e.id).await.unwrap().unwrap().state, "open");
+        assert!(matches!(
+            db.add_backlog_decision(9999, backlog_decision(), &ContextLabels::default())
+                .await,
+            Err(BacklogDecisionError::NotFound)
+        ));
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_new_round_keeps_the_entry_and_what_each_option_does() {
+        let (db, dir) = store("work-backlog-round").await;
+        let p = project(&db, "Alpha").await;
+        let e = proposed(&db, p, "Dark mode").await;
+        let (first, _) = db
+            .add_backlog_decision(e.id, backlog_decision(), &ContextLabels::default())
+            .await
+            .unwrap();
+        let plain = |label: &str| NewOption {
+            label: label.into(),
+            ..Default::default()
+        };
+        let round = db
+            .add_decision(
+                p,
+                NewDecision {
+                    title: "Accept it, now with a date?".into(),
+                    iterates: Some(first.id),
+                    options: vec![plain("accept"), plain("Drop"), plain("Wait a month")],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (round.backlog_id, round.round, round.group_title.as_deref()),
+            (Some(e.id), 2, Some("Ideas"))
+        );
+        let effects: Vec<&str> = round.options.iter().map(|o| o.effect.as_str()).collect();
+        assert_eq!(effects, ["planned", "dropped", ""]);
+        assert_eq!(
+            db.backlog_entry(e.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .open_decision_id,
+            Some(round.id)
+        );
+        db.choose(round.id, round.options[0].id).await.unwrap();
+        let after = db.backlog_entry(e.id).await.unwrap().unwrap();
+        assert_eq!(
+            (after.state.as_str(), after.last_decision_id),
+            ("planned", Some(round.id))
+        );
+        // Without a backlog decision, options do nothing to any entry.
+        let other = db
+            .add_decision(
+                p,
+                NewDecision {
+                    title: "Unrelated".into(),
+                    options: vec![plain("A"), plain("B")],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(other.backlog_id, None);
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_backlog_context_reads_in_the_owners_words() {
+        let e = BacklogEntry {
+            id: 1,
+            project_id: 1,
+            kind: "bug".into(),
+            title: "Slow board".into(),
+            details: String::new(),
+            state: "proposed".into(),
+            trigger_note: String::new(),
+            author: "reviewer".into(),
+            created_at: 0,
+            updated_at: 0,
+            open_decision_id: None,
+            last_decision_id: None,
+        };
+        let labels = ContextLabels {
+            kind: "Fallo conocido".into(),
+            trigger: "Cuándo revisarlo".into(),
+            comments: "Comentarios".into(),
+            user: "Tú".into(),
+            lead: "Trina".into(),
+        };
+        assert_eq!(
+            backlog_context(&e, &[], &labels),
+            "Slow board (Fallo conocido)"
+        );
+        let c = |author: &str, body: &str| BacklogComment {
+            id: 1,
+            backlog_id: 1,
+            body: body.into(),
+            author: author.into(),
+            created_at: 0,
+        };
+        assert_eq!(
+            backlog_context(
+                &e,
+                &[c("lead", "Seen twice"), c("user", " On Windows ")],
+                &labels
+            ),
+            "Slow board (Fallo conocido)\n\nComentarios:\n- Trina, 1970-01-01: Seen twice\n- Tú, 1970-01-01: On Windows"
+        );
     }
 
     #[tokio::test]
