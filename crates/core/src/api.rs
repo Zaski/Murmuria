@@ -39,6 +39,8 @@ pub struct AppState<S> {
     /// Projects whose lead is answering now.
     pub busy: Arc<Mutex<HashSet<i64>>>,
     pub pipeline: Pipeline,
+    /// Limits the providers reported (record 0003): while one lasts, no agent of that provider starts.
+    pub limits: crate::usage::Limits,
 }
 
 impl<S> AppState<S> {
@@ -49,6 +51,7 @@ impl<S> AppState<S> {
             lead,
             busy: Arc::default(),
             pipeline: Pipeline::idle(),
+            limits: Arc::default(),
         }
     }
 
@@ -125,6 +128,9 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
             get(get_project::<S>).patch(patch_project::<S>),
         )
         .route("/api/projects/{id}/caps", get(project_caps::<S>))
+        .route("/api/projects/{id}/graph", get(project_graph::<S>))
+        .route("/api/usage", get(usage_now::<S>))
+        .route("/api/tasks/{id}/approve", post(approve_task::<S>))
         .route("/api/projects/{id}/usage", get(project_usage::<S>))
         .route(
             "/api/projects/{id}/messages",
@@ -235,14 +241,89 @@ async fn health() -> Json<Value> {
 }
 
 /// Every project with its counters, the most recently active first.
-async fn list_projects<S: Store>(
+/// Every project with its counters and whether its lead is answering now, the most recently active first.
+async fn list_projects<S: Store>(State(st): State<AppState<S>>) -> Result<Json<Value>, Failure> {
+    let all: Vec<ProjectSummary> = st.store.project_summaries().await.map_err(database)?;
+    let rows = all
+        .into_iter()
+        .map(|p| {
+            let busy = st.lead_busy(p.project.id);
+            let mut v = serde_json::to_value(p).unwrap_or(Value::Null);
+            if let Value::Object(o) = &mut v {
+                o.insert("lead_busy".into(), Value::Bool(busy));
+            }
+            v
+        })
+        .collect();
+    Ok(Json(Value::Array(rows)))
+}
+
+/// What Murmuria uses now: each provider's limit if one is in force, and the spending of every window.
+async fn usage_now<S: Store>(State(st): State<AppState<S>>) -> Result<Json<Value>, Failure> {
+    let now = now_ms();
+    let global = st.store.settings(None).await.map_err(database)?;
+    let all = settings::effective(&global, &[]);
+    let mut windows = serde_json::Map::new();
+    for window in [crate::db::Window::FiveHour, crate::db::Window::Weekly] {
+        let spends = st
+            .store
+            .spend_since(now - crate::usage::span_ms(window))
+            .await
+            .map_err(database)?;
+        let used: f64 = spends.iter().map(|s| s.cost_usd).sum();
+        let budget = all
+            .iter()
+            .find(|e| e.key == crate::usage::budget_key(window))
+            .and_then(|e| e.value.as_f64())
+            .unwrap_or(0.0);
+        windows.insert(
+            window.as_str().to_owned(),
+            json!({
+                "used_usd": used,
+                "budget_usd": budget,
+                "used_pct": (budget > 0.0).then(|| used / budget * 100.0),
+            }),
+        );
+    }
+    let working = st.pipeline.count();
+    let leads = st.busy.lock().map(|b| b.len()).unwrap_or(0);
+    Ok(Json(json!({
+        "providers": [{
+            "provider": "claude",
+            "limit": crate::usage::active(&st.limits, "claude", now),
+            "windows": windows,
+        }],
+        "working": working,
+        "leads": leads,
+    })))
+}
+
+/// The board's graph: which task waits for which, and every agent call made for each task.
+async fn project_graph<S: Store>(
     State(st): State<AppState<S>>,
-) -> Result<Json<Vec<ProjectSummary>>, Failure> {
-    st.store
-        .project_summaries()
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, Failure> {
+    must_exist(&st, id).await?;
+    let dependencies = st.store.dependencies(id).await.map_err(database)?;
+    let runs = st.store.task_runs(id).await.map_err(database)?;
+    Ok(Json(json!({"dependencies": dependencies, "runs": runs})))
+}
+
+/// Manual mode: the owner lets a proposed task start.
+async fn approve_task<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Task>, Failure> {
+    let task = st
+        .store
+        .approve(id)
         .await
-        .map(Json)
-        .map_err(database)
+        .map_err(database)?
+        .ok_or_else(|| invalid("state", "This task is not waiting for a go-ahead"))?;
+    st.emit("tasks", task.project_id, json!({"task": task}));
+    st.emit("projects", task.project_id, json!({}));
+    st.pipeline.kick();
+    Ok(Json(task))
 }
 
 async fn create_project<S: Store>(
@@ -446,14 +527,22 @@ pub fn spawn_lead<S: Store>(st: AppState<S>, project: i64) {
     tokio::spawn(async move {
         st.emit("lead", project, json!({"busy": true}));
         let mut retry_in = None;
+        let mut failed = false;
         loop {
             let pending = st.store.unanswered(project).await.unwrap_or_default();
             if pending.is_empty() {
                 break;
             }
+            // The provider's own limit: say so once, then wait for it to lift without calling it.
+            if let Some(limit) = crate::usage::active(&st.limits, "claude", now_ms()) {
+                say_limit(&st, project, &limit).await;
+                retry_in = Some(until_lift(&limit));
+                break;
+            }
             match lead_turn(&st, project, &pending).await {
                 Ok(()) => {}
                 Err(wait) => {
+                    failed = wait.is_none();
                     retry_in = wait;
                     break;
                 }
@@ -466,16 +555,42 @@ pub fn spawn_lead<S: Store>(st: AppState<S>, project: i64) {
         if let Some(wait) = retry_in {
             tokio::time::sleep(wait).await;
             spawn_lead(st, project);
-        } else if !st
-            .store
-            .unanswered(project)
-            .await
-            .unwrap_or_default()
-            .is_empty()
+        // A failure waits for the user to write again: retrying at once would repeat the same error forever.
+        } else if !failed
+            && !st
+                .store
+                .unanswered(project)
+                .await
+                .unwrap_or_default()
+                .is_empty()
         {
             spawn_lead(st, project);
         }
     });
+}
+
+/// How long until a provider's limit lifts, with a little margin.
+fn until_lift(limit: &crate::usage::ProviderLimit) -> Duration {
+    Duration::from_millis((limit.until - now_ms()).max(0) as u64 + 15_000)
+}
+
+/// Tell the project the provider's limit stops the lead, once per limit.
+async fn say_limit<S: Store>(st: &AppState<S>, project: i64, limit: &crate::usage::ProviderLimit) {
+    let head = format!("lead_limit|{}|", limit.until);
+    let said = st
+        .store
+        .messages(project)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .find(|m| m.author == "lead")
+        .is_some_and(|m| m.body.starts_with(&head));
+    if !said {
+        let body = format!("{head}{}", limit.text);
+        let _ = st.store.add_message(project, "lead", "notice", &body).await;
+        st.emit("messages", project, json!({}));
+    }
 }
 
 pub fn preferences(all: &[settings::Effective]) -> String {
@@ -587,6 +702,12 @@ async fn lead_turn<S: Store>(
         .and_then(|e| e.value.as_str())
         .unwrap_or("sonnet")
         .to_owned();
+    let mode = all
+        .iter()
+        .find(|e| e.key == "project.mode")
+        .and_then(|e| e.value.as_str())
+        .unwrap_or("auto")
+        .to_owned();
     let input = LeadInput {
         project_id: project,
         project_name: p.name.clone(),
@@ -596,6 +717,7 @@ async fn lead_turn<S: Store>(
         session: st.store.lead_session(project).await.ok().flatten(),
         model: model.clone(),
         preferences: preferences(&all),
+        mode: mode.clone(),
     };
     let started = now_ms();
     match st.lead.answer(input).await {
@@ -627,6 +749,7 @@ async fn lead_turn<S: Store>(
                 backlog: out.backlog,
                 decisions: out.decisions,
                 session_id: out.session_id,
+                manual: mode == "manual",
             };
             if st.store.record_lead_turn(turn).await.is_err() {
                 let _ = st
@@ -646,7 +769,14 @@ async fn lead_turn<S: Store>(
         Err(e) => {
             let (code, wait) = match &e {
                 LeadError::NotInstalled => ("lead_not_installed".to_owned(), None),
-                LeadError::Limit(t) => (format!("lead_limit|{t}"), Some(Duration::from_secs(600))),
+                LeadError::Limit(t) => {
+                    let (limit, _) = crate::usage::hit(&st.limits, "claude", t, now_ms());
+                    st.emit("usage", project, json!({}));
+                    (
+                        format!("lead_limit|{}|{}", limit.until, limit.text),
+                        Some(until_lift(&limit)),
+                    )
+                }
                 LeadError::LostSession => ("lead_failed|session".to_owned(), None),
                 LeadError::Failed(t) => (format!("lead_failed|{t}"), None),
             };
@@ -784,6 +914,7 @@ async fn panic<S: Store>(State(st): State<AppState<S>>) -> Result<Json<Value>, F
 #[derive(Deserialize)]
 struct ProjectPatch {
     autorun: Option<bool>,
+    archived: Option<bool>,
 }
 
 async fn patch_project<S: Store>(
@@ -794,6 +925,9 @@ async fn patch_project<S: Store>(
     must_exist(&st, id).await?;
     if let Some(on) = p.autorun {
         st.store.set_autorun(Some(id), on).await.map_err(database)?;
+    }
+    if let Some(on) = p.archived {
+        st.store.set_archived(id, on).await.map_err(database)?;
     }
     let project = must_exist(&st, id).await?;
     st.emit("projects", id, json!({}));
@@ -1153,6 +1287,15 @@ async fn put_setting<S: Store>(
         .await
         .map_err(database)?;
     st.emit("settings", p.project_id.unwrap_or(0), json!({}));
+    // Back to autopilot: what waited for a go-ahead goes ahead.
+    if p.key == "project.mode"
+        && p.value.as_str() == Some("auto")
+        && let Some(id) = p.project_id
+    {
+        st.store.approve_all(id).await.map_err(database)?;
+        st.emit("tasks", id, json!({}));
+        st.pipeline.kick();
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1188,6 +1331,7 @@ mod tests {
                         objective: input.request.clone(),
                         size: "normal".into(),
                         done_when: "Done".into(),
+                        ..Default::default()
                     }],
                     backlog: vec![NewBacklog {
                         kind: "improvement".into(),
@@ -1201,6 +1345,240 @@ mod tests {
                 })
             })
         }
+    }
+
+    /// A lead that always fails the same way, counting its calls.
+    struct Failing {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        error: crate::lead::LeadError,
+    }
+    impl Lead for Failing {
+        fn answer(&self, _input: LeadInput) -> LeadFuture<'_> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let e = self.error.clone();
+            Box::pin(async move { Err(e) })
+        }
+    }
+
+    /// A lead that plans two tasks, the second after the first, and asks one decision.
+    struct Planner;
+    impl Lead for Planner {
+        fn answer(&self, _input: LeadInput) -> LeadFuture<'_> {
+            Box::pin(async move {
+                Ok(LeadOutput {
+                    reply: "Hecho".into(),
+                    tasks: vec![
+                        NewTask {
+                            title: "First".into(),
+                            size: "normal".into(),
+                            department: "frontend".into(),
+                            ..Default::default()
+                        },
+                        NewTask {
+                            title: "Second".into(),
+                            size: "normal".into(),
+                            department: "nowhere".into(),
+                            after_new: vec![1],
+                            ..Default::default()
+                        },
+                    ],
+                    decisions: vec![NewDecision {
+                        title: "Colour".into(),
+                        kind: "design".into(),
+                        options: vec![
+                            crate::work::NewOption {
+                                label: "Red".into(),
+                                ..Default::default()
+                            },
+                            crate::work::NewOption {
+                                label: "Blue".into(),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    }],
+                    model: "test".into(),
+                    ..LeadOutput::default()
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_lead_says_so_once_and_waits_for_the_user() {
+        let (db, dir) = store("api-lead-fails").await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lead = Failing {
+            calls: calls.clone(),
+            error: crate::lead::LeadError::Failed("boom".into()),
+        };
+        let app = router(AppState::new(db.clone(), Arc::new(lead)));
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha"})),
+        )
+        .await;
+        let id = p["id"].as_i64().unwrap();
+        call(
+            &app,
+            "POST",
+            &format!("/api/projects/{id}/messages"),
+            Some(json!({"text": "Hola"})),
+        )
+        .await;
+        settle(&app, &p["id"], 2).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no retry loop"
+        );
+        let m = db.messages(id).await.unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[1].body, "lead_failed|boom");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_provider_limit_stops_the_lead_until_it_lifts_and_the_usage_shows_it() {
+        let (db, dir) = store("api-lead-limit").await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lead = Failing {
+            calls: calls.clone(),
+            error: crate::lead::LeadError::Limit(
+                "You've hit your 5-hour limit · resets 1:10am (Europe/Madrid)".into(),
+            ),
+        };
+        let state = AppState::new(db.clone(), Arc::new(lead));
+        let app = router(state.clone());
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha"})),
+        )
+        .await;
+        let id = p["id"].as_i64().unwrap();
+        call(
+            &app,
+            "POST",
+            &format!("/api/projects/{id}/messages"),
+            Some(json!({"text": "Hola"})),
+        )
+        .await;
+        settle(&app, &p["id"], 2).await;
+        // A second message while the limit lasts: the lead is not called and the notice is not repeated.
+        call(
+            &app,
+            "POST",
+            &format!("/api/projects/{id}/messages"),
+            Some(json!({"text": "¿Sigues?"})),
+        )
+        .await;
+        settle(&app, &p["id"], 3).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let m = db.messages(id).await.unwrap();
+        let notices: Vec<_> = m
+            .iter()
+            .filter(|m| m.body.starts_with("lead_limit|"))
+            .collect();
+        assert_eq!(notices.len(), 1, "said once: {m:?}");
+        assert!(
+            notices[0]
+                .body
+                .ends_with("|You've hit your 5-hour limit · resets 1:10am (Europe/Madrid)")
+        );
+        let (_, u) = call(&app, "GET", "/api/usage", None).await;
+        assert!(u["providers"][0]["limit"]["until"].as_i64().unwrap() > now_ms());
+        assert_eq!(u["providers"][0]["limit"]["known"], true);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_lead_files_departments_dependencies_and_decisions_and_manual_tasks_wait() {
+        let (db, dir) = store("api-lead-plan").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Planner)));
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha"})),
+        )
+        .await;
+        let id = p["id"].as_i64().unwrap();
+        call(
+            &app,
+            "PUT",
+            "/api/settings",
+            Some(json!({"key": "project.mode", "value": "manual", "project_id": id})),
+        )
+        .await;
+        call(
+            &app,
+            "POST",
+            &format!("/api/projects/{id}/messages"),
+            Some(json!({"text": "Planea"})),
+        )
+        .await;
+        let m = settle(&app, &p["id"], 3).await;
+        assert!(
+            m["messages"][2]["body"]
+                .as_str()
+                .unwrap()
+                .starts_with("decision|"),
+            "the decision shows in the chat"
+        );
+        let tasks = db.tasks(id).await.unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(
+            (tasks[0].domain.as_str(), tasks[1].domain.as_str()),
+            ("frontend", "")
+        );
+        assert!(
+            tasks
+                .iter()
+                .all(|t| t.stage == "proposed" && t.created_by == "lead")
+        );
+        let (_, g) = call(&app, "GET", &format!("/api/projects/{id}/graph"), None).await;
+        assert_eq!(g["dependencies"], json!([[tasks[1].id, tasks[0].id]]));
+        let decisions = db.decisions(id).await.unwrap();
+        assert_eq!(
+            (decisions[0].kind.as_str(), decisions[0].asked_by.as_str()),
+            ("design", "lead")
+        );
+        // Proposed tasks are not claimed until the owner lets them go.
+        assert!(db.claim_next(id, now_ms()).await.unwrap().is_none());
+        let (status, _) = call(
+            &app,
+            "POST",
+            &format!("/api/tasks/{}/approve", tasks[0].id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            db.claim_next(id, now_ms()).await.unwrap().map(|t| t.id),
+            Some(tasks[0].id)
+        );
+        // Back to autopilot: the rest go ahead.
+        call(
+            &app,
+            "PUT",
+            "/api/settings",
+            Some(json!({"key": "project.mode", "value": "auto", "project_id": id})),
+        )
+        .await;
+        assert!(
+            db.tasks(id)
+                .await
+                .unwrap()
+                .iter()
+                .all(|t| t.stage != "proposed")
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     async fn settle(app: &Router, project: &Value, messages: usize) -> Value {

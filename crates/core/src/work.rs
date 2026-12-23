@@ -14,6 +14,10 @@ pub struct ProjectSummary {
     #[serde(flatten)]
     pub project: Project,
     pub todo: i64,
+    /// Tasks waiting for the owner's go-ahead (manual mode).
+    pub proposed: i64,
+    /// Tasks held by a limit or a cap until they may go on.
+    pub paused: i64,
     pub working: i64,
     pub waiting: i64,
     pub blocked: i64,
@@ -51,6 +55,10 @@ pub struct Task {
     pub branch: String,
     /// The architect's plan, as readable text; empty when none was made.
     pub plan: String,
+    /// The department the task belongs to (empty: not said).
+    pub domain: String,
+    /// Who created it: the lead, the architect, a builder.
+    pub created_by: String,
     pub paused_until: Option<i64>,
     pub pause_reason: String,
     pub created_at: i64,
@@ -58,7 +66,7 @@ pub struct Task {
     pub state_changed_at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct NewTask {
     pub title: String,
     #[serde(default)]
@@ -68,7 +76,33 @@ pub struct NewTask {
     /// small (no review by another agent), normal or large.
     #[serde(default = "normal")]
     pub size: String,
+    /// The department it belongs to (see DEPARTMENTS); empty when not said.
+    #[serde(default)]
+    pub department: String,
+    /// Existing tasks (ids) that must be done first.
+    #[serde(default)]
+    pub after_tasks: Vec<i64>,
+    /// Tasks earlier in the same list (1 is the first) that must be done first.
+    #[serde(default)]
+    pub after_new: Vec<i64>,
 }
+
+/// The departments a task can belong to.
+pub const DEPARTMENTS: &[&str] = &[
+    "direction",
+    "product",
+    "architecture",
+    "frontend",
+    "backend",
+    "data",
+    "security",
+    "quality",
+    "operations",
+    "art",
+];
+
+/// The kinds of decision, for filtering.
+pub const DECISION_KINDS: &[&str] = &["product", "design", "technical", "process", "cost"];
 
 fn normal() -> String {
     "normal".into()
@@ -155,6 +189,10 @@ pub struct Decision {
     pub feedback_sent_at: Option<i64>,
     /// A later round revises this one: it is history.
     pub superseded: bool,
+    /// Who asks: the lead, a department head, a builder.
+    pub asked_by: String,
+    /// What kind of choice it is (see DECISION_KINDS).
+    pub kind: String,
     pub created_at: i64,
     pub updated_at: i64,
     #[sqlx(skip)]
@@ -186,6 +224,9 @@ pub struct NewDecision {
     /// The id of the decision this round revises; 0 or absent for a new decision.
     #[serde(default)]
     pub iterates: Option<i64>,
+    /// What kind of choice it is (see DECISION_KINDS); product when not said.
+    #[serde(default)]
+    pub kind: String,
 }
 
 /// What one agent call cost.
@@ -216,6 +257,8 @@ pub struct LeadTurn {
     pub backlog: Vec<NewBacklog>,
     pub decisions: Vec<NewDecision>,
     pub session_id: Option<String>,
+    /// Manual mode: new tasks wait for the owner's go-ahead.
+    pub manual: bool,
 }
 
 /// A decision with its group's title and whether a later round revises it (a literal, for `concat!`).
@@ -263,11 +306,16 @@ async fn insert_decision(
             .await?
     };
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO decisions(project_id, title, group_id, context, round, previous_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        "INSERT INTO decisions(project_id, title, kind, group_id, context, round, previous_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(project)
     .bind(d.title.trim())
+    .bind(if DECISION_KINDS.contains(&d.kind.as_str()) {
+        d.kind.as_str()
+    } else {
+        "product"
+    })
     .bind(group)
     .bind(d.context.trim())
     .bind(previous.map(|p| p.1 + 1).unwrap_or(1))
@@ -456,6 +504,8 @@ pub trait WorkStore: Clone + Send + Sync + 'static {
 
 const SUMMARY: &str = "SELECT p.*,
   (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'todo') AS todo,
+  (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'todo' AND t.stage = 'proposed') AS proposed,
+  (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'todo' AND t.pause_reason <> '') AS paused,
   (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'working') AS working,
   (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'waiting_user') AS waiting,
   (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'blocked') AS blocked,
@@ -692,10 +742,12 @@ impl WorkStore for Sqlite {
     async fn record_lead_turn(&self, t: LeadTurn) -> Result<Message, sqlx::Error> {
         let now = now_ms();
         let mut tx = self.pool.begin().await?;
+        let mut created: Vec<i64> = Vec::new();
         for task in &t.tasks {
-            sqlx::query(
-                "INSERT INTO tasks(project_id, title, objective, done_when, request, size, created_at, updated_at, state_changed_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO tasks(project_id, title, objective, done_when, request, size, domain, created_by, stage,
+                                   created_at, updated_at, state_changed_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 'lead', ?, ?, ?, ?) RETURNING id",
             )
             .bind(t.project_id)
             .bind(task.title.trim())
@@ -707,11 +759,35 @@ impl WorkStore for Sqlite {
             } else {
                 "normal"
             })
+            .bind(if DEPARTMENTS.contains(&task.department.as_str()) {
+                task.department.as_str()
+            } else {
+                ""
+            })
+            .bind(if t.manual { "proposed" } else { "queued" })
             .bind(now)
             .bind(now)
             .bind(now)
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await?;
+            // Only earlier tasks of the same project: no cycles, no reach into another project.
+            let earlier = task
+                .after_new
+                .iter()
+                .filter_map(|n| usize::try_from(*n).ok()?.checked_sub(1))
+                .filter_map(|i| created.get(i).copied());
+            for before in task.after_tasks.iter().copied().chain(earlier) {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO task_dependencies(task_id, depends_on)
+                     SELECT ?1, id FROM tasks WHERE id = ?2 AND project_id = ?3 AND id <> ?1",
+                )
+                .bind(id)
+                .bind(before)
+                .bind(t.project_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            created.push(id);
         }
         for e in &t.backlog {
             if !BACKLOG_KINDS.contains(&e.kind.as_str()) || e.title.trim().is_empty() {
@@ -731,11 +807,12 @@ impl WorkStore for Sqlite {
             .execute(&mut *tx)
             .await?;
         }
+        let mut asked: Vec<i64> = Vec::new();
         for d in &t.decisions {
             if d.options.len() < 2 || d.title.trim().is_empty() {
                 continue;
             }
-            insert_decision(&mut tx, t.project_id, d, now).await?;
+            asked.push(insert_decision(&mut tx, t.project_id, d, now).await?);
         }
         if let Some(session) = &t.session_id {
             sqlx::query(
@@ -756,6 +833,17 @@ impl WorkStore for Sqlite {
         .bind(now)
         .fetch_one(&mut *tx)
         .await?;
+        // Each decision also shows in the chat, after the reply, so it can be answered there.
+        for id in asked {
+            sqlx::query(
+                "INSERT INTO messages(project_id, author, kind, body, created_at) VALUES (?, 'lead', 'notice', ?, ?)",
+            )
+            .bind(t.project_id)
+            .bind(format!("decision|{id}"))
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         Ok(message)
     }
@@ -820,6 +908,7 @@ mod tests {
                 objective: "A form".into(),
                 size: "normal".into(),
                 done_when: "It logs in".into(),
+                ..Default::default()
             }],
             backlog: vec![
                 NewBacklog {
@@ -854,6 +943,7 @@ mod tests {
                 ..Default::default()
             }],
             session_id: Some("s-1".into()),
+            ..Default::default()
         })
         .await
         .unwrap();

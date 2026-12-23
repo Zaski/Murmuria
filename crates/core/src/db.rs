@@ -45,6 +45,8 @@ pub struct Project {
     /// The local folder. Local data: the API serves it only on this machine and it never reaches a repository.
     pub folder: Option<String>,
     pub autorun: bool,
+    /// Archived projects keep their history but leave the active lists.
+    pub archived: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -78,6 +80,7 @@ impl Window {
 /// What one agent call cost and when it started: the source of usage.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct Spend {
+    pub project_id: i64,
     pub started_at: i64,
     pub cost_usd: f64,
 }
@@ -184,7 +187,7 @@ impl CapStore for Sqlite {
 
     async fn spend_since(&self, since: i64) -> Result<Vec<Spend>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT started_at, cost_usd FROM runs WHERE started_at > ? AND cost_usd > 0",
+            "SELECT project_id, started_at, cost_usd FROM runs WHERE started_at > ? AND cost_usd > 0",
         )
         .bind(since)
         .fetch_all(&self.pool)

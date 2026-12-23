@@ -623,6 +623,37 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         project: Option<i64>,
         on: bool,
     ) -> impl Future<Output = Result<u64, sqlx::Error>> + Send;
+    /// Manual mode: the owner lets a proposed task go to the queue. None when it was not proposed.
+    fn approve(&self, task: i64) -> impl Future<Output = Result<Option<Task>, sqlx::Error>> + Send;
+    /// Every proposed task of a project goes to the queue (the project switched to autopilot).
+    fn approve_all(&self, project: i64) -> impl Future<Output = Result<u64, sqlx::Error>> + Send;
+    fn set_archived(
+        &self,
+        project: i64,
+        on: bool,
+    ) -> impl Future<Output = Result<u64, sqlx::Error>> + Send;
+    /// Which task waits for which, in one project.
+    fn dependencies(
+        &self,
+        project: i64,
+    ) -> impl Future<Output = Result<Vec<(i64, i64)>, sqlx::Error>> + Send;
+    /// Every agent call made for the project's tasks, oldest first.
+    fn task_runs(
+        &self,
+        project: i64,
+    ) -> impl Future<Output = Result<Vec<TaskRun>, sqlx::Error>> + Send;
+}
+
+/// One agent call for a task: who worked on it, with which model, and how it went.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, sqlx::FromRow)]
+pub struct TaskRun {
+    pub task_id: i64,
+    pub role: String,
+    pub provider: String,
+    pub model: String,
+    pub ok: bool,
+    pub cost_usd: f64,
+    pub started_at: i64,
 }
 
 impl PipelineStore for Sqlite {
@@ -639,7 +670,7 @@ impl PipelineStore for Sqlite {
                               updated_at = ?2, state_changed_at = ?2
              WHERE state = 'todo' AND id = (
                SELECT t.id FROM tasks t WHERE t.project_id = ?1 AND t.state = 'todo'
-                 AND (t.paused_until IS NULL OR t.paused_until <= ?2)
+                 AND t.stage <> 'proposed' AND (t.paused_until IS NULL OR t.paused_until <= ?2)
                  AND NOT EXISTS (SELECT 1 FROM tasks w WHERE w.project_id = t.project_id AND w.state = 'working')
                  AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks o ON o.id = d.depends_on
                                  WHERE d.task_id = t.id AND o.state NOT IN ('done', 'cancelled'))
@@ -782,6 +813,60 @@ impl PipelineStore for Sqlite {
         .execute(&self.pool)
         .await?
         .rows_affected())
+    }
+
+    async fn approve(&self, task: i64) -> Result<Option<Task>, sqlx::Error> {
+        sqlx::query_as(
+            "UPDATE tasks SET stage = 'queued', updated_at = ?2 WHERE id = ?1 AND state = 'todo' AND stage = 'proposed'
+             RETURNING *",
+        )
+        .bind(task)
+        .bind(now_ms())
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    async fn approve_all(&self, project: i64) -> Result<u64, sqlx::Error> {
+        Ok(sqlx::query(
+            "UPDATE tasks SET stage = 'queued', updated_at = ?2 WHERE project_id = ?1 AND state = 'todo' AND stage = 'proposed'",
+        )
+        .bind(project)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
+    }
+
+    async fn set_archived(&self, project: i64, on: bool) -> Result<u64, sqlx::Error> {
+        Ok(
+            sqlx::query("UPDATE projects SET archived = ?, updated_at = ? WHERE id = ?")
+                .bind(on)
+                .bind(now_ms())
+                .bind(project)
+                .execute(&self.pool)
+                .await?
+                .rows_affected(),
+        )
+    }
+
+    async fn dependencies(&self, project: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT d.task_id, d.depends_on FROM task_dependencies d JOIN tasks t ON t.id = d.task_id
+             WHERE t.project_id = ? ORDER BY d.task_id, d.depends_on",
+        )
+        .bind(project)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    async fn task_runs(&self, project: i64) -> Result<Vec<TaskRun>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT task_id, role, provider, model, ok, cost_usd, started_at FROM runs
+             WHERE project_id = ? AND task_id IS NOT NULL ORDER BY id",
+        )
+        .bind(project)
+        .fetch_all(&self.pool)
+        .await
     }
 }
 
@@ -1013,7 +1098,7 @@ impl Pipeline {
             .unwrap_or(true)
     }
 
-    fn count(&self) -> usize {
+    pub fn count(&self) -> usize {
         self.running.lock().map(|r| r.len()).unwrap_or(MAX_PARALLEL)
     }
 }
@@ -1034,6 +1119,10 @@ pub fn spawn<S: crate::api::Store>(st: crate::api::AppState<S>) {
 
 /// Start what can start now. Public for tests.
 pub async fn tick<S: crate::api::Store>(st: &crate::api::AppState<S>) {
+    // While the provider's own limit lasts, nothing starts: it would only fail again.
+    if usage::active(&st.limits, "claude", now_ms()).is_some() {
+        return;
+    }
     let Ok(projects) = st.store.runnable_projects().await else {
         return;
     };
@@ -1099,6 +1188,8 @@ async fn hold_for_caps<S: crate::api::Store>(st: &crate::api::AppState<S>, proje
 
 enum Stop {
     Cap(usage::Over),
+    /// The provider's own limit: the task waits until it lifts. True the first time it is seen.
+    Limit(usage::ProviderLimit, bool),
     Waiting(String),
     Blocked(String),
     Pause(&'static str),
@@ -1224,6 +1315,23 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
                 },
             )
             .await;
+        }
+        Err(Stop::Limit(limit, news)) => {
+            patch(
+                st,
+                id,
+                TaskPatch {
+                    state: Some("todo".into()),
+                    stage: Some("queued".into()),
+                    paused_until: Some(Some(limit.until + 15_000)),
+                    pause_reason: Some(format!("limit|{}", limit.until)),
+                    ..Default::default()
+                },
+            )
+            .await;
+            if news {
+                notice(st, p.id, format!("limit|{}|{}", limit.until, limit.text)).await;
+            }
         }
         Err(Stop::Cap(over)) => {
             patch(
@@ -1448,8 +1556,12 @@ async fn work<S: crate::api::Store>(
         let diff = if git {
             patch(st, task.id, stage("checking")).await;
             let diff = staged_diff(&cwd, &folder).await.map_err(Stop::Blocked)?;
-            let leaks =
-                murmuria_lookout::scan_staged(&cwd).map_err(|e| Stop::Blocked(e.to_string()))?;
+            // The lookout runs git and reads files: off the threads that serve the API.
+            let at = cwd.clone();
+            let leaks = tokio::task::spawn_blocking(move || murmuria_lookout::scan_staged(&at))
+                .await
+                .map_err(|e| Stop::Blocked(e.to_string()))?
+                .map_err(|e| Stop::Blocked(e.to_string()))?;
             if !leaks.is_empty() {
                 let found: Vec<(String, String)> = leaks
                     .iter()
@@ -1593,7 +1705,11 @@ async fn failure<S: crate::api::Store>(
         return stop;
     }
     match e {
-        CallError::Limit(_) => Stop::Pause("limit"),
+        CallError::Limit(text) => {
+            let (limit, news) = usage::hit(&st.limits, "claude", &text, now_ms());
+            st.emit("usage", project, json!({}));
+            Stop::Limit(limit, news)
+        }
         CallError::NotInstalled => Stop::Pause("not_installed"),
         CallError::LostSession => Stop::Pause("lost_session"),
         CallError::Failed(why) => Stop::Blocked(why),
@@ -1822,10 +1938,12 @@ mod tests {
                 objective: "Calcular la propina".into(),
                 done_when: "Imprime propina y total".into(),
                 size: size.into(),
+                ..Default::default()
             }],
             backlog: vec![],
             decisions: vec![],
             session_id: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -2109,10 +2227,12 @@ mod tests {
                     objective: "Otra".into(),
                     done_when: "Hecha".into(),
                     size: "normal".into(),
+                    ..Default::default()
                 }],
                 backlog: vec![],
                 decisions: vec![],
                 session_id: None,
+                ..Default::default()
             })
             .await
             .unwrap();

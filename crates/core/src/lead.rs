@@ -23,6 +23,8 @@ pub struct LeadInput {
     pub session: Option<String>,
     pub model: String,
     pub preferences: String,
+    /// "auto" or "manual" (the project.mode setting).
+    pub mode: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -64,8 +66,16 @@ tasks for questions, opinions or chat.
 - Ideas, improvements, known bugs and future features that are not for now go to backlog, with a trigger_note when \
 they should be revisited at a given point (for example after the first stable version).
 - Choices only the user can make go to decisions, each with 2 to 4 options with honest pros and cons, a short \
-context and, when it belongs with others, a group (the same group title for related decisions). Ask nothing else \
-about them in the reply; just mention that a decision is waiting. iterates is 0 for a new decision.
+context and, when it belongs with others, a group (the same group title for related decisions). kind says what sort \
+of choice it is: product, design, technical, process or cost. Ask nothing else about them in the reply; just mention \
+that a decision is waiting. iterates is 0 for a new decision.
+- Every task names its department: direction, product, architecture, frontend, backend, data, security, quality, \
+operations or art. When a task can only start after others, list them: after_tasks with the ids of existing tasks, \
+after_new with the positions (1 is the first) of tasks earlier in your own list.
+- The working mode is in the prompt. Autopilot: decide yourself the choices you or a department head can settle \
+(reversible, small, or clearly following the user's direction), say in the reply what you decided and why in one \
+line, and ask only what is truly the user's: product direction, money or usage, anything hard to undo. Manual: every \
+choice is the user's, and the tasks you create wait for their go-ahead before anyone starts them.
 - When the user sends feedback on a decision without choosing, answer with its next round: a decision with \
 iterates set to that decision's id, the same title unless it changed, and options revised from every note.
 - You may read the project's files to ground your answer. You cannot change anything; the builders will.
@@ -82,9 +92,12 @@ pub fn schema() -> Value {
             "reply": text,
             "tasks": {"type": "array", "items": {
                 "type": "object", "additionalProperties": false,
-                "required": ["title", "objective", "done_when", "size"],
+                "required": ["title", "objective", "done_when", "size", "department", "after_tasks", "after_new"],
                 "properties": {"title": text, "objective": text, "done_when": text,
-                    "size": {"type": "string", "enum": ["small", "normal", "large"]}}
+                    "size": {"type": "string", "enum": ["small", "normal", "large"]},
+                    "department": {"type": "string", "enum": crate::work::DEPARTMENTS},
+                    "after_tasks": {"type": "array", "items": {"type": "integer"}},
+                    "after_new": {"type": "array", "items": {"type": "integer"}}}
             }},
             "backlog": {"type": "array", "items": {
                 "type": "object", "additionalProperties": false,
@@ -96,9 +109,10 @@ pub fn schema() -> Value {
             }},
             "decisions": {"type": "array", "items": {
                 "type": "object", "additionalProperties": false,
-                "required": ["title", "options", "group", "context", "iterates"],
+                "required": ["title", "kind", "options", "group", "context", "iterates"],
                 "properties": {
                     "title": text, "group": text, "context": text,
+                    "kind": {"type": "string", "enum": crate::work::DECISION_KINDS},
                     "iterates": {"type": "integer"},
                     "options": {"type": "array", "minItems": 2, "maxItems": 4, "items": {
                         "type": "object", "additionalProperties": false,
@@ -117,6 +131,11 @@ pub fn prompt(input: &LeadInput) -> String {
     if !input.preferences.is_empty() {
         p.push_str(&format!("Tool preferences: {}\n", input.preferences));
     }
+    p.push_str(if input.mode == "manual" {
+        "Working mode: manual\n"
+    } else {
+        "Working mode: autopilot\n"
+    });
     if !input.context.is_empty() {
         p.push_str(&format!("\nCurrent state:\n{}\n", input.context));
     }

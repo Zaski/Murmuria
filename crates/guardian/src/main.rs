@@ -36,12 +36,28 @@ struct State {
     panic_frozen: Vec<u32>,
 }
 
-#[derive(Default)]
 struct CoreSlot {
     child: Option<Child>,
     /// When a core found another one running on the same data, the next try waits until then.
     retry_at: Option<Instant>,
+    /// When this core started, and how many looks in a row it has not answered.
+    started: Instant,
+    misses: u32,
 }
+
+impl Default for CoreSlot {
+    fn default() -> Self {
+        Self {
+            child: None,
+            retry_at: None,
+            started: Instant::now(),
+            misses: 0,
+        }
+    }
+}
+
+/// Looks without an answer (one per tick) before a live but silent core is stopped and started again.
+const HEALTH_MISSES: u32 = 12;
 
 struct Guardian {
     state: Mutex<State>,
@@ -170,6 +186,7 @@ fn postpone(app: &AppHandle) {
 /// One look at memory. The pieces of work are the core's children, each with its own tree.
 fn tick(app: &AppHandle) {
     keep_core_alive(app);
+    watch_health(app);
     let g = app.state::<Guardian>();
     let language_changed = panel_lang().is_some_and(|l| g.set_texts(texts(l)));
     let mut s = g.lock();
@@ -352,6 +369,31 @@ fn core_log() -> Option<(std::fs::File, std::fs::File)> {
     Some((out, err))
 }
 
+/// A core that is alive but no longer answers is as good as dead: after about a minute of silence it is stopped, and
+/// the next look starts a new one, stopping first what the old one left running.
+fn watch_health(app: &AppHandle) {
+    let g = app.state::<Guardian>();
+    {
+        let core = g.core();
+        if core.child.is_none() || core.started.elapsed() < Duration::from_secs(30) {
+            return;
+        }
+    }
+    let answers = core_request("GET", "/api/health") == Some(200);
+    let mut core = g.core();
+    if answers {
+        core.misses = 0;
+        return;
+    }
+    core.misses += 1;
+    if core.misses >= HEALTH_MISSES {
+        core.misses = 0;
+        if let Some(child) = core.child.as_mut() {
+            let _ = child.kill();
+        }
+    }
+}
+
 /// If the core died (closed from outside, or crashed), start it again; the open window moves to its new address.
 /// What the dead core left running is stopped first, so no task ever runs twice.
 fn keep_core_alive(app: &AppHandle) {
@@ -390,6 +432,8 @@ fn keep_core_alive(app: &AppHandle) {
             .collect();
         processes::kill_all(&orphans, &[]);
         core.child = start_core();
+        core.started = now;
+        core.misses = 0;
     }
     let app = app.clone();
     std::thread::spawn(move || {
@@ -475,6 +519,8 @@ fn main() {
                 core: Mutex::new(CoreSlot {
                     child: start_core(),
                     retry_at: None,
+                    started: Instant::now(),
+                    misses: 0,
                 }),
                 open_item: open,
                 panic_item: panic,

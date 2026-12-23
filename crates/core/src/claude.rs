@@ -43,7 +43,7 @@ pub const SETTINGS: &str = r#"{"attribution":{"commit":"","pr":""},"includeCoAut
 
 fn limit_text(text: &str) -> bool {
     let t = text.to_lowercase();
-    [
+    let reported = [
         "usage limit",
         "limit reached",
         "rate limit",
@@ -51,7 +51,106 @@ fn limit_text(text: &str) -> bool {
         "too many requests",
     ]
     .iter()
-    .any(|k| t.contains(k))
+    .any(|k| t.contains(k));
+    // "You've hit your 5-hour limit · resets 1:10am (Europe/Madrid)", and the weekly one.
+    reported || (t.contains("limit") && (t.contains("hit your") || t.contains("resets")))
+}
+
+/// When a limit the CLI reported lifts, in ms. It reads `…|<unix seconds>` and `resets 1:10am (Europe/Madrid)` or
+/// `resets Dec 25, 3am (Europe/Madrid)`; a time without a date is the next one to come. None when the text does not
+/// say.
+pub fn resets_at(text: &str, now: i64) -> Option<i64> {
+    if let Some((_, tail)) = text.rsplit_once('|') {
+        let digits: String = tail
+            .trim()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if digits.len() >= 9
+            && let Ok(secs) = digits.parse::<i64>()
+        {
+            return Some(secs * 1000);
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    let rest = &text[lower.find("resets")? + "resets".len()..];
+    let (when, zone) = match (rest.find('('), rest.find(')')) {
+        (Some(a), Some(b)) if a < b => (&rest[..a], Some(rest[a + 1..b].trim())),
+        _ => (rest, None),
+    };
+    let tz = zone
+        .and_then(|z| jiff::tz::TimeZone::get(z).ok())
+        .unwrap_or_else(jiff::tz::TimeZone::system);
+    let mut month = None;
+    let mut day = None;
+    let mut clock = None;
+    for word in when.split(|c: char| c.is_whitespace() || c == ',') {
+        let w = word.trim().to_ascii_lowercase();
+        if w.is_empty() || w == "at" || w == "on" {
+            continue;
+        }
+        const MONTHS: [&str; 12] = [
+            "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+        ];
+        if let Some(m) = MONTHS.iter().position(|m| w.starts_with(m)) {
+            month = Some(m as i8 + 1);
+        } else if month.is_some() && day.is_none() && w.chars().all(|c| c.is_ascii_digit()) {
+            day = w.parse::<i8>().ok();
+        } else if clock.is_none() {
+            clock = clock_of(&w);
+        }
+    }
+    let (hour, minute) = clock?;
+    let here = jiff::Timestamp::from_millisecond(now)
+        .ok()?
+        .to_zoned_datetime(tz.clone());
+    let at = |date: jiff::civil::Date| {
+        date.at(hour, minute, 0, 0)
+            .to_zoned_datetime(tz.clone())
+            .ok()
+    };
+    let zoned = match (month, day) {
+        (Some(m), Some(d)) => {
+            let this_year = at(jiff::civil::Date::new(here.year(), m, d).ok()?)?;
+            if this_year.timestamp() > here.timestamp() {
+                this_year
+            } else {
+                at(jiff::civil::Date::new(here.year() + 1, m, d).ok()?)?
+            }
+        }
+        _ => {
+            let today = at(here.date())?;
+            if today.timestamp() > here.timestamp() {
+                today
+            } else {
+                at(here.date().tomorrow().ok()?)?
+            }
+        }
+    };
+    Some(zoned.timestamp().as_millisecond())
+}
+
+/// `1:10am`, `3pm`, `13:10` as hour and minute.
+fn clock_of(word: &str) -> Option<(i8, i8)> {
+    let (digits, pm) = if let Some(d) = word.strip_suffix("am") {
+        (d, Some(false))
+    } else if let Some(d) = word.strip_suffix("pm") {
+        (d, Some(true))
+    } else {
+        (word, None)
+    };
+    let (h, m) = digits.split_once(':').unwrap_or((digits, "0"));
+    let mut hour: i8 = h.parse().ok()?;
+    let minute: i8 = m.parse().ok()?;
+    if pm.is_none() && !digits.contains(':') {
+        return None;
+    }
+    match pm {
+        Some(true) if hour < 12 => hour += 12,
+        Some(false) if hour == 12 => hour = 0,
+        _ => {}
+    }
+    ((0..24).contains(&hour) && (0..60).contains(&minute)).then_some((hour, minute))
 }
 
 pub fn tail(s: &str) -> String {
@@ -223,21 +322,25 @@ pub async fn run(call: Call<'_>) -> Result<Envelope, CallError> {
 }
 
 /// Stop a process and everything it started.
+/// Stop a process and everything below it. It waits on its own thread, never on the caller's: a handler or a
+/// scheduler that asks for it keeps serving.
 pub fn kill_tree(pid: u32) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .creation_flags(0x0800_0000)
-            .output();
-    }
-    #[cfg(unix)]
-    {
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", &format!("-{pid}")])
-            .output();
-    }
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .creation_flags(0x0800_0000)
+                .output();
+        }
+        #[cfg(unix)]
+        {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &format!("-{pid}")])
+                .output();
+        }
+    });
 }
 
 /// Stop every tracked call.
@@ -264,6 +367,39 @@ pub fn kill_all(procs: &Procs) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_five_hour_limit_is_a_limit_and_says_when_it_lifts() {
+        let text = "\"success\" You've hit your 5-hour limit · resets 1:10am (Europe/Madrid)";
+        let data = json!({"is_error": true, "subtype": "success", "result": "You've hit your 5-hour limit · resets 1:10am (Europe/Madrid)"});
+        assert!(matches!(
+            envelope(&data.to_string(), "", "m"),
+            Err(CallError::Limit(_))
+        ));
+        let madrid = jiff::tz::TimeZone::get("Europe/Madrid").unwrap();
+        let ms = |y, mo, d, h, mi| {
+            jiff::civil::date(y, mo, d)
+                .at(h, mi, 0, 0)
+                .to_zoned_datetime(madrid.clone())
+                .unwrap()
+                .timestamp()
+                .as_millisecond()
+        };
+        let now = ms(2026, 12, 23, 0, 44);
+        assert_eq!(resets_at(text, now), Some(ms(2026, 12, 23, 1, 10)));
+        // Past that time today, it is tomorrow's.
+        assert_eq!(
+            resets_at(text, ms(2026, 12, 23, 2, 0)),
+            Some(ms(2026, 12, 24, 1, 10))
+        );
+        let weekly = "You've hit your weekly limit · resets Dec 25, 3am (Europe/Madrid)";
+        assert_eq!(resets_at(weekly, now), Some(ms(2026, 12, 25, 3, 0)));
+        assert_eq!(
+            resets_at("Claude AI usage limit reached|1798239599", now),
+            Some(1_798_239_599_000)
+        );
+        assert_eq!(resets_at("something failed", now), None);
+    }
     use serde_json::json;
 
     #[test]

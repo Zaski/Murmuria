@@ -57,6 +57,14 @@ pub const KNOWN: &[Known] = &[
         valid: |v| one_of(v, &["system", "es", "en"]),
     },
     Known {
+        // How a project runs: "auto" (autopilot: the lead and the department heads decide what they can, the team
+        // builds it and the owner hears afterwards) or "manual" (every new task waits for the owner's go-ahead and
+        // every choice is the owner's).
+        key: "project.mode",
+        default: || json!("auto"),
+        valid: |v| matches!(v.as_str(), Some("auto" | "manual")),
+    },
+    Known {
         key: "lead.model",
         default: || json!("sonnet"),
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),

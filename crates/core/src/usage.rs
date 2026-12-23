@@ -4,6 +4,9 @@
 //! over its cap when that share reaches the cap that applies to it. A budget of 0 means "not measured": only a
 //! cap of 0 % (no usage at all for that project) is enforced then.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use serde::Serialize;
 
 use crate::api::{AppState, Store};
@@ -67,6 +70,8 @@ pub struct WindowUse {
     pub used_pct: Option<f64>,
     pub cap_pct: f64,
     pub over: Option<Over>,
+    /// What this project itself spent in the window.
+    pub project_usd: f64,
 }
 
 /// Pure part: the spending of one window against its budget and cap.
@@ -110,6 +115,7 @@ pub fn measure(window: Window, spends: &[Spend], budget: f64, cap_pct: f64, now:
         used_pct,
         cap_pct,
         over,
+        project_usd: 0.0,
     }
 }
 
@@ -133,7 +139,13 @@ pub async fn report<S: Store>(
             .and_then(|e| e.value.as_f64())
             .unwrap_or(0.0);
         let spends = st.store.spend_since(now - span_ms(window)).await?;
-        out.push(measure(window, &spends, budget, cap.pct, now));
+        let mut used = measure(window, &spends, budget, cap.pct, now);
+        used.project_usd = spends
+            .iter()
+            .filter(|s| s.project_id == project)
+            .map(|s| s.cost_usd)
+            .sum();
+        out.push(used);
     }
     Ok(out)
 }
@@ -147,14 +159,101 @@ pub async fn check<S: Store>(st: &AppState<S>, project: i64, now: i64) -> Option
         .max_by_key(|o| o.resumes_at.unwrap_or(i64::MAX))
 }
 
+/// A provider's own limit (the account's five-hour or weekly one), as its CLI reported it. While it lasts no agent
+/// of that provider starts: the lead waits and tasks pause until it lifts.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProviderLimit {
+    pub provider: String,
+    /// When it lifts (ms). When the provider does not say, a guess ten minutes ahead.
+    pub until: i64,
+    /// Whether `until` is the provider's own word.
+    pub known: bool,
+    pub text: String,
+    pub since: i64,
+}
+
+pub type Limits = Arc<Mutex<HashMap<String, ProviderLimit>>>;
+
+/// Note a limit the provider reported. True when it is news: no limit of that provider was in force.
+pub fn hit(limits: &Limits, provider: &str, text: &str, now: i64) -> (ProviderLimit, bool) {
+    let at = crate::claude::resets_at(text, now).filter(|t| *t > now);
+    let mut clean = text.trim();
+    // The CLI prefixes the subtype in quotes ("success", "error"): not part of what it says.
+    if let Some(rest) = clean.strip_prefix('"')
+        && let Some((_, after)) = rest.split_once('"')
+    {
+        clean = after.trim();
+    }
+    let limit = ProviderLimit {
+        provider: provider.to_owned(),
+        until: at.unwrap_or(now + 10 * 60_000),
+        known: at.is_some(),
+        text: clean.chars().take(300).collect(),
+        since: now,
+    };
+    let Ok(mut map) = limits.lock() else {
+        return (limit, true);
+    };
+    let current = map.get(provider).filter(|old| old.until > now).cloned();
+    match current {
+        None => {
+            map.insert(provider.to_owned(), limit.clone());
+            (limit, true)
+        }
+        // The provider's own time beats a guess.
+        Some(old) if limit.known && !old.known => {
+            let better = ProviderLimit {
+                since: old.since,
+                ..limit
+            };
+            map.insert(provider.to_owned(), better.clone());
+            (better, false)
+        }
+        Some(old) => (old, false),
+    }
+}
+
+/// The provider's limit in force now, if any.
+pub fn active(limits: &Limits, provider: &str, now: i64) -> Option<ProviderLimit> {
+    limits
+        .lock()
+        .ok()?
+        .get(provider)
+        .filter(|l| l.until > now)
+        .cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_provider_limit_is_news_once_and_lifts_on_time() {
+        let limits = Limits::default();
+        let text = "\"success\" You've hit your 5-hour limit · resets 1:10am (Europe/Madrid)";
+        let (first, news) = hit(&limits, "claude", text, NOW);
+        assert!(news && first.known && first.until > NOW);
+        assert_eq!(
+            first.text,
+            "You've hit your 5-hour limit · resets 1:10am (Europe/Madrid)"
+        );
+        let (_, again) = hit(&limits, "claude", text, NOW + 1000);
+        assert!(!again, "the same limit is not news twice");
+        assert!(active(&limits, "claude", NOW + 1000).is_some());
+        assert!(
+            active(&limits, "claude", first.until).is_none(),
+            "it lifts at its time"
+        );
+        let (guess, news) = hit(&limits, "other", "rate limit", NOW);
+        assert!(news && !guess.known);
+        assert_eq!(guess.until, NOW + 10 * 60_000);
+    }
 
     const NOW: i64 = 1_798_000_000_000;
 
     fn spend(ago_h: i64, cost: f64) -> Spend {
         Spend {
+            project_id: 1,
             started_at: NOW - ago_h * HOUR,
             cost_usd: cost,
         }
