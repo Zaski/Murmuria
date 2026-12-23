@@ -15,6 +15,15 @@ describe("documentation text", () => {
     ]);
   });
 
+  it("keeps code blocks exactly, even unclosed", () => {
+    expect(blocks("Patch:\n```diff\n- old\n+ new\n  # kept\n```\nAfter")).toEqual([
+      { kind: "p", text: "Patch:" },
+      { kind: "code", text: "- old\n+ new\n  # kept" },
+      { kind: "p", text: "After" },
+    ]);
+    expect(blocks("```\nopen")).toEqual([{ kind: "code", text: "open" }]);
+  });
+
   it("never lets markup through as markup", () => {
     expect(blocks("<script>x</script>")).toEqual([{ kind: "p", text: "<script>x</script>" }]);
   });

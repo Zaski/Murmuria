@@ -348,9 +348,12 @@ commits your work after a review.
 they can provide, a tool you may not install), and then question is filled too, the way the rules for asking \
 below say. If you finished, leave it empty: optional ideas, follow-ups and \
 notes such as «rewrite in Crystal once it is installed» go to backlog, never into files of the project.
-- A chore that needs no choice but that you may not do (copy a note into a folder you cannot write, delete a \
-leftover outside the current folder, run a command you are not allowed to) is never a question: finish the task \
-and list the chore at the end of summary under «For the owner», ready to paste or run.
+- Folders copied from the project that are Git repositories of their own (private notes, for example) are \
+writable: change them when the task asks it, and your change is reviewed with the task and then applied to the real \
+folder. Other copied paths are read-only.
+- A chore that needs no choice but that you may not do (delete a leftover outside the current folder, run a \
+command you are not allowed to) is never a question: finish the task and list the chore at the end of summary \
+under «For the owner», ready to paste or run.
 - Never write secrets, tokens, personal paths or private data into files.
 - If you are given findings from a review, fix every one of them.
 - Rust builds go to the shared folder in CARGO_TARGET_DIR: leave that variable as it is and never build into a \
@@ -448,6 +451,9 @@ fn remember_schema() -> Value {
 
 /// Commands no agent may run: Murmuria and the owner handle history and remotes.
 const NEVER: &[&str] = &[
+    // `git -C <dir> …` and `git -c <key>=<value> …` would get past every rule below; a builder works from its folder.
+    "Bash(git -C:*)",
+    "Bash(git -c:*)",
     "Bash(git push:*)",
     "Bash(git merge:*)",
     "Bash(git rebase:*)",
@@ -1594,13 +1600,19 @@ async fn worktree(
             git(folder, &["worktree", "add", "-b", &branch, &p, "HEAD"]).await?;
         }
     }
-    for rel in links {
-        let rel = rel.trim().trim_matches(['/', '\\']);
-        if rel.is_empty() || rel.contains("..") {
-            continue;
-        }
+    for rel in links.iter().filter_map(|r| clean_link(r)) {
         let (src, dst) = (folder.join(rel), path.join(rel));
         if !src.exists() {
+            continue;
+        }
+        let repo = is_shared_repo(folder, rel);
+        // A writable copy the builder already changed is kept, so a resumed task never loses that work.
+        if repo
+            && !shared_changes(&path, rel)
+                .await
+                .unwrap_or_default()
+                .is_empty()
+        {
             continue;
         }
         // Never a live link to the real folder: a builder could write through it. Refresh the copy each time.
@@ -1608,9 +1620,81 @@ async fn worktree(
         if let Some(parent) = dst.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = copy_read_only(&src, &dst);
+        let _ = copy_tree(&src, &dst, !repo);
     }
     Ok((path, branch))
+}
+
+/// A linked path as given in `worktree.links`, or None when it is empty or climbs out of the folder.
+fn clean_link(rel: &str) -> Option<&str> {
+    let rel = rel.trim().trim_matches(['/', '\\']);
+    (!rel.is_empty() && !rel.contains("..")).then_some(rel)
+}
+
+/// A linked path that is a git repository of its own (the project's private notes, say). Its copy in a task is
+/// writable: what the builder changes there is reviewed with the task and then applied to the real one.
+fn is_shared_repo(folder: &Path, rel: &str) -> bool {
+    folder.join(rel).join(".git").exists()
+}
+
+/// The linked repositories of a project, as clean relative paths.
+fn shared_repos<'a>(folder: &Path, links: &'a [String]) -> Vec<&'a str> {
+    links
+        .iter()
+        .filter_map(|r| clean_link(r))
+        .filter(|r| is_shared_repo(folder, r))
+        .collect()
+}
+
+/// What the builder changed in a linked repository's copy, as a patch against the copy's own HEAD; empty when
+/// nothing changed. It stages the copy, so the lookout can scan it too.
+async fn shared_changes(wt: &Path, rel: &str) -> Result<String, String> {
+    let copy = wt.join(rel);
+    if !copy.join(".git").exists() {
+        return Ok(String::new());
+    }
+    git(&copy, &["add", "-A"]).await?;
+    git(&copy, &["diff", "--cached"]).await
+}
+
+/// Apply the builder's change to a linked repository and commit it there with the task's message. The real one
+/// is only touched when the patch applies cleanly and nothing of the owner's is staged in it; otherwise it is left
+/// as it was and the error says why.
+async fn deliver_shared(
+    folder: &Path,
+    wt: &Path,
+    rel: &str,
+    change: &str,
+    msg: &str,
+) -> Result<(), String> {
+    let real = folder.join(rel);
+    if !git(&real, &["diff", "--cached", "--name-only"])
+        .await?
+        .is_empty()
+    {
+        return Err(format!("{rel} has staged changes of its own"));
+    }
+    let meta = wt.join(rel).join(".git");
+    let (patch_file, msg_file) = (
+        meta.join("murmuria-change.patch"),
+        meta.join("murmuria-msg"),
+    );
+    std::fs::write(&patch_file, format!("{change}\n")).map_err(|e| e.to_string())?;
+    std::fs::write(&msg_file, msg).map_err(|e| e.to_string())?;
+    let (pf, mf) = (
+        patch_file.to_string_lossy().to_string(),
+        msg_file.to_string_lossy().to_string(),
+    );
+    git(&real, &["apply", "--check", "--index", &pf]).await?;
+    git(&real, &["apply", "--index", &pf]).await?;
+    if let Err(e) = git(&real, &["commit", "-q", "-F", &mf]).await {
+        // A hook refused it (the secrets lookout, say): take the change back out so the real one stays as it was.
+        let _ = git(&real, &["apply", "-R", "--index", &pf]).await;
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(&patch_file);
+    let _ = std::fs::remove_file(&msg_file);
+    Ok(())
 }
 
 /// Remove a previous copy (or an old junction/symlink, without touching what it points at).
@@ -1646,9 +1730,9 @@ fn set_writable(path: &Path) {
     }
 }
 
-/// Copy a file or folder and mark every copied file read-only, so writes to the copy are refused and the
-/// source is never reachable from the worktree.
-fn copy_read_only(src: &Path, dst: &Path) -> std::io::Result<()> {
+/// Copy a file or folder, never following links, so the source is never reachable from the worktree. Read-only,
+/// every copied file refuses writes.
+fn copy_tree(src: &Path, dst: &Path, read_only: bool) -> std::io::Result<()> {
     let md = std::fs::symlink_metadata(src)?;
     if md.file_type().is_symlink() {
         return Ok(());
@@ -1656,12 +1740,13 @@ fn copy_read_only(src: &Path, dst: &Path) -> std::io::Result<()> {
     if md.is_dir() {
         std::fs::create_dir_all(dst)?;
         for e in std::fs::read_dir(src)?.flatten() {
-            let _ = copy_read_only(&e.path(), &dst.join(e.file_name()));
+            let _ = copy_tree(&e.path(), &dst.join(e.file_name()), read_only);
         }
     } else {
         std::fs::copy(src, dst)?;
         let mut perm = std::fs::metadata(dst)?.permissions();
-        perm.set_readonly(true);
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(read_only);
         std::fs::set_permissions(dst, perm)?;
     }
     Ok(())
@@ -2500,14 +2585,40 @@ async fn work<S: crate::api::Store>(
         // Deterministic checks first: they cost nothing.
         let diff = if git {
             patch(st, task.id, stage("checking")).await;
-            let diff = staged_diff(&cwd, &folder).await.map_err(Stop::Blocked)?;
+            let mut diff = staged_diff(&cwd, &folder).await.map_err(Stop::Blocked)?;
+            // The linked repositories the builder changed are reviewed and scanned with the task.
+            let mut scanned = vec![(String::new(), cwd.clone())];
+            for rel in shared_repos(&folder, &links) {
+                let change = shared_changes(&cwd, rel).await.map_err(Stop::Blocked)?;
+                if change.is_empty() {
+                    continue;
+                }
+                let room = MAX_DIFF.saturating_sub(diff.len()).max(4_000);
+                let cut = (0..=room.min(change.len()))
+                    .rev()
+                    .find(|i| change.is_char_boundary(*i))
+                    .unwrap_or(0);
+                diff.push_str(&format!(
+                    "\n\n# Also changed in {rel}/, a repository of its own, applied to it after the review:\n{}",
+                    &change[..cut]
+                ));
+                scanned.push((format!("{rel}/"), cwd.join(rel)));
+            }
             // The lookout runs git and reads files: off the threads that serve the API.
-            let at = cwd.clone();
             let scan = crate::steps::step(format!("lookout for task {}", task.id));
-            let leaks = tokio::task::spawn_blocking(move || murmuria_lookout::scan_staged(&at))
-                .await
-                .map_err(|e| Stop::Blocked(e.to_string()))?
-                .map_err(|e| Stop::Blocked(e.to_string()))?;
+            let leaks = tokio::task::spawn_blocking(move || {
+                let mut all = Vec::new();
+                for (prefix, at) in scanned {
+                    for mut f in murmuria_lookout::scan_staged(&at)? {
+                        f.path = format!("{prefix}{}", f.path);
+                        all.push(f);
+                    }
+                }
+                Ok::<_, murmuria_lookout::GitError>(all)
+            })
+            .await
+            .map_err(|e| Stop::Blocked(e.to_string()))?
+            .map_err(|e| Stop::Blocked(e.to_string()))?;
             drop(scan);
             if !leaks.is_empty() {
                 let found: Vec<(String, String)> = leaks
@@ -2698,11 +2809,64 @@ async fn work<S: crate::api::Store>(
             built.commit_message.clone()
         };
         git_commit(&cwd, &msg).await.map_err(Stop::Blocked)?;
+        // What the builder changed in the linked repositories goes to the real ones now; a change that no longer
+        // applies is left for the owner as a page in Documentation, never half-applied.
+        for rel in shared_repos(&folder, &links) {
+            let change = shared_changes(&cwd, rel).await.unwrap_or_default();
+            if change.is_empty() {
+                continue;
+            }
+            if let Err(why) = deliver_shared(&folder, &cwd, rel, &change, &msg).await {
+                leave_shared(st, p.id, &task, rel, &change, &why).await;
+            }
+        }
         return Ok(Done {
             summary: built.summary,
             branch,
             cwd,
         });
+    }
+}
+
+/// A change to a linked repository that could not be applied: a page in Documentation with the patch, and a notice.
+async fn leave_shared<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    task: &Task,
+    rel: &str,
+    change: &str,
+    why: &str,
+) {
+    use crate::work::NewDoc;
+    let body = format!(
+        "Task #{} «{}» changed `{rel}/`, but the change could not be applied there on its own ({why}). Apply it \
+         by hand, for example with `git apply`, from the folder `{rel}`:\n\n```diff\n{change}\n```",
+        task.id, task.title
+    );
+    let doc = st
+        .store
+        .add_doc(
+            project,
+            NewDoc {
+                kind: "note".into(),
+                title: format!("{rel}/: changes of task #{}", task.id),
+                body,
+                author: "builder".into(),
+            },
+        )
+        .await;
+    if let Ok(d) = doc {
+        let _ = st
+            .store
+            .add_message(
+                project,
+                "lead",
+                "notice",
+                &format!("shared_left|{}|{}|{rel}", task.id, d.id),
+            )
+            .await;
+        st.emit("docs", project, json!({}));
+        st.emit("messages", project, json!({}));
     }
 }
 
@@ -2765,7 +2929,7 @@ mod tests {
     use crate::db::{NewProject, ProjectStore};
     use crate::lead::{Lead, LeadFuture, LeadInput};
     use crate::work::NewOption;
-    use crate::work::{DecisionStore, LeadTurn, NewTask, WorkStore};
+    use crate::work::{DecisionStore, DocStore, LeadTurn, NewTask, WorkStore};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn task(title: &str) -> Task {
@@ -2835,7 +2999,7 @@ mod tests {
         std::fs::write(src.join("a.md"), "decision").unwrap();
         std::fs::write(src.join("sub").join("b.md"), "design").unwrap();
 
-        copy_read_only(&src, &dst).unwrap();
+        copy_tree(&src, &dst, true).unwrap();
         assert_eq!(
             std::fs::read_to_string(dst.join("a.md")).unwrap(),
             "decision"
@@ -2858,7 +3022,7 @@ mod tests {
         // A refresh replaces the read-only copy.
         std::fs::write(src.join("a.md"), "newer").unwrap();
         clear_copy(&dst);
-        copy_read_only(&src, &dst).unwrap();
+        copy_tree(&src, &dst, true).unwrap();
         assert_eq!(std::fs::read_to_string(dst.join("a.md")).unwrap(), "newer");
         clear_copy(&dst);
         assert!(!dst.exists());
@@ -3862,6 +4026,105 @@ mod tests {
         assert!(
             st.store.claim_next(p, now).await.unwrap().is_none(),
             "nothing else in the project starts while one task works"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A project folder with a linked repository of its own, `notes/` (ignored by the project), listed in
+    /// `worktree.links`, and a builder that changes its note.
+    async fn with_notes(tag: &str) -> (AppState<Sqlite>, PathBuf, i64, i64, PathBuf) {
+        let worker = Scripted::new(
+            Box::new(|_, i| {
+                std::fs::write(i.cwd.join("tip.txt"), "15%").unwrap();
+                std::fs::write(i.cwd.join("notes").join("a.md"), "two\n").unwrap();
+                Ok(built("Hecho", "Add the tip and its note"))
+            }),
+            Box::new(|_, _| unreachable!()),
+        );
+        let (st, repo, p, t, dir) = setup(tag, worker, "small").await;
+        std::fs::write(repo.join(".gitignore"), "notes/\n").unwrap();
+        sh(&repo, &["add", "-A"]);
+        sh(&repo, &["commit", "-q", "-m", "Ignore the notes"]);
+        let notes = repo.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "commit.gpgsign", "false"],
+            vec!["config", "core.hooksPath", ".no-hooks"],
+        ] {
+            sh(&notes, &args);
+        }
+        std::fs::write(notes.join("a.md"), "one\n").unwrap();
+        sh(&notes, &["add", "-A"]);
+        sh(&notes, &["commit", "-q", "-m", "First note"]);
+        st.store
+            .set_setting(Some(p), "worktree.links", Some(&json!(["notes"])))
+            .await
+            .unwrap();
+        (st, repo, p, t, dir)
+    }
+
+    #[tokio::test]
+    async fn a_linked_repository_the_builder_changes_gets_the_change_as_a_commit() {
+        let (st, repo, p, t, dir) = with_notes("pipe-notes").await;
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "done");
+        let notes = repo.join("notes");
+        assert_eq!(
+            std::fs::read_to_string(notes.join("a.md"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "two\n"
+        );
+        assert_eq!(
+            sh(&notes, &["log", "-1", "--format=%s"]).trim(),
+            "Add the tip and its note"
+        );
+        assert_eq!(sh(&notes, &["status", "--porcelain"]).trim(), "");
+        // The project's own commit has the tip but not the notes.
+        let files = sh(&repo, &["show", "--name-only", "--format=", &done.branch]);
+        assert!(
+            files.contains("tip.txt") && !files.contains("notes"),
+            "{files}"
+        );
+        assert!(st.store.docs(p).await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_change_that_cannot_be_applied_is_left_for_the_owner_untouched() {
+        let (st, repo, p, t, dir) = with_notes("pipe-notes-left").await;
+        // The owner has something staged in the real notes: the task must not commit it along.
+        let notes = repo.join("notes");
+        std::fs::write(notes.join("b.md"), "mine\n").unwrap();
+        sh(&notes, &["add", "b.md"]);
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "done", "the task itself is fine");
+        assert_eq!(
+            std::fs::read_to_string(notes.join("a.md"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "one\n"
+        );
+        assert_eq!(sh(&notes, &["log", "--format=%s"]).trim(), "First note");
+        assert_eq!(
+            sh(&notes, &["diff", "--cached", "--name-only"]).trim(),
+            "b.md"
+        );
+        let docs = st.store.docs(p).await.unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].kind, "note");
+        assert!(
+            docs[0].body.contains("+two") && docs[0].body.contains("staged changes"),
+            "{}",
+            docs[0].body
+        );
+        let said = st.store.messages(p).await.unwrap();
+        assert!(
+            said.iter()
+                .any(|m| m.body == format!("shared_left|{t}|{}|notes", docs[0].id))
         );
         let _ = std::fs::remove_dir_all(dir);
     }

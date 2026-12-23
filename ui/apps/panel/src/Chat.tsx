@@ -17,7 +17,7 @@ export function tone(m: Pick<Message, "author" | "kind" | "body">): Tone {
   if (m.author === "user" || m.kind === "text") return "talk";
   const code = m.body.split("|")[0];
   if (code === "task_done" || code === "answered") return "done";
-  if (code === "task_waiting" || code === "decision" || code === "question") return "ask";
+  if (code === "task_waiting" || code === "decision" || code === "question" || code === "shared_left") return "ask";
   if (m.kind === "error" || ["task_blocked", "lead_failed", "lead_not_installed"].includes(code)) return "problem";
   return "info";
 }
@@ -42,6 +42,10 @@ function noticeText(m: Message): string {
   if (code === "question") {
     const [, , role, ...title] = rest;
     return fmt("notice.question", { who: roleName(role), title: title.join("|") });
+  }
+  if (code === "shared_left") {
+    const [id, , folder] = rest;
+    return fmt("notice.shared_left", { id, folder });
   }
   if (code === "report") {
     const [, author, ...title] = rest;
@@ -301,9 +305,13 @@ function Notice({ m, project, times, when }: { m: Message; project: number; time
         )}
         {times > 1 && <span className="chip times">{fmt("msg.times", { n: times })}</span>}
         {decision !== null && code !== "answered" && <OpenDecision project={project} id={decision} />}
-        {code === "report" && Number(rest[0]) > 0 && (
-          <Link className="link-btn" to="/p/$projectId/docs/$docId" params={{ projectId: String(project), docId: rest[0] }}>
-            {t("notice.readReport")} <Icon name="arrow" size={15} />
+        {(code === "report" || code === "shared_left") && Number(code === "report" ? rest[0] : rest[1]) > 0 && (
+          <Link
+            className="link-btn"
+            to="/p/$projectId/docs/$docId"
+            params={{ projectId: String(project), docId: code === "report" ? rest[0] : rest[1] }}
+          >
+            {code === "report" ? t("notice.readReport") : t("notice.seeChanges")} <Icon name="arrow" size={15} />
           </Link>
         )}
         {code === "task_waiting" && decision === null && (

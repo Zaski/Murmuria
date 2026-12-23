@@ -630,6 +630,11 @@
   .prose ul, .prose ol { padding-left: 1.3rem; display: grid; gap: 0.3rem; margin: 0.45rem 0; max-width: 78ch; }
   .prose p { margin: 0.5rem 0; max-width: 78ch; }
   .prose blockquote { margin: 0.6rem 0; padding: 0.1rem 0 0.1rem 0.9rem; border-left: 3px solid var(--border-strong); color: var(--text-2); }
+  .prose pre.code {
+    margin: 0.6rem 0; padding: 0.7rem 0.85rem; overflow: auto; max-height: 28rem; font: 0.8rem/1.5 var(--mono);
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--r-sm); white-space: pre;
+  }
+  .prose pre.code code { background: none; padding: 0; font-size: inherit; }
   .bubble .prose { line-height: 1.55; }
   .bubble .prose p, .bubble .prose ul, .bubble .prose ol { margin: 0.35rem 0; }
   .bubble .prose > :last-child { margin-bottom: 0; }
