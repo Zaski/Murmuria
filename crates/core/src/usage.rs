@@ -223,9 +223,205 @@ pub fn active(limits: &Limits, provider: &str, now: i64) -> Option<ProviderLimit
         .cloned()
 }
 
+// ---- What the work cost ---------------------------------------------------------------------------------------
+
+/// What a set of runs added up to. The cost is the one stored with each run: nothing asks the provider again.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, sqlx::FromRow)]
+pub struct UsageTotals {
+    pub runs: i64,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub tokens_cache: i64,
+    pub cost_usd: f64,
+    pub duration_ms: i64,
+}
+
+impl UsageTotals {
+    fn add(&mut self, o: &UsageTotals) {
+        self.runs += o.runs;
+        self.tokens_in += o.tokens_in;
+        self.tokens_out += o.tokens_out;
+        self.tokens_cache += o.tokens_cache;
+        self.cost_usd += o.cost_usd;
+        self.duration_ms += o.duration_ms;
+    }
+}
+
+/// The runs of one role on one task (no task: the lead's chat, or a task that was deleted), already summed.
+#[derive(Debug, Clone, Default, PartialEq, sqlx::FromRow)]
+pub struct UsageRow {
+    pub role: String,
+    pub task_id: Option<i64>,
+    #[sqlx(flatten)]
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RoleUsage {
+    pub role: String,
+    #[serde(flatten)]
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TaskUsage {
+    pub task_id: i64,
+    pub title: String,
+    #[serde(flatten)]
+    pub totals: UsageTotals,
+}
+
+/// A project's usage over a time range: the totals, by role and by task.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UsageSummary {
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    pub totals: UsageTotals,
+    pub by_role: Vec<RoleUsage>,
+    pub by_task: Vec<TaskUsage>,
+}
+
+/// Pure part: spreads the summed rows into totals, by role and by task, the costliest first (ties by role or id).
+/// Runs without a task count in the totals and by role, never by task, so the roles always add up to the totals.
+pub fn summarize(
+    rows: &[UsageRow],
+    titles: &HashMap<i64, String>,
+    from: Option<i64>,
+    to: Option<i64>,
+) -> UsageSummary {
+    let mut totals = UsageTotals::default();
+    let mut roles: HashMap<&str, UsageTotals> = HashMap::new();
+    let mut tasks: HashMap<i64, UsageTotals> = HashMap::new();
+    for r in rows {
+        totals.add(&r.totals);
+        roles.entry(&r.role).or_default().add(&r.totals);
+        if let Some(t) = r.task_id {
+            tasks.entry(t).or_default().add(&r.totals);
+        }
+    }
+    let mut by_role: Vec<RoleUsage> = roles
+        .into_iter()
+        .map(|(role, totals)| RoleUsage {
+            role: role.to_owned(),
+            totals,
+        })
+        .collect();
+    by_role.sort_by(|a, b| {
+        b.totals
+            .cost_usd
+            .total_cmp(&a.totals.cost_usd)
+            .then_with(|| a.role.cmp(&b.role))
+    });
+    let mut by_task: Vec<TaskUsage> = tasks
+        .into_iter()
+        .map(|(task_id, totals)| TaskUsage {
+            task_id,
+            title: titles.get(&task_id).cloned().unwrap_or_default(),
+            totals,
+        })
+        .collect();
+    by_task.sort_by(|a, b| {
+        b.totals
+            .cost_usd
+            .total_cmp(&a.totals.cost_usd)
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
+    UsageSummary {
+        from,
+        to,
+        totals,
+        by_role,
+        by_task,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row(role: &str, task: Option<i64>, tokens_in: i64, cost: f64) -> UsageRow {
+        UsageRow {
+            role: role.into(),
+            task_id: task,
+            totals: UsageTotals {
+                runs: 1,
+                tokens_in,
+                tokens_out: tokens_in * 2,
+                tokens_cache: 1,
+                cost_usd: cost,
+                duration_ms: 100,
+            },
+        }
+    }
+
+    #[test]
+    fn a_summary_adds_up_by_role_and_by_task() {
+        let rows = [
+            row("builder", Some(1), 10, 0.5),
+            row("reviewer", Some(1), 20, 0.25),
+            row("builder", Some(2), 30, 2.0),
+            row("lead", None, 40, 1.0),
+        ];
+        let titles = HashMap::from([(1, "Logo".to_owned()), (2, "Site".to_owned())]);
+        let s = summarize(&rows, &titles, Some(5), None);
+        assert_eq!((s.from, s.to), (Some(5), None));
+        assert_eq!(
+            s.totals,
+            UsageTotals {
+                runs: 4,
+                tokens_in: 100,
+                tokens_out: 200,
+                tokens_cache: 4,
+                cost_usd: 3.75,
+                duration_ms: 400,
+            }
+        );
+        // The costliest first.
+        let roles: Vec<(&str, f64, i64)> = s
+            .by_role
+            .iter()
+            .map(|r| (r.role.as_str(), r.totals.cost_usd, r.totals.runs))
+            .collect();
+        assert_eq!(
+            roles,
+            [("builder", 2.5, 2), ("lead", 1.0, 1), ("reviewer", 0.25, 1)]
+        );
+        let mut sum = UsageTotals::default();
+        s.by_role.iter().for_each(|r| sum.add(&r.totals));
+        assert_eq!(sum, s.totals, "the roles add up to the totals");
+        // The lead's run has no task: it is not in by_task.
+        let tasks: Vec<(i64, &str, f64, i64)> = s
+            .by_task
+            .iter()
+            .map(|t| {
+                (
+                    t.task_id,
+                    t.title.as_str(),
+                    t.totals.cost_usd,
+                    t.totals.tokens_in,
+                )
+            })
+            .collect();
+        assert_eq!(tasks, [(2, "Site", 2.0, 30), (1, "Logo", 0.75, 30)]);
+    }
+
+    #[test]
+    fn ties_go_by_role_and_by_id_and_nothing_gives_zeros() {
+        let rows = [
+            row("tester", Some(9), 1, 0.5),
+            row("architect", Some(3), 1, 0.5),
+        ];
+        let s = summarize(&rows, &HashMap::new(), None, None);
+        let roles: Vec<&str> = s.by_role.iter().map(|r| r.role.as_str()).collect();
+        assert_eq!(roles, ["architect", "tester"]);
+        let ids: Vec<i64> = s.by_task.iter().map(|t| t.task_id).collect();
+        assert_eq!(ids, [3, 9]);
+        assert_eq!(s.by_task[0].title, "", "a task without a title");
+
+        let empty = summarize(&[], &HashMap::new(), None, None);
+        assert_eq!(empty.totals, UsageTotals::default());
+        assert!(empty.by_role.is_empty() && empty.by_task.is_empty());
+    }
 
     #[test]
     fn a_provider_limit_is_news_once_and_lifts_on_time() {

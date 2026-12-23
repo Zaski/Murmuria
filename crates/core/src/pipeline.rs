@@ -1179,6 +1179,10 @@ pub struct TaskRun {
     pub effort: String,
     pub ok: bool,
     pub cost_usd: f64,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub tokens_cache: i64,
+    pub duration_ms: i64,
     pub started_at: i64,
     pub note: String,
     /// What the run came to (ok, refusal, partial, loop, repeated, stalled), with the reason in `note`; empty when
@@ -1445,7 +1449,8 @@ impl PipelineStore for Sqlite {
 
     async fn task_runs(&self, project: i64) -> Result<Vec<TaskRun>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT task_id, role, provider, model, effort, ok, cost_usd, started_at, note, outcome FROM runs
+            "SELECT task_id, role, provider, model, effort, ok, cost_usd, tokens_in, tokens_out, tokens_cache,
+               duration_ms, started_at, note, outcome FROM runs
              WHERE project_id = ? AND task_id IS NOT NULL ORDER BY id",
         )
         .bind(project)

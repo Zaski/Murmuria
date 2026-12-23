@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::db::{Project, Sqlite, now_ms};
+use crate::usage::{UsageRow, UsageTotals};
 
 #[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
 pub struct ProjectSummary {
@@ -1073,6 +1074,27 @@ pub trait WorkStore: Clone + Send + Sync + 'static {
         turn: LeadTurn,
     ) -> impl Future<Output = Result<Message, sqlx::Error>> + Send;
     fn add_run(&self, run: Run) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+    /// The project's runs summed by role and task, started in `[from, to)` (either end open when None).
+    fn usage_rows(
+        &self,
+        project: i64,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> impl Future<Output = Result<Vec<UsageRow>, sqlx::Error>> + Send;
+    /// Every run of each of the project's tasks, summed by task. Tasks without runs are not in it.
+    fn task_usage(
+        &self,
+        project: i64,
+    ) -> impl Future<Output = Result<Vec<(i64, UsageTotals)>, sqlx::Error>> + Send;
+}
+
+/// The sums of a group of runs, as the columns of `UsageTotals`. TOTAL keeps the cost a REAL.
+macro_rules! usage_sums {
+    () => {
+        "COUNT(*) AS runs, COALESCE(SUM(tokens_in), 0) AS tokens_in,
+         COALESCE(SUM(tokens_out), 0) AS tokens_out, COALESCE(SUM(tokens_cache), 0) AS tokens_cache,
+         TOTAL(cost_usd) AS cost_usd, COALESCE(SUM(duration_ms), 0) AS duration_ms"
+    };
 }
 
 const SUMMARY: &str = "SELECT p.*,
@@ -1573,6 +1595,41 @@ impl WorkStore for Sqlite {
         .execute(&self.pool)
         .await
         .map(|_| ())
+    }
+
+    async fn usage_rows(
+        &self,
+        project: i64,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<Vec<UsageRow>, sqlx::Error> {
+        sqlx::query_as(concat!(
+            "SELECT role, task_id, ",
+            usage_sums!(),
+            " FROM runs
+             WHERE project_id = ?1 AND (?2 IS NULL OR started_at >= ?2) AND (?3 IS NULL OR started_at < ?3)
+             GROUP BY role, task_id"
+        ))
+        .bind(project)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    async fn task_usage(&self, project: i64) -> Result<Vec<(i64, UsageTotals)>, sqlx::Error> {
+        let rows: Vec<UsageRow> = sqlx::query_as(concat!(
+            "SELECT '' AS role, task_id, ",
+            usage_sums!(),
+            " FROM runs WHERE project_id = ? AND task_id IS NOT NULL GROUP BY task_id"
+        ))
+        .bind(project)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| Some((r.task_id?, r.totals)))
+            .collect())
     }
 }
 

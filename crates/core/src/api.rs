@@ -1,7 +1,7 @@
 //! The HTTP API. Every error is an [`ApiError`] with a stable code; the interface words it in the user's
 //! language. Changes are pushed to the interface over a WebSocket (`/api/events`), so it never polls.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use murmuria_api_types::{ApiError, RejectTask, RetryTask};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
@@ -21,6 +21,7 @@ use crate::db::{CapStore, NewCap, NewProject, Project, ProjectStore, Window, now
 use crate::lead::{Lead, LeadError, LeadInput};
 use crate::pipeline::{self, Pipeline, PipelineStore};
 use crate::settings;
+use crate::usage::UsageTotals;
 use crate::work::{
     BACKLOG_EFFECTS, BACKLOG_KINDS, BACKLOG_STATES, BacklogComment, BacklogDecisionError,
     BacklogEntry, BacklogPatch, ContextLabels, Decision, DecisionOption, DecisionStore, DocStore,
@@ -141,6 +142,7 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
         .route("/api/tasks/{id}/reject", post(reject_task::<S>))
         .route("/api/tasks/{id}/retry", post(retry_task::<S>))
         .route("/api/projects/{id}/usage", get(project_usage::<S>))
+        .route("/api/projects/{id}/usage/summary", get(usage_summary::<S>))
         .route(
             "/api/projects/{id}/messages",
             get(list_messages::<S>).post(send_message::<S>),
@@ -501,6 +503,51 @@ async fn project_usage<S: Store>(
         );
     }
     Ok(Json(Value::Object(out)))
+}
+
+/// The time range of a usage summary, in milliseconds; read as text so a bad value is a 422 naming its field.
+#[derive(Deserialize)]
+struct SummaryRange {
+    from: Option<String>,
+    to: Option<String>,
+}
+
+fn millis(field: &str, value: Option<&str>) -> Result<Option<i64>, Failure> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(None),
+        Some(v) => v
+            .parse()
+            .map(Some)
+            .map_err(|_| invalid(field, "Not a time in milliseconds")),
+    }
+}
+
+/// What the project's runs cost, started from `from` (included) to `to` (excluded), either end optional: totals,
+/// by role and by task, the costliest first. Runs without a task (the lead's chat, or a task that was deleted)
+/// count in the totals and by role, never by task, so the roles always add up to the totals.
+async fn usage_summary<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Query(q): Query<SummaryRange>,
+) -> Result<Json<crate::usage::UsageSummary>, Failure> {
+    must_exist(&st, id).await?;
+    let from = millis("from", q.from.as_deref())?;
+    let to = millis("to", q.to.as_deref())?;
+    if let (Some(f), Some(t)) = (from, to)
+        && f > t
+    {
+        return Err(invalid("from", "The range starts after it ends"));
+    }
+    let rows = st.store.usage_rows(id, from, to).await.map_err(database)?;
+    let titles: HashMap<i64, String> = st
+        .store
+        .tasks(id)
+        .await
+        .map_err(database)?
+        .into_iter()
+        .map(|t| (t.id, t.title))
+        .collect();
+    Ok(Json(crate::usage::summarize(&rows, &titles, from, to)))
 }
 
 /// Add a cap rule. Temporary ones carry an end date, an end event, or both.
@@ -957,12 +1004,36 @@ async fn lead_turn<S: Store>(
 
 // ---- Tasks ----------------------------------------------------------------------------------------------------
 
+/// A task as the board lists it: the task, and what all its runs added up to.
+#[derive(Serialize)]
+struct TaskView {
+    #[serde(flatten)]
+    task: Task,
+    usage: UsageTotals,
+}
+
 async fn list_tasks<S: Store>(
     State(st): State<AppState<S>>,
     Path(id): Path<i64>,
-) -> Result<Json<Vec<Task>>, Failure> {
+) -> Result<Json<Vec<TaskView>>, Failure> {
     must_exist(&st, id).await?;
-    st.store.tasks(id).await.map(Json).map_err(database)
+    let tasks = st.store.tasks(id).await.map_err(database)?;
+    let mut usage: HashMap<i64, UsageTotals> = st
+        .store
+        .task_usage(id)
+        .await
+        .map_err(database)?
+        .into_iter()
+        .collect();
+    Ok(Json(
+        tasks
+            .into_iter()
+            .map(|task| TaskView {
+                usage: usage.remove(&task.id).unwrap_or_default(),
+                task,
+            })
+            .collect(),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -3805,6 +3876,302 @@ mod tests {
                 after["weekly"]["source"]["kind"].clone()
             ),
             (json!(75.0), json!("project"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A project with two tasks ("Logo", "Site") and a third one ("Idle") that never ran.
+    async fn usage_project(db: &crate::db::Sqlite, app: &Router, name: &str) -> (i64, Vec<Task>) {
+        let (_, p) = call(app, "POST", "/api/projects", Some(json!({"name": name}))).await;
+        let pid = p["id"].as_i64().unwrap();
+        db.record_lead_turn(LeadTurn {
+            project_id: pid,
+            reply: "Vale".into(),
+            tasks: ["Logo", "Site", "Idle"]
+                .into_iter()
+                .map(|t| NewTask {
+                    title: t.into(),
+                    objective: t.into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        (pid, db.tasks(pid).await.unwrap())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_run(
+        db: &crate::db::Sqlite,
+        project: i64,
+        task: Option<i64>,
+        role: &str,
+        tokens: (i64, i64, i64),
+        cost: f64,
+        duration_ms: i64,
+        started_at: i64,
+    ) {
+        db.add_run(Run {
+            project_id: project,
+            task_id: task,
+            role: role.into(),
+            provider: "claude".into(),
+            model: "m".into(),
+            tokens_in: tokens.0,
+            tokens_out: tokens.1,
+            tokens_cache: tokens.2,
+            cost_usd: cost,
+            duration_ms,
+            ok: true,
+            started_at,
+            ..Run::default()
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tasks_carry_their_usage_and_the_summary_adds_it_up_by_role_and_task() {
+        let (db, dir) = store("api-usage-summary").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let (pid, tasks) = usage_project(&db, &app, "Costs").await;
+        let (logo, site, idle) = (tasks[0].id, tasks[1].id, tasks[2].id);
+        seed_run(
+            &db,
+            pid,
+            Some(logo),
+            "builder",
+            (100, 10, 1),
+            0.5,
+            1000,
+            1000,
+        )
+        .await;
+        seed_run(
+            &db,
+            pid,
+            Some(logo),
+            "reviewer",
+            (200, 20, 2),
+            0.25,
+            2000,
+            2000,
+        )
+        .await;
+        seed_run(
+            &db,
+            pid,
+            Some(site),
+            "builder",
+            (300, 30, 3),
+            2.0,
+            3000,
+            3000,
+        )
+        .await;
+        seed_run(
+            &db,
+            pid,
+            Some(logo),
+            "builder",
+            (400, 40, 4),
+            0.5,
+            4000,
+            4000,
+        )
+        .await;
+        seed_run(&db, pid, None, "lead", (500, 50, 5), 1.0, 5000, 5000).await;
+        // Another project's runs never mix in.
+        let (other, other_tasks) = usage_project(&db, &app, "Elsewhere").await;
+        seed_run(
+            &db,
+            other,
+            Some(other_tasks[0].id),
+            "builder",
+            (9, 9, 9),
+            8.0,
+            9,
+            2500,
+        )
+        .await;
+        seed_run(&db, other, None, "lead", (9, 9, 9), 8.0, 9, 2500).await;
+
+        // (a) Each task carries what its runs added up to; one without runs, zeros.
+        let (status, list) = call(&app, "GET", &format!("/api/projects/{pid}/tasks"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list[0]["title"], "Logo", "the task's own fields stay");
+        assert_eq!(list[0]["id"], logo);
+        assert_eq!(
+            list[0]["usage"],
+            json!({"runs": 3, "tokens_in": 700, "tokens_out": 70, "tokens_cache": 7,
+                   "cost_usd": 1.25, "duration_ms": 7000})
+        );
+        assert_eq!(
+            list[1]["usage"],
+            json!({"runs": 1, "tokens_in": 300, "tokens_out": 30, "tokens_cache": 3,
+                   "cost_usd": 2.0, "duration_ms": 3000})
+        );
+        assert_eq!(
+            (list[2]["id"].as_i64(), list[2]["usage"]["runs"].as_i64()),
+            (Some(idle), Some(0))
+        );
+        assert_eq!(list[2]["usage"]["cost_usd"], 0.0);
+
+        // (b) The whole range: totals, by role and by task, the costliest first.
+        let summary = format!("/api/projects/{pid}/usage/summary");
+        let (status, s) = call(&app, "GET", &summary, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (s["from"].clone(), s["to"].clone()),
+            (Value::Null, Value::Null)
+        );
+        assert_eq!(
+            s["totals"],
+            json!({"runs": 5, "tokens_in": 1500, "tokens_out": 150, "tokens_cache": 15,
+                   "cost_usd": 4.25, "duration_ms": 15000})
+        );
+        let roles: Vec<(&str, f64, i64)> = s["by_role"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["role"].as_str().unwrap(),
+                    r["cost_usd"].as_f64().unwrap(),
+                    r["runs"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            roles,
+            [("builder", 3.0, 3), ("lead", 1.0, 1), ("reviewer", 0.25, 1)]
+        );
+        // The lead's run has no task: in the totals and by role, not by task.
+        assert_eq!(
+            s["by_task"],
+            json!([
+                {"task_id": site, "title": "Site", "runs": 1, "tokens_in": 300, "tokens_out": 30,
+                 "tokens_cache": 3, "cost_usd": 2.0, "duration_ms": 3000},
+                {"task_id": logo, "title": "Logo", "runs": 3, "tokens_in": 700, "tokens_out": 70,
+                 "tokens_cache": 7, "cost_usd": 1.25, "duration_ms": 7000}
+            ])
+        );
+
+        // (c) `from` is included and `to` is not, right at the edges: the runs at 2000 and 3000.
+        let (_, r) = call(&app, "GET", &format!("{summary}?from=2000&to=4000"), None).await;
+        assert_eq!(
+            (r["from"].as_i64(), r["to"].as_i64()),
+            (Some(2000), Some(4000))
+        );
+        assert_eq!(
+            (
+                r["totals"]["runs"].as_i64(),
+                r["totals"]["cost_usd"].as_f64()
+            ),
+            (Some(2), Some(2.25))
+        );
+        let ids: Vec<i64> = r["by_task"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["task_id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, [site, logo]);
+        assert_eq!(
+            r["by_task"][1]["tokens_in"], 200,
+            "only the reviewer's run of the logo"
+        );
+        // Only one end: from the lead's run on, and up to (not including) the first.
+        let (_, r) = call(&app, "GET", &format!("{summary}?from=5000"), None).await;
+        assert_eq!(
+            (
+                r["totals"]["runs"].as_i64(),
+                r["by_role"][0]["role"].as_str()
+            ),
+            (Some(1), Some("lead"))
+        );
+        assert_eq!(r["by_task"], json!([]));
+        let (_, r) = call(&app, "GET", &format!("{summary}?to=1000"), None).await;
+        assert_eq!(r["totals"]["runs"], 0);
+
+        // (d) A range without runs: zeros and empty lists.
+        let (status, r) = call(&app, "GET", &format!("{summary}?from=6000&to=6000"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (
+                r["totals"].clone(),
+                r["by_role"].clone(),
+                r["by_task"].clone()
+            ),
+            (
+                json!({"runs": 0, "tokens_in": 0, "tokens_out": 0, "tokens_cache": 0,
+                       "cost_usd": 0.0, "duration_ms": 0}),
+                json!([]),
+                json!([])
+            )
+        );
+
+        // (e) An unknown project, a range backwards and a value that is not a number.
+        let (status, _) = call(&app, "GET", "/api/projects/9999/usage/summary", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, e) = call(&app, "GET", &format!("{summary}?from=5&to=4"), None).await;
+        assert_eq!(
+            (status, e["code"].as_str(), e["field"].as_str()),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Some("invalid"),
+                Some("from")
+            )
+        );
+        let (status, e) = call(&app, "GET", &format!("{summary}?to=soon"), None).await;
+        assert_eq!(
+            (status, e["field"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("to"))
+        );
+
+        // (f) The graph has each run's tokens and duration.
+        let (_, g) = call(&app, "GET", &format!("/api/projects/{pid}/graph"), None).await;
+        let first = &g["runs"][0];
+        assert_eq!(
+            (
+                first["task_id"].as_i64(),
+                first["tokens_in"].as_i64(),
+                first["tokens_out"].as_i64(),
+                first["tokens_cache"].as_i64(),
+                first["duration_ms"].as_i64(),
+                first["cost_usd"].as_f64()
+            ),
+            (
+                Some(logo),
+                Some(100),
+                Some(10),
+                Some(1),
+                Some(1000),
+                Some(0.5)
+            )
+        );
+        assert_eq!(
+            g["runs"].as_array().unwrap().len(),
+            4,
+            "the lead's run is not a task's"
+        );
+
+        // (g) The other project sees only its own runs.
+        let (_, o) = call(
+            &app,
+            "GET",
+            &format!("/api/projects/{other}/usage/summary"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (
+                o["totals"]["runs"].as_i64(),
+                o["totals"]["cost_usd"].as_f64()
+            ),
+            (Some(2), Some(16.0))
         );
         let _ = std::fs::remove_dir_all(dir);
     }
