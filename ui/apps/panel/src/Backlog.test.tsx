@@ -85,7 +85,7 @@ describe("backlog comments in the panel", () => {
     api.backlogComments.mockResolvedValue([]);
     api.addBacklogComment.mockResolvedValue({ id: 1, backlog_id: 8, body: "Why", author: "user", created_at: 0 });
     show();
-    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(await screen.findByRole("checkbox"));
     fireEvent.click(await screen.findByRole("button", { name: new RegExp(escape(fmt("backlog.comments", { n: 0 }))) }));
     expect(screen.getByText(t("backlog.commentsNone"))).toBeTruthy();
     fireEvent.change(screen.getByLabelText(t("backlog.commentPlaceholder")), { target: { value: "Why" } });

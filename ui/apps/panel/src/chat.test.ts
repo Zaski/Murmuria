@@ -44,3 +44,10 @@ describe("chat", () => {
     expect(waitingDecision("task_waiting|1|Precios|x")).toBeNull();
   });
 });
+
+describe("questions in the chat", () => {
+  it("a starling's question asks and the owner's answer reads as done", () => {
+    expect(tone(msg(1, "lead", "notice", "question|7|12|builder|Which palette"))).toBe("ask");
+    expect(tone(msg(2, "lead", "notice", "answered|7|12|Ink"))).toBe("done");
+  });
+});

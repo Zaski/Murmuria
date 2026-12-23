@@ -315,14 +315,17 @@ pub mod tests {
             .await
             .unwrap();
             let title = if *id == 2 { "Carpeta target" } else { "Ramas" };
-            assert_eq!(d.0, format!("Tarea #{id}: {title}"));
+            assert_eq!(
+                d.0, "¿Copio la nota a private/docs?",
+                "the question's first line, marker taken off"
+            );
             assert_eq!(d.1, question, "the question's text is kept whole");
             assert_eq!(
                 (d.2.as_str(), d.3.as_str(), d.4.as_str()),
                 ("blocking", "pending", "builder")
             );
-            assert_eq!(d.5, format!("Tarea #{id} · {title}"));
-            assert_eq!(d.6, 2);
+            assert_eq!(d.5, title, "a group named after the task");
+            assert_eq!(d.6, 0, "the owner answers in words");
         }
         assert_ne!(tasks[0].4, tasks[1].4, "one decision per task");
         pool.close().await;

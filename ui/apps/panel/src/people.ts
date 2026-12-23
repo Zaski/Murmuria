@@ -113,3 +113,17 @@ export function lane(task: Pick<Task, "size">, on: Switches = {}): Role[] {
 export function hueStyle(hue: number | null): React.CSSProperties {
   return hue === null ? {} : ({ "--hue": hue } as React.CSSProperties);
 }
+
+/** A steady colour for a project, from its name: the same project always gets the same mark. */
+export function projectHue(name: string): number {
+  let h = 0;
+  for (const c of name) h = (h * 31 + c.codePointAt(0)!) % 360;
+  return h;
+}
+
+/** A project's mark: its initials, at most two. */
+export function initials(name: string): string {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  const two = words.length > 1 ? words[0][0] + words[1][0] : (words[0] ?? "?").slice(0, 2);
+  return two.toUpperCase();
+}

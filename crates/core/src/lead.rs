@@ -22,6 +22,8 @@ pub struct LeadInput {
     pub context: String,
     pub session: Option<String>,
     pub model: String,
+    /// low, medium, high, xhigh or max; empty leaves it to the CLI.
+    pub effort: String,
     pub preferences: String,
     /// "auto" or "manual" (the project.mode setting).
     pub mode: String,
@@ -35,6 +37,7 @@ pub struct LeadOutput {
     pub decisions: Vec<NewDecision>,
     pub session_id: Option<String>,
     pub model: String,
+    pub effort: String,
     pub tokens_in: i64,
     pub tokens_out: i64,
     pub tokens_cache: i64,
@@ -65,10 +68,10 @@ tasks for questions, opinions or chat.
 - If a request is ambiguous in a way that would change the work, ask one short question instead of creating tasks.
 - Ideas, improvements, known bugs and future features that are not for now go to backlog, with a trigger_note when \
 they should be revisited at a given point (for example after the first stable version).
-- Choices only the user can make go to decisions, each with 2 to 4 options with honest pros and cons, a short \
-context and, when it belongs with others, a group (the same group title for related decisions). kind says what sort \
-of choice it is: product, design, technical, process or cost. Ask nothing else about them in the reply; just mention \
-that a decision is waiting. iterates is 0 for a new decision.
+- Choices only the user can make go to decisions (see the rules for asking below) and, when one belongs with \
+others, a group (the same group title for related decisions). kind says what sort of choice it is: product, \
+design, technical, process or cost. iterates is 0 for a new decision. The reply never carries the question, its \
+options or its explanation: one short line saying a decision is waiting in the Decisions panel is enough.
 - Every task names its department: direction, product, architecture, frontend, backend, data, security, quality, \
 operations or art. When a task can only start after others, list them: after_tasks with the ids of existing tasks, \
 after_new with the positions (1 is the first) of tasks earlier in your own list.
@@ -80,6 +83,18 @@ choice is the user's, and the tasks you create wait for their go-ahead before an
 iterates set to that decision's id, the same title unless it changed, and options revised from every note.
 - You may read the project's files to ground your answer. You cannot change anything; the builders will.
 - Never put secrets, personal paths or private data in tasks, backlog entries or decisions.";
+
+/// A decision of the lead: a question shaped like any other, plus its group and the round it revises.
+fn decision_schema() -> Value {
+    let mut d = crate::work::ask_schema();
+    d["properties"]["group"] = json!({"type": "string"});
+    d["properties"]["iterates"] = json!({"type": "integer"});
+    d["properties"]["options"]["minItems"] = json!(2);
+    if let Some(r) = d["required"].as_array_mut() {
+        r.extend([json!("group"), json!("iterates")]);
+    }
+    d
+}
 
 /// The JSON shape the lead must answer with (Claude Code's structured output).
 pub fn schema() -> Value {
@@ -107,20 +122,7 @@ pub fn schema() -> Value {
                     "title": text, "details": text, "trigger_note": text
                 }
             }},
-            "decisions": {"type": "array", "items": {
-                "type": "object", "additionalProperties": false,
-                "required": ["title", "kind", "options", "group", "context", "iterates"],
-                "properties": {
-                    "title": text, "group": text, "context": text,
-                    "kind": {"type": "string", "enum": crate::work::DECISION_KINDS},
-                    "iterates": {"type": "integer"},
-                    "options": {"type": "array", "minItems": 2, "maxItems": 4, "items": {
-                        "type": "object", "additionalProperties": false,
-                        "required": ["label", "pros", "cons"],
-                        "properties": {"label": text, "pros": text, "cons": text}
-                    }}
-                }
-            }}
+            "decisions": {"type": "array", "items": decision_schema()}
         }
     })
 }
@@ -184,10 +186,10 @@ impl ClaudeLead {
             "--allowedTools",
             "Read,Glob,Grep",
             "--append-system-prompt",
-            SYSTEM,
         ]
         .map(String::from)
         .into();
+        args.push(format!("{SYSTEM}\n{}", crate::work::HOW_TO_ASK));
         args.extend(["--json-schema".into(), schema().to_string()]);
         if let Some(s) = session {
             args.extend(["--resume".into(), s.to_owned()]);
@@ -196,6 +198,7 @@ impl ClaudeLead {
             exe,
             cwd: &cwd,
             model: &input.model,
+            effort: &input.effort,
             args,
             prompt: prompt(input),
             timeout: self.timeout,
@@ -226,6 +229,7 @@ fn env_to_output(e: crate::claude::Envelope) -> LeadOutput {
         decisions: s.decisions,
         session_id: e.session_id,
         model: e.model,
+        effort: e.effort,
         tokens_in: e.tokens_in,
         tokens_out: e.tokens_out,
         tokens_cache: e.tokens_cache,

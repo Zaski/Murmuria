@@ -28,6 +28,8 @@ pub struct Envelope {
     pub result: String,
     pub session_id: Option<String>,
     pub model: String,
+    /// The effort the call was made with (`--effort`); empty when the CLI's own default was used.
+    pub effort: String,
     pub tokens_in: i64,
     pub tokens_out: i64,
     pub tokens_cache: i64,
@@ -159,6 +161,17 @@ pub fn tail(s: &str) -> String {
     s[start..].to_owned()
 }
 
+/// Whether the CLI could not resume the session it was given: it is gone, or it cannot be continued. A new session
+/// is the way on, not a failure to report.
+/// The session cannot go on: it is gone, broken, or flagged by a safeguard that asks for a new session (every later
+/// message in it would be flagged too). The caller starts a fresh one.
+fn lost_session(text: &str) -> bool {
+    text.contains("No conversation found")
+        || text.contains("in the resumed session")
+        || text.contains("[reasoning_extraction]")
+        || text.contains("Start a new session")
+}
+
 /// Read the CLI's JSON result (the last JSON line of its output).
 pub fn envelope(stdout: &str, stderr: &str, model: &str) -> Result<Envelope, CallError> {
     let line = stdout
@@ -173,7 +186,7 @@ pub fn envelope(stdout: &str, stderr: &str, model: &str) -> Result<Envelope, Cal
             if limit_text(&all) {
                 return Err(CallError::Limit(tail(&all)));
             }
-            if all.contains("No conversation found") {
+            if lost_session(&all) {
                 return Err(CallError::LostSession);
             }
             return Err(CallError::Failed(tail(&all)));
@@ -185,7 +198,7 @@ pub fn envelope(stdout: &str, stderr: &str, model: &str) -> Result<Envelope, Cal
         if limit_text(&what) {
             return Err(CallError::Limit(tail(&what)));
         }
-        if what.contains("No conversation found") {
+        if lost_session(&what) {
             return Err(CallError::LostSession);
         }
         return Err(CallError::Failed(tail(&what)));
@@ -215,6 +228,7 @@ pub fn envelope(stdout: &str, stderr: &str, model: &str) -> Result<Envelope, Cal
         result,
         session_id: data["session_id"].as_str().map(str::to_owned),
         model: used_model,
+        effort: String::new(),
         tokens_in: n(&u["input_tokens"]) + n(&u["cache_creation_input_tokens"]),
         tokens_out: n(&u["output_tokens"]),
         tokens_cache: n(&u["cache_read_input_tokens"]),
@@ -253,6 +267,8 @@ pub struct Call<'a> {
     pub exe: &'a Path,
     pub cwd: &'a Path,
     pub model: &'a str,
+    /// How hard the model thinks: low, medium, high, xhigh or max; empty leaves it to the CLI.
+    pub effort: &'a str,
     /// Arguments after `-p --output-format json --model <model> --settings <SETTINGS> --strict-mcp-config`.
     pub args: Vec<String>,
     pub prompt: String,
@@ -276,12 +292,19 @@ pub async fn run(call: Call<'_>) -> Result<Envelope, CallError> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    if !call.effort.is_empty() {
+        cmd.args(["--effort", call.effort]);
+    }
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // no console window
     #[cfg(unix)]
     cmd.process_group(0); // its own group, so a panic stops the tools it started too
     let started = Instant::now();
-    let step = crate::steps::step(format!("{} ({})", call.what, call.model));
+    let step = crate::steps::step(if call.effort.is_empty() {
+        format!("{} ({})", call.what, call.model)
+    } else {
+        format!("{} ({}, {} effort)", call.what, call.model, call.effort)
+    });
     let mut child = cmd.spawn().map_err(|e| {
         step.say(format!("cannot start: {e}"));
         CallError::Failed(format!("cannot start the Claude CLI: {e}"))
@@ -334,6 +357,7 @@ pub async fn run(call: Call<'_>) -> Result<Envelope, CallError> {
     if env.duration_ms == 0 {
         env.duration_ms = started.elapsed().as_millis() as i64;
     }
+    env.effort = call.effort.to_owned();
     Ok(env)
 }
 
@@ -442,6 +466,21 @@ mod tests {
         assert_eq!(
             envelope("", "No conversation found with session ID: x", "m"),
             Err(CallError::LostSession)
+        );
+        assert_eq!(
+            envelope(
+                "",
+                "Error: No deferred tool marker found in the resumed session.",
+                "m"
+            ),
+            Err(CallError::LostSession)
+        );
+        let flagged = json!({"is_error": true, "subtype": "success",
+            "result": "API Error: flagged. Start a new session, or later messages can be flagged too. Details: `[reasoning_extraction]`"});
+        assert_eq!(
+            envelope(&flagged.to_string(), "", "m"),
+            Err(CallError::LostSession),
+            "a flagged session is left behind for a new one"
         );
         assert!(matches!(
             envelope("", "boom", "m"),

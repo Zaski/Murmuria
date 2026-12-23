@@ -54,6 +54,8 @@ const decision = (id: number, over: Partial<Decision> = {}): Decision => ({
   kind: "technical",
   created_at: 0,
   updated_at: 0,
+  summary: "",
+  recommendation: "",
   options: [],
   blocks: [{ task_id: 1, title: "Precios" }],
   ...over,

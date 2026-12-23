@@ -190,6 +190,10 @@ pub struct DecisionOption {
     /// The owner's note on this option.
     pub note: String,
     pub starred: bool,
+    /// The option in one line, for the at-a-glance view; body has the detail.
+    pub summary: String,
+    /// The one the asker recommends.
+    pub recommended: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
@@ -218,6 +222,10 @@ pub struct Decision {
     pub kind: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// What is at stake, in one plain sentence; context has the long explanation.
+    pub summary: String,
+    /// Why the recommended option, in one sentence.
+    pub recommendation: String,
     #[sqlx(skip)]
     pub options: Vec<DecisionOption>,
     /// The tasks blocked until this decision is made.
@@ -261,10 +269,14 @@ pub struct NewOption {
     pub pros: String,
     #[serde(default)]
     pub cons: String,
-    #[serde(default)]
+    #[serde(default, alias = "details")]
     pub body: String,
     #[serde(default)]
     pub media: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub recommended: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -282,7 +294,40 @@ pub struct NewDecision {
     /// What kind of choice it is (see DECISION_KINDS); product when not said.
     #[serde(default)]
     pub kind: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub recommendation: String,
+    /// Who asks (a role, or "claude"); the lead when not said.
+    #[serde(default)]
+    pub asked_by: String,
+    /// Already decided by whoever asks, as the position of the chosen option (0 is the first): the owner sees it
+    /// in the history and can still choose another.
+    #[serde(default)]
+    pub decided: Option<usize>,
 }
+
+/// The JSON shape of a question for the owner, shared by the lead and every starling that may ask.
+pub fn ask_schema() -> serde_json::Value {
+    let text = serde_json::json!({"type": "string"});
+    serde_json::json!({
+        "type": "object", "additionalProperties": false,
+        "required": ["title", "summary", "context", "kind", "recommendation", "options"],
+        "properties": {
+            "title": text, "summary": text, "context": text, "recommendation": text,
+            "kind": {"type": "string", "enum": DECISION_KINDS},
+            "options": {"type": "array", "maxItems": 4, "items": {
+                "type": "object", "additionalProperties": false,
+                "required": ["label", "summary", "details", "pros", "cons", "recommended"],
+                "properties": {"label": text, "summary": text, "details": text, "pros": text, "cons": text,
+                    "recommended": {"type": "boolean"}}
+            }}
+        }
+    })
+}
+
+/// How to put a question to the owner: the same rules for the lead and the starlings.
+pub const HOW_TO_ASK: &str = "How to ask the user (a decision): write it the way a client director of a studio would put a choice to the client who hired it. title: the question in under ten words. summary: one plain sentence on what is at stake for the user, no jargon, no file names. context: the longer explanation, shown only when the user asks for it. options: 2 to 4 (none only when the user must provide something rather than choose), each with a label of a few words, a one-line summary, details, honest pros and cons as short phrases separated by «; », and recommended true on the one you recommend. recommendation: why that one, in one sentence.";
 
 /// What one agent call cost.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -292,6 +337,7 @@ pub struct Run {
     pub role: String,
     pub provider: String,
     pub model: String,
+    pub effort: String,
     pub tokens_in: i64,
     pub tokens_out: i64,
     pub tokens_cache: i64,
@@ -361,8 +407,9 @@ pub(crate) async fn insert_decision(
             .await?
     };
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO decisions(project_id, title, kind, group_id, context, round, previous_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        "INSERT INTO decisions(project_id, title, kind, group_id, context, round, previous_id, created_at, updated_at,
+           asked_by, summary, recommendation)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(project)
     .bind(d.title.trim())
@@ -377,18 +424,37 @@ pub(crate) async fn insert_decision(
     .bind(previous.map(|p| p.0))
     .bind(now)
     .bind(now)
+    .bind(if d.asked_by.trim().is_empty() {
+        "lead"
+    } else {
+        d.asked_by.trim()
+    })
+    .bind(d.summary.trim())
+    .bind(d.recommendation.trim())
     .fetch_one(&mut **tx)
     .await?;
-    for o in &d.options {
-        sqlx::query("INSERT INTO decision_options(decision_id, label, pros, cons, body, media) VALUES (?, ?, ?, ?, ?, ?)")
-            .bind(id)
-            .bind(o.label.trim())
-            .bind(o.pros.trim())
-            .bind(o.cons.trim())
-            .bind(o.body.trim())
-            .bind(o.media.trim())
-            .execute(&mut **tx)
-            .await?;
+    for (i, o) in d.options.iter().enumerate() {
+        let option: i64 = sqlx::query_scalar(
+            "INSERT INTO decision_options(decision_id, label, pros, cons, body, media, summary, recommended)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        )
+        .bind(id)
+        .bind(o.label.trim())
+        .bind(o.pros.trim())
+        .bind(o.cons.trim())
+        .bind(o.body.trim())
+        .bind(o.media.trim())
+        .bind(o.summary.trim())
+        .bind(o.recommended)
+        .fetch_one(&mut **tx)
+        .await?;
+        if d.decided == Some(i) {
+            sqlx::query("UPDATE decisions SET state = 'decided', decided_by = 'murmuria', chosen = ? WHERE id = ?")
+                .bind(option)
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
+        }
     }
     // A new round takes over the tasks the previous one blocked.
     if let Some((prev, _, _)) = previous {
@@ -399,6 +465,128 @@ pub(crate) async fn insert_decision(
             .await?;
     }
     Ok(id)
+}
+
+pub const DOC_KINDS: &[&str] = &["maxim", "rule", "report", "note"];
+
+/// A page of the project's documentation: a maxim or rule the agents follow, a report for the owner, or a note.
+#[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
+pub struct Doc {
+    pub id: i64,
+    pub project_id: i64,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    /// Who wrote it: the owner ("user"), the lead, a role, or "claude".
+    pub author: String,
+    /// Only active maxims and rules reach the agents.
+    pub active: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NewDoc {
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub author: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DocPatch {
+    pub kind: Option<String>,
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub active: Option<bool>,
+}
+
+pub trait DocStore: Clone + Send + Sync + 'static {
+    fn docs(&self, project: i64) -> impl Future<Output = Result<Vec<Doc>, sqlx::Error>> + Send;
+    fn add_doc(
+        &self,
+        project: i64,
+        d: NewDoc,
+    ) -> impl Future<Output = Result<Doc, sqlx::Error>> + Send;
+    fn patch_doc(
+        &self,
+        id: i64,
+        p: DocPatch,
+    ) -> impl Future<Output = Result<Option<Doc>, sqlx::Error>> + Send;
+    fn delete_doc(&self, id: i64) -> impl Future<Output = Result<Option<i64>, sqlx::Error>> + Send;
+}
+
+impl DocStore for Sqlite {
+    async fn docs(&self, project: i64) -> Result<Vec<Doc>, sqlx::Error> {
+        sqlx::query_as("SELECT * FROM docs WHERE project_id = ? ORDER BY kind = 'report', updated_at DESC, id DESC")
+            .bind(project)
+            .fetch_all(&self.pool)
+            .await
+    }
+
+    async fn add_doc(&self, project: i64, d: NewDoc) -> Result<Doc, sqlx::Error> {
+        let now = now_ms();
+        sqlx::query_as(
+            "INSERT INTO docs(project_id, kind, title, body, author, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *",
+        )
+        .bind(project)
+        .bind(d.kind.trim())
+        .bind(d.title.trim())
+        .bind(d.body.trim())
+        .bind(if d.author.trim().is_empty() {
+            "user"
+        } else {
+            d.author.trim()
+        })
+        .bind(now)
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await
+    }
+
+    async fn patch_doc(&self, id: i64, p: DocPatch) -> Result<Option<Doc>, sqlx::Error> {
+        sqlx::query_as(
+            "UPDATE docs SET kind = coalesce(?, kind), title = coalesce(?, title), body = coalesce(?, body),
+               active = coalesce(?, active), updated_at = ? WHERE id = ? RETURNING *",
+        )
+        .bind(p.kind.map(|k| k.trim().to_owned()))
+        .bind(p.title.map(|t| t.trim().to_owned()))
+        .bind(p.body)
+        .bind(p.active)
+        .bind(now_ms())
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    async fn delete_doc(&self, id: i64) -> Result<Option<i64>, sqlx::Error> {
+        sqlx::query_scalar("DELETE FROM docs WHERE id = ? RETURNING project_id")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+    }
+}
+
+/// The owner's maxims and rules the project's agents follow: the active ones, as one line each.
+pub async fn owner_rules(store: &impl DocStore, project: i64) -> Vec<String> {
+    store
+        .docs(project)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| d.active && (d.kind == "maxim" || d.kind == "rule"))
+        .map(|d| {
+            let body = d.body.trim();
+            if body.is_empty() {
+                d.title
+            } else {
+                format!("{}: {}", d.title, body.replace('\n', " "))
+            }
+        })
+        .collect()
 }
 
 /// Decisions one by one: what the owner writes on them and new ones from agents or tools.
@@ -424,6 +612,8 @@ pub trait DecisionStore: Clone + Send + Sync + 'static {
         comment: &str,
     ) -> impl Future<Output = Result<Option<Decision>, sqlx::Error>> + Send;
     fn feedback_sent(&self, id: i64) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+    /// The owner answered in words without choosing: settled, with no option chosen.
+    fn answer_freely(&self, id: i64) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
 }
 
 impl DecisionStore for Sqlite {
@@ -481,6 +671,20 @@ impl DecisionStore for Sqlite {
             return Ok(None);
         }
         self.decision(id).await
+    }
+
+    async fn answer_freely(&self, id: i64) -> Result<(), sqlx::Error> {
+        let now = now_ms();
+        sqlx::query(
+            "UPDATE decisions SET state = 'decided', decided_by = 'owner', chosen = NULL, feedback_sent_at = ?,
+               updated_at = ? WHERE id = ?",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
     }
 
     async fn feedback_sent(&self, id: i64) -> Result<(), sqlx::Error> {
@@ -680,12 +884,10 @@ impl WorkStore for Sqlite {
     }
 
     async fn backlog(&self, project: i64) -> Result<Vec<BacklogEntry>, sqlx::Error> {
-        sqlx::query_as(
-            "SELECT * FROM backlog WHERE project_id = ? ORDER BY updated_at DESC, id DESC",
-        )
-        .bind(project)
-        .fetch_all(&self.pool)
-        .await
+        sqlx::query_as("SELECT * FROM backlog WHERE project_id = ? ORDER BY id DESC")
+            .bind(project)
+            .fetch_all(&self.pool)
+            .await
     }
 
     async fn add_backlog(
@@ -992,14 +1194,15 @@ impl WorkStore for Sqlite {
 
     async fn add_run(&self, r: Run) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "INSERT INTO runs(project_id, task_id, role, provider, model, tokens_in, tokens_out, tokens_cache, cost_usd,
-               duration_ms, ok, note, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO runs(project_id, task_id, role, provider, model, effort, tokens_in, tokens_out, tokens_cache,
+               cost_usd, duration_ms, ok, note, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(r.project_id)
         .bind(r.task_id)
         .bind(r.role)
         .bind(r.provider)
         .bind(r.model)
+        .bind(r.effort)
         .bind(r.tokens_in)
         .bind(r.tokens_out)
         .bind(r.tokens_cache)

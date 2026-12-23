@@ -1,21 +1,22 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, type Decision, type Message } from "./api";
 import { Avatar } from "./Avatar";
 import { capText, parseCap } from "./caps";
-import { ago, at, fmt, t, tx } from "./i18n";
+import { at, fmt, stamp, t, tx } from "./i18n";
+import { Icon, type IconName } from "./icons";
+import { ROLES, type Role, roleName } from "./people";
 
 /** What a message of Trina's is, by its look: talk, a finished job, a question, a problem or a notice. */
 export type Tone = "talk" | "done" | "ask" | "problem" | "info";
-const TONES: Tone[] = ["talk", "done", "ask", "problem", "info"];
-const TONE_MARK: Record<Tone, string> = { talk: "", done: "✓", ask: "?", problem: "!", info: "⏸" };
+const TONE_ICON: Record<Tone, IconName> = { talk: "chat", done: "check", ask: "question", problem: "alert", info: "info" };
 
 export function tone(m: Pick<Message, "author" | "kind" | "body">): Tone {
   if (m.author === "user" || m.kind === "text") return "talk";
   const code = m.body.split("|")[0];
-  if (code === "task_done") return "done";
-  if (code === "task_waiting" || code === "decision") return "ask";
+  if (code === "task_done" || code === "answered") return "done";
+  if (code === "task_waiting" || code === "decision" || code === "question") return "ask";
   if (m.kind === "error" || ["task_blocked", "lead_failed", "lead_not_installed"].includes(code)) return "problem";
   return "info";
 }
@@ -37,6 +38,14 @@ function noticeText(m: Message): string {
     const [id, title] = rest;
     return fmt(`notice.${code}`, { id, title });
   }
+  if (code === "question") {
+    const [, , role, ...title] = rest;
+    return fmt("notice.question", { who: roleName(role), title: title.join("|") });
+  }
+  if (code === "answered") {
+    const [id, , ...label] = rest;
+    return label.join("|") ? fmt("notice.answered", { id, label: label.join("|") }) : fmt("notice.answeredNotes", { id });
+  }
   if ((code === "limit" || code === "lead_limit") && /^\d+$/.test(rest[0] ?? "")) {
     const [until, ...said] = rest;
     const key = code === "limit" ? "notice.limit" : "notice.lead_limit_at";
@@ -46,6 +55,20 @@ function noticeText(m: Message): string {
     return `${tx("notice.lead_failed")} (${rest.join("|").trim()})`;
   }
   return tx(`notice.${code}`);
+}
+
+/** The decision a task's question became: `task_waiting|<task>|<title>|<decision>`; null in older notices. */
+export function waitingDecision(body: string): number | null {
+  const id = Number(body.split("|")[3]);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+/** The decision a notice points at, if any. */
+function noticeDecision(code: string, rest: string[], body: string): number | null {
+  if (code === "question" || code === "answered") return Number(rest[1]) || null;
+  if (code === "decision") return Number(rest[0]) || null;
+  if (code === "task_waiting") return waitingDecision(body);
+  return null;
 }
 
 /** The unsent text of a project's chat, kept on this computer: switching tabs, projects or windows never loses it. */
@@ -61,12 +84,53 @@ function useDraft(project: number) {
   return [text, change] as const;
 }
 
+/**
+ * A feed that follows new messages only while the reader is at its bottom. Scrolled up to read or copy, it stays
+ * put and counts what arrived, with a way back down.
+ */
+export function useFollow(box: RefObject<HTMLElement | null>, count: number, busy: boolean) {
+  const atEnd = useRef(true);
+  const seen = useRef(0);
+  const [unseen, setUnseen] = useState(0);
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const onScroll = () => {
+      atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+      if (atEnd.current) setUnseen(0);
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => el.removeEventListener("scroll", onScroll);
+  }, [box]);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const added = count - seen.current;
+    seen.current = count;
+    if (atEnd.current) el.scrollTop = el.scrollHeight;
+    else if (added > 0) setUnseen((u) => u + added);
+  }, [box, count, busy]);
+  return {
+    unseen,
+    /** The reader's own message: always go down to it. */
+    stick: () => {
+      atEnd.current = true;
+    },
+    toEnd: () => {
+      const el = box.current;
+      if (!el) return;
+      atEnd.current = true;
+      setUnseen(0);
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    },
+  };
+}
+
 export function Chat({ id }: { id: number }) {
   const client = useQueryClient();
   const q = useQuery({ queryKey: ["messages", id], queryFn: () => api.messages(id) });
   const [text, setText] = useDraft(id);
-  const [legend, setLegend] = useState(false);
-  const end = useRef<HTMLDivElement>(null);
+  const box = useRef<HTMLDivElement>(null);
   const send = useMutation({
     mutationFn: (body: string) => api.send(id, body),
     onMutate: async (body) => {
@@ -86,42 +150,35 @@ export function Chat({ id }: { id: number }) {
     onSettled: () => client.invalidateQueries({ queryKey: ["messages", id] }),
   });
   const messages = q.data?.messages ?? [];
-  useEffect(() => {
-    // A block body: scrollIntoView returns a promise in recent browsers, which React would take as a cleanup.
-    void end.current?.scrollIntoView({ block: "end" });
-  }, [messages.length, q.data?.lead_busy]);
+  const items = collapse(messages);
+  const follow = useFollow(box, messages.length, !!q.data?.lead_busy);
   const submit = () => {
     const body = text.trim();
     if (!body) return;
     setText("");
+    follow.stick();
     send.mutate(body);
   };
   return (
     <div className="chat">
-      <div className="chat-bar">
-        <span className="who-head">
-          <Avatar role="lead" size={30} busy={q.data?.lead_busy} />
-          <strong>Trina</strong>
-        </span>
-        <button className="link small" aria-expanded={legend} onClick={() => setLegend(!legend)}>
-          {t("msg.legend")}
-        </button>
-      </div>
-      {legend && (
-        <ul className="tone-legend">
-          {TONES.map((k) => (
-            <li key={k} className={`tone-${k}`}>
-              <span className="tone-swatch">{TONE_MARK[k]}</span>
-              {tx(`msg.${k}`)}
-            </li>
-          ))}
-        </ul>
-      )}
-      <div className="messages" aria-live="polite">
-        {q.isSuccess && messages.length === 0 && <p className="empty-line">{t("chat.empty")}</p>}
-        {collapse(messages).map(({ m, times }) => (
-          <ChatMessage key={m.id} m={m} project={id} times={times} />
-        ))}
+      <div className="messages" ref={box} aria-live="polite">
+        {q.isSuccess && messages.length === 0 && (
+          <div className="chat-empty">
+            <Avatar role="lead" size={56} />
+            <p>{t("chat.empty")}</p>
+          </div>
+        )}
+        {items.map(({ m, times }, i) => {
+          const prev = items[i - 1]?.m;
+          const gap = !prev || m.created_at - prev.created_at > 30 * 60_000;
+          const first = gap || prev.author !== m.author || prev.kind !== "text" || m.kind !== "text";
+          return (
+            <div key={m.id} className="msg-row">
+              {gap && <div className="time-divider">{stamp(m.created_at)}</div>}
+              <ChatMessage m={m} project={id} times={times} first={first} />
+            </div>
+          );
+        })}
         {q.data?.lead_busy && (
           <div className="msg lead typing" role="status">
             <Avatar role="lead" busy />
@@ -135,32 +192,39 @@ export function Chat({ id }: { id: number }) {
             </div>
           </div>
         )}
-        <div ref={end} />
       </div>
-      <form
-        className="composer"
-        onSubmit={(e) => {
-          e.preventDefault();
-          submit();
-        }}
-      >
-        <textarea
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              submit();
-            }
-          }}
-          placeholder={t("chat.placeholder")}
-          rows={text.split("\n").length > 1 ? Math.min(8, text.split("\n").length) : 1}
-          autoFocus
-        />
-        <button className="primary" disabled={!text.trim()}>
-          {t("chat.send")}
+      {follow.unseen > 0 && (
+        <button className="new-below" onClick={follow.toEnd}>
+          <Icon name="down" size={16} /> {fmt("chat.newBelow", { n: follow.unseen })}
         </button>
-      </form>
+      )}
+      <div className="composer-wrap">
+        <form
+          className="composer"
+          onSubmit={(e) => {
+            e.preventDefault();
+            submit();
+          }}
+        >
+          <textarea
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                submit();
+              }
+            }}
+            placeholder={t("chat.placeholder")}
+            aria-label={t("chat.placeholder")}
+            rows={1}
+            autoFocus
+          />
+          <button className="primary" disabled={!text.trim()} aria-label={t("chat.send")} title={t("chat.send")}>
+            <Icon name="send" size={18} />
+          </button>
+        </form>
+      </div>
     </div>
   );
 }
@@ -180,103 +244,97 @@ export function collapse(messages: Message[]): { m: Message; times: number }[] {
   return out;
 }
 
-function ChatMessage({ m, project, times = 1 }: { m: Message; project: number; times?: number }) {
+function ChatMessage({ m, project, times = 1, first }: { m: Message; project: number; times?: number; first: boolean }) {
+  const when = new Date(m.created_at).toLocaleString();
   if (m.author === "user") {
     return (
-      <div className="msg user">
+      <div className="msg user" title={when}>
         <div className="bubble">
           <p className="pre">{m.body}</p>
-          <time>{ago(m.created_at)}</time>
         </div>
       </div>
     );
   }
+  if (m.kind === "text") {
+    return (
+      <div className={`msg lead ${first ? "" : "cont"}`} title={when}>
+        {first ? <Avatar role="lead" /> : <span className="avatar-space" />}
+        <div className="bubble">
+          {first && <span className="who">Trina</span>}
+          <p className="pre">{m.body}</p>
+        </div>
+      </div>
+    );
+  }
+  return <Notice m={m} project={project} times={times} when={when} />;
+}
+
+/** A notice is one quiet line with its mark and, when there is something to do, the button that does it. */
+function Notice({ m, project, times, when }: { m: Message; project: number; times: number; when: string }) {
   const k = tone(m);
-  const code = m.body.split("|")[0];
+  const [code, ...rest] = m.body.split("|");
+  const asker = code === "question" && rest[2] in ROLES ? (rest[2] as Role) : null;
+  const decision = noticeDecision(code, rest, m.body);
   return (
-    <div className={`msg lead tone-${k}`}>
-      <Avatar role="lead" />
-      <div className="bubble">
-        <header>
-          <span className="who">Trina</span>
-          {k !== "talk" && (
-            <span className="tone-tag">
-              {TONE_MARK[k]} {tx(`msg.${k}`)}
-            </span>
-          )}
-          {times > 1 && <span className="chip times">{fmt("msg.times", { n: times })}</span>}
-          <time>{ago(m.created_at)}</time>
-        </header>
-        {code === "decision" && m.kind === "notice" ? (
-          <DecisionInChat project={project} id={Number(m.body.split("|")[1])} />
-        ) : code === "task_waiting" && m.kind === "notice" && waitingDecision(m.body) !== null ? (
-          // A task's question is a decision: it is answered as one, never as a reply to the task.
-          <DecisionInChat project={project} id={waitingDecision(m.body)!} lead={noticeText(m)} />
+    <div className={`event tone-${k}`} title={when}>
+      {asker ? (
+        <Avatar role={asker} size={26} />
+      ) : (
+        <span className="event-mark">
+          <Icon name={TONE_ICON[k]} />
+        </span>
+      )}
+      <div className="event-body">
+        {code === "decision" && decision ? (
+          <DecisionLine project={project} id={decision} />
         ) : (
-          <p className="pre">{m.kind === "text" ? m.body : noticeText(m)}</p>
+          <p>{noticeText(m)}</p>
+        )}
+        {times > 1 && <span className="chip times">{fmt("msg.times", { n: times })}</span>}
+        {decision !== null && code !== "answered" && <OpenDecision project={project} id={decision} />}
+        {code === "task_waiting" && decision === null && (
+          <Link className="link-btn" to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "decisions" }}>
+            {t("msg.toDecisions")} <Icon name="arrow" size={15} />
+          </Link>
         )}
       </div>
     </div>
   );
 }
 
-/** The decision a task's question became: `task_waiting|<task>|<title>|<decision>`; null in older notices. */
-export function waitingDecision(body: string): number | null {
-  const id = Number(body.split("|")[3]);
-  return Number.isInteger(id) && id > 0 ? id : null;
+/** The latest round of a decision, since a later round replaces the one a notice named. */
+function latest(all: Decision[], id: number): Decision | undefined {
+  let d = all.find((x) => x.id === id);
+  while (d?.superseded) d = all.find((x) => x.previous_id === d!.id);
+  return d;
 }
 
-/** A decision asked in the chat: choose right here, or open it in the Decisions tab. */
-function DecisionInChat({ project, id, lead }: { project: number; id: number; lead?: string }) {
-  const client = useQueryClient();
+function DecisionLine({ project, id }: { project: number; id: number }) {
   const q = useQuery({ queryKey: ["decisions", project], queryFn: () => api.decisions(project) });
-  const choose = useMutation({
-    mutationFn: ({ d, o }: { d: number; o: number }) => api.choose(d, o),
-    onSettled: () => {
-      client.invalidateQueries({ queryKey: ["decisions", project] });
-      client.invalidateQueries({ queryKey: ["tasks", project] });
-      client.invalidateQueries({ queryKey: ["projects"] });
-    },
-  });
-  const all = q.data ?? [];
-  // A later round replaces this one: show the latest.
-  let d: Decision | undefined = all.find((x) => x.id === id);
-  while (d && d.superseded) d = all.find((x) => x.previous_id === d!.id) ?? undefined;
-  if (!d) return q.isPending ? null : <p className="muted">{lead ?? t("msg.decisionGone")}</p>;
-  const decided = d.state === "decided";
-  const chosen = d.options.find((o) => o.id === d!.chosen);
+  const d = latest(q.data ?? [], id);
+  return <p>{d ? fmt("notice.decisionWaiting", { title: d.title }) : t("notice.decision")}</p>;
+}
+
+/** The button to a decision, or what was chosen once it is settled. */
+function OpenDecision({ project, id }: { project: number; id: number }) {
+  const q = useQuery({ queryKey: ["decisions", project], queryFn: () => api.decisions(project) });
+  const d = latest(q.data ?? [], id);
+  if (!d) return null;
+  if (d.state === "decided") {
+    const chosen = d.options.find((o) => o.id === d.chosen);
+    return (
+      <span className="chip ok">
+        <Icon name="check" /> {chosen ? fmt("msg.decided", { label: chosen.label }) : t("decisions.answeredFree")}
+      </span>
+    );
+  }
   return (
-    <div className="ask-card">
-      <p>{lead ?? t("notice.decision")}</p>
-      <strong className="ask-title">{d.title}</strong>
-      {d.context && <p className="muted clamp">{d.context}</p>}
-      {decided ? (
-        <p className="chip ok">{fmt("msg.decided", { label: chosen?.label ?? "" })}</p>
-      ) : (
-        <div className="ask-options">
-          {d.options.map((o) => (
-            <button
-              key={o.id}
-              className="option-btn"
-              title={[o.pros && `+ ${o.pros}`, o.cons && `− ${o.cons}`].filter(Boolean).join("\n")}
-              disabled={choose.isPending}
-              onClick={() => choose.mutate({ d: d!.id, o: o.id })}
-            >
-              {o.label}
-            </button>
-          ))}
-        </div>
-      )}
-      <div className="ask-foot">
-        <Link
-          to="/p/$projectId/decisions/$decisionId"
-          params={{ projectId: String(project), decisionId: String(d.id) }}
-          className="link-btn"
-        >
-          {t("msg.toDecisions")} →
-        </Link>
-        {!decided && <span className="muted small">{t("msg.orChat")}</span>}
-      </div>
-    </div>
+    <Link
+      to="/p/$projectId/decisions/$decisionId"
+      params={{ projectId: String(project), decisionId: String(d.id) }}
+      className="button small"
+    >
+      {t("msg.open")} <Icon name="arrow" size={15} />
+    </Link>
   );
 }

@@ -1,20 +1,32 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { type ReactNode, useRef, useState } from "react";
+import { Link, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { ApiFailure, api, type ProjectSummary, type Spend, type Usage } from "./api";
 import { useLive } from "./events";
 import { GROUPS, type Group, groupOf, needs, starlings } from "./groups";
 import { ago, at, fmt, t, tx, usd } from "./i18n";
+import { Icon, type IconName } from "./icons";
+import { hueStyle, initials, projectHue } from "./people";
+import { applyTheme, storedTheme, type Theme, THEMES } from "./theme";
 
 export function Layout({ children }: { children: ReactNode }) {
   const connected = useLive((s) => s.connected);
   const usage = useQuery({ queryKey: ["usage-now"], queryFn: api.usageNow, refetchInterval: 30_000 });
+  const [nav, setNav] = useState(false);
+  const path = useRouterState({ select: (s) => s.location.pathname });
+  // On a narrow window the project list is a drawer: going somewhere closes it.
+  useEffect(() => setNav(false), [path]);
   return (
-    <div className="shell">
-      <TopBar usage={usage.data} />
+    <div className={`shell ${nav ? "nav-open" : ""}`}>
+      <TopBar usage={usage.data} nav={nav} onNav={() => setNav(!nav)} />
       <Sidebar />
+      <div className="scrim" onClick={() => setNav(false)} aria-hidden="true" />
       <main className="main">
-        {!connected && <div className="offline" role="status">{t("app.offline")}</div>}
+        {!connected && (
+          <div className="offline" role="status">
+            <Icon name="alert" size={16} /> {t("app.offline")}
+          </div>
+        )}
         <LimitBanner usage={usage.data} />
         {children}
       </main>
@@ -24,22 +36,26 @@ export function Layout({ children }: { children: ReactNode }) {
 
 // ---- Top bar: Murmuria as a whole ----------------------------------------------------------------------------
 
-function TopBar({ usage }: { usage?: Usage }) {
+function TopBar({ usage, nav, onNav }: { usage?: Usage; nav: boolean; onNav: () => void }) {
   const busy = (usage?.working ?? 0) + (usage?.leads ?? 0);
   return (
     <header className="topbar">
-      <div className="brand">
-        <img className="app-icon" src="/icon.svg" alt="" width="28" height="28" />
+      <button className="icon menu-btn" aria-expanded={nav} aria-label={t("app.projects")} onClick={onNav}>
+        <Icon name={nav ? "x" : "menu"} size={20} />
+      </button>
+      <Link to="/" className="brand">
+        <img className="app-icon" src="/icon.svg" alt="" width="30" height="30" />
         <span>Murmuria</span>
-      </div>
+      </Link>
       <div className="meters" title={t("top.usageHint")}>
         {usage?.providers.map((p) => (
           <div key={p.provider} className={`provider ${p.limit ? "limited" : ""}`}>
-            <span className="provider-name">{p.provider === "claude" ? "Claude" : p.provider}</span>
+            <span className="provider-name">
+              <Icon name="gauge" size={15} />
+              {p.provider === "claude" ? "Claude" : p.provider}
+            </span>
             {p.limit ? (
-              <span className="chip bad">
-                {t("top.limitHit")} · {fmt("top.resets", { when: at(p.limit.until) })}
-              </span>
+              <span className="meter">{fmt("top.resets", { when: at(p.limit.until) })}</span>
             ) : (
               <>
                 <Meter label={t("top.fiveHour")} spend={p.windows.five_hour} />
@@ -49,22 +65,54 @@ function TopBar({ usage }: { usage?: Usage }) {
           </div>
         ))}
       </div>
-      <span className={`crew ${busy ? "on" : ""}`}>
-        {busy > 0 && (
+      <span className={`crew ${busy ? "on" : ""}`} title={busy === 0 ? t("top.idle") : undefined}>
+        {busy > 0 ? (
           <span className="murmur" aria-hidden="true">
             <i />
             <i />
             <i />
           </span>
+        ) : (
+          <span className="dot ok" />
         )}
-        {busy === 0 ? t("top.idle") : busy === 1 ? t("top.workingOne") : fmt("top.working", { n: busy })}
+        <span className="label">
+          {busy === 0 ? t("top.idle") : busy === 1 ? t("top.workingOne") : fmt("top.working", { n: busy })}
+        </span>
       </span>
-      <div className="grow" />
-      <Panic />
-      <Link to="/settings" className="nav-link" activeProps={{ className: "nav-link active" }}>
-        ⚙ {t("app.settings")}
-      </Link>
+      <div className="top-actions">
+        <ThemePick />
+        <Panic />
+        <Link to="/settings" className="nav-link" activeProps={{ className: "nav-link active" }}>
+          <Icon name="settings" size={18} />
+          <span className="label">{t("app.settings")}</span>
+        </Link>
+      </div>
     </header>
+  );
+}
+
+const THEME_ICON: Record<Theme, IconName> = { system: "system", light: "sun", dark: "moon" };
+
+/** Light, dark or as the system: kept on this computer and in the core. */
+function ThemePick() {
+  const [theme, setTheme] = useState<Theme>(storedTheme);
+  return (
+    <span className="theme-pick" role="group" aria-label={t("theme.label")}>
+      {THEMES.map((m) => (
+        <button
+          key={m}
+          className={theme === m ? "on" : ""}
+          aria-pressed={theme === m}
+          title={tx(`theme.${m}`)}
+          onClick={() => {
+            setTheme(m);
+            applyTheme(m);
+          }}
+        >
+          <Icon name={THEME_ICON[m]} size={16} label={tx(`theme.${m}`)} />
+        </button>
+      ))}
+    </span>
   );
 }
 
@@ -75,13 +123,13 @@ function Meter({ label, spend }: { label: string; spend: Spend }) {
     <span className="meter">
       <span className="meter-label">{label}</span>
       {pct === null ? (
-        <span className="muted small">{fmt("top.noBudget", { usd: usd(spend.used_usd) })}</span>
+        <span className="muted">{usd(spend.used_usd)}</span>
       ) : (
         <>
           <span className="bar" aria-hidden="true">
             <span style={{ width: `${Math.min(100, pct)}%` }} className={pct >= 90 ? "bad" : pct >= 70 ? "warn" : ""} />
           </span>
-          <span className="small">{Math.round(pct)} %</span>
+          <span>{Math.round(pct)} %</span>
         </>
       )}
     </span>
@@ -95,9 +143,7 @@ function LimitBanner({ usage }: { usage?: Usage }) {
     <>
       {limited.map((p) => (
         <div key={p.provider} className="limit-banner" role="status">
-          <span className="limit-icon" aria-hidden="true">
-            ⏸
-          </span>
+          <Icon name="clock" size={20} />
           <p>
             {fmt(p.limit!.known ? "limit.banner" : "limit.bannerGuess", {
               provider: p.provider === "claude" ? "Claude" : p.provider,
@@ -126,18 +172,28 @@ function Panic() {
   return (
     <>
       {done && (
-        <span className="chip" role="status">
-          {t("app.panicDone")}
+        <span className="chip ok" role="status">
+          <Icon name="check" /> {t("app.panicDone")}
         </span>
       )}
-      <button className="panic" title={t("app.panicTitle")} disabled={stop.isPending} onClick={() => stop.mutate()}>
-        ■ {t("app.panic")}
+      <button className="panic small" title={t("app.panicTitle")} disabled={stop.isPending} onClick={() => stop.mutate()}>
+        <Icon name="stop" size={16} />
+        <span className="label">{t("app.panic")}</span>
       </button>
     </>
   );
 }
 
 // ---- Sidebar: projects grouped by what they need --------------------------------------------------------------
+
+const GROUP_ICON: Record<Group, IconName> = {
+  needs: "hand",
+  working: "bolt",
+  queued: "clock",
+  paused: "pause",
+  idle: "dot",
+  archived: "archive",
+};
 
 function Sidebar() {
   const projects = useQuery({ queryKey: ["projects"], queryFn: api.projects });
@@ -148,7 +204,7 @@ function Sidebar() {
   return (
     <nav className="sidebar" aria-label={t("app.projects")}>
       <button className="primary wide" onClick={() => dialog.current?.showModal()}>
-        + {t("app.newProject")}
+        <Icon name="plus" size={17} /> {t("app.newProject")}
       </button>
       {projects.isPending && (
         <ul className="projects">
@@ -167,16 +223,13 @@ function Sidebar() {
 
 function ProjectGroup({ group, list, active }: { group: Group; list: ProjectSummary[]; active?: string }) {
   const [open, setOpen] = useState(group !== "archived");
-  const dot = group === "needs" ? "warn" : group === "working" ? "busy" : group === "paused" ? "stopped" : "";
   return (
     <section className={`project-group ${group}`}>
       <button className="group-head" aria-expanded={open} onClick={() => setOpen(!open)} title={tx(`group.${group}Hint`)}>
-        <span className={`dot ${dot}`} />
+        <Icon name={GROUP_ICON[group]} size={14} />
         <span>{tx(`group.${group}`)}</span>
         <span className="count">{list.length}</span>
-        <span className="caret" aria-hidden="true">
-          {open ? "▾" : "▸"}
-        </span>
+        <Icon name={open ? "down" : "right"} size={14} />
       </button>
       {open && (
         <ul className="projects">
@@ -189,6 +242,15 @@ function ProjectGroup({ group, list, active }: { group: Group; list: ProjectSumm
   );
 }
 
+/** A project's mark: its initials on its own steady colour. */
+export function ProjectMark({ name }: { name: string }) {
+  return (
+    <span className="project-mark" style={hueStyle(projectHue(name))} aria-hidden="true">
+      {initials(name)}
+    </span>
+  );
+}
+
 function ProjectItem({ p, active }: { p: ProjectSummary; active: boolean }) {
   const waiting = needs(p);
   const crew = starlings(p);
@@ -198,7 +260,9 @@ function ProjectItem({ p, active }: { p: ProjectSummary; active: boolean }) {
         to="/p/$projectId/$tab"
         params={{ projectId: String(p.id), tab: "chat" }}
         className={`project ${active ? "active" : ""}`}
+        aria-current={active ? "page" : undefined}
       >
+        <ProjectMark name={p.name} />
         <span className="name">{p.name}</span>
         <span className="counts">
           {waiting > 0 && (
@@ -251,6 +315,7 @@ function NewProject({ dialog }: { dialog: React.RefObject<HTMLDialogElement | nu
         }}
       >
         <h2>{t("app.newProject")}</h2>
+        <p className="muted small">{t("new.intro")}</p>
         <label>
           {t("new.name")}
           <input value={name} onChange={(e) => setName(e.target.value)} required autoFocus />
@@ -266,7 +331,7 @@ function NewProject({ dialog }: { dialog: React.RefObject<HTMLDialogElement | nu
           <textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={2} />
         </label>
         <div className="actions">
-          <button type="button" onClick={() => dialog.current?.close()}>
+          <button type="button" className="ghost" onClick={() => dialog.current?.close()}>
             {t("new.cancel")}
           </button>
           <button className="primary" disabled={!name.trim() || create.isPending}>
@@ -280,10 +345,12 @@ function NewProject({ dialog }: { dialog: React.RefObject<HTMLDialogElement | nu
 
 export function Home() {
   const projects = useQuery({ queryKey: ["projects"], queryFn: api.projects });
+  const any = (projects.data?.length ?? 0) > 0;
   return (
     <div className="empty-state">
       <img className="app-icon" src="/icon.svg" alt="" width="72" height="72" />
-      <p>{projects.data?.length ? t("app.pick") : t("app.empty")}</p>
+      <h2>{any ? t("home.title") : t("home.first")}</h2>
+      <p>{any ? t("app.pick") : t("app.empty")}</p>
     </div>
   );
 }

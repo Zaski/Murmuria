@@ -27,6 +27,21 @@ fn one_of(v: &Value, options: &[&str]) -> bool {
     v.as_str().is_some_and(|s| options.contains(&s))
 }
 
+/// How hard a role's model thinks: "auto" leaves it to the CLI, the rest are its `--effort` levels.
+pub const EFFORTS: &[&str] = &["auto", "low", "medium", "high", "xhigh", "max"];
+
+fn effort(v: &Value) -> bool {
+    one_of(v, EFFORTS)
+}
+
+/// The `--effort` value for a setting: empty for "auto" (the CLI decides) or anything unknown.
+pub fn effort_flag(v: &Value) -> String {
+    match v.as_str() {
+        Some(e) if e != "auto" && EFFORTS.contains(&e) => e.to_owned(),
+        _ => String::new(),
+    }
+}
+
 /// Every setting, in the order the interface shows them (record 0007 for the tools).
 pub const KNOWN: &[Known] = &[
     Known {
@@ -51,6 +66,12 @@ pub const KNOWN: &[Known] = &[
         valid: Value::is_boolean,
     },
     Known {
+        // The panel's look: "system" follows the operating system, or always "light" or "dark".
+        key: "ui.theme",
+        default: || json!("system"),
+        valid: |v| one_of(v, &["system", "light", "dark"]),
+    },
+    Known {
         // The panel's language choice, kept here so the guardian's tray menu follows it.
         key: "ui.language",
         default: || json!("system"),
@@ -70,6 +91,11 @@ pub const KNOWN: &[Known] = &[
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
     },
     Known {
+        key: "lead.effort",
+        default: || json!("auto"),
+        valid: effort,
+    },
+    Known {
         // The architect plans every task that is not small before a builder starts it.
         key: "architect.enabled",
         default: || json!(true),
@@ -79,6 +105,11 @@ pub const KNOWN: &[Known] = &[
         key: "architect.model",
         default: || json!("sonnet"),
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+    },
+    Known {
+        key: "architect.effort",
+        default: || json!("auto"),
+        valid: effort,
     },
     Known {
         // The briefer turns the objective and the plan into the builder's brief, for tasks that are not small.
@@ -92,14 +123,29 @@ pub const KNOWN: &[Known] = &[
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
     },
     Known {
+        key: "briefer.effort",
+        default: || json!("auto"),
+        valid: effort,
+    },
+    Known {
         key: "builder.model",
         default: || json!("sonnet"),
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
     },
     Known {
+        key: "builder.effort",
+        default: || json!("auto"),
+        valid: effort,
+    },
+    Known {
         key: "reviewer.model",
         default: || json!("sonnet"),
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+    },
+    Known {
+        key: "reviewer.effort",
+        default: || json!("auto"),
+        valid: effort,
     },
     Known {
         // The final reviewer looks at the whole change once more before it is committed (tasks that are not small).
@@ -113,6 +159,11 @@ pub const KNOWN: &[Known] = &[
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
     },
     Known {
+        key: "final_reviewer.effort",
+        default: || json!("auto"),
+        valid: effort,
+    },
+    Known {
         // The coach keeps short lessons from finished tasks, which the next agents of the project read.
         key: "coach.enabled",
         default: || json!(true),
@@ -122,6 +173,11 @@ pub const KNOWN: &[Known] = &[
         key: "coach.model",
         default: || json!("sonnet"),
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+    },
+    Known {
+        key: "coach.effort",
+        default: || json!("auto"),
+        valid: effort,
     },
     Known {
         // What the agents may spend in a window, in US dollars of the calls' cost: the base the usage caps are a
@@ -207,6 +263,17 @@ mod tests {
 
     fn get<'a>(all: &'a [Effective], key: &str) -> &'a Effective {
         all.iter().find(|e| e.key == key).expect("known key")
+    }
+
+    #[test]
+    fn efforts_are_the_cli_levels_or_auto() {
+        let k = known("builder.effort").expect("known key");
+        assert_eq!((k.default)(), json!("auto"));
+        assert!((k.valid)(&json!("xhigh")));
+        assert!(!(k.valid)(&json!("extreme")));
+        assert_eq!(effort_flag(&json!("auto")), "");
+        assert_eq!(effort_flag(&json!("max")), "max");
+        assert_eq!(effort_flag(&json!(3)), "");
     }
 
     #[test]

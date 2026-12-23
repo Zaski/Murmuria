@@ -103,6 +103,10 @@ export type DecisionOption = {
   media: string;
   note: string;
   starred: boolean;
+  /** The option in one line; body has the detail. */
+  summary: string;
+  /** The one the asker recommends. */
+  recommended: boolean;
 };
 
 export type Decision = {
@@ -125,6 +129,10 @@ export type Decision = {
   kind: DecisionKind;
   created_at: number;
   updated_at: number;
+  /** What is at stake, in one sentence; context has the long explanation. */
+  summary: string;
+  /** Why the recommended option. */
+  recommendation: string;
   options: DecisionOption[];
   /** The tasks blocked until this decision is made. */
   blocks: BlockedTask[];
@@ -149,6 +157,8 @@ export type TaskRun = {
   ok: boolean;
   cost_usd: number;
   started_at: number;
+  /** low … max; empty when the CLI chose. */
+  effort: string;
   /** "skipped": a review that did not run because its role is switched off. */
   note: string;
 };
@@ -202,6 +212,22 @@ export class ApiFailure extends Error {
   }
 }
 
+export type DocKind = "maxim" | "rule" | "report" | "note";
+export const DOC_KINDS: DocKind[] = ["maxim", "rule", "report", "note"];
+
+/** A page of the project's documentation. Active maxims and rules reach every agent of the project. */
+export type Doc = {
+  id: number;
+  project_id: number;
+  kind: DocKind;
+  title: string;
+  body: string;
+  author: string;
+  active: boolean;
+  created_at: number;
+  updated_at: number;
+};
+
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(path, {
     method,
@@ -253,5 +279,11 @@ export const api = {
   putSetting: (key: string, value: unknown, project?: number) =>
     call<void>("PUT", "/api/settings", { key, value, project_id: project ?? null }),
   usage: (id: number) => call<{ weekly: WindowUse; five_hour: WindowUse }>("GET", `/api/projects/${id}/usage`),
+  docs: (id: number) => call<Doc[]>("GET", `/api/projects/${id}/docs`),
+  addDoc: (id: number, d: { kind: DocKind; title: string; body?: string }) =>
+    call<Doc>("POST", `/api/projects/${id}/docs`, d),
+  patchDoc: (doc: number, p: Partial<Pick<Doc, "kind" | "title" | "body" | "active">>) =>
+    call<Doc>("PATCH", `/api/docs/${doc}`, p),
+  deleteDoc: (doc: number) => call<void>("DELETE", `/api/docs/${doc}`),
   caps: (id: number) => call<{ weekly: Cap; five_hour: Cap }>("GET", `/api/projects/${id}/caps`),
 };

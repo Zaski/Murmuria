@@ -1,10 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { WaitingFor } from "./blocked";
+import { Link } from "@tanstack/react-router";
 import { useState } from "react";
 import { api, type Graph, type Task, type TaskRun, type TaskState } from "./api";
 import { Avatar } from "./Avatar";
+import { waitedDecision, waitingText } from "./blocked";
 import { capText, parseCap } from "./caps";
 import { ago, at, fmt, t, tx } from "./i18n";
+import { Icon } from "./icons";
 import {
   deptHue,
   deptName,
@@ -55,11 +57,10 @@ export function Board({ id }: { id: number }) {
         <div className="segmented" role="radiogroup">
           {(["columns", "graph"] as const).map((v) => (
             <button key={v} role="radio" aria-checked={view === v} className={view === v ? "on" : ""} onClick={() => setView(v)}>
-              {v === "columns" ? `▥ ${t("board.columns")}` : `⌬ ${t("board.graph")}`}
+              <Icon name={v === "columns" ? "board" : "graph"} size={16} /> {v === "columns" ? t("board.columns") : t("board.graph")}
             </button>
           ))}
         </div>
-        <ApproveAll tasks={tasks} />
       </div>
       {view === "columns" ? (
         <div className="board">
@@ -117,9 +118,8 @@ function Lessons({ id }: { id: number }) {
                 />{" "}
                 {l.text}
               </label>{" "}
-              <span className="muted small">
-                {l.source_task !== null && `${fmt("lessons.fromTask", { id: l.source_task })} · `}
-                {ago(l.created_at)}
+              <span className="faint" title={new Date(l.created_at).toLocaleString()}>
+                {l.source_task !== null && fmt("lessons.fromTask", { id: l.source_task })}
               </span>
             </li>
           ))}
@@ -129,28 +129,16 @@ function Lessons({ id }: { id: number }) {
   );
 }
 
-function ApproveAll({ tasks }: { tasks: Task[] }) {
-  const client = useQueryClient();
-  const proposed = tasks.filter(isProposed);
-  const go = useMutation({
-    mutationFn: async () => {
-      for (const x of proposed) await api.approveTask(x.id);
-    },
-    onSettled: () => client.invalidateQueries(),
-  });
-  if (proposed.length < 2) return null;
-  return (
-    <button className="small primary" disabled={go.isPending} onClick={() => go.mutate()}>
-      ✓ {t("board.approveAll")} ({proposed.length})
-    </button>
-  );
+/** The model and effort a run used, in words: "sonnet" or "sonnet, high effort". */
+export function brain(model: string, effort: string): string {
+  return effort ? fmt("run.brain", { model, effort: tx(`effort.word.${effort}`) }) : model;
 }
 
 /** A dependency or child chip: the other task's number, coloured by its state. */
 function Ref({ id, byId }: { id: number; byId: Map<number, Task> }) {
   const other = byId.get(id);
   return (
-    <span className={`ref ${other?.state ?? ""}`} title={other ? `${other.title} · ${tx(`state.${other.state}`)}` : undefined}>
+    <span className={`ref ${other?.state ?? ""}`} title={other ? `${other.title} (${tx(`state.${other.state}`)})` : undefined}>
       #{id}
     </span>
   );
@@ -177,9 +165,19 @@ function LaneRow({ task, runs, on }: { task: Task; runs: TaskRun[]; on: Switches
 export function TaskCard(props: { task: Task; links: Links; byId: Map<number, Task>; on: Switches; open?: boolean }) {
   const { task, links: l, byId, on } = props;
   const client = useQueryClient();
-  const refresh = () => client.invalidateQueries();
+  // The board never asks: a task an agent's question stops is blocked by a decision, answered in Decisions.
+  const waiting = task.state === "blocked" && task.blocked_by_decision !== null;
+  const decisions = useQuery({
+    queryKey: ["decisions", task.project_id],
+    queryFn: () => api.decisions(task.project_id),
+    enabled: waiting,
+  });
+  const ask = waitedDecision(task, decisions.data ?? []);
+  const refresh = () => {
+    for (const key of ["tasks", "graph", "decisions"]) client.invalidateQueries({ queryKey: [key, task.project_id] });
+    client.invalidateQueries({ queryKey: ["projects"] });
+  };
   const set = useMutation({ mutationFn: (s: TaskState) => api.setTaskState(task.id, s), onSettled: refresh });
-  const approve = useMutation({ mutationFn: () => api.approveTask(task.id), onSettled: refresh });
   const [open, setOpen] = useState(props.open ?? false);
   const findings = useQuery({
     queryKey: ["findings", task.id, task.updated_at],
@@ -209,8 +207,9 @@ export function TaskCard(props: { task: Task; links: Links; byId: Map<number, Ta
   const limitUntil = task.pause_reason.startsWith("limit|") ? Number(task.pause_reason.split("|")[1]) : null;
   const hue = deptHue(task.domain);
   const unreviewed = task.state === "done" && runs.some((r) => r.note === "skipped");
-  const roles = new Map<string, { n: number; model: string }>();
-  for (const r of runs.filter((r) => r.note !== "skipped")) roles.set(r.role, { n: (roles.get(r.role)?.n ?? 0) + 1, model: r.model });
+  const roles = new Map<string, { n: number; model: string; effort: string }>();
+  for (const r of runs.filter((r) => r.note !== "skipped"))
+    roles.set(r.role, { n: (roles.get(r.role)?.n ?? 0) + 1, model: r.model, effort: r.effort ?? "" });
   return (
     <details
       className={`card task ${task.state} ${isProposed(task) ? "proposed" : ""}`}
@@ -218,7 +217,7 @@ export function TaskCard(props: { task: Task; links: Links; byId: Map<number, Ta
       open={open}
       onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}
     >
-      <summary>
+      <summary title={fmt("task.updated", { when: ago(task.updated_at) })}>
         <span className="task-top">
           <span className={`dept ${hue === null ? "none" : ""}`}>{deptName(task.domain)}</span>
           {task.size === "small" && <span className="chip">{t("task.small")}</span>}
@@ -259,37 +258,58 @@ export function TaskCard(props: { task: Task; links: Links; byId: Map<number, Ta
             )}
           </span>
         )}
-        <WaitingFor task={task} />
-        <span className="muted small when">{ago(task.updated_at)}</span>
+        {waiting && (
+          <Link
+            className="ask-line"
+            to="/p/$projectId/decisions/$decisionId"
+            params={{ projectId: String(task.project_id), decisionId: String(ask?.id ?? task.blocked_by_decision) }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <Icon name="question" size={16} />
+            <span>{waitingText(task, ask)}</span>
+            <span className="link-btn">
+              {t("decisions.answer")} <Icon name="arrow" size={15} />
+            </span>
+          </Link>
+        )}
+        {isProposed(task) && (
+          <Link
+            className="ask-line"
+            to="/p/$projectId/$tab"
+            params={{ projectId: String(task.project_id), tab: "decisions" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <Icon name="hand" size={16} />
+            <span>{t("task.proposedHint")}</span>
+            <span className="link-btn">
+              {t("decisions.decide")} <Icon name="arrow" size={15} />
+            </span>
+          </Link>
+        )}
       </summary>
-      {isProposed(task) && (
-        <div className="actions">
-          <button className="small primary" disabled={approve.isPending} onClick={() => approve.mutate()}>
-            ✓ {t("board.approve")}
-          </button>
-        </div>
-      )}
       {hold && <p className="hint cap-hold">{capText(hold)}</p>}
       {limitUntil !== null && paused && <p className="hint">{fmt("status.limitHeld", { provider: "Claude", when: at(limitUntil) })}</p>}
       {!hold && limitUntil === null && paused && <p className="hint">{t("task.cli")}</p>}
-      {task.state === "blocked" && task.blocked_by_decision === null && task.outcome && (
+      {task.state === "blocked" && !waiting && task.outcome && (
         <p className="why">
           <strong>{t("task.why")}:</strong> {task.outcome}
         </p>
       )}
       {task.state === "done" && task.outcome && <p className="pre outcome">{task.outcome}</p>}
       <dl className="task-facts">
+        <dt>{t("board.createdBy")}</dt>
+        <dd>{roleName(task.created_by)}</dd>
         <dt>{t("board.lane")}</dt>
-        <dd>
-          {fmt("board.by", { who: roleName(task.created_by) })} · {lane(task, on).map(roleName).join(" → ")}
-        </dd>
+        <dd>{lane(task, on).map(roleName).join(" → ")}</dd>
         {roles.size > 0 && (
           <>
             <dt>{t("board.worked")}</dt>
             <dd className="worked">
               {[...roles].map(([r, v]) => (
                 <span key={r} className="chip">
-                  <Avatar role={r as Role} size={16} /> {roleName(r)} ×{v.n} · {v.model}
+                  <Avatar role={r as Role} size={16} /> {roleName(r)}
+                  {v.n > 1 && ` ×${v.n}`}
+                  <span className="faint">{brain(v.model, v.effort)}</span>
                 </span>
               ))}
             </dd>
@@ -297,7 +317,9 @@ export function TaskCard(props: { task: Task; links: Links; byId: Map<number, Ta
         )}
         <dt>{t("board.songs")}</dt>
         <dd>
-          <span className="chip song">♪ {t("board.songLookout")}</span> <span className="muted small">{t("board.songsLater")}</span>
+          <span className="chip song">
+            <Icon name="song" size={14} /> {t("board.songLookout")}
+          </span>
         </dd>
       </dl>
       {task.plan && (
@@ -455,13 +477,14 @@ function GraphView(props: { tasks: Task[]; links: Links; byId: Map<number, Task>
                   <rect width={NODE_W} height={NODE_H} rx="10" />
                   <rect width="5" height={NODE_H} rx="2" className="stripe" />
                   <text x="14" y="20" className="node-meta">
-                    #{x.id} · {deptName(x.domain)}
-                    {role ? ` · ${roleName(role)}` : ""}
+                    #{x.id}
+                    <tspan dx="8">{deptName(x.domain)}</tspan>
+                    {role && <tspan dx="8">{roleName(role)}</tspan>}
                   </text>
                   <text x="14" y="40" className="node-title">
                     {x.title.length > 28 ? `${x.title.slice(0, 27)}…` : x.title}
                   </text>
-                  {x.state === "working" && <circle cx={NODE_W - 14} cy="14" r="4" className="pulse" />}
+                  {x.state === "working" && <circle cx={NODE_W - 14} cy="14" r="4" className="busy-dot" />}
                 </g>
               );
             })}

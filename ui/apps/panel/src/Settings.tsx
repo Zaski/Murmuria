@@ -1,7 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api, type Setting } from "./api";
+import { Avatar } from "./Avatar";
 import { chosenLang, t, tx } from "./i18n";
+import { Icon } from "./icons";
+import type { Role } from "./people";
+import { applyTheme, storedTheme, THEMES } from "./theme";
 
 export function GlobalSettings() {
   return (
@@ -34,6 +38,8 @@ export function GlobalSettings() {
                 ))}
               </div>
             </div>
+            <h3>{t("theme.label")}</h3>
+            <ThemeSetting />
           </section>
         </div>
         <SettingsPanel />
@@ -48,24 +54,149 @@ const GROUPS: { title: string; keys: string[] }[] = [
     keys: ["tools.script_languages", "tools.prefer_installed", "tools.installs", "tools.architect_may_choose"],
   },
   { title: "settings.usage", keys: ["usage.five_hour_budget_usd", "usage.weekly_budget_usd"] },
-  {
-    title: "settings.team",
-    keys: [
-      "lead.model",
-      "architect.enabled",
-      "architect.model",
-      "briefer.enabled",
-      "briefer.model",
-      "builder.model",
-      "reviewer.model",
-      "final_reviewer.enabled",
-      "final_reviewer.model",
-      "coach.enabled",
-      "coach.model",
-      "worktree.links",
-    ],
-  },
+  { title: "settings.worktrees", keys: ["worktree.links"] },
 ];
+
+/** The roles that think, in the order they work on a task; the ones with a switch can be left out. */
+const TEAM: { role: Role; key: string; switchable: boolean }[] = [
+  { role: "lead", key: "lead", switchable: false },
+  { role: "architect", key: "architect", switchable: true },
+  { role: "briefer", key: "briefer", switchable: true },
+  { role: "builder", key: "builder", switchable: false },
+  { role: "reviewer", key: "reviewer", switchable: false },
+  { role: "final_reviewer", key: "final_reviewer", switchable: true },
+  { role: "coach", key: "coach", switchable: true },
+];
+const MODELS = ["fable", "opus", "sonnet", "haiku"];
+const EFFORTS = ["auto", "low", "medium", "high", "xhigh", "max"];
+
+function ThemeSetting() {
+  const [theme, setTheme] = useState(storedTheme);
+  return (
+    <div className="setting">
+      <div className="segmented" role="radiogroup" aria-label={t("theme.label")}>
+        {THEMES.map((v) => (
+          <button
+            key={v}
+            role="radio"
+            aria-checked={theme === v}
+            className={theme === v ? "on" : ""}
+            onClick={() => {
+              setTheme(v);
+              applyTheme(v);
+            }}
+          >
+            <Icon name={v === "system" ? "system" : v === "light" ? "sun" : "moon"} size={16} /> {tx(`theme.${v}`)}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Who works on each task, with which model and how hard it thinks. In a project, a value set here wins over the
+ * global one and can go back to it.
+ */
+function TeamTable({ byKey, project, save }: { byKey: Map<string, Setting>; project?: number; save: (k: string, v: unknown) => void }) {
+  return (
+    <section className="card team-wrap">
+      <h3>{t("settings.team")}</h3>
+      <p className="hint">{t("team.hint")}</p>
+      <table className="team-table">
+        <thead>
+          <tr>
+            <th scope="col">{t("team.role")}</th>
+            <th scope="col">{t("team.on")}</th>
+            <th scope="col">{t("team.model")}</th>
+            <th scope="col">{t("team.effort")}</th>
+            {project !== undefined && <th scope="col" aria-label={t("settings.useGlobal")} />}
+          </tr>
+        </thead>
+        <tbody>
+          {TEAM.map(({ role, key, switchable }) => {
+            const model = byKey.get(`${key}.model`);
+            const effort = byKey.get(`${key}.effort`);
+            const enabled = byKey.get(`${key}.enabled`);
+            const own = [model, effort, enabled].filter((s) => project !== undefined && s?.source === "project");
+            const off = switchable && enabled?.value === false;
+            return (
+              <tr key={role} className={off ? "off" : ""}>
+                <th scope="row">
+                  <span className="team-role">
+                    <Avatar role={role} size={28} />
+                    <span>
+                      <strong>{tx(`role.${role}`)}</strong>
+                      <span className="faint">{tx(`team.does.${role}`)}</span>
+                    </span>
+                  </span>
+                </th>
+                <td>
+                  {switchable && enabled ? (
+                    <label className="switch" title={tx(`settings.${key}.enabled`)}>
+                      <input
+                        type="checkbox"
+                        checked={enabled.value === true}
+                        onChange={(e) => save(enabled.key, e.target.checked)}
+                        aria-label={tx(`settings.${key}.enabled`)}
+                      />
+                      <span aria-hidden="true" />
+                    </label>
+                  ) : (
+                    <span className="faint">{t("team.always")}</span>
+                  )}
+                </td>
+                <td>
+                  {model && (
+                    <select
+                      value={String(model.value)}
+                      disabled={off}
+                      onChange={(e) => save(model.key, e.target.value)}
+                      aria-label={`${t("team.model")}: ${tx(`role.${role}`)}`}
+                      className={project !== undefined && model.source === "project" ? "own" : ""}
+                    >
+                      {[...new Set([...MODELS, String(model.value)])].map((m) => (
+                        <option key={m} value={m}>
+                          {MODELS.includes(m) ? tx(`model.${m}`) : m}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </td>
+                <td>
+                  {effort && (
+                    <select
+                      value={String(effort.value)}
+                      disabled={off}
+                      onChange={(e) => save(effort.key, e.target.value)}
+                      aria-label={`${t("team.effort")}: ${tx(`role.${role}`)}`}
+                      className={project !== undefined && effort.source === "project" ? "own" : ""}
+                    >
+                      {EFFORTS.map((x) => (
+                        <option key={x} value={x}>
+                          {tx(`effort.${x}`)}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </td>
+                {project !== undefined && (
+                  <td>
+                    {own.length > 0 && (
+                      <button className="link small" onClick={() => own.forEach((s) => save(s!.key, null))}>
+                        {t("settings.useGlobal")}
+                      </button>
+                    )}
+                  </td>
+                )}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </section>
+  );
+}
 
 /** Global settings, or one project's: each row says where its value comes from and can go back to the global. */
 export function SettingsPanel({ project }: { project?: number }) {
@@ -80,6 +211,7 @@ export function SettingsPanel({ project }: { project?: number }) {
   return (
     <div className="settings">
       {project !== undefined && <p className="muted">{t("settings.project")}</p>}
+      <TeamTable byKey={byKey} project={project} save={save} />
       {GROUPS.map((g) => (
         <section key={g.title} className="card">
           <h3>{tx(g.title)}</h3>

@@ -5,6 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { api, type BlockedTask, type Decision, type Task } from "./api";
 import { fmt } from "./i18n";
+import { Icon } from "./icons";
 
 /** The decision a task waits for, following later rounds to the newest, or undefined when it waits for none. */
 export function waitedDecision(task: Pick<Task, "state" | "blocked_by_decision">, all: Decision[]): Decision | undefined {
@@ -35,7 +36,7 @@ export function WaitingFor({ task }: { task: Task }) {
         params={{ projectId: String(task.project_id), decisionId: String(d?.id ?? task.blocked_by_decision) }}
         className="link-btn"
       >
-        {waitingText(task, d)} →
+        {waitingText(task, d)} <Icon name="arrow" size={15} />
       </Link>
     </span>
   );
@@ -49,7 +50,7 @@ export function BlocksTasks({ project, blocks }: { project: number; blocks: Bloc
       {blocks.map((b) => (
         <li key={b.task_id}>
           <Link to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "board" }} className="link-btn">
-            {fmt("decisions.blocksTask", { id: b.task_id, title: b.title })} →
+            <Icon name="pause" size={15} /> {fmt("decisions.blocksTask", { id: b.task_id, title: b.title })}
           </Link>
         </li>
       ))}

@@ -3,43 +3,53 @@ import { useState } from "react";
 import { api, type BacklogEntry, type BacklogKind, type BacklogState } from "./api";
 import { commentText, oldestFirst } from "./comments";
 import { ago, fmt, t, tx } from "./i18n";
-
-// ---- Backlog ------------------------------------------------------------------------------------------------------
+import { Icon, type IconName } from "./icons";
 
 const KINDS: BacklogKind[] = ["idea", "improvement", "bug", "feature"];
-const KIND_ICON: Record<BacklogKind, string> = { idea: "💡", improvement: "↗", bug: "🐞", feature: "✦" };
+export const KIND_ICON: Record<BacklogKind, IconName> = { idea: "ideas", improvement: "rise", bug: "bug", feature: "sparkle" };
+const closed = (e: BacklogEntry) => e.state === "done" || e.state === "dropped";
 
+/**
+ * Ideas and pending work, newest first and in a fixed order: acting on an entry never moves it. An entry closed
+ * here stays in place, with a way to undo, until the view is left.
+ */
 export function Backlog({ id }: { id: number }) {
   const q = useQuery({ queryKey: ["backlog", id], queryFn: () => api.backlog(id) });
   const [kind, setKind] = useState<BacklogKind | "all">("all");
   const [showClosed, setShowClosed] = useState(false);
+  const [justClosed, setJustClosed] = useState<Set<number>>(new Set());
   const all = q.data ?? [];
-  const closed = (e: BacklogEntry) => e.state === "done" || e.state === "dropped";
-  const list = all.filter((e) => (kind === "all" || e.kind === kind) && closed(e) === showClosed);
-  const proposed = list.filter((e) => e.state === "proposed");
-  const rest = list.filter((e) => e.state !== "proposed");
+  const list = all.filter((e) => (kind === "all" || e.kind === kind) && (closed(e) === showClosed || justClosed.has(e.id)));
+  const closedCount = all.filter(closed).length;
   return (
     <div className="backlog">
       <NewEntry id={id} />
       <div className="filters" role="group">
         {(["all", ...KINDS] as const).map((k) => (
-          <button key={k} className={`pill ${kind === k ? "on" : ""}`} onClick={() => setKind(k)}>
-            {k === "all" ? t("backlog.all") : `${KIND_ICON[k]} ${t(`backlog.kind.${k}`)}`}
+          <button key={k} className={`pill ${kind === k ? "on" : ""}`} aria-pressed={kind === k} onClick={() => setKind(k)}>
+            {k !== "all" && <Icon name={KIND_ICON[k]} size={15} />}
+            {k === "all" ? t("backlog.all") : t(`backlog.kind.${k}`)}
           </button>
         ))}
         <span className="grow" />
-        <label className="toggle">
-          <input type="checkbox" checked={showClosed} onChange={(e) => setShowClosed(e.target.checked)} />
-          {t("backlog.closed")} ({all.filter(closed).length})
-        </label>
+        {closedCount > 0 && (
+          <label className="toggle">
+            <input type="checkbox" checked={showClosed} onChange={(e) => setShowClosed(e.target.checked)} />
+            {t("backlog.closed")}
+          </label>
+        )}
       </div>
       {q.isSuccess && list.length === 0 && <p className="empty-line">{t("backlog.empty")}</p>}
-      {proposed.map((e) => (
-        <Entry key={e.id} e={e} />
-      ))}
-      {rest.map((e) => (
-        <Entry key={e.id} e={e} />
-      ))}
+      <div className="entries">
+        {list.map((e) => (
+          <Entry
+            key={e.id}
+            e={e}
+            onClosed={() => setJustClosed((s) => new Set(s).add(e.id))}
+            settled={justClosed.has(e.id) && closed(e) && !showClosed}
+          />
+        ))}
+      </div>
     </div>
   );
 }
@@ -70,20 +80,6 @@ function NewEntry({ id }: { id: number }) {
         if (title.trim()) add.mutate();
       }}
     >
-      <div className="segmented" role="radiogroup">
-        {KINDS.map((k) => (
-          <button
-            type="button"
-            key={k}
-            role="radio"
-            aria-checked={kind === k}
-            className={kind === k ? "on" : ""}
-            onClick={() => setKind(k)}
-          >
-            {KIND_ICON[k]} {t(`backlog.kind.${k}`)}
-          </button>
-        ))}
-      </div>
       <div className="row">
         <input
           value={title}
@@ -93,21 +89,31 @@ function NewEntry({ id }: { id: number }) {
           aria-label={t("backlog.title")}
         />
         <button className="primary" disabled={!title.trim() || add.isPending}>
-          {t("backlog.add")}
+          <Icon name="plus" /> {t("backlog.add")}
         </button>
       </div>
       {open && (
         <>
-          <textarea
-            value={details}
-            onChange={(e) => setDetails(e.target.value)}
-            placeholder={t("backlog.details")}
-            rows={2}
-          />
+          <div className="segmented" role="radiogroup" aria-label={t("backlog.kindLabel")}>
+            {KINDS.map((k) => (
+              <button
+                type="button"
+                key={k}
+                role="radio"
+                aria-checked={kind === k}
+                className={kind === k ? "on" : ""}
+                onClick={() => setKind(k)}
+              >
+                <Icon name={KIND_ICON[k]} size={15} /> {t(`backlog.kind.${k}`)}
+              </button>
+            ))}
+          </div>
+          <textarea value={details} onChange={(e) => setDetails(e.target.value)} placeholder={t("backlog.details")} rows={2} />
           <input
             value={trigger}
             onChange={(e) => setTrigger(e.target.value)}
-            placeholder={`${t("backlog.trigger")} — ${t("backlog.triggerHint")}`}
+            placeholder={t("backlog.trigger")}
+            title={t("backlog.triggerHint")}
           />
         </>
       )}
@@ -115,53 +121,67 @@ function NewEntry({ id }: { id: number }) {
   );
 }
 
-function Entry({ e }: { e: BacklogEntry }) {
+function Entry({ e, onClosed, settled }: { e: BacklogEntry; onClosed: () => void; settled: boolean }) {
   const client = useQueryClient();
   const set = useMutation({
     mutationFn: (state: BacklogState) => api.updateBacklog(e.id, { state }),
+    onMutate: async (state) => {
+      // Optimistic and in place: the entry changes where it is.
+      await client.cancelQueries({ queryKey: ["backlog", e.project_id] });
+      client.setQueryData<BacklogEntry[]>(["backlog", e.project_id], (all) => all?.map((x) => (x.id === e.id ? { ...x, state } : x)));
+      if (state === "done" || state === "dropped") onClosed();
+    },
     onSettled: () => {
       client.invalidateQueries({ queryKey: ["backlog", e.project_id] });
       client.invalidateQueries({ queryKey: ["projects"] });
     },
   });
-  const actions: [BacklogState, string][] =
-    e.state === "proposed"
+  const actions: [BacklogState, string][] = closed(e)
+    ? [["open", settled ? t("backlog.undo") : t("backlog.reopen")]]
+    : e.state === "proposed"
       ? [
           ["open", t("backlog.accept")],
           ["dropped", t("backlog.drop")],
         ]
-      : e.state === "done" || e.state === "dropped"
-        ? [["open", t("backlog.reopen")]]
-        : [
-            ...(e.state === "open" ? ([["planned", t("backlog.plan")]] as [BacklogState, string][]) : []),
-            ["done", t("backlog.markDone")],
-            ["dropped", t("backlog.drop")],
-          ];
+      : [
+        ...(e.state === "open" ? ([["planned", t("backlog.plan")]] as [BacklogState, string][]) : []),
+        ["done", t("backlog.markDone")],
+          ["dropped", t("backlog.drop")],
+        ];
   const author = e.author === "user" || e.author === "lead" ? tx(`author.${e.author}`) : e.author;
   return (
-    <article className={`card entry ${e.state}`}>
+    <article className={`card entry ${e.state} ${settled ? "settled" : ""}`}>
       <div className="entry-head">
         <span className="kind" title={t(`backlog.kind.${e.kind}`)}>
-          {KIND_ICON[e.kind]}
+          <Icon name={KIND_ICON[e.kind]} />
         </span>
         <h4>{e.title}</h4>
-        <span className={`chip ${e.state}`}>{t(`backlog.state.${e.state}`)}</span>
+        {e.state !== "open" && <span className={`chip ${e.state}`}>{t(`backlog.state.${e.state}`)}</span>}
       </div>
-      {e.details && <p className="pre">{e.details}</p>}
-      {e.trigger_note && <p className="trigger">⏱ {e.trigger_note}</p>}
+      {!settled && e.details && <p className="pre">{e.details}</p>}
+      {!settled && e.trigger_note && (
+        <p className="trigger">
+          <Icon name="clock" size={15} /> {e.trigger_note}
+        </p>
+      )}
+      {!settled && <Comments entry={e.id} />}
       <div className="entry-foot">
-        <span className="muted small">
-          {t("backlog.by")} {author} · {ago(e.updated_at)}
+        <span className="faint" title={new Date(e.updated_at).toLocaleString()}>
+          {fmt("backlog.byWhen", { who: author, when: ago(e.created_at) })}
         </span>
         <span className="actions">
-          {actions.map(([s, label]) => (
-            <button key={s} className="small" disabled={set.isPending} onClick={() => set.mutate(s)}>
+          {actions.map(([s, label], i) => (
+            <button
+              key={s}
+              className={`small ${i > 0 || s === "dropped" ? "ghost" : ""}`}
+              disabled={set.isPending}
+              onClick={() => set.mutate(s)}
+            >
               {label}
             </button>
           ))}
         </span>
       </div>
-      <Comments entry={e.id} />
     </article>
   );
 }
@@ -184,20 +204,21 @@ function Comments({ entry }: { entry: number }) {
   return (
     <section className="comments">
       <button type="button" className="link small" aria-expanded={open} onClick={() => setOpen(!open)}>
-        💬 {fmt("backlog.comments", { n: list.length })}
+        <Icon name="chat" size={15} /> {fmt("backlog.comments", { n: list.length })}
       </button>
       {open && (
         <>
-          {q.isSuccess && list.length === 0 && <p className="muted small">{t("backlog.commentsNone")}</p>}
+          {q.isSuccess && list.length === 0 && <p className="faint small">{t("backlog.commentsNone")}</p>}
           {list.length > 0 && (
             <ol className="comment-list">
               {list.map((c) => (
                 <li key={c.id}>
                   <p className="pre">{c.body}</p>
-                  <span className="muted small">
-                    {t("backlog.by")}{" "}
-                    {c.author === "user" || c.author === "lead" ? tx(`author.${c.author}`) : c.author} ·{" "}
-                    {ago(c.created_at)}
+                  <span className="faint small" title={new Date(c.created_at).toLocaleString()}>
+                    {fmt("backlog.byWhen", {
+                      who: c.author === "user" || c.author === "lead" ? tx(`author.${c.author}`) : c.author,
+                      when: ago(c.created_at),
+                    })}
                   </span>
                 </li>
               ))}

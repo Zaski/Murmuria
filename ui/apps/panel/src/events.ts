@@ -48,6 +48,9 @@ export function connect(client: QueryClient): () => void {
           client.invalidateQueries({ queryKey: ["lessons", p] });
           client.invalidateQueries({ queryKey: ["graph", p] });
           break;
+        case "docs":
+          client.invalidateQueries({ queryKey: ["docs", p] });
+          break;
         case "backlog":
           client.invalidateQueries({ queryKey: ["backlog", p] });
           client.invalidateQueries({ queryKey: ["backlog-comments"] });

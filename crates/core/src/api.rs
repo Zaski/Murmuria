@@ -23,13 +23,19 @@ use crate::pipeline::{self, Pipeline, PipelineStore};
 use crate::settings;
 use crate::work::{
     BACKLOG_KINDS, BACKLOG_STATES, BacklogComment, BacklogEntry, BacklogPatch, Decision,
-    DecisionOption, DecisionStore, LeadTurn, Message, NewBacklog, NewComment, NewDecision,
-    ProjectSummary, Run, TASK_STATES, Task, WorkStore,
+    DecisionOption, DecisionStore, DocStore, LeadTurn, Message, NewBacklog, NewComment,
+    NewDecision, ProjectSummary, Run, TASK_STATES, Task, WorkStore,
 };
 
 /// Everything a request handler can reach.
-pub trait Store: ProjectStore + CapStore + WorkStore + PipelineStore + DecisionStore {}
-impl<T: ProjectStore + CapStore + WorkStore + PipelineStore + DecisionStore> Store for T {}
+pub trait Store:
+    ProjectStore + CapStore + WorkStore + PipelineStore + DecisionStore + DocStore
+{
+}
+impl<T: ProjectStore + CapStore + WorkStore + PipelineStore + DecisionStore + DocStore> Store
+    for T
+{
+}
 
 #[derive(Clone)]
 pub struct AppState<S> {
@@ -162,6 +168,14 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
         .route("/api/decisions/{id}/choose", post(choose::<S>))
         .route("/api/decisions/{id}/feedback", post(send_feedback::<S>))
         .route("/api/decision-options/{id}", patch(patch_option::<S>))
+        .route(
+            "/api/projects/{id}/docs",
+            get(list_docs::<S>).post(add_doc::<S>),
+        )
+        .route(
+            "/api/docs/{id}",
+            patch(patch_doc::<S>).delete(delete_doc::<S>),
+        )
         .route("/api/projects/{id}/media", get(media::<S>))
         .route(
             "/api/settings",
@@ -676,6 +690,13 @@ async fn lead_turn<S: Store>(
         .unwrap_or_default();
     let decisions = st.store.decisions(project).await.unwrap_or_default();
     let mut context = String::new();
+    let rules = crate::work::owner_rules(&st.store, project).await;
+    if !rules.is_empty() {
+        context.push_str("The owner's maxims and rules for this project (always keep to them):\n");
+        for r in &rules {
+            context.push_str(&format!("- {r}\n"));
+        }
+    }
     for t in tasks
         .iter()
         .filter(|t| t.state != "done" && t.state != "cancelled")
@@ -743,6 +764,11 @@ async fn lead_turn<S: Store>(
         .and_then(|e| e.value.as_str())
         .unwrap_or("sonnet")
         .to_owned();
+    let effort = all
+        .iter()
+        .find(|e| e.key == "lead.effort")
+        .map(|e| settings::effort_flag(&e.value))
+        .unwrap_or_default();
     let mode = all
         .iter()
         .find(|e| e.key == "project.mode")
@@ -757,6 +783,7 @@ async fn lead_turn<S: Store>(
         context,
         session: st.store.lead_session(project).await.ok().flatten(),
         model: model.clone(),
+        effort,
         preferences: preferences(&all),
         mode: mode.clone(),
     };
@@ -768,6 +795,7 @@ async fn lead_turn<S: Store>(
                 role: "lead".into(),
                 provider: "claude".into(),
                 model: out.model.clone(),
+                effort: out.effort.clone(),
                 tokens_in: out.tokens_in,
                 tokens_out: out.tokens_out,
                 tokens_cache: out.tokens_cache,
@@ -883,6 +911,47 @@ async fn update_task<S: Store>(
     st.emit("projects", t.project_id, json!({}));
     st.pipeline.kick();
     Ok(Json(t))
+}
+
+/// What the owner said on a decision besides choosing: the general comment, then each starred or noted option.
+fn owner_notes(d: &Decision) -> String {
+    let mut text = String::new();
+    if !d.comment.trim().is_empty() {
+        text.push_str(&format!("General: {}\n", d.comment.trim()));
+    }
+    for o in &d.options {
+        if o.starred || !o.note.trim().is_empty() {
+            text.push_str(&format!(
+                "- {}{}{}\n",
+                o.label,
+                if o.starred { " ★" } else { "" },
+                if o.note.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", o.note.trim())
+                }
+            ));
+        }
+    }
+    text
+}
+
+/// The chat's one line about an answer that went back to a task: `answered|<task>|<decision>|<label>`.
+async fn say_answered<S: Store>(st: &AppState<S>, d: &Decision, released: &[Task], label: &str) {
+    for t in released {
+        let _ = st
+            .store
+            .add_message(
+                d.project_id,
+                "lead",
+                "notice",
+                &format!("answered|{}|{}|{}", t.id, d.id, label),
+            )
+            .await;
+    }
+    if !released.is_empty() {
+        st.emit("messages", d.project_id, json!({}));
+    }
 }
 
 async fn task_findings<S: Store>(
@@ -1097,9 +1166,14 @@ pub fn decided_text(d: &Decision) -> String {
     if !d.context.trim().is_empty() {
         text.push_str(&format!("Question: {}\n", d.context.trim()));
     }
-    text.push_str(&format!("The owner decided: {label}"));
-    if !d.comment.trim().is_empty() {
-        text.push_str(&format!(". Comment: {}", d.comment.trim()));
+    if label.is_empty() {
+        text.push_str("The owner answered without choosing an option.");
+    } else {
+        text.push_str(&format!("The owner decided: {label}"));
+    }
+    let notes = owner_notes(d);
+    if !notes.trim().is_empty() {
+        text.push_str(&format!("\nTheir notes:\n{}", notes.trim_end()));
     }
     text
 }
@@ -1142,6 +1216,13 @@ async fn choose<S: Store>(
             d.id,
             released.iter().map(|t| t.id).collect::<Vec<_>>()
         ));
+        let label = d
+            .options
+            .iter()
+            .find(|o| Some(o.id) == d.chosen)
+            .map(|o| o.label.clone())
+            .unwrap_or_default();
+        say_answered(&st, &d, &released, &label).await;
         st.emit("tasks", d.project_id, json!({}));
         st.pipeline.kick();
     }
@@ -1249,27 +1330,39 @@ async fn send_feedback<S: Store>(
         .await
         .map_err(database)?
         .ok_or_else(not_found)?;
-    let mut text = format!(
-        "Feedback on decision #{} «{}» (round {}), without choosing yet:\n",
-        d.id, d.title, d.round
-    );
-    if !d.comment.trim().is_empty() {
-        text.push_str(&format!("General: {}\n", d.comment.trim()));
-    }
-    for o in &d.options {
-        if o.starred || !o.note.trim().is_empty() {
-            text.push_str(&format!(
-                "- {}{}{}\n",
-                o.label,
-                if o.starred { " ★" } else { "" },
-                if o.note.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", o.note.trim())
-                }
-            ));
+    if !d.blocks.is_empty() {
+        // A starling's question answered in words, with or without the options: the answer goes straight back to
+        // the tasks it holds up, which ask again if they must. The decision is settled as answered.
+        let released = st
+            .store
+            .release_blocked(d.id, &decided_text(&d))
+            .await
+            .map_err(database)?;
+        let _ = st.store.answer_freely(id).await;
+        crate::steps::note(format!(
+            "decision {id}: answered in words, released {} tasks",
+            released.len()
+        ));
+        say_answered(&st, &d, &released, "").await;
+        for kind in ["decisions", "tasks", "projects"] {
+            st.emit(kind, d.project_id, json!({}));
         }
+        st.pipeline.kick();
+        let d = st
+            .store
+            .decision(id)
+            .await
+            .map_err(database)?
+            .ok_or_else(not_found)?;
+        return Ok(Json(d));
     }
+    let text = format!(
+        "Feedback on decision #{} «{}» (round {}), without choosing yet:\n{}",
+        d.id,
+        d.title,
+        d.round,
+        owner_notes(&d)
+    );
     let _ = st
         .store
         .add_message(d.project_id, "user", "text", &text)
@@ -1286,6 +1379,75 @@ async fn send_feedback<S: Store>(
         .map_err(database)?
         .ok_or_else(not_found)?;
     Ok(Json(d))
+}
+
+async fn list_docs<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<crate::work::Doc>>, Failure> {
+    must_exist(&st, id).await?;
+    Ok(Json(st.store.docs(id).await.map_err(database)?))
+}
+
+fn doc_kind_ok(kind: &str) -> Result<(), Failure> {
+    if crate::work::DOC_KINDS.contains(&kind.trim()) {
+        Ok(())
+    } else {
+        Err(invalid(
+            "kind",
+            "A page is a maxim, a rule, a report or a note",
+        ))
+    }
+}
+
+async fn add_doc<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(d): Json<crate::work::NewDoc>,
+) -> Result<(StatusCode, Json<crate::work::Doc>), Failure> {
+    must_exist(&st, id).await?;
+    doc_kind_ok(&d.kind)?;
+    if d.title.trim().is_empty() {
+        return Err(invalid("title", "Give the page a title"));
+    }
+    let d = st.store.add_doc(id, d).await.map_err(database)?;
+    st.emit("docs", id, json!({}));
+    Ok((StatusCode::CREATED, Json(d)))
+}
+
+async fn patch_doc<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(p): Json<crate::work::DocPatch>,
+) -> Result<Json<crate::work::Doc>, Failure> {
+    if let Some(k) = &p.kind {
+        doc_kind_ok(k)?;
+    }
+    if p.title.as_ref().is_some_and(|t| t.trim().is_empty()) {
+        return Err(invalid("title", "Give the page a title"));
+    }
+    let d = st
+        .store
+        .patch_doc(id, p)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    st.emit("docs", d.project_id, json!({}));
+    Ok(Json(d))
+}
+
+async fn delete_doc<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, Failure> {
+    let project = st
+        .store
+        .delete_doc(id)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    st.emit("docs", project, json!({}));
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// A relative path with no way out of the folder.
@@ -1528,6 +1690,131 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_in_words_goes_back_to_the_task_and_settles_the_question() {
+        let (db, dir) = store("api-free-answer").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha"})),
+        )
+        .await;
+        let pid = p["id"].as_i64().unwrap();
+        db.record_lead_turn(LeadTurn {
+            project_id: pid,
+            reply: "Vale".into(),
+            tasks: vec![crate::work::NewTask {
+                title: "Logo".into(),
+                objective: "Draw the logo".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let task = db.tasks(pid).await.unwrap().remove(0);
+        let q = pipeline::Question::new("Which file has the brand colours?", None);
+        let did = db.ask_for_task(&task, "builder", &q).await.unwrap();
+        call(
+            &app,
+            "PATCH",
+            &format!("/api/decisions/{did}"),
+            Some(json!({"comment": "private/brand.md"})),
+        )
+        .await;
+        let (status, d) = call(
+            &app,
+            "POST",
+            &format!("/api/decisions/{did}/feedback"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (d["state"].as_str(), d["decided_by"].as_str(), &d["chosen"]),
+            (Some("decided"), Some("owner"), &Value::Null)
+        );
+        let t = db.task(task.id).await.unwrap().unwrap();
+        assert_eq!((t.state.as_str(), t.blocked_by_decision), ("todo", None));
+        assert!(
+            t.objective
+                .contains("The owner answered without choosing an option.")
+                && t.objective.contains("General: private/brand.md"),
+            "{}",
+            t.objective
+        );
+        let said = db.messages(pid).await.unwrap();
+        assert!(
+            said.iter()
+                .any(|m| m.body == format!("answered|{}|{did}|", task.id))
+        );
+        assert!(
+            said.iter().all(|m| m.author != "user"),
+            "the lead is not asked to make another round"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn documentation_pages_and_the_rules_the_agents_follow() {
+        let (db, dir) = store("api-docs").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha"})),
+        )
+        .await;
+        let id = p["id"].as_i64().unwrap();
+        let docs = format!("/api/projects/{id}/docs");
+        let (code, rule) = call(
+            &app,
+            "POST",
+            &docs,
+            Some(json!({"kind": "maxim", "title": "Plain words", "body": "No jargon on screen."})),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED);
+        let (code, _) = call(
+            &app,
+            "POST",
+            &docs,
+            Some(json!({"kind": "poem", "title": "x"})),
+        )
+        .await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+        call(
+            &app,
+            "POST",
+            &docs,
+            Some(json!({"kind": "report", "title": "Overnight", "author": "claude"})),
+        )
+        .await;
+        assert_eq!(
+            crate::work::owner_rules(&db, id).await,
+            vec!["Plain words: No jargon on screen."],
+            "reports are not rules"
+        );
+        let rid = rule["id"].as_i64().unwrap();
+        let (_, off) = call(
+            &app,
+            "PATCH",
+            &format!("/api/docs/{rid}"),
+            Some(json!({"active": false})),
+        )
+        .await;
+        assert_eq!(off["active"], json!(false));
+        assert!(crate::work::owner_rules(&db, id).await.is_empty());
+        let (code, _) = call(&app, "DELETE", &format!("/api/docs/{rid}"), None).await;
+        assert_eq!(code, StatusCode::NO_CONTENT);
+        let (_, all) = call(&app, "GET", &docs, None).await;
+        assert_eq!(all.as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -2405,7 +2692,7 @@ mod tests {
         .await
         .unwrap();
         let task = db.tasks(pid).await.unwrap().remove(0);
-        let q = pipeline::Question::new("¿En euros o en dólares?\nEl cliente no lo dijo.", &[]);
+        let q = pipeline::Question::new("¿En euros o en dólares?\nEl cliente no lo dijo.", None);
         let d1 = db.ask_for_task(&task, "builder", &q).await.unwrap();
 
         let (_, list) = call(&app, "GET", &format!("/api/projects/{pid}/decisions"), None).await;
@@ -2419,12 +2706,13 @@ mod tests {
             ),
             (Some("blocking"), Some("builder"), Some("technical"))
         );
+        assert_eq!(d["title"], "¿En euros o en dólares?");
+        assert_eq!(d["group_title"], "Precios");
         assert_eq!(
-            d["title"],
-            format!("Tarea #{}: ¿En euros o en dólares?", task.id)
+            d["options"].as_array().unwrap().len(),
+            0,
+            "unshaped: answered in words"
         );
-        assert_eq!(d["group_title"], format!("Tarea #{} · Precios", task.id));
-        assert_eq!(d["options"].as_array().unwrap().len(), 2);
         assert_eq!(
             d["blocks"],
             json!([{"task_id": task.id, "title": "Precios"}])
@@ -2502,7 +2790,7 @@ mod tests {
         assert!(
             t.objective.contains("Question: ¿En euros o en dólares?")
                 && t.objective
-                    .contains("The owner decided: Euros. Comment: con el símbolo"),
+                    .contains("The owner decided: Euros\nTheir notes:\nGeneral: con el símbolo"),
             "{}",
             t.objective
         );

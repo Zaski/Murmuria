@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use crate::claude::{self, CallError, Envelope, Procs};
 use crate::db::{Project, Sqlite, now_ms};
 use crate::usage;
-use crate::work::{NewDecision, NewOption, Run, Task, insert_decision};
+use crate::work::{NewDecision, Run, Task, insert_decision};
 
 pub const MAX_ROUNDS: i64 = 3;
 const MAX_PARALLEL: usize = 2;
@@ -43,6 +43,8 @@ pub struct BuildInput {
     pub cwd: PathBuf,
     pub git: bool,
     pub model: String,
+    /// low, medium, high, xhigh or max; empty leaves it to the CLI.
+    pub effort: String,
     pub installs: String,
     /// The architect's plan for the task, empty when there is none.
     pub plan: String,
@@ -62,6 +64,8 @@ pub struct PlanInput {
     pub may_choose: bool,
     pub cwd: PathBuf,
     pub model: String,
+    /// low, medium, high, xhigh or max; empty leaves it to the CLI.
+    pub effort: String,
     pub lessons: Vec<String>,
 }
 
@@ -74,6 +78,8 @@ pub struct BriefInput {
     pub lessons: Vec<String>,
     pub cwd: PathBuf,
     pub model: String,
+    /// low, medium, high, xhigh or max; empty leaves it to the CLI.
+    pub effort: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -97,6 +103,8 @@ pub struct RememberInput {
     pub lessons: Vec<String>,
     pub cwd: PathBuf,
     pub model: String,
+    /// low, medium, high, xhigh or max; empty leaves it to the CLI.
+    pub effort: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -133,84 +141,65 @@ pub struct PlanOut {
     pub steps: Vec<String>,
     pub tools: Vec<PlanTool>,
     pub needs_user: String,
-    /// The choices the architect offers for its question (2 to 4).
-    pub question_options: Vec<NewOption>,
+    /// The question for the user, ready to be a decision; None when the agent did not shape one.
+    pub question: Option<crate::work::NewDecision>,
     pub env: Envelope,
 }
 
-/// What an agent asks the owner: the question and the choices it offers. It becomes a decision that blocks the
-/// task until the owner chooses.
+/// What an agent asks the owner: its question in a line and, when it shaped one, the decision it offers (see
+/// `crate::work::HOW_TO_ASK`). It becomes a decision that blocks the task until the owner answers.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Question {
     pub text: String,
-    pub options: Vec<NewOption>,
+    pub ask: NewDecision,
 }
 
-/// The options offered when an agent gives fewer than two.
-pub const NEUTRAL_OPTIONS: [&str; 2] = [
-    "Seguir como propones",
-    "No hacerlo así (explícalo en el comentario)",
-];
-
 impl Question {
-    pub fn new(text: &str, options: &[NewOption]) -> Self {
-        let mut options: Vec<NewOption> = options
-            .iter()
-            .filter(|o| !o.label.trim().is_empty())
-            .take(4)
-            .cloned()
-            .collect();
-        if options.len() < 2 {
-            options = NEUTRAL_OPTIONS
-                .iter()
-                .map(|l| NewOption {
-                    label: (*l).into(),
-                    ..Default::default()
-                })
-                .collect();
-        }
+    pub fn new(text: &str, ask: Option<NewDecision>) -> Self {
+        let mut ask = ask.unwrap_or_default();
+        ask.options.retain(|o| !o.label.trim().is_empty());
+        ask.options.truncate(4);
         Self {
             text: text.trim().to_owned(),
-            options,
+            ask,
         }
     }
 
-    /// The decision's title: the task and the question's first line, kept short.
-    pub fn title(&self, task: i64) -> String {
+    /// The decision's title: the agent's own, else the question when it is short enough to be one, else the task's.
+    pub fn title(&self, task_title: &str) -> String {
+        if !self.ask.title.trim().is_empty() {
+            return self.ask.title.trim().to_owned();
+        }
         let first = self
             .text
             .lines()
             .find(|l| !l.trim().is_empty())
             .unwrap_or("")
             .trim();
-        let short: String = first.chars().take(120).collect();
-        let short = if short.len() < first.len() {
-            format!("{short}…")
+        if !first.is_empty() && first.chars().count() <= 120 {
+            first.to_owned()
         } else {
-            short
-        };
-        format!("Tarea #{task}: {short}")
+            task_title.trim().to_owned()
+        }
     }
-}
 
-/// The choices an agent offers for its question, as its structured output gives them.
-fn parse_options(v: &Value) -> Vec<NewOption> {
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .map(|o| {
-                    let f = |k: &str| o[k].as_str().unwrap_or_default().trim().to_owned();
-                    NewOption {
-                        label: f("label"),
-                        pros: f("pros"),
-                        cons: f("cons"),
-                        ..Default::default()
-                    }
-                })
-                .filter(|o| !o.label.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
+    /// The decision it becomes for a task: in the task's group, asked by the role. Without options the owner
+    /// answers in words.
+    pub fn decision(&self, task: &Task, role: &str) -> NewDecision {
+        let mut d = self.ask.clone();
+        d.title = self.title(&task.title);
+        if d.context.trim().is_empty() && d.title != self.text {
+            d.context = self.text.clone();
+        }
+        d.group = task.title.trim().to_owned();
+        if d.kind.trim().is_empty() {
+            d.kind = "technical".into();
+        }
+        d.asked_by = role.to_owned();
+        d.iterates = None;
+        d.decided = None;
+        d
+    }
 }
 
 /// The plan as readable text, the way the panel and the builder see it. Tools outside the owner's list are left
@@ -264,11 +253,18 @@ pub struct BuildOut {
     pub backlog: Vec<(String, String, String)>,
     pub summary: String,
     pub needs_user: String,
-    /// The choices the builder offers for its question (2 to 4).
-    pub question_options: Vec<NewOption>,
+    /// The question for the user, ready to be a decision; None when the agent did not shape one.
+    pub question: Option<crate::work::NewDecision>,
     pub checks: String,
     pub commit_message: String,
     pub env: Envelope,
+}
+
+/// The question an agent shaped for the user, from its structured answer.
+fn question_of(v: &Value) -> Option<crate::work::NewDecision> {
+    serde_json::from_value::<crate::work::NewDecision>(v["question"].clone())
+        .ok()
+        .filter(|d| !d.title.trim().is_empty())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -278,6 +274,8 @@ pub struct ReviewInput {
     pub build: BuildOut,
     pub cwd: PathBuf,
     pub model: String,
+    /// low, medium, high, xhigh or max; empty leaves it to the CLI.
+    pub effort: String,
     pub round: i64,
 }
 
@@ -335,8 +333,7 @@ chose and why, grounded in what the project already does. No decision for things
 true only for a tool that is not in the owner's list; you may use one only when the prompt says you may choose \
 outside the list, and then you must say why it is needed.
 - needs_user only when the plan cannot be made without a choice only the user can make; otherwise leave it empty. \
-With a question, give 2 to 4 question_options (label, pros, cons): the answers the user can pick from. The question \
-goes to the user's Decisions panel and the task waits until they choose.
+When you fill it, also fill question, the way the rules for asking below say.
 Keep to the task: do not widen its scope. Never put secrets, personal paths or private data in the plan. Write in \
 the language of the task.";
 
@@ -347,10 +344,9 @@ the user asks. You get one task. Do it completely in the current folder, then ch
 commits your work after a review.
 - Follow the tool preferences you are given; when the first choice is not available, use the next one.
 - needs_user is only for when you could not finish without the user (a choice only they can make, something only \
-they can provide, a tool you may not install). If you finished, leave it empty: optional ideas, follow-ups and \
-notes such as «rewrite in Crystal once it is installed» go to backlog, never into files of the project. With a \
-question, give 2 to 4 question_options (label, pros, cons): the answers the user can pick from. The question goes \
-to the user's Decisions panel and the task waits until they choose.
+they can provide, a tool you may not install), and then question is filled too, the way the rules for asking \
+below say. If you finished, leave it empty: optional ideas, follow-ups and \
+notes such as «rewrite in Crystal once it is installed» go to backlog, never into files of the project.
 - Never write secrets, tokens, personal paths or private data into files.
 - If you are given findings from a review, fix every one of them.
 - summary: what you did, in the language of the task. checks: what you ran to verify it and the result. \
@@ -385,19 +381,11 @@ specific to this project; nothing that only matters to this task, nothing alread
 An empty list is fine when there is nothing worth keeping. Never put secrets, personal paths or private data in a \
 lesson. Write in the language of the task.";
 
-/// The choices an agent offers for its question: optional, 2 to 4 when there is a question.
-fn options_schema() -> Value {
-    let text = json!({"type": "string"});
-    json!({"type": "array", "maxItems": 4, "items": {"type": "object", "additionalProperties": false,
-        "required": ["label", "pros", "cons"],
-        "properties": {"label": text, "pros": text, "cons": text}}})
-}
-
 fn plan_schema() -> Value {
     let text = json!({"type": "string"});
     json!({"type": "object", "additionalProperties": false,
         "required": ["summary", "decisions", "steps", "tools", "needs_user"],
-        "properties": {"summary": text, "needs_user": text, "question_options": options_schema(),
+        "properties": {"summary": text, "needs_user": text, "question": crate::work::ask_schema(),
             "steps": {"type": "array", "items": text},
             "decisions": {"type": "array", "items": {"type": "object", "additionalProperties": false,
                 "required": ["title", "choice", "why"],
@@ -411,7 +399,7 @@ fn build_schema() -> Value {
     let text = json!({"type": "string"});
     json!({"type": "object", "additionalProperties": false,
         "required": ["summary", "needs_user", "checks", "commit_message", "backlog"],
-        "properties": {"summary": text, "needs_user": text, "question_options": options_schema(),
+        "properties": {"summary": text, "needs_user": text, "question": crate::work::ask_schema(),
             "checks": text, "commit_message": text,
             "backlog": {"type": "array", "items": {"type": "object", "additionalProperties": false,
                 "required": ["kind", "title", "details"],
@@ -508,7 +496,10 @@ fn push_lessons(p: &mut String, lessons: &[String]) {
     if lessons.is_empty() {
         return;
     }
-    p.push_str("\nLessons the team learned in this project (keep to them unless the task says otherwise):\n");
+    p.push_str(
+        "\nWhat to keep to in this project: the owner's rules (always) and the lessons the team learned (unless the \
+         task says otherwise):\n",
+    );
     for l in lessons {
         p.push_str(&format!("- {l}\n"));
     }
@@ -679,17 +670,18 @@ pub struct ClaudeWorker {
 impl ClaudeWorker {
     /// A call that may only read the project (Read, Glob, Grep: no edits, no commands) and must answer with
     /// `schema`: the architect, the briefer, the final reviewer and the coach.
-    #[allow(clippy::too_many_arguments)]
+    /// One call of a read-only role; `who` is the role's name (for the log) and its system prompt.
     async fn read_only_call(
         &self,
-        system: &str,
+        who: (&str, &str),
         schema: Value,
         cwd: &Path,
-        model: &str,
+        brain: (&str, &str),
         prompt: String,
         task: i64,
-        role: &str,
     ) -> Result<Envelope, CallError> {
+        let (role, system) = who;
+        let (model, effort) = brain;
         let exe = self.exe.as_ref().ok_or(CallError::NotInstalled)?;
         let mut deny: Vec<&str> = NEVER.to_vec();
         deny.extend(INSTALLERS);
@@ -710,6 +702,7 @@ impl ClaudeWorker {
             exe,
             cwd,
             model,
+            effort,
             args,
             prompt,
             what: format!("{role} for task {task}"),
@@ -725,13 +718,12 @@ impl Worker for ClaudeWorker {
         Box::pin(async move {
             let env = self
                 .read_only_call(
-                    BRIEFER,
+                    ("briefer", BRIEFER),
                     brief_schema(),
                     &i.cwd,
-                    &i.model,
+                    (&i.model, &i.effort),
                     brief_prompt(&i),
                     i.task.id,
-                    "briefer",
                 )
                 .await?;
             Ok(BriefOut {
@@ -753,13 +745,12 @@ impl Worker for ClaudeWorker {
         Box::pin(async move {
             let env = self
                 .read_only_call(
-                    FINAL_REVIEWER,
+                    ("final reviewer", FINAL_REVIEWER),
                     review_schema(),
                     &i.cwd,
-                    &i.model,
+                    (&i.model, &i.effort),
                     final_review_prompt(&i),
                     i.task.id,
-                    "final reviewer",
                 )
                 .await?;
             Ok(parse_review(env))
@@ -770,13 +761,12 @@ impl Worker for ClaudeWorker {
         Box::pin(async move {
             let env = self
                 .read_only_call(
-                    COACH,
+                    ("coach", COACH),
                     remember_schema(),
                     &i.cwd,
-                    &i.model,
+                    (&i.model, &i.effort),
                     remember_prompt(&i),
                     i.task.id,
-                    "coach",
                 )
                 .await?;
             Ok(RememberOut {
@@ -800,13 +790,15 @@ impl Worker for ClaudeWorker {
         Box::pin(async move {
             let env = self
                 .read_only_call(
-                    ARCHITECT,
+                    (
+                        "architect",
+                        &format!("{ARCHITECT}\n{}", crate::work::HOW_TO_ASK),
+                    ),
                     plan_schema(),
                     &i.cwd,
-                    &i.model,
+                    (&i.model, &i.effort),
                     plan_prompt(&i),
                     i.task.id,
-                    "architect",
                 )
                 .await?;
             let s = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().trim().to_owned();
@@ -842,7 +834,7 @@ impl Worker for ClaudeWorker {
                     .filter(|t| !t.name.is_empty())
                     .collect(),
                 needs_user: s(&env.structured, "needs_user"),
-                question_options: parse_options(&env.structured["question_options"]),
+                question: question_of(&env.structured),
                 env,
             })
         })
@@ -857,7 +849,7 @@ impl Worker for ClaudeWorker {
             }
             let args = vec![
                 "--append-system-prompt".into(),
-                BUILDER.into(),
+                format!("{BUILDER}\n{}", crate::work::HOW_TO_ASK),
                 "--permission-mode".into(),
                 "acceptEdits".into(),
                 "--allowedTools".into(),
@@ -871,6 +863,7 @@ impl Worker for ClaudeWorker {
                 exe,
                 cwd: &i.cwd,
                 model: &i.model,
+                effort: &i.effort,
                 args,
                 prompt: build_prompt(&i),
                 what: format!("builder for task {}", i.task.id),
@@ -892,7 +885,7 @@ impl Worker for ClaudeWorker {
                     s("summary")
                 },
                 needs_user: s("needs_user"),
-                question_options: parse_options(&env.structured["question_options"]),
+                question: question_of(&env.structured),
                 checks: s("checks"),
                 backlog: env.structured["backlog"]
                     .as_array()
@@ -935,6 +928,7 @@ impl Worker for ClaudeWorker {
                 exe,
                 cwd: &i.cwd,
                 model: &i.model,
+                effort: &i.effort,
                 args,
                 prompt: review_prompt(&i),
                 what: format!("reviewer for task {}", i.task.id),
@@ -1079,6 +1073,7 @@ pub struct TaskRun {
     pub role: String,
     pub provider: String,
     pub model: String,
+    pub effort: String,
     pub ok: bool,
     pub cost_usd: f64,
     pub started_at: i64,
@@ -1303,7 +1298,7 @@ impl PipelineStore for Sqlite {
 
     async fn task_runs(&self, project: i64) -> Result<Vec<TaskRun>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT task_id, role, provider, model, ok, cost_usd, started_at, note FROM runs
+            "SELECT task_id, role, provider, model, effort, ok, cost_usd, started_at, note FROM runs
              WHERE project_id = ? AND task_id IS NOT NULL ORDER BY id",
         )
         .bind(project)
@@ -1386,17 +1381,9 @@ impl PipelineStore for Sqlite {
     ) -> Result<i64, sqlx::Error> {
         let now = now_ms();
         let mut tx = self.pool.begin().await?;
-        let d = NewDecision {
-            title: q.title(task.id),
-            options: q.options.clone(),
-            group: format!("Tarea #{} · {}", task.id, task.title.trim()),
-            context: q.text.clone(),
-            iterates: None,
-            kind: "technical".into(),
-        };
+        let d = q.decision(task, asked_by);
         let id = insert_decision(&mut tx, task.project_id, &d, now).await?;
-        sqlx::query("UPDATE decisions SET weight = 'blocking', asked_by = ? WHERE id = ?")
-            .bind(asked_by)
+        sqlx::query("UPDATE decisions SET weight = 'blocking' WHERE id = ?")
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -1767,7 +1754,7 @@ enum Stop {
     /// The provider's own limit: the task waits until it lifts. True the first time it is seen.
     Limit(usage::ProviderLimit, bool),
     /// An agent (the role) asks the owner: the task is blocked by a decision until they choose.
-    Waiting(&'static str, Question),
+    Waiting(&'static str, Box<Question>),
     Blocked(String),
     Pause(&'static str),
     Stopped,
@@ -1796,6 +1783,7 @@ async fn record<S: crate::api::Store>(
             role: role.into(),
             provider: "claude-code".into(),
             model: env.model.clone(),
+            effort: env.effort.clone(),
             tokens_in: env.tokens_in,
             tokens_out: env.tokens_out,
             tokens_cache: env.tokens_cache,
@@ -1823,6 +1811,7 @@ async fn skipped<S: crate::api::Store>(
             role: role.into(),
             provider: String::new(),
             model: String::new(),
+            effort: String::new(),
             tokens_in: 0,
             tokens_out: 0,
             tokens_cache: 0,
@@ -1921,7 +1910,12 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
                     for kind in ["tasks", "decisions", "projects"] {
                         st.emit(kind, p.id, json!({}));
                     }
-                    notice(st, p.id, format!("task_waiting|{id}|{title}|{decision}")).await;
+                    notice(
+                        st,
+                        p.id,
+                        format!("question|{id}|{decision}|{role}|{}", q.title(&task.title)),
+                    )
+                    .await;
                 }
                 // The question could not be stored: the task is blocked with it as the reason, so it is not lost.
                 Err(e) => {
@@ -2070,6 +2064,7 @@ async fn coach<S: crate::api::Store>(
                 .as_str()
                 .unwrap_or("sonnet")
                 .to_owned(),
+            effort: crate::settings::effort_flag(&setting(&eff, "coach.effort")),
         })
         .await;
     match out {
@@ -2166,6 +2161,7 @@ async fn work<S: crate::api::Store>(
         .as_bool()
         .unwrap_or(false);
     let model = |k: &str| setting(&eff, k).as_str().unwrap_or("sonnet").to_owned();
+    let effort = |k: &str| crate::settings::effort_flag(&setting(&eff, k));
     let installs = setting(&eff, "tools.installs")
         .as_str()
         .unwrap_or("ask")
@@ -2173,7 +2169,13 @@ async fn work<S: crate::api::Store>(
     let preferences = crate::api::preferences(&eff);
     let on = |k: &str| setting(&eff, k).as_bool().unwrap_or(true);
     // The team's active lessons for the project, oldest first among the newest.
-    let lessons = active_lessons(st, p.id).await;
+    // The owner's rules come first, marked, then the team's lessons.
+    let lessons: Vec<String> = crate::work::owner_rules(&st.store, p.id)
+        .await
+        .into_iter()
+        .map(|r| format!("Owner's rule: {r}"))
+        .chain(active_lessons(st, p.id).await)
+        .collect();
     // The architect plans what is not small, once: the plan stays with the task, and a task that comes back
     // (a limit, a stop, an answer) keeps it.
     if task.size != "small" && task.plan.is_empty() && on("architect.enabled") {
@@ -2188,6 +2190,7 @@ async fn work<S: crate::api::Store>(
                 may_choose,
                 cwd: cwd.clone(),
                 model: model("architect.model"),
+                effort: effort("architect.effort"),
                 lessons: lessons.clone(),
             })
             .await;
@@ -2204,7 +2207,7 @@ async fn work<S: crate::api::Store>(
         if !planned.needs_user.is_empty() {
             return Err(Stop::Waiting(
                 "architect",
-                Question::new(&planned.needs_user, &planned.question_options),
+                Box::new(Question::new(&planned.needs_user, planned.question)),
             ));
         }
         let text = render_plan(&planned, may_choose);
@@ -2234,6 +2237,7 @@ async fn work<S: crate::api::Store>(
                 lessons: lessons.clone(),
                 cwd: cwd.clone(),
                 model: model("briefer.model"),
+                effort: effort("briefer.effort"),
             })
             .await;
         let briefed = match briefed {
@@ -2290,6 +2294,7 @@ async fn work<S: crate::api::Store>(
                 cwd: cwd.clone(),
                 git,
                 model: model("builder.model"),
+                effort: effort("builder.effort"),
                 installs: installs.clone(),
                 plan: task.plan.clone(),
                 brief: task.brief.clone(),
@@ -2330,7 +2335,7 @@ async fn work<S: crate::api::Store>(
         if !built.needs_user.is_empty() {
             return Err(Stop::Waiting(
                 "builder",
-                Question::new(&built.needs_user, &built.question_options),
+                Box::new(Question::new(&built.needs_user, built.question)),
             ));
         }
         let _ = st.store.close_findings(task.id, "fixed").await;
@@ -2412,6 +2417,7 @@ async fn work<S: crate::api::Store>(
                     build: built.clone(),
                     cwd: cwd.clone(),
                     model: model("reviewer.model"),
+                    effort: effort("reviewer.effort"),
                     round,
                 })
                 .await;
@@ -2467,6 +2473,7 @@ async fn work<S: crate::api::Store>(
                         build: built.clone(),
                         cwd: cwd.clone(),
                         model: model("final_reviewer.model"),
+                        effort: effort("final_reviewer.effort"),
                         round,
                     })
                     .await;
@@ -2571,6 +2578,7 @@ mod tests {
     use crate::db::tests::store;
     use crate::db::{NewProject, ProjectStore};
     use crate::lead::{Lead, LeadFuture, LeadInput};
+    use crate::work::NewOption;
     use crate::work::{DecisionStore, LeadTurn, NewTask, WorkStore};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3053,18 +3061,23 @@ mod tests {
             let mut p = planned("Plan");
             if n == 0 {
                 p.needs_user = "SQLite or files?".into();
-                p.question_options = vec![
-                    NewOption {
-                        label: "SQLite".into(),
-                        pros: "queries".into(),
-                        ..Default::default()
-                    },
-                    NewOption {
-                        label: "Files".into(),
-                        cons: "no queries".into(),
-                        ..Default::default()
-                    },
-                ];
+                p.question = Some(NewDecision {
+                    title: "Where to keep the data".into(),
+                    options: vec![
+                        NewOption {
+                            label: "SQLite".into(),
+                            pros: "queries".into(),
+                            recommended: true,
+                            ..Default::default()
+                        },
+                        NewOption {
+                            label: "Files".into(),
+                            cons: "no queries".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                });
             } else {
                 assert!(i.task.objective.contains("The owner decided: SQLite"));
             }
@@ -3088,11 +3101,12 @@ mod tests {
             ),
             ("blocking", "architect", 1, "pending")
         );
-        assert_eq!(d.context, "SQLite or files?");
         assert_eq!(
-            d.group_title.as_deref(),
-            Some("Tarea #1 · Calculadora de propinas")
+            (d.title.as_str(), d.context.as_str()),
+            ("Where to keep the data", "SQLite or files?")
         );
+        assert_eq!(d.group_title.as_deref(), Some("Calculadora de propinas"));
+        assert!(d.options[0].recommended);
         assert_eq!(
             d.options
                 .iter()
@@ -3104,7 +3118,7 @@ mod tests {
         let last = st.store.messages(p).await.unwrap().pop().unwrap();
         assert_eq!(
             last.body,
-            format!("task_waiting|{t}|Calculadora de propinas|{did}")
+            format!("question|{t}|{did}|architect|Where to keep the data")
         );
         // Nothing starts while it waits.
         tick(&st).await;
@@ -3130,55 +3144,59 @@ mod tests {
     }
 
     #[test]
-    fn a_question_gets_neutral_options_and_a_short_title() {
-        let q = Question::new("  ¿Euros?\nDetalle  ", &[]);
-        assert_eq!(q.text, "¿Euros?\nDetalle");
-        assert_eq!(
-            q.options
-                .iter()
-                .map(|o| o.label.as_str())
-                .collect::<Vec<_>>(),
-            NEUTRAL_OPTIONS
-        );
-        assert_eq!(q.title(4), "Tarea #4: ¿Euros?");
-        let one = [NewOption {
-            label: "Sí".into(),
+    fn a_question_becomes_a_decision_the_owner_can_read_at_a_glance() {
+        let task = Task {
+            id: 4,
+            title: "Precios".into(),
             ..Default::default()
-        }];
+        };
+        // Not shaped: a short question is its own title, the whole text the context, and the owner answers in words.
+        let q = Question::new("  ¿Euros?\nDetalle  ", None);
+        assert_eq!(q.text, "¿Euros?\nDetalle");
+        let d = q.decision(&task, "builder");
         assert_eq!(
-            Question::new("x", &one).options.len(),
-            2,
-            "one is not a choice"
+            (d.title.as_str(), d.context.as_str()),
+            ("¿Euros?", "¿Euros?\nDetalle")
         );
+        assert_eq!(
+            (d.group.as_str(), d.asked_by.as_str(), d.kind.as_str()),
+            ("Precios", "builder", "technical")
+        );
+        assert!(d.options.is_empty());
+        // A long first line is no title: the task's is.
+        assert_eq!(
+            Question::new(&"a".repeat(300), None).title("Precios"),
+            "Precios"
+        );
+        // Shaped: the agent's title and options, four at most, none without a label.
         let many: Vec<NewOption> = (0..6)
             .map(|n| NewOption {
-                label: format!("O{n}"),
+                label: if n == 1 { " ".into() } else { format!("O{n}") },
                 ..Default::default()
             })
             .collect();
-        assert_eq!(Question::new("x", &many).options.len(), 4);
-        let long = Question::new(&"a".repeat(300), &[]).title(1);
-        assert!(long.ends_with('…') && long.chars().count() < 140);
-        let parsed = parse_options(&json!([
-            {"label": " SQLite ", "pros": "queries", "cons": ""},
-            {"label": "", "pros": "", "cons": ""},
-            {"label": "Files", "pros": "", "cons": "slow"}
-        ]));
-        assert_eq!(
-            parsed
-                .iter()
-                .map(|o| (o.label.as_str(), o.pros.as_str(), o.cons.as_str()))
-                .collect::<Vec<_>>(),
-            [("SQLite", "queries", ""), ("Files", "", "slow")]
+        let shaped = Question::new(
+            "long text",
+            Some(NewDecision {
+                title: "Which currency".into(),
+                options: many,
+                ..Default::default()
+            }),
         );
-        assert!(parse_options(&Value::Null).is_empty());
+        assert_eq!(shaped.title("Precios"), "Which currency");
+        assert_eq!(
+            shaped
+                .ask
+                .options
+                .iter()
+                .map(|o| o.label.as_str())
+                .collect::<Vec<_>>(),
+            ["O0", "O2", "O3", "O4"]
+        );
         for schema in [plan_schema(), build_schema()] {
-            assert_eq!(
-                schema["properties"]["question_options"]["items"]["required"],
-                json!(["label", "pros", "cons"])
-            );
+            assert_eq!(schema["properties"]["question"], crate::work::ask_schema());
         }
-        assert!(ARCHITECT.contains("question_options") && BUILDER.contains("question_options"));
+        assert!(ARCHITECT.contains("question") && BUILDER.contains("question"));
     }
 
     #[tokio::test]
@@ -3214,7 +3232,7 @@ mod tests {
         let first = db.claim_next(p, now_ms()).await.unwrap().unwrap();
         assert_eq!(first.title, "Primero");
         let did = db
-            .ask_for_task(&first, "builder", &Question::new("¿Sí?", &[]))
+            .ask_for_task(&first, "builder", &Question::new("¿Sí?", None))
             .await
             .unwrap();
         assert!(
@@ -3588,6 +3606,22 @@ mod tests {
             Box::new(|_, _| {
                 Ok(BuildOut {
                     needs_user: "¿En euros o en dólares?".into(),
+                    question: Some(crate::work::NewDecision {
+                        title: "¿Euros o dólares?".into(),
+                        summary: "La moneda en que se muestran los precios.".into(),
+                        options: vec![
+                            crate::work::NewOption {
+                                label: "Euros".into(),
+                                recommended: true,
+                                ..Default::default()
+                            },
+                            crate::work::NewOption {
+                                label: "Dólares".into(),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    }),
                     ..built("", "")
                 })
             }),
@@ -3604,14 +3638,15 @@ mod tests {
             (d.asked_by.as_str(), d.weight.as_str(), d.context.as_str()),
             ("builder", "blocking", "¿En euros o en dólares?")
         );
+        // The agent's shaped question, with its recommended option; the chat only points at it.
         assert_eq!(
-            d.options
-                .iter()
-                .map(|o| o.label.as_str())
-                .collect::<Vec<_>>(),
-            NEUTRAL_OPTIONS,
-            "no options given: the neutral ones"
+            (d.title.as_str(), d.summary.as_str()),
+            (
+                "¿Euros o dólares?",
+                "La moneda en que se muestran los precios."
+            )
         );
+        assert!(d.options[0].recommended && !d.options[1].recommended);
         assert_eq!(
             d.blocks
                 .iter()
@@ -3621,6 +3656,11 @@ mod tests {
         );
         let s = &st.store.project_summaries().await.unwrap()[0];
         assert_eq!((s.waiting, s.blocked, s.pending_decisions), (1, 0, 1));
+        let said = st.store.messages(p).await.unwrap();
+        assert!(
+            said.iter()
+                .any(|m| m.body == format!("question|{t}|{}|builder|¿Euros o dólares?", d.id))
+        );
         let _ = std::fs::remove_dir_all(dir);
 
         let mut slow = Scripted::new(

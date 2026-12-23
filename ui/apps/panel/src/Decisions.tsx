@@ -1,17 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
-import { api, type Decision, type DecisionKind } from "./api";
+import { Link } from "@tanstack/react-router";
+import { type ReactNode, useEffect, useRef, useState } from "react";
+import { api, type BacklogEntry, type Decision, type DecisionOption, type Task } from "./api";
 import { Avatar } from "./Avatar";
-import { BlocksTasks } from "./blocked";
-import { ago, fmt, t, tx } from "./i18n";
+import { ago, fmt, t } from "./i18n";
+import { Icon } from "./icons";
 import { ROLES, type Role, roleName } from "./people";
 
-const KINDS: DecisionKind[] = ["product", "design", "technical", "process", "cost"];
-const KIND_MARK: Record<DecisionKind, string> = { product: "◆", design: "✎", technical: "⚙", process: "↻", cost: "$" };
-
 /** Each decision with its rounds, newest first. */
-function threads(all: Decision[]): Decision[][] {
+export function threads(all: Decision[]): Decision[][] {
   const next = new Map<number, Decision>();
   for (const d of all) if (d.previous_id !== null) next.set(d.previous_id, d);
   const ids = new Set(all.map((d) => d.id));
@@ -28,14 +25,26 @@ function threads(all: Decision[]): Decision[][] {
     });
 }
 
-type ThreadStatus = "pending" | "sent" | "decided";
-const status = (d: Decision): ThreadStatus => (d.state === "decided" ? "decided" : d.feedback_sent_at ? "sent" : "pending");
+type ThreadStatus = "pending" | "sent" | "taken" | "decided";
+/** Pending for the owner; feedback sent and a new round awaited; settled by the team; or chosen by the owner. */
+export const status = (d: Decision): ThreadStatus =>
+  d.state === "decided" ? (d.decided_by === "owner" ? "decided" : "taken") : d.feedback_sent_at ? "sent" : "pending";
 const asker = (d: Decision): Role => (d.asked_by in ROLES ? (d.asked_by as Role) : "lead");
+const isProposed = (x: Task) => x.state === "todo" && x.stage === "proposed";
 
-function Who({ d }: { d: Decision }) {
+/** Pros and cons come as short phrases separated by «; » or new lines. */
+export function points(text: string): string[] {
+  return text
+    .split(/\n|;\s+/)
+    .map((x) => x.replace(/^[-•·+−]\s*/, "").trim())
+    .filter(Boolean);
+}
+
+/** The asker as a face and a sentence. */
+function Who({ d, size = 24 }: { d: Decision; size?: number }) {
   return (
     <span className="asker">
-      <Avatar role={asker(d)} size={22} />
+      <Avatar role={asker(d)} size={size} />
       {fmt("decisions.asks", { who: roleName(asker(d)) })}
     </span>
   );
@@ -43,58 +52,46 @@ function Who({ d }: { d: Decision }) {
 
 export function Decisions({ id }: { id: number }) {
   const q = useQuery({ queryKey: ["decisions", id], queryFn: () => api.decisions(id) });
-  const [kind, setKind] = useState<DecisionKind | "all">("all");
-  const [who, setWho] = useState<string>("all");
+  const tasks = useQuery({ queryKey: ["tasks", id], queryFn: () => api.tasks(id) });
+  const backlog = useQuery({ queryKey: ["backlog", id], queryFn: () => api.backlog(id) });
   const [history, setHistory] = useState(false);
-  const all = q.data ?? [];
-  if (q.isSuccess && all.length === 0) return <p className="empty-line">{t("decisions.empty")}</p>;
-  const chains = threads(all).filter((c) => (kind === "all" || c[0].kind === kind) && (who === "all" || c[0].asked_by === who));
-  // Blocking ones first, then the oldest: what has waited longest is answered first.
-  const weight = (d: Decision) => (d.weight === "blocking" ? 0 : 1);
+  const chains = threads(q.data ?? []);
+  // Blocking ones and questions that hold a task up come first, then the oldest: what has waited longest goes first.
+  const urgency = (d: Decision) => (d.weight === "blocking" || (d.blocks?.length ?? 0) > 0 ? 0 : 1);
   const pending = chains
     .filter((c) => status(c[0]) === "pending")
-    .sort((a, b) => weight(a[0]) - weight(b[0]) || a[0].created_at - b[0].created_at);
+    .sort((a, b) => urgency(a[0]) - urgency(b[0]) || a[0].created_at - b[0].created_at);
   const sent = chains.filter((c) => status(c[0]) === "sent");
+  const taken = chains.filter((c) => status(c[0]) === "taken").sort((a, b) => b[0].updated_at - a[0].updated_at);
   const decided = chains.filter((c) => status(c[0]) === "decided").sort((a, b) => b[0].updated_at - a[0].updated_at);
-  const askers = [...new Set(all.map((d) => d.asked_by))];
+  const proposedTasks = (tasks.data ?? []).filter(isProposed);
+  const proposedIdeas = (backlog.data ?? []).filter((e) => e.state === "proposed");
+  const loading = q.isPending || tasks.isPending || backlog.isPending;
+  const nothing = pending.length + sent.length + proposedTasks.length + proposedIdeas.length === 0;
   return (
     <div className="decisions">
-      <div className="filters" role="group">
-        {(["all", ...KINDS] as const).map((k) => (
-          <button key={k} className={`pill ${kind === k ? "on" : ""}`} onClick={() => setKind(k)}>
-            {k === "all" ? t("decisions.allKinds") : `${KIND_MARK[k]} ${tx(`decisions.kind.${k}`)}`}
-          </button>
-        ))}
-        <span className="grow" />
-        {askers.length > 1 && (
-          <select value={who} onChange={(e) => setWho(e.target.value)} aria-label={t("decisions.anyone")}>
-            <option value="all">{t("decisions.anyone")}</option>
-            {askers.map((a) => (
-              <option key={a} value={a}>
-                {roleName(a)}
-              </option>
-            ))}
-          </select>
-        )}
-      </div>
-
-      <section className="decision-section">
-        <h3>
-          {t("decisions.yourTurn")} <span className="count">{pending.length}</span>
-        </h3>
-        {pending.length === 0 && <p className="hint">{t("decisions.nothingPending")}</p>}
-        <div className="decision-cards">
-          {pending.map((c) => (
-            <PendingCard key={c[0].id} project={id} chain={c} />
-          ))}
+      {!loading && nothing && (
+        <div className="all-clear">
+          <Icon name="check" size={22} />
+          <p>{t("decisions.nothingPending")}</p>
         </div>
-      </section>
-
+      )}
+      {pending.length > 0 && (
+        <section className="decision-section yours">
+          <h3>{t("decisions.yourTurn")}</h3>
+          <div className="decision-cards">
+            {pending.map((c) => (
+              <PendingCard key={c[0].id} project={id} chain={c} />
+            ))}
+          </div>
+        </section>
+      )}
+      {(proposedTasks.length > 0 || proposedIdeas.length > 0) && (
+        <Proposals project={id} tasks={proposedTasks} ideas={proposedIdeas} />
+      )}
       {sent.length > 0 && (
         <section className="decision-section">
-          <h3>
-            {t("decisions.waitingRound")} <span className="count">{sent.length}</span>
-          </h3>
+          <h3>{t("decisions.waitingRound")}</h3>
           <ul className="threads">
             {sent.map((c) => (
               <Row key={c[0].id} project={id} chain={c} />
@@ -102,15 +99,23 @@ export function Decisions({ id }: { id: number }) {
           </ul>
         </section>
       )}
-
+      {taken.length > 0 && (
+        <section className="decision-section ours">
+          <h3>{t("decisions.takenForYou")}</h3>
+          <p className="hint">{t("decisions.takenHint")}</p>
+          <ul className="threads">
+            {taken.map((c) => (
+              <Row key={c[0].id} project={id} chain={c} />
+            ))}
+          </ul>
+        </section>
+      )}
       {decided.length > 0 && (
         <section className="decision-section history">
           <button className="group-head" aria-expanded={history} onClick={() => setHistory(!history)}>
-            <span>{t("decisions.history")}</span>
-            <span className="count">{decided.length}</span>
-            <span className="caret" aria-hidden="true">
-              {history ? "▾" : "▸"}
-            </span>
+            <Icon name="history" size={15} />
+            <span>{fmt("decisions.historyN", { n: decided.length })}</span>
+            <Icon name={history ? "down" : "right"} size={15} />
           </button>
           {history && (
             <ul className="threads">
@@ -125,44 +130,127 @@ export function Decisions({ id }: { id: number }) {
   );
 }
 
-/** A decision waiting for the owner: who asks, what kind, the tasks it blocks and its options at a glance. The
- * whole card opens it; the links to the tasks it blocks sit above that. */
+/** A decision waiting for the owner, at a glance: who asks, the question, what is at stake and the options. */
 function PendingCard({ project, chain }: { project: number; chain: Decision[] }) {
   const d = chain[0];
+  const blocks = d.blocks ?? [];
   return (
-    <div className={`card decision-card ${d.weight === "blocking" ? "blocking" : ""}`}>
-      <div className="decision-card-head">
+    <Link
+      to="/p/$projectId/decisions/$decisionId"
+      params={{ projectId: String(project), decisionId: String(d.id) }}
+      className="card decision-card"
+    >
+      <span className="decision-card-head">
         <Who d={d} />
-        <span className="chip kind">
-          {KIND_MARK[d.kind] ?? "◆"} {tx(`decisions.kind.${d.kind}`)}
-        </span>
-        {d.weight === "blocking" && <span className="chip bad">{t("decisions.blocking")}</span>}
-      </div>
-      <Link
-        to="/p/$projectId/decisions/$decisionId"
-        params={{ projectId: String(project), decisionId: String(d.id) }}
-        className="decision-title card-link"
-      >
-        {d.title}
-      </Link>
-      <BlocksTasks project={project} blocks={d.blocks ?? []} />
-      {d.context && <p className="muted clamp">{d.context}</p>}
-      <div className="decision-card-foot">
-        <span className="option-chips">
-          {d.options.map((o) => (
-            <span key={o.id} className={`chip ${o.starred ? "starred" : ""}`}>
-              {o.starred ? "★ " : ""}
-              {o.label}
+        {blocks.length > 0 ? (
+          blocks.map((b) => (
+            <span key={b.task_id} className="chip warn" title={b.title}>
+              <Icon name="pause" /> {fmt("decisions.holds", { id: b.task_id })}
             </span>
+          ))
+        ) : (
+          d.weight === "blocking" && (
+            <span className="chip warn">
+              <Icon name="pause" /> {t("decisions.blocking")}
+            </span>
+          )
+        )}
+      </span>
+      <strong className="decision-title">{d.title}</strong>
+      {d.summary ? <p>{d.summary}</p> : d.context && <p className="muted clamp">{d.context}</p>}
+      {d.options.length > 0 && (
+        <ul className="option-preview">
+          {d.options.map((o) => (
+            <li key={o.id} className={o.recommended ? "recommended" : ""}>
+              {o.recommended ? <Icon name="star" size={14} /> : <span className="dot" />}
+              <span>{o.label}</span>
+              {o.recommended && <span className="faint">{t("decisions.recommended")}</span>}
+            </li>
           ))}
+        </ul>
+      )}
+      <span className="decision-card-foot">
+        <span className="link-btn">
+          {d.options.length > 0 ? t("decisions.decide") : t("decisions.answer")} <Icon name="arrow" size={15} />
         </span>
-        <span className="muted small">
-          {d.group_title ? `${d.group_title} · ` : ""}
-          {chain.length > 1 ? `${fmt("decisions.round", { n: d.round })} · ` : ""}
-          {ago(d.created_at)}
-        </span>
-      </div>
-    </div>
+        {chain.length > 1 && <span className="faint">{fmt("decisions.round", { n: d.round })}</span>}
+      </span>
+    </Link>
+  );
+}
+
+/** What the team proposes and waits for the owner's go-ahead: new tasks (manual mode) and ideas for the backlog. */
+function Proposals({ project, tasks, ideas }: { project: number; tasks: Task[]; ideas: BacklogEntry[] }) {
+  const client = useQueryClient();
+  const refresh = () => {
+    for (const key of ["tasks", "backlog", "graph"]) client.invalidateQueries({ queryKey: [key, project] });
+    client.invalidateQueries({ queryKey: ["projects"] });
+  };
+  const approve = useMutation({ mutationFn: (task: number) => api.approveTask(task), onSettled: refresh });
+  const reject = useMutation({ mutationFn: (task: number) => api.setTaskState(task, "cancelled"), onSettled: refresh });
+  const idea = useMutation({
+    mutationFn: ({ entry, state }: { entry: number; state: "open" | "dropped" }) => api.updateBacklog(entry, { state }),
+    onSettled: refresh,
+  });
+  const all = useMutation({
+    mutationFn: async () => {
+      for (const x of tasks) await api.approveTask(x.id);
+    },
+    onSettled: refresh,
+  });
+  return (
+    <section className="decision-section">
+      <h3>
+        {t("decisions.proposals")}
+        {tasks.length > 1 && (
+          <button className="small" disabled={all.isPending} onClick={() => all.mutate()}>
+            <Icon name="check" /> {fmt("decisions.approveAll", { n: tasks.length })}
+          </button>
+        )}
+      </h3>
+      <ul className="proposals">
+        {tasks.map((x) => (
+          <li key={`t${x.id}`} className="proposal">
+            <Icon name="board" />
+            <div>
+              <strong>{x.title}</strong>
+              <Details label={t("decisions.whatItDoes")}>
+                <p className="pre">{x.objective}</p>
+              </Details>
+            </div>
+            <span className="proposal-actions">
+              <button className="small ghost" disabled={reject.isPending} onClick={() => reject.mutate(x.id)}>
+                {t("decisions.notNow")}
+              </button>
+              <button className="small" disabled={approve.isPending} onClick={() => approve.mutate(x.id)}>
+                <Icon name="check" /> {t("board.approve")}
+              </button>
+            </span>
+          </li>
+        ))}
+        {ideas.map((e) => (
+          <li key={`b${e.id}`} className="proposal">
+            <Icon name="ideas" />
+            <div>
+              <strong>{e.title}</strong>
+              {e.details && (
+                <Details label={t("decisions.whatItIs")}>
+                  <p className="pre">{e.details}</p>
+                </Details>
+              )}
+            </div>
+            <span className="proposal-actions">
+              <button className="small ghost" disabled={idea.isPending} onClick={() => idea.mutate({ entry: e.id, state: "dropped" })}>
+                {t("backlog.drop")}
+              </button>
+              <button className="small" disabled={idea.isPending} onClick={() => idea.mutate({ entry: e.id, state: "open" })}>
+                <Icon name="plus" /> {t("decisions.keepIdea")}
+              </button>
+            </span>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
 
@@ -177,17 +265,27 @@ function Row({ project, chain }: { project: number; chain: Decision[] }) {
         params={{ projectId: String(project), decisionId: String(d.id) }}
         className={`thread ${st}`}
       >
-        <Avatar role={asker(d)} size={20} />
+        <Avatar role={asker(d)} size={22} />
         <span className="title">{d.title}</span>
-        <span className="chip kind">{KIND_MARK[d.kind] ?? "◆"}</span>
-        {st === "decided" ? (
-          <span className="chip ok">{fmt("decisions.chosenWas", { label: chosen?.label ?? "—" })}</span>
-        ) : (
-          <span className="chip busy">{t("decisions.waitingFeedback")}</span>
-        )}
-        <time className="muted small">{ago(d.updated_at)}</time>
+        <span className="thread-outcome">
+          {st === "sent" ? t("decisions.waitingFeedback") : chosen ? chosen.label : t("decisions.answeredFree")}
+        </span>
+        <time className="faint">{ago(d.updated_at)}</time>
+        <Icon name="right" size={16} />
       </Link>
     </li>
+  );
+}
+
+/** More on request: a quiet disclosure, closed by default. */
+export function Details({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <details className="more">
+      <summary>
+        <Icon name="info" size={15} /> {label}
+      </summary>
+      <div className="more-body">{children}</div>
+    </details>
   );
 }
 
@@ -222,122 +320,137 @@ function useAutosave(initial: string, save: (v: string) => void) {
 export function DecisionPage({ project, id }: { project: number; id: number }) {
   const q = useQuery({ queryKey: ["decisions", project], queryFn: () => api.decisions(project) });
   const client = useQueryClient();
-  const navigate = useNavigate();
   const [shownId, setShownId] = useState<number | null>(null);
   const chain = threads(q.data ?? []).find((c) => c.some((d) => d.id === id));
   const refresh = () => {
     client.invalidateQueries({ queryKey: ["decisions", project] });
+    client.invalidateQueries({ queryKey: ["tasks", project] });
     client.invalidateQueries({ queryKey: ["projects"] });
   };
-  const choose = useMutation({
-    mutationFn: (o: number) => api.choose(chain![0].id, o),
-    onSettled: () => {
-      refresh();
-      client.invalidateQueries({ queryKey: ["tasks", project] });
-    },
-  });
+  const choose = useMutation({ mutationFn: (o: number) => api.choose(chain![0].id, o), onSettled: refresh });
   const feedback = useMutation({ mutationFn: () => api.feedback(chain![0].id), onSettled: refresh });
   const comment = useMutation({ mutationFn: (c: string) => api.comment(chain![0].id, c), onSettled: refresh });
   const latest = chain?.[0];
   const commentBox = useAutosave(latest?.comment ?? "", (v) => comment.mutate(v));
-  if (!chain || !latest) return q.isPending ? null : <p className="empty-line">{t("decisions.empty")}</p>;
+  if (!chain || !latest) return q.isPending ? null : <p className="empty-line">{t("decisions.gone")}</p>;
   const shown = chain.find((d) => d.id === shownId) ?? latest;
   const current = shown.id === latest.id;
-  const decided = shown.state === "decided";
-  const editable = current && !decided;
-  const options = decided
-    ? [...shown.options].sort((a, b) => Number(b.id === shown.chosen) - Number(a.id === shown.chosen))
-    : shown.options;
+  const st = status(shown);
+  const open = current && (st === "pending" || st === "sent");
+  // A new round takes the blocked tasks over, so the newest round says which tasks wait.
+  const blocks = current ? (latest.blocks ?? []) : [];
+  const best = shown.options.find((o) => o.recommended);
+  const chosen = shown.options.find((o) => o.id === shown.chosen);
+  const free = shown.options.length === 0;
   const anything = shown.options.some((o) => o.starred || o.note.trim()) || commentBox.value.trim() !== "";
+  const who = roleName(asker(shown));
   return (
     <article className="decision-page">
-      <nav className="crumbs">
-        <button className="link" onClick={() => navigate({ to: "/p/$projectId/$tab", params: { projectId: String(project), tab: "decisions" } })}>
-          ← {t("decisions.back")}
-        </button>
-        {latest.group_title && <span className="muted"> · {latest.group_title}</span>}
-      </nav>
-      <div className="decision-card-head">
-        <Who d={latest} />
-        <span className="chip kind">
-          {KIND_MARK[latest.kind] ?? "◆"} {tx(`decisions.kind.${latest.kind}`)}
-        </span>
-      </div>
-      <header className="decision-head">
-        <h2>{latest.title}</h2>
-        <span className={`chip ${status(latest) === "decided" ? "ok" : ""}`}>
-          {status(latest) === "decided"
-            ? t("decisions.decided")
-            : status(latest) === "sent"
-              ? t("decisions.waitingFeedback")
-              : t("decisions.pending")}
-        </span>
+      <Link className="crumbs link-btn" to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "decisions" }}>
+        <Icon name="back" size={16} /> {t("decisions.back")}
+      </Link>
+      <header className="decision-hero">
+        <Who d={shown} size={30} />
+        <h2>{shown.title}</h2>
+        {shown.summary && <p className="lead-line">{shown.summary}</p>}
+        <div className="hero-facts">
+          {blocks.map((b) => (
+            <Link key={b.task_id} className="chip warn" to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "board" }}>
+              <Icon name="pause" /> {fmt("decisions.holdsTask", { id: b.task_id, title: b.title })}
+            </Link>
+          ))}
+          {st === "decided" && chosen && (
+            <span className="chip ok">
+              <Icon name="check" /> {fmt("decisions.youChose", { label: chosen.label })}
+            </span>
+          )}
+          {st === "taken" && chosen && (
+            <span className="chip info">
+              <Icon name="check" /> {fmt("decisions.teamChose", { label: chosen.label })}
+            </span>
+          )}
+        </div>
+        {shown.context && shown.context !== shown.title && (
+          <Details label={t("decisions.context")}>
+            <p className="pre">{shown.context}</p>
+          </Details>
+        )}
       </header>
-      <BlocksTasks project={project} blocks={latest.blocks ?? []} />
       {chain.length > 1 && (
-        <div className="rounds" role="tablist">
+        <div className="rounds segmented" role="tablist">
           {chain.map((d) => (
             <button
               key={d.id}
               role="tab"
               aria-selected={d.id === shown.id}
-              className={`pill ${d.id === shown.id ? "on" : ""}`}
+              className={d.id === shown.id ? "on" : ""}
               onClick={() => setShownId(d.id)}
             >
               {fmt("decisions.round", { n: d.round })}
-              {d.id === latest.id && ` · ${t("decisions.current")}`}
             </button>
           ))}
         </div>
       )}
       {!current && <p className="hint">{t("decisions.past")}</p>}
-      {shown.context && <p className="pre context">{shown.context}</p>}
-      {editable && <p className="hint">{t("decisions.hint")}</p>}
-      <div className="option-grid">
-        {options.map((o) => (
-          <OptionCard
-            key={o.id}
-            project={project}
-            o={o}
-            chosen={shown.chosen === o.id}
-            editable={editable}
-            onChoose={() => choose.mutate(o.id)}
-            busy={choose.isPending}
-          />
-        ))}
-      </div>
-      {current && !decided ? (
-        <section className="card feedback">
-          <label htmlFor={`comment-${latest.id}`}>{t("decisions.comment")}</label>
-          <textarea
-            id={`comment-${latest.id}`}
-            value={commentBox.value}
-            onChange={(e) => commentBox.change(e.target.value)}
-            onBlur={commentBox.flush}
-            placeholder={t("decisions.commentPlaceholder")}
-            rows={3}
-          />
-          <div className="actions">
-            {latest.feedback_sent_at && <span className="hint">{t("decisions.sent")}</span>}
-            <button
-              className="primary"
-              disabled={!anything || feedback.isPending}
-              onClick={() => {
-                commentBox.flush();
-                feedback.mutate();
-              }}
-            >
-              {t("decisions.again")}
-            </button>
+      {best && open && (
+        <div className="verdict">
+          <Icon name="star" size={18} />
+          <div>
+            <strong>{fmt("decisions.recommends", { who, label: best.label })}</strong>
+            {shown.recommendation && <p>{shown.recommendation}</p>}
           </div>
-        </section>
-      ) : (
-        shown.comment && (
-          <section className="card feedback">
-            <strong>{t("decisions.comment")}</strong>
+        </div>
+      )}
+      {!free && (
+        <div className="option-grid">
+          {shown.options.map((o) => (
+            <OptionCard
+              key={o.id}
+              project={project}
+              o={o}
+              chosen={shown.chosen === o.id}
+              open={open}
+              revisable={current && !open}
+              onChoose={() => choose.mutate(o.id)}
+              busy={choose.isPending}
+            />
+          ))}
+        </div>
+      )}
+      {current && (open || shown.comment) && (
+        <section className="card feedback">
+          <label htmlFor={`comment-${latest.id}`}>
+            {free ? fmt("decisions.yourAnswer", { who }) : t("decisions.comment")}
+          </label>
+          {open ? (
+            <>
+              <textarea
+                id={`comment-${latest.id}`}
+                value={commentBox.value}
+                onChange={(e) => commentBox.change(e.target.value)}
+                onBlur={commentBox.flush}
+                placeholder={free ? t("decisions.answerPlaceholder") : t("decisions.commentPlaceholder")}
+                rows={free ? 5 : 3}
+              />
+              <div className="actions">
+                {latest.feedback_sent_at && <span className="hint">{t("decisions.sent")}</span>}
+                <button
+                  className={free ? "primary" : ""}
+                  disabled={!anything || feedback.isPending}
+                  onClick={() => {
+                    commentBox.flush();
+                    feedback.mutate();
+                  }}
+                >
+                  <Icon name="send" size={16} />
+                  {free || blocks.length > 0 ? fmt("decisions.sendTo", { who }) : t("decisions.again")}
+                </button>
+              </div>
+            </>
+          ) : (
             <p className="pre">{shown.comment}</p>
-          </section>
-        )
+          )}
+        </section>
       )}
     </article>
   );
@@ -345,13 +458,16 @@ export function DecisionPage({ project, id }: { project: number; id: number }) {
 
 function OptionCard(props: {
   project: number;
-  o: Decision["options"][number];
+  o: DecisionOption;
   chosen: boolean;
-  editable: boolean;
+  /** Still to decide: the owner can star, note and choose. */
+  open: boolean;
+  /** Settled, but the owner may still pick another. */
+  revisable: boolean;
   busy: boolean;
   onChoose: () => void;
 }) {
-  const { project, o, chosen, editable } = props;
+  const { project, o, chosen, open } = props;
   const client = useQueryClient();
   const patch = useMutation({
     mutationFn: (p: { starred?: boolean; note?: string }) => api.patchOption(o.id, p),
@@ -365,42 +481,58 @@ function OptionCard(props: {
   });
   const note = useAutosave(o.note, (v) => patch.mutate({ note: v }));
   const [writing, setWriting] = useState(false);
+  const pros = points(o.pros);
+  const cons = points(o.cons);
   return (
-    <div className={`card option-card ${chosen ? "chosen" : ""} ${o.starred ? "starred" : ""}`}>
+    <div className={`card option-card ${chosen ? "chosen" : ""} ${o.recommended ? "recommended" : ""}`}>
       {o.media && <img src={api.mediaUrl(project, o.media)} alt={o.label} loading="lazy" />}
       <div className="option-head">
         <strong>{o.label}</strong>
+        {o.recommended && <span className="chip info">{t("decisions.recommended")}</span>}
         {chosen && <span className="chip ok">{t("decisions.chosen")}</span>}
-        {editable ? (
+        {open && (
           <button
-            className={`star ${o.starred ? "on" : ""}`}
+            className={`icon star ${o.starred ? "on" : ""}`}
             aria-pressed={o.starred}
             aria-label={t("decisions.star")}
             title={t("decisions.star")}
             onClick={() => patch.mutate({ starred: !o.starred })}
           >
-            {o.starred ? "★" : "☆"}
+            <Icon name="star" />
           </button>
-        ) : (
-          o.starred && (
-            <span className="star on" aria-label={t("decisions.star")}>
-              ★
-            </span>
-          )
         )}
       </div>
-      {o.body && <p className="pre">{o.body}</p>}
-      {o.pros && (
-        <p className="pro">
-          <span>{t("decisions.pros")}:</span> {o.pros}
-        </p>
+      {o.summary && <p>{o.summary}</p>}
+      {(pros.length > 0 || cons.length > 0) && (
+        <div className="pros-cons">
+          {pros.length > 0 && (
+            <ul className="pros" aria-label={t("decisions.pros")}>
+              {pros.map((x) => (
+                <li key={x}>
+                  <Icon name="check" size={15} />
+                  {x}
+                </li>
+              ))}
+            </ul>
+          )}
+          {cons.length > 0 && (
+            <ul className="cons" aria-label={t("decisions.cons")}>
+              {cons.map((x) => (
+                <li key={x}>
+                  <Icon name="x" size={15} />
+                  {x}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       )}
-      {o.cons && (
-        <p className="con">
-          <span>{t("decisions.cons")}:</span> {o.cons}
-        </p>
+      {o.body && o.body !== o.summary && (
+        <Details label={t("decisions.moreDetail")}>
+          <p className="pre">{o.body}</p>
+        </Details>
       )}
-      {editable && (writing || note.value) ? (
+      {open && (writing || note.value) ? (
         <textarea
           className="note"
           value={note.value}
@@ -410,21 +542,27 @@ function OptionCard(props: {
             if (!note.value) setWriting(false);
           }}
           placeholder={t("decisions.notePlaceholder")}
+          aria-label={t("decisions.note")}
           rows={2}
           autoFocus={writing && !o.note}
         />
       ) : (
-        !editable && o.note && <p className="note-read">✎ {o.note}</p>
+        !open &&
+        o.note && (
+          <p className="note-read">
+            <Icon name="edit" size={14} /> {o.note}
+          </p>
+        )
       )}
-      {editable && (
+      {(open || (props.revisable && !chosen)) && (
         <div className="actions">
-          {!writing && !note.value && (
-            <button className="small" onClick={() => setWriting(true)}>
-              ✎ {t("decisions.note")}
+          {open && !writing && !note.value && (
+            <button className="small ghost" onClick={() => setWriting(true)}>
+              <Icon name="edit" size={15} /> {t("decisions.note")}
             </button>
           )}
-          <button className="small primary" disabled={props.busy} onClick={props.onChoose}>
-            {t("decisions.choose")}
+          <button className={`small ${o.recommended && open ? "primary" : ""}`} disabled={props.busy} onClick={props.onChoose}>
+            {open ? t("decisions.choose") : t("decisions.chooseInstead")}
           </button>
         </div>
       )}
