@@ -1324,7 +1324,8 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         &self,
         project: i64,
     ) -> impl Future<Output = Result<Vec<TaskRun>, sqlx::Error>> + Send;
-    /// The answer digest of the task's latest run in `role` (empty when that run had none); None before the first.
+    /// The answer digest of the task's latest answered run in `role` (empty when that run had none); None before the
+    /// first. A run that failed gave no answer, so it does not hide a repeat across it.
     fn last_digest(
         &self,
         task: i64,
@@ -1788,7 +1789,7 @@ impl PipelineStore for Sqlite {
 
     async fn last_digest(&self, task: i64, role: &str) -> Result<Option<String>, sqlx::Error> {
         sqlx::query_scalar(
-            "SELECT digest FROM runs WHERE task_id = ? AND role = ? ORDER BY id DESC LIMIT 1",
+            "SELECT digest FROM runs WHERE task_id = ? AND role = ? AND ok = 1 ORDER BY id DESC LIMIT 1",
         )
         .bind(task)
         .bind(role)
@@ -2551,42 +2552,87 @@ async fn task_notice<S: crate::api::Store>(
     }
 }
 
-async fn record<S: crate::api::Store>(
-    st: &crate::api::AppState<S>,
+/// One agent call of a task as it was launched: the model and effort its role's settings resolved to, and when it
+/// started. Its run is recorded with them whatever its end (an answer, a stall, a failure, a kill, a limit), never
+/// with what the agent's output says.
+#[derive(Debug, Clone)]
+struct Launch {
     project: i64,
     task: i64,
-    role: &str,
+    role: &'static str,
+    model: String,
+    effort: String,
+    started: i64,
+}
+
+impl Launch {
+    fn new(project: i64, task: i64, role: &'static str, model: &str, effort: &str) -> Self {
+        Self {
+            project,
+            task,
+            role,
+            model: model.to_owned(),
+            effort: effort.to_owned(),
+            started: now_ms(),
+        }
+    }
+}
+
+/// What a run came to, for its row: its outcome (empty when it was not judged), its note and its answer's digest.
+#[derive(Debug, Default)]
+struct Ending {
+    outcome: String,
+    note: String,
+    digest: String,
+}
+
+/// Record a call's run with what it was launched with; `env` holds what the call gave (empty when it gave nothing).
+async fn record<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    l: &Launch,
     env: &Envelope,
     ok: bool,
-    judged: Option<(&detect::Finding, &str)>,
+    end: Ending,
 ) {
-    let (outcome, note, digest) = match judged {
-        Some((f, digest)) => (
-            f.outcome.as_str().to_owned(),
-            f.reason.clone(),
-            digest.to_owned(),
-        ),
-        None => Default::default(),
-    };
-    st.record_run(Run {
-        project_id: project,
-        task_id: Some(task),
-        role: role.into(),
+    let now = now_ms();
+    let run = Run {
+        project_id: l.project,
+        task_id: Some(l.task),
+        role: l.role.into(),
         provider: "claude-code".into(),
-        model: env.model.clone(),
-        effort: env.effort.clone(),
+        model: if l.model.is_empty() {
+            env.model.clone()
+        } else {
+            l.model.clone()
+        },
+        effort: l.effort.clone(),
         tokens_in: env.tokens_in,
         tokens_out: env.tokens_out,
         tokens_cache: env.tokens_cache,
         cost_usd: env.cost_usd,
-        duration_ms: env.duration_ms,
+        duration_ms: if env.duration_ms > 0 {
+            env.duration_ms
+        } else {
+            (now - l.started).max(0)
+        },
         ok,
-        note,
-        started_at: now_ms() - env.duration_ms,
-        outcome,
-        digest,
-    })
-    .await;
+        note: end.note,
+        started_at: l.started,
+        outcome: end.outcome,
+        digest: end.digest,
+    };
+    st.record_run(run).await;
+}
+
+/// The note of a run that ended in an error other than a stall, short enough for the task's history.
+fn error_note(e: &CallError) -> String {
+    let text = match e {
+        CallError::Limit(t) => format!("limit: {t}"),
+        CallError::NotInstalled => "the Claude CLI is not installed".to_owned(),
+        CallError::LostSession => "lost session".to_owned(),
+        CallError::Failed(t) | CallError::Stalled(t) => t.clone(),
+    };
+    text.trim().chars().take(300).collect()
 }
 
 /// What a run of a judged role (architect, builder, reviewer, final reviewer) gave, for [`judge`].
@@ -2604,12 +2650,11 @@ struct Answer<'a> {
 /// decides what a flagged run leads to.
 async fn judge<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
-    project: i64,
-    task: i64,
-    role: &str,
+    l: &Launch,
     env: &Envelope,
     a: Answer<'_>,
 ) -> detect::Finding {
+    let (task, role) = (l.task, l.role);
     let digest = detect::digest(&a.gist);
     let previous = st.store.last_digest(task, role).await.ok().flatten();
     let evidence = detect::Evidence {
@@ -2625,7 +2670,12 @@ async fn judge<S: crate::api::Store>(
     };
     let found = detect::classify(role, &evidence);
     flag(task, role, &found);
-    record(st, project, task, role, env, true, Some((&found, &digest))).await;
+    let end = Ending {
+        outcome: found.outcome.as_str().to_owned(),
+        note: found.reason.clone(),
+        digest,
+    };
+    record(st, l, env, true, end).await;
     found
 }
 
@@ -2956,6 +3006,13 @@ async fn coach<S: crate::api::Store>(
             (true, false) => format!("{} ({}, failed)", r.role, r.model),
         })
         .collect();
+    let launch = Launch::new(
+        p.id,
+        task.id,
+        "coach",
+        setting(&eff, "coach.model").as_str().unwrap_or("sonnet"),
+        &crate::settings::effort_flag(&setting(&eff, "coach.effort")),
+    );
     let out = st
         .pipeline
         .worker
@@ -2967,16 +3024,22 @@ async fn coach<S: crate::api::Store>(
             runs,
             lessons: active_lessons(st, p.id).await,
             cwd,
-            model: setting(&eff, "coach.model")
-                .as_str()
-                .unwrap_or("sonnet")
-                .to_owned(),
-            effort: crate::settings::effort_flag(&setting(&eff, "coach.effort")),
+            model: launch.model.clone(),
+            effort: launch.effort.clone(),
         })
         .await;
+    if let Err(e) = &out
+        && !matches!(e, CallError::NotInstalled)
+    {
+        let end = Ending {
+            note: error_note(e),
+            ..Default::default()
+        };
+        record(st, &launch, &Envelope::default(), false, end).await;
+    }
     match out {
         Ok(o) => {
-            record(st, p.id, task.id, "coach", &o.env, true, None).await;
+            record(st, &launch, &o.env, true, Ending::default()).await;
             let texts: Vec<String> = o
                 .lessons
                 .into_iter()
@@ -3130,6 +3193,13 @@ async fn product_review<S: crate::api::Store>(
     patch(st, task.id, stage("reviewing_product")).await;
     let manual = input.mode == "manual";
     let out = loop {
+        let launch = Launch::new(
+            project,
+            task.id,
+            "product_head",
+            &input.model,
+            &input.effort,
+        );
         let out = st.pipeline.worker.product(input.clone()).await;
         let found = match out {
             Ok(o) => {
@@ -3141,13 +3211,11 @@ async fn product_review<S: crate::api::Store>(
                     diff: None,
                     asked: !o.needs_user.is_empty(),
                 };
-                let found = judge(st, project, task.id, "product_head", &o.env, answer).await;
+                let found = judge(st, &launch, &o.env, answer).await;
                 (o, found)
             }
             Err(e) => {
-                input.retry = Some(
-                    failure(st, project, task.id, "product_head", Some(&mut *round), e).await?,
-                );
+                input.retry = Some(failure(st, &launch, Some(&mut *round), e).await?);
                 continue;
             }
         };
@@ -3373,6 +3441,13 @@ async fn work<S: crate::api::Store>(
         patch(st, task.id, stage("planning")).await;
         let mut retry = None;
         let planned = loop {
+            let launch = Launch::new(
+                p.id,
+                task.id,
+                "architect",
+                &model("architect.model"),
+                &effort("architect.effort"),
+            );
             let planned = st
                 .pipeline
                 .worker
@@ -3382,8 +3457,8 @@ async fn work<S: crate::api::Store>(
                     preferences: preferences.clone(),
                     may_choose,
                     cwd: cwd.clone(),
-                    model: model("architect.model"),
-                    effort: effort("architect.effort"),
+                    model: launch.model.clone(),
+                    effort: launch.effort.clone(),
                     lessons: lessons.clone(),
                     retry: retry.take(),
                 })
@@ -3397,11 +3472,11 @@ async fn work<S: crate::api::Store>(
                         diff: None,
                         asked: !o.needs_user.is_empty(),
                     };
-                    let found = judge(st, p.id, task.id, "architect", &o.env, answer).await;
+                    let found = judge(st, &launch, &o.env, answer).await;
                     (o, found)
                 }
                 Err(e) => {
-                    let note = failure(st, p.id, task.id, "architect", Some(&mut round), e).await?;
+                    let note = failure(st, &launch, Some(&mut round), e).await?;
                     retry = Some(note);
                     continue;
                 }
@@ -3437,6 +3512,13 @@ async fn work<S: crate::api::Store>(
     // The briefer condenses the objective and the plan into the builder's brief, once, for what is not small.
     if task.size != "small" && task.brief.is_empty() && on("briefer.enabled") {
         patch(st, task.id, stage("briefing")).await;
+        let launch = Launch::new(
+            p.id,
+            task.id,
+            "briefer",
+            &model("briefer.model"),
+            &effort("briefer.effort"),
+        );
         let briefed = st
             .pipeline
             .worker
@@ -3446,18 +3528,18 @@ async fn work<S: crate::api::Store>(
                 preferences: preferences.clone(),
                 lessons: lessons.clone(),
                 cwd: cwd.clone(),
-                model: model("briefer.model"),
-                effort: effort("briefer.effort"),
+                model: launch.model.clone(),
+                effort: launch.effort.clone(),
             })
             .await;
         let briefed = match briefed {
             Ok(o) => {
-                record(st, p.id, task.id, "briefer", &o.env, true, None).await;
+                record(st, &launch, &o.env, true, Ending::default()).await;
                 o
             }
             Err(e) => {
                 // The brief has no room for a retry note: a stalled briefer blocks.
-                return Err(failure(st, p.id, task.id, "briefer", None, e)
+                return Err(failure(st, &launch, None, e)
                     .await
                     .err()
                     .unwrap_or(Stop::Blocked("the briefer failed".into())));
@@ -3502,6 +3584,13 @@ async fn work<S: crate::api::Store>(
         .await;
         // Asked each round: the first builder run after the restart ends it, so a retry does not repeat it.
         let resumed = st.store.resumed_since_build(task.id).await.unwrap_or(false);
+        let launch = Launch::new(
+            p.id,
+            task.id,
+            "builder",
+            &model("builder.model"),
+            &effort("builder.effort"),
+        );
         let built = st
             .pipeline
             .worker
@@ -3512,8 +3601,8 @@ async fn work<S: crate::api::Store>(
                 findings,
                 cwd: cwd.clone(),
                 git,
-                model: model("builder.model"),
-                effort: effort("builder.effort"),
+                model: launch.model.clone(),
+                effort: launch.effort.clone(),
                 installs: installs.clone(),
                 plan: task.plan.clone(),
                 brief: task.brief.clone(),
@@ -3537,11 +3626,11 @@ async fn work<S: crate::api::Store>(
                     diff: change.as_deref(),
                     asked: !b.needs_user.is_empty(),
                 };
-                let found = judge(st, p.id, task.id, "builder", &b.env, answer).await;
+                let found = judge(st, &launch, &b.env, answer).await;
                 (b, found)
             }
             Err(e) => {
-                retry = Some(failure(st, p.id, task.id, "builder", Some(&mut round), e).await?);
+                retry = Some(failure(st, &launch, Some(&mut round), e).await?);
                 continue;
             }
         };
@@ -3680,6 +3769,13 @@ async fn work<S: crate::api::Store>(
             let review_round = round;
             let mut retry = None;
             let review = loop {
+                let launch = Launch::new(
+                    p.id,
+                    task.id,
+                    "reviewer",
+                    &model("reviewer.model"),
+                    &effort("reviewer.effort"),
+                );
                 let review = st
                     .pipeline
                     .worker
@@ -3688,8 +3784,8 @@ async fn work<S: crate::api::Store>(
                         diff: diff.clone(),
                         build: built.clone(),
                         cwd: cwd.clone(),
-                        model: model("reviewer.model"),
-                        effort: effort("reviewer.effort"),
+                        model: launch.model.clone(),
+                        effort: launch.effort.clone(),
                         round: review_round,
                         retry: retry.take(),
                     })
@@ -3702,12 +3798,11 @@ async fn work<S: crate::api::Store>(
                             diff: None,
                             asked: false,
                         };
-                        let found = judge(st, p.id, task.id, "reviewer", &r.env, answer).await;
+                        let found = judge(st, &launch, &r.env, answer).await;
                         (r, found)
                     }
                     Err(e) => {
-                        let note =
-                            failure(st, p.id, task.id, "reviewer", Some(&mut round), e).await?;
+                        let note = failure(st, &launch, Some(&mut round), e).await?;
                         retry = Some(note);
                         continue;
                     }
@@ -3755,6 +3850,13 @@ async fn work<S: crate::api::Store>(
                 patch(st, task.id, stage("final_review")).await;
                 let mut retry = None;
                 let last = loop {
+                    let launch = Launch::new(
+                        p.id,
+                        task.id,
+                        "final_reviewer",
+                        &model("final_reviewer.model"),
+                        &effort("final_reviewer.effort"),
+                    );
                     let last = st
                         .pipeline
                         .worker
@@ -3763,8 +3865,8 @@ async fn work<S: crate::api::Store>(
                             diff: diff.clone(),
                             build: built.clone(),
                             cwd: cwd.clone(),
-                            model: model("final_reviewer.model"),
-                            effort: effort("final_reviewer.effort"),
+                            model: launch.model.clone(),
+                            effort: launch.effort.clone(),
                             round: review_round,
                             retry: retry.take(),
                         })
@@ -3777,14 +3879,11 @@ async fn work<S: crate::api::Store>(
                                 diff: None,
                                 asked: false,
                             };
-                            let found =
-                                judge(st, p.id, task.id, "final_reviewer", &r.env, answer).await;
+                            let found = judge(st, &launch, &r.env, answer).await;
                             (r, found)
                         }
                         Err(e) => {
-                            let note =
-                                failure(st, p.id, task.id, "final_reviewer", Some(&mut round), e)
-                                    .await?;
+                            let note = failure(st, &launch, Some(&mut round), e).await?;
                             retry = Some(note);
                             continue;
                         }
@@ -3905,35 +4004,52 @@ async fn git_commit(wt: &Path, msg: &str) -> Result<(), String> {
     r.map(|_| ())
 }
 
-/// What a failed call leads to: Ok with the note to call again with, or the stop. A stalled call leaves a run in
-/// the task's history with its reason, its process tree is killed, and then it is rerouted like any flagged run
-/// when `round` is given (roles whose prompt can carry the reason); without it, it blocks.
+/// What a failed call leads to: Ok with the note to call again with, or the stop. Every call that was started leaves
+/// a failed run in the task's history with its reason and what it was launched with. A stalled call's process tree is
+/// killed, and then it is rerouted like any flagged run when `round` is given (roles whose prompt can carry the
+/// reason); without it, it blocks.
 async fn failure<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
-    project: i64,
-    task: i64,
-    role: &str,
+    l: &Launch,
     round: Option<&mut i64>,
     e: CallError,
 ) -> Result<String, Stop> {
+    let (project, task, role) = (l.project, l.task, l.role);
     let mut stalled = None;
-    if let CallError::Stalled(why) = &e {
-        let found = detect::classify(
-            role,
-            &detect::Evidence {
-                stalled: Some(why),
-                ..Default::default()
-            },
-        );
-        flag(task, role, &found);
-        let env = Envelope::default();
-        record(st, project, task, role, &env, false, Some((&found, ""))).await;
-        // Nothing of the stalled attempt may live on into the next one.
-        claude::kill_one(&st.pipeline.procs, task);
-        if let Ok(mut procs) = st.pipeline.procs.lock() {
-            procs.remove(&task);
+    let nothing = Envelope::default();
+    match &e {
+        CallError::Stalled(why) => {
+            let found = detect::classify(
+                role,
+                &detect::Evidence {
+                    stalled: Some(why),
+                    ..Default::default()
+                },
+            );
+            flag(task, role, &found);
+            let end = Ending {
+                outcome: found.outcome.as_str().to_owned(),
+                note: found.reason.clone(),
+                digest: String::new(),
+            };
+            record(st, l, &nothing, false, end).await;
+            // Nothing of the stalled attempt may live on into the next one.
+            claude::kill_one(&st.pipeline.procs, task);
+            if let Ok(mut procs) = st.pipeline.procs.lock() {
+                procs.remove(&task);
+            }
+            stalled = Some(found);
         }
-        stalled = Some(found);
+        // No call was started: there is no run to record.
+        CallError::NotInstalled => {}
+        // A failed, killed or refused call, or one cut by a limit, is a run too, with what it was launched with.
+        other => {
+            let end = Ending {
+                note: error_note(other),
+                ..Default::default()
+            };
+            record(st, l, &nothing, false, end).await;
+        }
     }
     if let Some(stop) = halt(st, project, task).await {
         return Err(stop);
@@ -7512,7 +7628,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_limit_mid_build_pauses_the_task_with_its_history_and_is_no_failure() {
+    async fn a_limit_mid_build_pauses_the_task_with_its_history_and_blocks_nothing() {
         let cut = Cut::default();
         let secs = reset_in(2);
         cut.hit(Some(secs));
@@ -7536,18 +7652,18 @@ mod tests {
                 ev("interrupted", "limit while building")
             ]
         );
-        // Not a failure: no round spent, no failed run, no outcome, nothing blocked.
+        // Nothing blocks: no round spent, no outcome. The cut call is one unfinished run, with what it was launched
+        // with and the limit as its note, and no judged outcome a later run could count.
         assert_eq!(task.review_round, round);
         assert_eq!(task.outcome, "");
+        let runs = st.store.task_runs(p).await.unwrap();
+        assert_eq!(runs.len(), 1);
+        let r = &runs[0];
         assert_eq!(
-            count(
-                &st,
-                "SELECT count(*) FROM runs WHERE task_id = ? AND (ok = 0 OR outcome NOT IN ('', 'ok'))",
-                t
-            )
-            .await,
-            0
+            (r.role.as_str(), r.model.as_str(), r.ok, r.outcome.as_str()),
+            ("builder", "sonnet", false, "")
         );
+        assert!(r.note.starts_with("limit: "), "{}", r.note);
         assert!(task_notices(&st, t).await.is_empty(), "no task_blocked");
         assert_eq!(
             notices_of(&st, p, "limit|").await,
@@ -7791,5 +7907,228 @@ mod tests {
         cut_by_cap(&st, p, a, &over(66.0, 60_000)).await;
         assert_eq!(notices_of(&st, p, "task_cap|").await.len(), 2);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- what every run is recorded with ----
+
+    /// Each role's model and effort as the project's settings give them, all different from what an agent's output
+    /// says (`test`, or nothing).
+    const LAUNCHED: &[(&str, &str, &str)] = &[
+        ("product_head", "m-product", "low"),
+        ("architect", "m-architect", "medium"),
+        ("briefer", "m-briefer", "high"),
+        ("builder", "m-builder", "xhigh"),
+        ("reviewer", "m-reviewer", "max"),
+        ("final_reviewer", "m-final", "low"),
+        ("coach", "m-coach", "medium"),
+    ];
+
+    async fn set_launch_settings(st: &AppState<Sqlite>, p: i64) {
+        for (role, model, effort) in LAUNCHED {
+            st.store
+                .set_setting(Some(p), &format!("{role}.model"), Some(&json!(model)))
+                .await
+                .unwrap();
+            st.store
+                .set_setting(Some(p), &format!("{role}.effort"), Some(&json!(effort)))
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Every run of the project is stored with its role's launch model and effort.
+    fn assert_launched(runs: &[TaskRun]) {
+        assert!(!runs.is_empty());
+        for r in runs {
+            let (_, model, effort) = LAUNCHED
+                .iter()
+                .find(|(role, _, _)| *role == r.role)
+                .unwrap_or_else(|| panic!("unexpected role {}", r.role));
+            assert_eq!(
+                (r.model.as_str(), r.effort.as_str()),
+                (*model, *effort),
+                "{} run ({}, ok {})",
+                r.role,
+                r.note,
+                r.ok
+            );
+        }
+    }
+
+    /// The project's runs once `ready` says they are all there (a coach runs after the task is done).
+    async fn runs_when(
+        st: &AppState<Sqlite>,
+        p: i64,
+        ready: impl Fn(&[TaskRun]) -> bool,
+    ) -> Vec<TaskRun> {
+        for _ in 0..100 {
+            let runs = st.store.task_runs(p).await.unwrap();
+            if ready(&runs) {
+                return runs;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        st.store.task_runs(p).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_stalled_run_keeps_the_model_and_effort_it_was_launched_with() {
+        let worker = Scripted::new(
+            Box::new(|_, _| {
+                Err(CallError::Stalled(
+                    "the Claude CLI gave no output for 900 s".into(),
+                ))
+            }),
+            Box::new(|_, _| unreachable!()),
+        );
+        let (st, _repo, p, t, dir) = setup("launch-stalled", worker, "small").await;
+        set_launch_settings(&st, p).await;
+        assert_eq!(settle(&st, t).await.state, "blocked");
+        let runs = st.store.task_runs(p).await.unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|r| !r.ok && r.outcome == "stalled"));
+        assert_launched(&runs);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_failed_run_is_recorded_with_the_model_and_effort_it_was_launched_with() {
+        let worker = Scripted::new(
+            Box::new(|_, _| Err(CallError::Failed("the CLI crashed".into()))),
+            Box::new(|_, _| unreachable!()),
+        );
+        let (st, _repo, p, t, dir) = setup("launch-failed", worker, "small").await;
+        set_launch_settings(&st, p).await;
+        assert_eq!(settle(&st, t).await.state, "blocked");
+        let runs = st.store.task_runs(p).await.unwrap();
+        assert_eq!(runs.len(), 1);
+        let r = &runs[0];
+        assert_eq!(
+            (r.role.as_str(), r.ok, r.note.as_str(), r.outcome.as_str()),
+            ("builder", false, "the CLI crashed", "")
+        );
+        assert_launched(&runs);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_run_killed_by_the_panic_button_keeps_its_model_and_effort() {
+        let mut worker = Scripted::new(
+            Box::new(|_, _| Err(CallError::Failed("killed".into()))),
+            Box::new(|_, _| unreachable!()),
+        );
+        worker.slow = true;
+        let (st, _repo, p, t, dir) = setup("launch-killed", worker, "small").await;
+        set_launch_settings(&st, p).await;
+        tick(&st).await;
+        // The panic button is pressed while the builder's call is running.
+        for _ in 0..200 {
+            if st.store.task(t).await.unwrap().unwrap().stage == "building" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic(&st).await;
+        let stopped = settle(&st, t).await;
+        assert_eq!(
+            (stopped.state.as_str(), stopped.stage.as_str()),
+            ("todo", "stopped")
+        );
+        let runs = st.store.task_runs(p).await.unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!((runs[0].role.as_str(), runs[0].ok), ("builder", false));
+        // It lasted as long as the call, though the call said nothing about its length.
+        assert!(runs[0].duration_ms >= 300, "{}", runs[0].duration_ms);
+        assert_launched(&runs);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_run_cut_by_a_limit_keeps_its_model_and_effort() {
+        let cut = Cut::default();
+        cut.hit(Some(reset_in(2)));
+        let (st, _repo, p, t, dir) = setup("launch-limit", cut.worker(), "small").await;
+        set_launch_settings(&st, p).await;
+        paused_by_tick(&st, t).await;
+        let runs = st.store.task_runs(p).await.unwrap();
+        assert_eq!(runs.len(), 1);
+        assert!(!runs[0].ok && runs[0].note.starts_with("limit: "));
+        assert_launched(&runs);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_successful_run_of_every_role_keeps_its_launch_model_not_the_agents() {
+        // The reviewer's finding gives the coach something to read; every answer names another model.
+        let worker = Scripted::new(
+            Box::new(writes_tip),
+            Box::new(|n, _| {
+                Ok(ReviewOut {
+                    approve: n == 1,
+                    findings: if n == 0 {
+                        vec![("major".into(), "round to cents".into())]
+                    } else {
+                        vec![]
+                    },
+                    summary: "ok".into(),
+                    env: Envelope {
+                        model: "test".into(),
+                        ..Default::default()
+                    },
+                })
+            }),
+        );
+        let (st, _repo, p, t, dir) = setup("launch-ok", worker, "normal").await;
+        set_launch_settings(&st, p).await;
+        assert_eq!(settle(&st, t).await.state, "done");
+        let runs = runs_when(&st, p, |runs| runs.iter().any(|r| r.role == "coach")).await;
+        let roles: std::collections::BTreeSet<&str> =
+            runs.iter().map(|r| r.role.as_str()).collect();
+        let all: std::collections::BTreeSet<&str> = LAUNCHED.iter().map(|(r, _, _)| *r).collect();
+        assert_eq!(roles, all, "every role ran");
+        assert!(runs.iter().all(|r| r.ok));
+        assert_launched(&runs);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_failed_run_of_any_role_keeps_its_launch_model() {
+        fn fail<T>() -> Result<T, CallError> {
+            Err(CallError::Failed("broke".into()))
+        }
+        for role in [
+            "product_head",
+            "architect",
+            "briefer",
+            "reviewer",
+            "final_reviewer",
+            "coach",
+        ] {
+            let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+            match role {
+                "product_head" => worker.product = Box::new(|_, _| fail()),
+                "architect" => worker.plan = Box::new(|_, _| fail()),
+                "briefer" => worker.brief = Box::new(|_, _| fail()),
+                "reviewer" => worker.review = Box::new(|_, _| fail()),
+                "final_reviewer" => worker.final_review = Box::new(|_, _| fail()),
+                _ => worker.remember = Box::new(|_, _| fail()),
+            }
+            let (st, _repo, p, t, dir) =
+                setup(&format!("launch-fail-{role}"), worker, "normal").await;
+            set_launch_settings(&st, p).await;
+            let task = settle(&st, t).await;
+            let expected = if role == "coach" { "done" } else { "blocked" };
+            assert_eq!(task.state, expected, "{role}");
+            let runs = runs_when(&st, p, |runs| runs.iter().any(|r| !r.ok)).await;
+            let failed: Vec<&TaskRun> = runs.iter().filter(|r| !r.ok).collect();
+            assert_eq!(failed.len(), 1, "{role}");
+            assert_eq!(
+                (failed[0].role.as_str(), failed[0].note.as_str()),
+                (role, "broke")
+            );
+            assert_launched(&runs);
+            st.store.pool.close().await;
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

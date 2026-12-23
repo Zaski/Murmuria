@@ -975,10 +975,11 @@ async fn lead_turn<S: Store>(
         context,
         session: st.store.lead_session(project).await.ok().flatten(),
         model: model.clone(),
-        effort,
+        effort: effort.clone(),
         preferences: preferences(&all),
         mode: mode.clone(),
     };
+    let (launched_model, launched_effort) = (model, effort);
     let started = now_ms();
     match st.lead.answer(input).await {
         Ok(out) => {
@@ -986,8 +987,9 @@ async fn lead_turn<S: Store>(
                 project_id: project,
                 role: "lead".into(),
                 provider: "claude".into(),
-                model: out.model.clone(),
-                effort: out.effort.clone(),
+                // What the lead was launched with, as every run of the pipeline is recorded.
+                model: launched_model,
+                effort: launched_effort,
                 tokens_in: out.tokens_in,
                 tokens_out: out.tokens_out,
                 tokens_cache: out.tokens_cache,
@@ -1046,7 +1048,9 @@ async fn lead_turn<S: Store>(
                 project_id: project,
                 role: "lead".into(),
                 provider: "claude".into(),
-                model,
+                model: launched_model,
+                effort: launched_effort,
+                duration_ms: (now_ms() - started).max(0),
                 ok: false,
                 note: code.chars().take(300).collect(),
                 started_at: started,
@@ -2488,6 +2492,68 @@ mod tests {
         assert_eq!(m.len(), 2);
         assert_eq!(m[1].body, "lead_failed|boom");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn every_lead_run_keeps_the_model_and_effort_it_was_launched_with() {
+        let failing = |tag: &str, error| -> (String, Arc<dyn Lead>) {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            (tag.to_owned(), Arc::new(Failing { calls, error }))
+        };
+        let leads: Vec<(String, Arc<dyn Lead>)> = vec![
+            ("ok".into(), Arc::new(Scripted)),
+            failing("failed", LeadError::Failed("boom".into())),
+            failing("stalled", LeadError::Stalled("no output for 900 s".into())),
+            failing(
+                "limit",
+                LeadError::Limit("usage limit reached|1798239599".into()),
+            ),
+        ];
+        for (tag, lead) in leads {
+            let (db, dir) = store(&format!("api-lead-launch-{tag}")).await;
+            let app = router(AppState::new(db.clone(), lead));
+            let (_, p) = call(
+                &app,
+                "POST",
+                "/api/projects",
+                Some(json!({"name": "Alpha"})),
+            )
+            .await;
+            let id = p["id"].as_i64().unwrap();
+            db.set_setting(Some(id), "lead.model", Some(&json!("m-lead")))
+                .await
+                .unwrap();
+            db.set_setting(Some(id), "lead.effort", Some(&json!("high")))
+                .await
+                .unwrap();
+            call(
+                &app,
+                "POST",
+                &format!("/api/projects/{id}/messages"),
+                Some(json!({"text": "Hola"})),
+            )
+            .await;
+            let mut runs: Vec<(String, String, bool)> = Vec::new();
+            for _ in 0..100 {
+                runs = sqlx::query_as(
+                    "SELECT model, effort, ok FROM runs WHERE project_id = ? AND role = 'lead'",
+                )
+                .bind(id)
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+                if !runs.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(
+                runs,
+                [("m-lead".to_owned(), "high".to_owned(), tag == "ok")],
+                "{tag}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]
