@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { modelName } from "./Board";
 import { lane, stageRole, switches } from "./people";
 
 describe("lane", () => {
@@ -26,5 +27,15 @@ describe("lane", () => {
   it("knows who works at the new stages", () => {
     expect(stageRole("briefing")).toBe("briefer");
     expect(stageRole("final_review")).toBe("final_reviewer");
+  });
+});
+
+
+describe("model names", () => {
+  it("reads as people say them", () => {
+    expect(modelName("claude-sonnet-5-5")).toBe("Sonnet 5.5");
+    expect(modelName("claude-opus-5-5")).toBe("Opus 5.5");
+    expect(modelName("opus")).toBe("Opus");
+    expect(modelName("gpt-4o-mini")).toBe("gpt-4o-mini");
   });
 });

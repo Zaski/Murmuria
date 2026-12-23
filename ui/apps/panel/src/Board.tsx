@@ -20,6 +20,8 @@ import {
   switches,
 } from "./people";
 import { CardControls } from "./CardControls";
+import { Details } from "./Decisions";
+import { Prose } from "./prose";
 import { dependentsOf, taskControls } from "./taskControls";
 
 type Column = TaskState | "proposed";
@@ -135,7 +137,17 @@ function Lessons({ id }: { id: number }) {
 
 /** The model and effort a run used, in words: "sonnet" or "sonnet, high effort". */
 export function brain(model: string, effort: string): string {
-  return effort ? fmt("run.brain", { model, effort: tx(`effort.word.${effort}`) }) : model;
+  const name = modelName(model);
+  return effort ? fmt("run.brain", { model: name, effort: tx(`effort.word.${effort}`) }) : name;
+}
+
+/** A model as people say it: "claude-sonnet-5-5" is "Sonnet 5.5", "opus" is "Opus"; anything else as it came. */
+export function modelName(model: string): string {
+  const m = /^(?:claude-)?([a-z]+)((?:-\d+)*)$/.exec(model.trim());
+  if (!m) return model;
+  const family = m[1].charAt(0).toUpperCase() + m[1].slice(1);
+  const version = m[2].split("-").filter(Boolean).join(".");
+  return version ? `${family} ${version}` : family;
 }
 
 /** A dependency or child chip: the other task's number, coloured by its state. */
@@ -302,7 +314,7 @@ export function TaskCard(props: { task: Task; links: Links; byId: Map<number, Ta
           <strong>{t("task.why")}:</strong> {task.outcome}
         </p>
       )}
-      {task.state === "done" && task.outcome && <p className="pre outcome">{task.outcome}</p>}
+      {task.state === "done" && task.outcome && <Summary text={task.outcome} />}
       <dl className="task-facts">
         <dt>{t("board.createdBy")}</dt>
         <dd>{roleName(task.created_by)}</dd>
@@ -313,7 +325,7 @@ export function TaskCard(props: { task: Task; links: Links; byId: Map<number, Ta
             <dt>{t("board.worked")}</dt>
             <dd className="worked">
               {[...roles].map(([r, v]) => (
-                <span key={r} className="chip">
+                <span key={r} className="chip" title={`${roleName(r)}: ${brain(v.model, v.effort)}`}>
                   <Avatar role={r as Role} size={16} /> {roleName(r)}
                   {v.n > 1 && ` ×${v.n}`}
                   <span className="faint">{brain(v.model, v.effort)}</span>
@@ -504,6 +516,24 @@ function GraphView(props: { tasks: Task[]; links: Links; byId: Map<number, Task>
           <p className="hint">{t("board.pick")}</p>
         )}
       </aside>
+    </div>
+  );
+}
+
+/** What the builder said it did: the first paragraph on the card, the rest folded away, both with their formatting. */
+function Summary({ text }: { text: string }) {
+  const all = text.trim();
+  const cut = all.search(/\n\s*\n/);
+  const head = cut < 0 ? all : all.slice(0, cut);
+  const rest = cut < 0 ? "" : all.slice(cut).trim();
+  return (
+    <div className="outcome">
+      <Prose text={head} />
+      {rest && (
+        <Details label={t("task.fullSummary")}>
+          <Prose text={rest} />
+        </Details>
+      )}
     </div>
   );
 }
