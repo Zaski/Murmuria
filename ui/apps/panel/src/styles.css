@@ -273,15 +273,21 @@
 
   /* ---- Project ----------------------------------------------------------------------------------------------- */
   .project-view { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+  /* The name and the archive button on top, the team's state under them; on a wide screen, all on one row. */
   .project-head {
-    display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem 1rem; padding: 0.9rem 1.5rem 0.75rem;
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "title archive" "strip strip";
+    align-items: center; gap: 0.6rem 1rem; padding: 0.9rem 1.5rem 0.75rem;
   }
-  .project-title { display: flex; gap: 0.75rem; align-items: center; min-width: 0; flex: 1 1 14rem; }
+  .project-head > button.icon { grid-area: archive; }
+  @media (min-width: 1440px) {
+    .project-head { grid-template-columns: minmax(0, 1fr) auto auto; grid-template-areas: "title strip archive"; }
+  }
+  .project-title { grid-area: title; display: flex; gap: 0.75rem; align-items: center; min-width: 0; }
   .project-title > div { min-width: 0; }
   .project-title .project-mark { width: 38px; height: 38px; font-size: 1rem; border-radius: 11px; flex: none; }
   .project-title h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 1.3rem; }
   .project-title p { font-size: 0.84rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .status-strip { display: flex; flex-wrap: wrap; gap: 0.5rem 0.7rem; align-items: center; }
+  .status-strip { grid-area: strip; display: flex; flex-wrap: wrap; gap: 0.5rem 0.7rem; align-items: center; min-width: 0; }
   .status-pill {
     display: inline-flex; gap: 0.45rem; align-items: center; height: 30px; padding: 0 0.7rem; border-radius: 999px;
     font-size: 0.84rem; font-weight: 600; background: var(--surface-2); border: 1px solid var(--border); text-decoration: none;
@@ -362,6 +368,23 @@
   a.button .icon-svg { width: 15px; height: 15px; }
   .tone-ask a.button { background: var(--accent); color: var(--on-accent); border-color: transparent; }
   .tone-ask a.button:hover { background: var(--accent-hover); }
+  /* ---- While you were away ------------------------------------------------------------------------------------ */
+  .away {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0.45rem 0.75rem;
+    margin: 0.6rem 1.3rem 0; padding: 0.6rem 0.6rem 0.7rem 0.9rem; border: 1px solid var(--border); border-radius: 12px;
+    background: var(--surface-2);
+  }
+  .away-title { font-weight: 600; font-size: 0.9rem; }
+  .away-items { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 0.4rem; }
+  .chip-link {
+    display: inline-flex; align-items: center; gap: 0.35rem; max-width: 100%; padding: 0.2rem 0.65rem; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--surface); font-size: 0.84rem; color: var(--text); white-space: nowrap;
+  }
+  .chip-link > span { overflow: hidden; text-overflow: ellipsis; }
+  .chip-link:hover { border-color: var(--accent); color: var(--accent-text); }
+  .chip-link.problem { color: var(--bad); }
+  @media (max-width: 700px) { .away { margin: 0.5rem 0.75rem 0; } }
+
   .link-btn { display: inline-flex; gap: 0.3rem; align-items: center; color: var(--accent-text); font-size: 0.86rem; font-weight: 600; }
   .link-btn:hover { text-decoration: underline; text-underline-offset: 3px; }
   .link-btn .icon-svg { width: 15px; height: 15px; }
@@ -746,7 +769,7 @@
     .project-head { padding: 0.65rem 1rem 0.55rem; gap: 0.5rem; }
     .project-title p { display: none; }
     .project-title h1 { font-size: 1.15rem; }
-    .status-strip { gap: 0.4rem 0.5rem; order: 2; flex-basis: 100%; }
+    .status-strip { gap: 0.4rem 0.5rem; }
     .usage-line { display: none; }
     .tabs { padding: 0 0.5rem; }
     .tab { padding: 0.6rem 0.6rem; }

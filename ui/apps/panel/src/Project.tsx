@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { api, type ProjectSummary } from "./api";
 import { ProjectMark } from "./App";
 import { Avatar } from "./Avatar";
+import { AwayDigest } from "./Away";
 import { Backlog } from "./Backlog";
 import { Board } from "./Board";
 import { capText } from "./caps";
@@ -82,6 +83,7 @@ export function ProjectView({ id, tab, decision, doc }: { id: number; tab: Tab; 
           </Link>
         ))}
       </nav>
+      <AwayDigest project={id} />
       <div className="tab-body" key={tab}>
         {tab === "chat" && <Chat id={id} />}
         {tab === "board" && <Board id={id} />}

@@ -364,6 +364,16 @@ const es = {
   "mode.manualShort": "Todo pasa por ti",
   "time.yesterday": "ayer",
   "chat.newBelow": "{n} nuevos abajo",
+  "away.title": "Mientras no estabas, desde {when}",
+  "away.done.one": "1 tarea terminada",
+  "away.done.other": "{n} tareas terminadas",
+  "away.troubled.one": "1 tarea con problemas",
+  "away.troubled.other": "{n} tareas con problemas",
+  "away.decided.one": "1 decisión tomada sin ti, para revisar",
+  "away.decided.other": "{n} decisiones tomadas sin ti, para revisar",
+  "away.report": "Informe: {title}",
+  "away.reports.other": "{n} informes nuevos",
+  "away.dismiss": "Visto",
   "msg.open": "Ir a la decisión",
   "notice.question": "{who} tiene una pregunta para ti sobre «{title}». Te la he dejado en Decisiones.",
   "notice.answered": "Respondiste a la tarea #{id} con «{label}». Sigue trabajando.",
@@ -792,6 +802,16 @@ const en: Record<Key, string> = {
   "mode.manualShort": "Everything goes through you",
   "time.yesterday": "yesterday",
   "chat.newBelow": "{n} new below",
+  "away.title": "While you were away, since {when}",
+  "away.done.one": "1 task finished",
+  "away.done.other": "{n} tasks finished",
+  "away.troubled.one": "1 task in trouble",
+  "away.troubled.other": "{n} tasks in trouble",
+  "away.decided.one": "1 decision taken without you, to review",
+  "away.decided.other": "{n} decisions taken without you, to review",
+  "away.report": "Report: {title}",
+  "away.reports.other": "{n} new reports",
+  "away.dismiss": "Seen",
   "msg.open": "Go to the decision",
   "notice.question": "{who} has a question for you about “{title}”. I left it in Decisions.",
   "notice.answered": "You answered task #{id} with “{label}”. It carries on.",
@@ -875,6 +895,11 @@ export function t(key: Key): string {
 
 export function tx(key: string): string {
   return (words as Record<string, string>)[key] ?? key;
+}
+
+/** A counted sentence: `<key>.one` for one, `<key>.other` for any other number, with {n} filled in. */
+export function count(key: string, n: number, vars: Record<string, string | number> = {}): string {
+  return fmt(`${key}.${n === 1 ? "one" : "other"}`, { ...vars, n });
 }
 
 /** A sentence with {placeholders} filled in. */
