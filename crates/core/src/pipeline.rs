@@ -1766,6 +1766,13 @@ pub async fn remove_worktree(
     } else {
         task.branch.clone()
     };
+    // Only a task's own branch is ever deleted here, whatever the database says.
+    if !branch.starts_with("task/") {
+        warnings.push(format!(
+            "The branch {branch} is not a task branch, so it was left as it is"
+        ));
+        return warnings;
+    }
     let exists = git(
         folder,
         &[
@@ -3531,9 +3538,10 @@ mod tests {
         (st, repo, p, t, dir)
     }
 
-    /// Run the scheduler until the task leaves the pipeline.
+    /// Run the scheduler until the task leaves the pipeline. Up to 30 s: with the whole suite running at once a task of
+    /// three full rounds can take well over 10 s; a quick one returns at once.
     async fn settle(st: &AppState<Sqlite>, t: i64) -> Task {
-        for _ in 0..200 {
+        for _ in 0..600 {
             tick(st).await;
             tokio::time::sleep(Duration::from_millis(50)).await;
             let task = st.store.task(t).await.unwrap().unwrap();
