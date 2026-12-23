@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { useState } from "react";
 import { api, type Graph, type Task, type TaskRun, type TaskState } from "./api";
 import { Avatar } from "./Avatar";
@@ -123,12 +124,6 @@ function TaskCard(props: { task: Task; links: Links; byId: Map<number, Task>; ar
   const refresh = () => client.invalidateQueries();
   const set = useMutation({ mutationFn: (s: TaskState) => api.setTaskState(task.id, s), onSettled: refresh });
   const approve = useMutation({ mutationFn: () => api.approveTask(task.id), onSettled: refresh });
-  const [answer, setAnswer] = useState("");
-  const reply = useMutation({
-    mutationFn: () => api.answerTask(task.id, answer.trim()),
-    onSuccess: () => setAnswer(""),
-    onSettled: refresh,
-  });
   const [open, setOpen] = useState(props.open ?? task.state === "waiting_user");
   const findings = useQuery({
     queryKey: ["findings", task.id, task.updated_at],
@@ -212,19 +207,13 @@ function TaskCard(props: { task: Task; links: Links; byId: Map<number, Task>; ar
         </div>
       )}
       {task.state === "waiting_user" && (
-        <form
-          className="answer"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (answer.trim()) reply.mutate();
-          }}
-        >
+        // The board never asks: the question is answered in the chat with Trina.
+        <div className="answer">
           <p className="question">{task.waiting_for}</p>
-          <textarea value={answer} onChange={(e) => setAnswer(e.target.value)} placeholder={t("task.answer")} rows={2} />
-          <button className="small primary" disabled={!answer.trim() || reply.isPending}>
-            {t("task.send")}
-          </button>
-        </form>
+          <Link to="/p/$projectId/$tab" params={{ projectId: String(task.project_id), tab: "chat" }} className="link-btn">
+            {t("board.answerInChat")} →
+          </Link>
+        </div>
       )}
       {hold && <p className="hint cap-hold">{capText(hold)}</p>}
       {limitUntil !== null && paused && <p className="hint">{fmt("status.limitHeld", { provider: "Claude", when: at(limitUntil) })}</p>}
