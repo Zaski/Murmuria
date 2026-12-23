@@ -29,6 +29,21 @@ pub struct Id {
     pub id: i64,
 }
 
+/// `POST /api/tasks/{id}/reject`: the task is built again, and the builder is told the owner's comment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectTask {
+    /// Required: a missing or blank comment is refused with the field `comment`.
+    #[serde(default)]
+    pub comment: String,
+}
+
+/// `POST /api/tasks/{id}/retry`: the task runs again, from the next round or, with the flag, from round 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetryTask {
+    #[serde(default)]
+    pub from_round_zero: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -52,5 +67,13 @@ mod tests {
         let e: ApiError = serde_json::from_str(json).unwrap();
         assert_eq!(e.field.as_deref(), Some("budget_usd"));
         assert_eq!(serde_json::to_string(&e).unwrap(), json);
+    }
+
+    #[test]
+    fn retry_defaults_to_the_next_round() {
+        let r: RetryTask = serde_json::from_str("{}").unwrap();
+        assert!(!r.from_round_zero);
+        let r: RetryTask = serde_json::from_str(r#"{"from_round_zero":true}"#).unwrap();
+        assert!(r.from_round_zero);
     }
 }

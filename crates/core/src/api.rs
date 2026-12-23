@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
-use murmuria_api_types::ApiError;
+use murmuria_api_types::{ApiError, RejectTask, RetryTask};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -24,8 +24,8 @@ use crate::settings;
 use crate::work::{
     BACKLOG_EFFECTS, BACKLOG_KINDS, BACKLOG_STATES, BacklogComment, BacklogDecisionError,
     BacklogEntry, BacklogPatch, ContextLabels, Decision, DecisionOption, DecisionStore, DocStore,
-    LeadTurn, Message, NewBacklog, NewComment, NewDecision, NewOption, ProjectSummary, Run,
-    TASK_STATES, Task, WorkStore,
+    LeadTurn, Message, NewBacklog, NewComment, NewDecision, NewOption, ProjectSummary, Reopened,
+    Run, TASK_STATES, Task, WorkStore,
 };
 
 /// Everything a request handler can reach.
@@ -138,6 +138,8 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
         .route("/api/projects/{id}/graph", get(project_graph::<S>))
         .route("/api/usage", get(usage_now::<S>))
         .route("/api/tasks/{id}/approve", post(approve_task::<S>))
+        .route("/api/tasks/{id}/reject", post(reject_task::<S>))
+        .route("/api/tasks/{id}/retry", post(retry_task::<S>))
         .route("/api/projects/{id}/usage", get(project_usage::<S>))
         .route(
             "/api/projects/{id}/messages",
@@ -341,6 +343,84 @@ async fn approve_task<S: Store>(
         .await
         .map_err(database)?
         .ok_or_else(|| invalid("state", "This task is not waiting for a go-ahead"))?;
+    st.emit("tasks", task.project_id, json!({"task": task}));
+    st.emit("projects", task.project_id, json!({}));
+    st.pipeline.kick();
+    Ok(Json(task))
+}
+
+/// The owner sends a task back to be built again, with a comment the builder gets as a blocking finding.
+async fn reject_task<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    body: axum::body::Bytes,
+) -> Result<Json<Task>, Failure> {
+    let r: RejectTask = parse_body(&body)?;
+    if r.comment.trim().is_empty() {
+        return Err(invalid("comment", "Say what to change"));
+    }
+    let done = st
+        .store
+        .reject_task(id, &r.comment)
+        .await
+        .map_err(database)?;
+    requeued(&st, done)
+}
+
+/// The owner runs a task again, from the next round or, with `from_round_zero`, from round 0.
+async fn retry_task<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    body: axum::body::Bytes,
+) -> Result<Json<Task>, Failure> {
+    let r: RetryTask = parse_body(&body)?;
+    let done = st
+        .store
+        .retry_task(id, r.from_round_zero)
+        .await
+        .map_err(database)?;
+    requeued(&st, done)
+}
+
+/// A JSON body, or the type's default when there is none.
+fn parse_body<T: Default + serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Failure> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body).map_err(|e| {
+        fail(
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+            &format!("The body is not valid: {e}"),
+            None,
+        )
+    })
+}
+
+/// The answer to a reject or a retry: the task as it is now, or why nothing changed.
+fn requeued<S: Store>(st: &AppState<S>, done: Reopened) -> Result<Json<Task>, Failure> {
+    let task = match done {
+        Reopened::Done(t) => *t,
+        Reopened::Missing => return Err(not_found()),
+        Reopened::Running => {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "task_running",
+                "Stop the task first, it is running",
+                None,
+            ));
+        }
+        Reopened::Proposed => {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "not_approved",
+                "This task is waiting for a go-ahead; approve it first",
+                None,
+            ));
+        }
+    };
+    // A process left over from an earlier attempt stops now (as when the state is set by hand).
+    crate::claude::kill_one(&st.pipeline.procs, task.id);
     st.emit("tasks", task.project_id, json!({"task": task}));
     st.emit("projects", task.project_id, json!({}));
     st.pipeline.kick();
@@ -2758,6 +2838,229 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    /// A new project with one task left in `state` at review round `round`.
+    async fn task_at(db: &crate::db::Sqlite, app: &Router, state: &str, round: i64) -> Task {
+        let name = format!("Project {}", db.project_summaries().await.unwrap().len());
+        let (_, p) = call(app, "POST", "/api/projects", Some(json!({"name": name}))).await;
+        let pid = p["id"].as_i64().unwrap();
+        db.record_lead_turn(LeadTurn {
+            project_id: pid,
+            reply: "Vale".into(),
+            tasks: vec![NewTask {
+                title: "Logo".into(),
+                objective: "Draw the logo".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let t = db.tasks(pid).await.unwrap().remove(0);
+        db.patch_task(
+            t.id,
+            pipeline::TaskPatch {
+                state: Some(state.into()),
+                stage: Some(state.into()),
+                outcome: Some("Not approved after 3 review rounds.".into()),
+                review_round: Some(round),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_rejected_task_goes_back_to_building_with_the_owners_comment() {
+        let (db, dir) = store("api-reject").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let t = task_at(&db, &app, "done", 1).await;
+        db.add_findings(t.id, 1, &[("minor".into(), "old note".into())])
+            .await
+            .unwrap();
+        db.close_findings(t.id, "fixed").await.unwrap();
+        let uri = format!("/api/tasks/{}/reject", t.id);
+
+        for body in [json!({"comment": "  "}), json!({})] {
+            let (status, e) = call(&app, "POST", &uri, Some(body)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                (e["code"].as_str(), e["field"].as_str()),
+                (Some("invalid"), Some("comment"))
+            );
+        }
+        assert_eq!(db.task(t.id).await.unwrap().unwrap(), t, "nothing changed");
+
+        let (status, got) = call(
+            &app,
+            "POST",
+            &uri,
+            Some(json!({"comment": " The logo must be blue \n"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (
+                &got["state"],
+                &got["stage"],
+                &got["review_round"],
+                &got["outcome"]
+            ),
+            (&json!("todo"), &json!("queued"), &json!(2), &json!(""))
+        );
+        assert_eq!(
+            db.open_findings(t.id).await.unwrap(),
+            vec![(
+                "blocking".into(),
+                "Owner's comment: The logo must be blue".into()
+            )]
+        );
+        assert_eq!(
+            db.findings_history(t.id).await.unwrap(),
+            vec![
+                (1, "minor".into(), "old note".into(), "fixed".into()),
+                (
+                    2,
+                    "blocking".into(),
+                    "Owner's comment: The logo must be blue".into(),
+                    "open".into()
+                ),
+            ]
+        );
+        let (_, open) = call(&app, "GET", &format!("/api/tasks/{}/findings", t.id), None).await;
+        assert_eq!(open[0]["text"], "Owner's comment: The logo must be blue");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_retry_goes_on_with_the_next_round_or_starts_again_from_round_zero() {
+        let (db, dir) = store("api-retry").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let max = pipeline::MAX_ROUNDS;
+        // The next round, capped so the task always gets one more pass.
+        for (from, to) in [(0, 1), (1, 2), (max - 1, max - 1), (max, max - 1)] {
+            let t = task_at(&db, &app, "blocked", from).await;
+            db.add_findings(t.id, from, &[("major".into(), "round to cents".into())])
+                .await
+                .unwrap();
+            let (status, got) =
+                call(&app, "POST", &format!("/api/tasks/{}/retry", t.id), None).await;
+            assert_eq!(status, StatusCode::OK, "{got}");
+            assert_eq!(
+                (&got["state"], &got["stage"], &got["review_round"]),
+                (&json!("todo"), &json!("queued"), &json!(to)),
+                "from round {from}"
+            );
+            assert_eq!(
+                db.open_findings(t.id).await.unwrap().len(),
+                1,
+                "the builder still sees the open findings"
+            );
+        }
+        // From round 0: the open findings are set aside.
+        let t = task_at(&db, &app, "cancelled", 2).await;
+        db.add_findings(t.id, 2, &[("major".into(), "round to cents".into())])
+            .await
+            .unwrap();
+        let (status, got) = call(
+            &app,
+            "POST",
+            &format!("/api/tasks/{}/retry", t.id),
+            Some(json!({"from_round_zero": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (&got["state"], &got["review_round"]),
+            (&json!("todo"), &json!(0))
+        );
+        assert!(db.open_findings(t.id).await.unwrap().is_empty());
+        assert_eq!(
+            db.findings_history(t.id).await.unwrap(),
+            vec![(
+                2,
+                "major".into(),
+                "round to cents".into(),
+                "deferred".into()
+            )]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn reject_and_retry_refuse_a_running_a_proposed_or_a_missing_task() {
+        let (db, dir) = store("api-reopen-refused").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let t = task_at(&db, &app, "working", 1).await;
+        db.add_findings(t.id, 1, &[("major".into(), "round to cents".into())])
+            .await
+            .unwrap();
+        let history = db.findings_history(t.id).await.unwrap();
+        let body = |path: &str| match path {
+            "reject" => json!({"comment": "Blue"}),
+            _ => json!({"from_round_zero": true}),
+        };
+        for path in ["reject", "retry"] {
+            let (status, e) = call(
+                &app,
+                "POST",
+                &format!("/api/tasks/{}/{path}", t.id),
+                Some(body(path)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{path}");
+            assert_eq!(e["code"], "task_running");
+            assert_eq!(e["error"], "Stop the task first, it is running");
+        }
+        assert_eq!(
+            db.task(t.id).await.unwrap().unwrap(),
+            t,
+            "the task is untouched"
+        );
+        assert_eq!(db.findings_history(t.id).await.unwrap(), history);
+
+        let p = db
+            .patch_task(
+                t.id,
+                pipeline::TaskPatch {
+                    state: Some("todo".into()),
+                    stage: Some("proposed".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        for path in ["reject", "retry"] {
+            let (status, e) = call(
+                &app,
+                "POST",
+                &format!("/api/tasks/{}/{path}", t.id),
+                Some(body(path)),
+            )
+            .await;
+            assert_eq!(
+                (status, e["code"].as_str()),
+                (StatusCode::CONFLICT, Some("not_approved"))
+            );
+            let (status, e) = call(
+                &app,
+                "POST",
+                &format!("/api/tasks/999/{path}"),
+                Some(body(path)),
+            )
+            .await;
+            assert_eq!(
+                (status, e["code"].as_str()),
+                (StatusCode::NOT_FOUND, Some("not_found"))
+            );
+        }
+        assert_eq!(db.task(t.id).await.unwrap().unwrap(), p);
+        assert_eq!(db.findings_history(t.id).await.unwrap(), history);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

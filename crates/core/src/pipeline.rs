@@ -3469,6 +3469,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn a_task_the_owner_rejects_is_built_again_and_the_builder_reads_the_comment() {
+        let prompts = Arc::new(Mutex::new(Vec::<(Vec<String>, String)>::new()));
+        let seen = prompts.clone();
+        let worker = Scripted::new(
+            Box::new(move |n, i| {
+                seen.lock()
+                    .unwrap()
+                    .push((i.findings.clone(), build_prompt(i)));
+                let body = if n == 0 {
+                    "puts 1\n"
+                } else {
+                    "puts \"blue\"\n"
+                };
+                std::fs::write(i.cwd.join("tip.cr"), body).unwrap();
+                Ok(built(&format!("Version {n}"), "Add the tip calculator"))
+            }),
+            Box::new(|n, _| {
+                Ok(ReviewOut {
+                    approve: true,
+                    summary: format!("Fine {n}"),
+                    ..Default::default()
+                })
+            }),
+        );
+        let (st, repo, _, t, dir) = setup("pipe-reject", worker, "normal").await;
+        let first = settle(&st, t).await;
+        assert_eq!((first.state.as_str(), first.review_round), ("done", 1));
+
+        let crate::work::Reopened::Done(back) =
+            st.store.reject_task(t, "Print it in blue").await.unwrap()
+        else {
+            panic!("the task was not sent back");
+        };
+        assert_eq!((back.state.as_str(), back.review_round), ("todo", 2));
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "done", "{}", done.outcome);
+        assert_eq!(
+            sh(&repo, &["show", &format!("{}:tip.cr", done.branch)]),
+            "puts \"blue\""
+        );
+        let prompts = prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[0].0.is_empty());
+        assert_eq!(
+            prompts[1].0,
+            vec!["[blocking] Owner's comment: Print it in blue".to_owned()]
+        );
+        let fix = prompts[1]
+            .1
+            .split_once("Fix these findings from the last review:")
+            .expect("the builder is told to fix the findings")
+            .1;
+        assert!(fix.contains("Owner's comment: Print it in blue"), "{fix}");
+        // The comment stays in the task's history, settled by the build that answered it.
+        assert!(st.store.findings_history(t).await.unwrap().contains(&(
+            2,
+            "blocking".into(),
+            "Owner's comment: Print it in blue".into(),
+            "fixed".into()
+        )));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The task's runs as (role, outcome, note), oldest first.
     async fn outcomes(st: &AppState<Sqlite>, p: i64) -> Vec<(String, String, String)> {
         st.store

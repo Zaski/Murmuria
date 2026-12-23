@@ -887,6 +887,75 @@ impl DecisionStore for Sqlite {
     }
 }
 
+/// What came of the owner sending a task back to the queue (reject or retry).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reopened {
+    /// The task is back in the queue, as it is now.
+    Done(Box<Task>),
+    /// An agent is on it: nothing changed.
+    Running,
+    /// It waits for the owner's go-ahead (manual mode): nothing changed.
+    Proposed,
+    Missing,
+}
+
+/// Put a task that is not running back in the queue, in one transaction. The change is one statement conditioned on
+/// the task not being working, so a claim that wins the race is never overwritten. The next round is capped at
+/// `MAX_ROUNDS - 1`, so the task always gets at least one more pass before the round limit.
+async fn reopen(
+    db: &Sqlite,
+    id: i64,
+    from_round_zero: bool,
+    finding: Option<&str>,
+) -> Result<Reopened, sqlx::Error> {
+    let now = now_ms();
+    let mut tx = db.pool.begin().await?;
+    let task: Option<Task> = sqlx::query_as(
+        "UPDATE tasks SET state = 'todo', stage = 'queued', outcome = '', paused_until = NULL,
+           blocked_by_decision = NULL, waiting_for = '',
+           review_round = CASE WHEN ?2 THEN 0 ELSE min(review_round + 1, ?3) END,
+           state_changed_at = ?4, updated_at = ?4
+         WHERE id = ?1 AND state <> 'working' AND stage <> 'proposed' RETURNING *",
+    )
+    .bind(id)
+    .bind(from_round_zero)
+    .bind(crate::pipeline::MAX_ROUNDS - 1)
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(task) = task else {
+        let found: Option<(String, String)> =
+            sqlx::query_as("SELECT state, stage FROM tasks WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        return Ok(match found {
+            None => Reopened::Missing,
+            Some((_, stage)) if stage == "proposed" => Reopened::Proposed,
+            Some(_) => Reopened::Running,
+        });
+    };
+    if from_round_zero {
+        sqlx::query("UPDATE findings SET state = 'deferred' WHERE task_id = ? AND state = 'open'")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if let Some(text) = finding {
+        sqlx::query(
+            "INSERT INTO findings(task_id, round, severity, text, created_at) VALUES (?, ?, 'blocking', ?, ?)",
+        )
+        .bind(id)
+        .bind(task.review_round)
+        .bind(text)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Reopened::Done(Box::new(task)))
+}
+
 pub trait WorkStore: Clone + Send + Sync + 'static {
     fn project_summaries(
         &self,
@@ -916,6 +985,20 @@ pub trait WorkStore: Clone + Send + Sync + 'static {
         id: i64,
         state: &str,
     ) -> impl Future<Output = Result<Option<Task>, sqlx::Error>> + Send;
+    /// The owner sends a task back to be built again with a comment, which becomes a blocking finding of the next
+    /// round: the builder gets it with the other open findings, and it stays in the task's findings history.
+    fn reject_task(
+        &self,
+        id: i64,
+        comment: &str,
+    ) -> impl Future<Output = Result<Reopened, sqlx::Error>> + Send;
+    /// The owner runs a task again: from the next round, keeping its open findings, or from round 0, with its open
+    /// findings closed as deferred.
+    fn retry_task(
+        &self,
+        id: i64,
+        from_round_zero: bool,
+    ) -> impl Future<Output = Result<Reopened, sqlx::Error>> + Send;
     fn backlog(
         &self,
         project: i64,
@@ -1069,6 +1152,15 @@ impl WorkStore for Sqlite {
         .bind(id)
         .fetch_optional(&self.pool)
         .await
+    }
+
+    async fn reject_task(&self, id: i64, comment: &str) -> Result<Reopened, sqlx::Error> {
+        let text = format!("Owner's comment: {}", comment.trim());
+        reopen(self, id, false, Some(&text)).await
+    }
+
+    async fn retry_task(&self, id: i64, from_round_zero: bool) -> Result<Reopened, sqlx::Error> {
+        reopen(self, id, from_round_zero, None).await
     }
 
     async fn backlog(&self, project: i64) -> Result<Vec<BacklogEntry>, sqlx::Error> {

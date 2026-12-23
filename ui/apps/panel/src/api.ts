@@ -274,6 +274,11 @@ export const api = {
   setAutorun: (id: number, autorun: boolean) => call<Project>("PATCH", `/api/projects/${id}`, { autorun }),
   setArchived: (id: number, archived: boolean) => call<Project>("PATCH", `/api/projects/${id}`, { archived }),
   approveTask: (id: number) => call<Task>("POST", `/api/tasks/${id}/approve`),
+  /** Back to building, with the owner's comment as a blocking finding. 409 `task_running` while it runs. */
+  rejectTask: (id: number, comment: string) => call<Task>("POST", `/api/tasks/${id}/reject`, { comment }),
+  /** Run again from the next round or from round 0. 409 `task_running` while it runs. */
+  retryTask: (id: number, fromRoundZero = false) =>
+    call<Task>("POST", `/api/tasks/${id}/retry`, { from_round_zero: fromRoundZero }),
   graph: (id: number) => call<Graph>("GET", `/api/projects/${id}/graph`),
   usageNow: () => call<Usage>("GET", "/api/usage"),
   panic: () => call<{ stopped: number }>("POST", "/api/panic"),
