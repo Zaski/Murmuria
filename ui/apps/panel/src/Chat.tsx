@@ -209,8 +209,9 @@ function ChatMessage({ m, project, times = 1 }: { m: Message; project: number; t
         </header>
         {code === "decision" && m.kind === "notice" ? (
           <DecisionInChat project={project} id={Number(m.body.split("|")[1])} />
-        ) : code === "task_waiting" && m.kind === "notice" ? (
-          <TaskQuestion project={project} id={Number(m.body.split("|")[1])} fallback={noticeText(m)} />
+        ) : code === "task_waiting" && m.kind === "notice" && waitingDecision(m.body) !== null ? (
+          // A task's question is a decision: it is answered as one, never as a reply to the task.
+          <DecisionInChat project={project} id={waitingDecision(m.body)!} lead={noticeText(m)} />
         ) : (
           <p className="pre">{m.kind === "text" ? m.body : noticeText(m)}</p>
         )}
@@ -219,14 +220,21 @@ function ChatMessage({ m, project, times = 1 }: { m: Message; project: number; t
   );
 }
 
+/** The decision a task's question became: `task_waiting|<task>|<title>|<decision>`; null in older notices. */
+export function waitingDecision(body: string): number | null {
+  const id = Number(body.split("|")[3]);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
 /** A decision asked in the chat: choose right here, or open it in the Decisions tab. */
-function DecisionInChat({ project, id }: { project: number; id: number }) {
+function DecisionInChat({ project, id, lead }: { project: number; id: number; lead?: string }) {
   const client = useQueryClient();
   const q = useQuery({ queryKey: ["decisions", project], queryFn: () => api.decisions(project) });
   const choose = useMutation({
     mutationFn: ({ d, o }: { d: number; o: number }) => api.choose(d, o),
     onSettled: () => {
       client.invalidateQueries({ queryKey: ["decisions", project] });
+      client.invalidateQueries({ queryKey: ["tasks", project] });
       client.invalidateQueries({ queryKey: ["projects"] });
     },
   });
@@ -234,12 +242,12 @@ function DecisionInChat({ project, id }: { project: number; id: number }) {
   // A later round replaces this one: show the latest.
   let d: Decision | undefined = all.find((x) => x.id === id);
   while (d && d.superseded) d = all.find((x) => x.previous_id === d!.id) ?? undefined;
-  if (!d) return q.isPending ? null : <p className="muted">{t("msg.decisionGone")}</p>;
+  if (!d) return q.isPending ? null : <p className="muted">{lead ?? t("msg.decisionGone")}</p>;
   const decided = d.state === "decided";
   const chosen = d.options.find((o) => o.id === d!.chosen);
   return (
     <div className="ask-card">
-      <p>{t("notice.decision")}</p>
+      <p>{lead ?? t("notice.decision")}</p>
       <strong className="ask-title">{d.title}</strong>
       {d.context && <p className="muted clamp">{d.context}</p>}
       {decided ? (
@@ -268,51 +276,6 @@ function DecisionInChat({ project, id }: { project: number; id: number }) {
           {t("msg.toDecisions")} →
         </Link>
         {!decided && <span className="muted small">{t("msg.orChat")}</span>}
-      </div>
-    </div>
-  );
-}
-
-/** A task that needs something from the owner: its question, answered right here. */
-function TaskQuestion({ project, id, fallback }: { project: number; id: number; fallback: string }) {
-  const client = useQueryClient();
-  const q = useQuery({ queryKey: ["tasks", project], queryFn: () => api.tasks(project) });
-  const [answer, setAnswer] = useState("");
-  const reply = useMutation({
-    mutationFn: () => api.answerTask(id, answer.trim()),
-    onSuccess: () => setAnswer(""),
-    onSettled: () => {
-      client.invalidateQueries({ queryKey: ["tasks", project] });
-      client.invalidateQueries({ queryKey: ["projects"] });
-    },
-  });
-  const task = q.data?.find((x) => x.id === id);
-  if (!task) return <p className="pre">{fallback}</p>;
-  const open = task.state === "waiting_user";
-  return (
-    <div className="ask-card">
-      <p>{fmt("msg.taskAsks", { id: task.id, title: task.title })}</p>
-      {task.waiting_for && <p className="pre question">{task.waiting_for}</p>}
-      {open ? (
-        <form
-          className="answer"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (answer.trim()) reply.mutate();
-          }}
-        >
-          <textarea value={answer} onChange={(e) => setAnswer(e.target.value)} placeholder={t("task.answer")} rows={2} />
-          <button className="small primary" disabled={!answer.trim() || reply.isPending}>
-            {t("msg.answer")}
-          </button>
-        </form>
-      ) : (
-        <p className="chip ok">{t("msg.answered")}</p>
-      )}
-      <div className="ask-foot">
-        <Link to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "board" }} className="link-btn">
-          {t("msg.seeBoard")} →
-        </Link>
       </div>
     </div>
   );

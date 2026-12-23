@@ -3,6 +3,7 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { api, type Decision, type DecisionKind } from "./api";
 import { Avatar } from "./Avatar";
+import { BlocksTasks } from "./blocked";
 import { ago, fmt, t, tx } from "./i18n";
 import { ROLES, type Role, roleName } from "./people";
 
@@ -124,15 +125,12 @@ export function Decisions({ id }: { id: number }) {
   );
 }
 
-/** A decision waiting for the owner: who asks, what kind, and its options at a glance. */
+/** A decision waiting for the owner: who asks, what kind, the tasks it blocks and its options at a glance. The
+ * whole card opens it; the links to the tasks it blocks sit above that. */
 function PendingCard({ project, chain }: { project: number; chain: Decision[] }) {
   const d = chain[0];
   return (
-    <Link
-      to="/p/$projectId/decisions/$decisionId"
-      params={{ projectId: String(project), decisionId: String(d.id) }}
-      className={`card decision-card ${d.weight === "blocking" ? "blocking" : ""}`}
-    >
+    <div className={`card decision-card ${d.weight === "blocking" ? "blocking" : ""}`}>
       <div className="decision-card-head">
         <Who d={d} />
         <span className="chip kind">
@@ -140,7 +138,14 @@ function PendingCard({ project, chain }: { project: number; chain: Decision[] })
         </span>
         {d.weight === "blocking" && <span className="chip bad">{t("decisions.blocking")}</span>}
       </div>
-      <strong className="decision-title">{d.title}</strong>
+      <Link
+        to="/p/$projectId/decisions/$decisionId"
+        params={{ projectId: String(project), decisionId: String(d.id) }}
+        className="decision-title card-link"
+      >
+        {d.title}
+      </Link>
+      <BlocksTasks project={project} blocks={d.blocks ?? []} />
       {d.context && <p className="muted clamp">{d.context}</p>}
       <div className="decision-card-foot">
         <span className="option-chips">
@@ -157,7 +162,7 @@ function PendingCard({ project, chain }: { project: number; chain: Decision[] })
           {ago(d.created_at)}
         </span>
       </div>
-    </Link>
+    </div>
   );
 }
 
@@ -224,7 +229,13 @@ export function DecisionPage({ project, id }: { project: number; id: number }) {
     client.invalidateQueries({ queryKey: ["decisions", project] });
     client.invalidateQueries({ queryKey: ["projects"] });
   };
-  const choose = useMutation({ mutationFn: (o: number) => api.choose(chain![0].id, o), onSettled: refresh });
+  const choose = useMutation({
+    mutationFn: (o: number) => api.choose(chain![0].id, o),
+    onSettled: () => {
+      refresh();
+      client.invalidateQueries({ queryKey: ["tasks", project] });
+    },
+  });
   const feedback = useMutation({ mutationFn: () => api.feedback(chain![0].id), onSettled: refresh });
   const comment = useMutation({ mutationFn: (c: string) => api.comment(chain![0].id, c), onSettled: refresh });
   const latest = chain?.[0];
@@ -262,6 +273,7 @@ export function DecisionPage({ project, id }: { project: number; id: number }) {
               : t("decisions.pending")}
         </span>
       </header>
+      <BlocksTasks project={project} blocks={latest.blocks ?? []} />
       {chain.length > 1 && (
         <div className="rounds" role="tablist">
           {chain.map((d) => (

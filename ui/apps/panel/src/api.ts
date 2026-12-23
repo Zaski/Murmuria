@@ -18,7 +18,9 @@ export type ProjectSummary = Project & {
   /** Held by a limit or a cap. */
   paused: number;
   working: number;
+  /** Blocked until the owner makes a decision (the decision counts among the pending ones). */
   waiting: number;
+  /** Blocked for any other reason. */
   blocked: number;
   done: number;
   pending_decisions: number;
@@ -36,7 +38,7 @@ export type Message = {
   created_at: number;
 };
 
-export type TaskState = "todo" | "working" | "waiting_user" | "blocked" | "paused" | "done" | "cancelled";
+export type TaskState = "todo" | "working" | "blocked" | "paused" | "done" | "cancelled";
 
 export type Task = {
   id: number;
@@ -49,7 +51,6 @@ export type Task = {
   state: TaskState;
   stage: string;
   review_round: number;
-  waiting_for: string;
   outcome: string;
   size: "small" | "normal" | "large";
   branch: string;
@@ -61,6 +62,8 @@ export type Task = {
   created_by: string;
   paused_until: number | null;
   pause_reason: string;
+  /** The decision the task waits for, while an agent's question blocks it. */
+  blocked_by_decision: number | null;
   created_at: number;
   updated_at: number;
   state_changed_at: number;
@@ -123,7 +126,11 @@ export type Decision = {
   created_at: number;
   updated_at: number;
   options: DecisionOption[];
+  /** The tasks blocked until this decision is made. */
+  blocks: BlockedTask[];
 };
+
+export type BlockedTask = { task_id: number; title: string };
 
 export type DecisionKind = "product" | "design" | "technical" | "process" | "cost";
 
@@ -216,7 +223,6 @@ export const api = {
   send: (id: number, text: string) => call<Message>("POST", `/api/projects/${id}/messages`, { text }),
   tasks: (id: number) => call<Task[]>("GET", `/api/projects/${id}/tasks`),
   setTaskState: (id: number, state: TaskState) => call<Task>("PATCH", `/api/tasks/${id}`, { state }),
-  answerTask: (id: number, text: string) => call<Task>("POST", `/api/tasks/${id}/answer`, { text }),
   findings: (id: number) => call<Finding[]>("GET", `/api/tasks/${id}/findings`),
   setAutorun: (id: number, autorun: boolean) => call<Project>("PATCH", `/api/projects/${id}`, { autorun }),
   setArchived: (id: number, archived: boolean) => call<Project>("PATCH", `/api/projects/${id}`, { archived }),

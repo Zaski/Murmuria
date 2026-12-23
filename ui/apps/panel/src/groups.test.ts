@@ -30,6 +30,11 @@ describe("sidebar groups", () => {
     expect(groupOf(p)).toBe("needs");
     expect(needs(p)).toBe(3);
   });
+  it("counts a task waiting for a decision once, through its decision", () => {
+    expect(needs({ ...base, pending_decisions: 1, waiting: 1 })).toBe(1);
+    expect(needs({ ...base, blocked: 1 })).toBe(1);
+    expect(groupOf({ ...base, pending_decisions: 1, waiting: 1 })).toBe("needs");
+  });
   it("tells working, queued, paused and idle apart", () => {
     expect(groupOf({ ...base, lead_busy: true })).toBe("working");
     expect(starlings({ ...base, working: 1, lead_busy: true })).toBe(2);

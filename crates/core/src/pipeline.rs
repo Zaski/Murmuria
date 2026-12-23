@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use crate::claude::{self, CallError, Envelope, Procs};
 use crate::db::{Project, Sqlite, now_ms};
 use crate::usage;
-use crate::work::{Run, Task};
+use crate::work::{NewDecision, NewOption, Run, Task, insert_decision};
 
 pub const MAX_ROUNDS: i64 = 3;
 const MAX_PARALLEL: usize = 2;
@@ -133,7 +133,84 @@ pub struct PlanOut {
     pub steps: Vec<String>,
     pub tools: Vec<PlanTool>,
     pub needs_user: String,
+    /// The choices the architect offers for its question (2 to 4).
+    pub question_options: Vec<NewOption>,
     pub env: Envelope,
+}
+
+/// What an agent asks the owner: the question and the choices it offers. It becomes a decision that blocks the
+/// task until the owner chooses.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Question {
+    pub text: String,
+    pub options: Vec<NewOption>,
+}
+
+/// The options offered when an agent gives fewer than two.
+pub const NEUTRAL_OPTIONS: [&str; 2] = [
+    "Seguir como propones",
+    "No hacerlo así (explícalo en el comentario)",
+];
+
+impl Question {
+    pub fn new(text: &str, options: &[NewOption]) -> Self {
+        let mut options: Vec<NewOption> = options
+            .iter()
+            .filter(|o| !o.label.trim().is_empty())
+            .take(4)
+            .cloned()
+            .collect();
+        if options.len() < 2 {
+            options = NEUTRAL_OPTIONS
+                .iter()
+                .map(|l| NewOption {
+                    label: (*l).into(),
+                    ..Default::default()
+                })
+                .collect();
+        }
+        Self {
+            text: text.trim().to_owned(),
+            options,
+        }
+    }
+
+    /// The decision's title: the task and the question's first line, kept short.
+    pub fn title(&self, task: i64) -> String {
+        let first = self
+            .text
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        let short: String = first.chars().take(120).collect();
+        let short = if short.len() < first.len() {
+            format!("{short}…")
+        } else {
+            short
+        };
+        format!("Tarea #{task}: {short}")
+    }
+}
+
+/// The choices an agent offers for its question, as its structured output gives them.
+fn parse_options(v: &Value) -> Vec<NewOption> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .map(|o| {
+                    let f = |k: &str| o[k].as_str().unwrap_or_default().trim().to_owned();
+                    NewOption {
+                        label: f("label"),
+                        pros: f("pros"),
+                        cons: f("cons"),
+                        ..Default::default()
+                    }
+                })
+                .filter(|o| !o.label.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The plan as readable text, the way the panel and the builder see it. Tools outside the owner's list are left
@@ -187,6 +264,8 @@ pub struct BuildOut {
     pub backlog: Vec<(String, String, String)>,
     pub summary: String,
     pub needs_user: String,
+    /// The choices the builder offers for its question (2 to 4).
+    pub question_options: Vec<NewOption>,
     pub checks: String,
     pub commit_message: String,
     pub env: Envelope,
@@ -255,7 +334,9 @@ chose and why, grounded in what the project already does. No decision for things
 - tools: the tools or languages the work needs, each with why. Follow the owner's tool preferences. outside_list is \
 true only for a tool that is not in the owner's list; you may use one only when the prompt says you may choose \
 outside the list, and then you must say why it is needed.
-- needs_user only when the plan cannot be made without a choice only the user can make; otherwise leave it empty.
+- needs_user only when the plan cannot be made without a choice only the user can make; otherwise leave it empty. \
+With a question, give 2 to 4 question_options (label, pros, cons): the answers the user can pick from. The question \
+goes to the user's Decisions panel and the task waits until they choose.
 Keep to the task: do not widen its scope. Never put secrets, personal paths or private data in the plan. Write in \
 the language of the task.";
 
@@ -267,7 +348,9 @@ commits your work after a review.
 - Follow the tool preferences you are given; when the first choice is not available, use the next one.
 - needs_user is only for when you could not finish without the user (a choice only they can make, something only \
 they can provide, a tool you may not install). If you finished, leave it empty: optional ideas, follow-ups and \
-notes such as «rewrite in Crystal once it is installed» go to backlog, never into files of the project.
+notes such as «rewrite in Crystal once it is installed» go to backlog, never into files of the project. With a \
+question, give 2 to 4 question_options (label, pros, cons): the answers the user can pick from. The question goes \
+to the user's Decisions panel and the task waits until they choose.
 - Never write secrets, tokens, personal paths or private data into files.
 - If you are given findings from a review, fix every one of them.
 - summary: what you did, in the language of the task. checks: what you ran to verify it and the result. \
@@ -302,11 +385,19 @@ specific to this project; nothing that only matters to this task, nothing alread
 An empty list is fine when there is nothing worth keeping. Never put secrets, personal paths or private data in a \
 lesson. Write in the language of the task.";
 
+/// The choices an agent offers for its question: optional, 2 to 4 when there is a question.
+fn options_schema() -> Value {
+    let text = json!({"type": "string"});
+    json!({"type": "array", "maxItems": 4, "items": {"type": "object", "additionalProperties": false,
+        "required": ["label", "pros", "cons"],
+        "properties": {"label": text, "pros": text, "cons": text}}})
+}
+
 fn plan_schema() -> Value {
     let text = json!({"type": "string"});
     json!({"type": "object", "additionalProperties": false,
         "required": ["summary", "decisions", "steps", "tools", "needs_user"],
-        "properties": {"summary": text, "needs_user": text,
+        "properties": {"summary": text, "needs_user": text, "question_options": options_schema(),
             "steps": {"type": "array", "items": text},
             "decisions": {"type": "array", "items": {"type": "object", "additionalProperties": false,
                 "required": ["title", "choice", "why"],
@@ -320,7 +411,8 @@ fn build_schema() -> Value {
     let text = json!({"type": "string"});
     json!({"type": "object", "additionalProperties": false,
         "required": ["summary", "needs_user", "checks", "commit_message", "backlog"],
-        "properties": {"summary": text, "needs_user": text, "checks": text, "commit_message": text,
+        "properties": {"summary": text, "needs_user": text, "question_options": options_schema(),
+            "checks": text, "commit_message": text,
             "backlog": {"type": "array", "items": {"type": "object", "additionalProperties": false,
                 "required": ["kind", "title", "details"],
                 "properties": {"kind": {"type": "string", "enum": ["idea", "improvement", "bug", "feature"]},
@@ -750,6 +842,7 @@ impl Worker for ClaudeWorker {
                     .filter(|t| !t.name.is_empty())
                     .collect(),
                 needs_user: s(&env.structured, "needs_user"),
+                question_options: parse_options(&env.structured["question_options"]),
                 env,
             })
         })
@@ -799,6 +892,7 @@ impl Worker for ClaudeWorker {
                     s("summary")
                 },
                 needs_user: s("needs_user"),
+                question_options: parse_options(&env.structured["question_options"]),
                 checks: s("checks"),
                 backlog: env.structured["backlog"]
                     .as_array()
@@ -960,6 +1054,21 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         id: i64,
         active: bool,
     ) -> impl Future<Output = Result<Option<Lesson>, sqlx::Error>> + Send;
+    /// An agent's question becomes a blocking decision of the task's project, and the task is blocked by it, in one
+    /// transaction. Returns the decision's id.
+    fn ask_for_task(
+        &self,
+        task: &Task,
+        asked_by: &str,
+        q: &Question,
+    ) -> impl Future<Output = Result<i64, sqlx::Error>> + Send;
+    /// The owner made a decision: the tasks it blocked go back to the queue with `answer` added to their objective.
+    /// Returns the tasks released.
+    fn release_blocked(
+        &self,
+        decision: i64,
+        answer: &str,
+    ) -> impl Future<Output = Result<Vec<Task>, sqlx::Error>> + Send;
 }
 
 /// One agent call for a task: who worked on it, with which model, and how it went. A note of `skipped` marks a
@@ -1267,6 +1376,58 @@ impl PipelineStore for Sqlite {
             .bind(id)
             .fetch_optional(&self.pool)
             .await
+    }
+
+    async fn ask_for_task(
+        &self,
+        task: &Task,
+        asked_by: &str,
+        q: &Question,
+    ) -> Result<i64, sqlx::Error> {
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
+        let d = NewDecision {
+            title: q.title(task.id),
+            options: q.options.clone(),
+            group: format!("Tarea #{} · {}", task.id, task.title.trim()),
+            context: q.text.clone(),
+            iterates: None,
+            kind: "technical".into(),
+        };
+        let id = insert_decision(&mut tx, task.project_id, &d, now).await?;
+        sqlx::query("UPDATE decisions SET weight = 'blocking', asked_by = ? WHERE id = ?")
+            .bind(asked_by)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE tasks SET state = 'blocked', stage = 'blocked', blocked_by_decision = ?1, waiting_for = '',
+               state_changed_at = CASE WHEN state = 'blocked' THEN state_changed_at ELSE ?2 END, updated_at = ?2
+             WHERE id = ?3",
+        )
+        .bind(id)
+        .bind(now)
+        .bind(task.id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    async fn release_blocked(&self, decision: i64, answer: &str) -> Result<Vec<Task>, sqlx::Error> {
+        // One statement: a task is released once, whoever else is looking.
+        sqlx::query_as(
+            "UPDATE tasks SET state = 'todo', stage = 'queued', blocked_by_decision = NULL, paused_until = NULL,
+               pause_reason = '',
+               objective = CASE WHEN trim(objective) = '' THEN ?2 ELSE objective || char(10) || char(10) || ?2 END,
+               updated_at = ?3, state_changed_at = ?3
+             WHERE state = 'blocked' AND blocked_by_decision = ?1 RETURNING *",
+        )
+        .bind(decision)
+        .bind(answer)
+        .bind(now_ms())
+        .fetch_all(&self.pool)
+        .await
     }
 }
 
@@ -1605,7 +1766,8 @@ enum Stop {
     Cap(usage::Over),
     /// The provider's own limit: the task waits until it lifts. True the first time it is seen.
     Limit(usage::ProviderLimit, bool),
-    Waiting(String),
+    /// An agent (the role) asks the owner: the task is blocked by a decision until they choose.
+    Waiting(&'static str, Question),
     Blocked(String),
     Pause(&'static str),
     Stopped,
@@ -1752,19 +1914,31 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
             // The task is done whatever the coach does: its errors stay inside.
             coach(st, p, done.unwrap_or(task), summary, cwd).await;
         }
-        Err(Stop::Waiting(q)) => {
-            patch(
-                st,
-                id,
-                TaskPatch {
-                    state: Some("waiting_user".into()),
-                    stage: Some("waiting".into()),
-                    waiting_for: Some(q),
-                    ..Default::default()
-                },
-            )
-            .await;
-            notice(st, p.id, format!("task_waiting|{id}|{title}")).await;
+        Err(Stop::Waiting(role, q)) => {
+            crate::steps::note(format!("task {id}: blocked by a question of the {role}"));
+            match st.store.ask_for_task(&task, role, &q).await {
+                Ok(decision) => {
+                    for kind in ["tasks", "decisions", "projects"] {
+                        st.emit(kind, p.id, json!({}));
+                    }
+                    notice(st, p.id, format!("task_waiting|{id}|{title}|{decision}")).await;
+                }
+                // The question could not be stored: the task is blocked with it as the reason, so it is not lost.
+                Err(e) => {
+                    patch(
+                        st,
+                        id,
+                        TaskPatch {
+                            state: Some("blocked".into()),
+                            stage: Some("blocked".into()),
+                            outcome: Some(format!("{} ({e})", q.text)),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                    notice(st, p.id, format!("task_blocked|{id}|{title}")).await;
+                }
+            }
         }
         Err(Stop::Blocked(why)) => {
             patch(
@@ -2028,7 +2202,10 @@ async fn work<S: crate::api::Store>(
             return Err(stop);
         }
         if !planned.needs_user.is_empty() {
-            return Err(Stop::Waiting(planned.needs_user));
+            return Err(Stop::Waiting(
+                "architect",
+                Question::new(&planned.needs_user, &planned.question_options),
+            ));
         }
         let text = render_plan(&planned, may_choose);
         if !text.is_empty() {
@@ -2151,7 +2328,10 @@ async fn work<S: crate::api::Store>(
             st.emit("projects", p.id, json!({}));
         }
         if !built.needs_user.is_empty() {
-            return Err(Stop::Waiting(built.needs_user));
+            return Err(Stop::Waiting(
+                "builder",
+                Question::new(&built.needs_user, &built.question_options),
+            ));
         }
         let _ = st.store.close_findings(task.id, "fixed").await;
         // Deterministic checks first: they cost nothing.
@@ -2391,7 +2571,7 @@ mod tests {
     use crate::db::tests::store;
     use crate::db::{NewProject, ProjectStore};
     use crate::lead::{Lead, LeadFuture, LeadInput};
-    use crate::work::{LeadTurn, NewTask, WorkStore};
+    use crate::work::{DecisionStore, LeadTurn, NewTask, WorkStore};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn task(title: &str) -> Task {
@@ -2869,20 +3049,189 @@ mod tests {
                 })
             }),
         );
-        worker.plan = Box::new(|n, _| {
+        worker.plan = Box::new(|n, i| {
             let mut p = planned("Plan");
             if n == 0 {
                 p.needs_user = "SQLite or files?".into();
+                p.question_options = vec![
+                    NewOption {
+                        label: "SQLite".into(),
+                        pros: "queries".into(),
+                        ..Default::default()
+                    },
+                    NewOption {
+                        label: "Files".into(),
+                        cons: "no queries".into(),
+                        ..Default::default()
+                    },
+                ];
+            } else {
+                assert!(i.task.objective.contains("The owner decided: SQLite"));
             }
             Ok(p)
         });
-        let (st, _, _, t, dir) = setup("pipe-arch-ask", worker, "normal").await;
+        let (st, _, p, t, dir) = setup("pipe-arch-ask", worker, "normal").await;
         let w = settle(&st, t).await;
         assert_eq!(
-            (w.state.as_str(), w.waiting_for.as_str()),
-            ("waiting_user", "SQLite or files?")
+            (w.state.as_str(), w.stage.as_str(), w.waiting_for.as_str()),
+            ("blocked", "blocked", "")
         );
         assert!(w.plan.is_empty());
+        let did = w.blocked_by_decision.expect("blocked by a decision");
+        let d = st.store.decision(did).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                d.weight.as_str(),
+                d.asked_by.as_str(),
+                d.round,
+                d.state.as_str()
+            ),
+            ("blocking", "architect", 1, "pending")
+        );
+        assert_eq!(d.context, "SQLite or files?");
+        assert_eq!(
+            d.group_title.as_deref(),
+            Some("Tarea #1 · Calculadora de propinas")
+        );
+        assert_eq!(
+            d.options
+                .iter()
+                .map(|o| o.label.as_str())
+                .collect::<Vec<_>>(),
+            ["SQLite", "Files"]
+        );
+        assert_eq!(d.blocks.len(), 1);
+        let last = st.store.messages(p).await.unwrap().pop().unwrap();
+        assert_eq!(
+            last.body,
+            format!("task_waiting|{t}|Calculadora de propinas|{did}")
+        );
+        // Nothing starts while it waits.
+        tick(&st).await;
+        assert!(st.pipeline.running.lock().unwrap().is_empty());
+        // The owner chooses: the task goes on, the architect plans once with the answer, and it is done.
+        let d = st
+            .store
+            .choose(did, d.options[0].id)
+            .await
+            .unwrap()
+            .unwrap();
+        let released = st
+            .store
+            .release_blocked(did, &crate::api::decided_text(&d))
+            .await
+            .unwrap();
+        assert_eq!(released.len(), 1);
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "done");
+        assert!(done.plan.contains("Plan"));
+        assert_eq!(runs_of(&st, p, "architect").await.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_question_gets_neutral_options_and_a_short_title() {
+        let q = Question::new("  ¿Euros?\nDetalle  ", &[]);
+        assert_eq!(q.text, "¿Euros?\nDetalle");
+        assert_eq!(
+            q.options
+                .iter()
+                .map(|o| o.label.as_str())
+                .collect::<Vec<_>>(),
+            NEUTRAL_OPTIONS
+        );
+        assert_eq!(q.title(4), "Tarea #4: ¿Euros?");
+        let one = [NewOption {
+            label: "Sí".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            Question::new("x", &one).options.len(),
+            2,
+            "one is not a choice"
+        );
+        let many: Vec<NewOption> = (0..6)
+            .map(|n| NewOption {
+                label: format!("O{n}"),
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(Question::new("x", &many).options.len(), 4);
+        let long = Question::new(&"a".repeat(300), &[]).title(1);
+        assert!(long.ends_with('…') && long.chars().count() < 140);
+        let parsed = parse_options(&json!([
+            {"label": " SQLite ", "pros": "queries", "cons": ""},
+            {"label": "", "pros": "", "cons": ""},
+            {"label": "Files", "pros": "", "cons": "slow"}
+        ]));
+        assert_eq!(
+            parsed
+                .iter()
+                .map(|o| (o.label.as_str(), o.pros.as_str(), o.cons.as_str()))
+                .collect::<Vec<_>>(),
+            [("SQLite", "queries", ""), ("Files", "", "slow")]
+        );
+        assert!(parse_options(&Value::Null).is_empty());
+        for schema in [plan_schema(), build_schema()] {
+            assert_eq!(
+                schema["properties"]["question_options"]["items"]["required"],
+                json!(["label", "pros", "cons"])
+            );
+        }
+        assert!(ARCHITECT.contains("question_options") && BUILDER.contains("question_options"));
+    }
+
+    #[tokio::test]
+    async fn a_task_waiting_for_a_decision_holds_back_the_tasks_after_it() {
+        let (db, dir) = store("pipe-question-deps").await;
+        let p = db
+            .create_project(NewProject {
+                name: "Alpha".into(),
+                description: String::new(),
+                folder: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        db.record_lead_turn(LeadTurn {
+            project_id: p,
+            reply: "Vale".into(),
+            tasks: vec![
+                NewTask {
+                    title: "Primero".into(),
+                    ..Default::default()
+                },
+                NewTask {
+                    title: "Después".into(),
+                    after_new: vec![1],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let first = db.claim_next(p, now_ms()).await.unwrap().unwrap();
+        assert_eq!(first.title, "Primero");
+        let did = db
+            .ask_for_task(&first, "builder", &Question::new("¿Sí?", &[]))
+            .await
+            .unwrap();
+        assert!(
+            db.claim_next(p, now_ms()).await.unwrap().is_none(),
+            "the next task waits for the blocked one"
+        );
+        db.release_blocked(did, "The owner decided: Sí")
+            .await
+            .unwrap();
+        let again = db.claim_next(p, now_ms()).await.unwrap().unwrap();
+        assert_eq!(again.id, first.id);
+        assert!(again.objective.ends_with("The owner decided: Sí"));
+        assert!(
+            db.release_blocked(did, "twice").await.unwrap().is_empty(),
+            "a task is released once"
+        );
+        db.pool.close().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3244,12 +3593,34 @@ mod tests {
             }),
             Box::new(|_, _| unreachable!()),
         );
-        let (st, _, _, t, dir) = setup("pipe-question", worker, "normal").await;
+        let (st, _, p, t, dir) = setup("pipe-question", worker, "normal").await;
         let waiting = settle(&st, t).await;
+        assert_eq!(waiting.state, "blocked");
+        let all = st.store.decisions(p).await.unwrap();
+        assert_eq!(all.len(), 1);
+        let d = &all[0];
+        assert_eq!(waiting.blocked_by_decision, Some(d.id));
         assert_eq!(
-            (waiting.state.as_str(), waiting.waiting_for.as_str()),
-            ("waiting_user", "¿En euros o en dólares?")
+            (d.asked_by.as_str(), d.weight.as_str(), d.context.as_str()),
+            ("builder", "blocking", "¿En euros o en dólares?")
         );
+        assert_eq!(
+            d.options
+                .iter()
+                .map(|o| o.label.as_str())
+                .collect::<Vec<_>>(),
+            NEUTRAL_OPTIONS,
+            "no options given: the neutral ones"
+        );
+        assert_eq!(
+            d.blocks
+                .iter()
+                .map(|b| (b.task_id, b.title.as_str()))
+                .collect::<Vec<_>>(),
+            [(t, "Calculadora de propinas")]
+        );
+        let s = &st.store.project_summaries().await.unwrap()[0];
+        assert_eq!((s.waiting, s.blocked, s.pending_decisions), (1, 0, 1));
         let _ = std::fs::remove_dir_all(dir);
 
         let mut slow = Scripted::new(

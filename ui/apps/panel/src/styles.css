@@ -189,7 +189,6 @@
   .board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(240px, 1fr); gap: 0.8rem; align-items: start; min-height: 100%; }
   .column { background: color-mix(in oklch, var(--sky-1) 60%, transparent); border-radius: var(--radius); padding: 0.6rem; display: grid; gap: 0.5rem; }
   .column h3 { font-size: 0.85rem; color: var(--muted); display: flex; justify-content: space-between; padding: 0.2rem 0.3rem; }
-  .column.waiting_user h3 { color: var(--warn); }
   .column.blocked h3 { color: var(--bad); }
   .count { font-variant-numeric: tabular-nums; }
   .task { padding: 0.6rem 0.75rem; }
@@ -278,11 +277,12 @@
   /* Task card extras */
   .task-meta { display: flex; gap: 0.35rem; flex-wrap: wrap; align-items: center; }
   .task.working { box-shadow: var(--shadow), 0 0 0 1px color-mix(in oklch, var(--busy) 35%, transparent); }
-  .task.waiting_user { box-shadow: var(--shadow), 0 0 0 1px color-mix(in oklch, var(--warn) 45%, transparent); }
-  .answer { display: grid; gap: 0.45rem; margin-top: 0.6rem; }
-  .answer .question { color: var(--warn); font-weight: 550; margin: 0; }
-  .answer button { justify-self: end; }
   .why { color: var(--bad); }
+  /* A task blocked by a decision: the reason links to it, and the decision links back to the tasks it blocks. */
+  .waiting-decision { display: block; margin-top: 0.3rem; }
+  .waiting-decision .link-btn { color: var(--warn); }
+  .blocks-tasks { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.2rem; position: relative; z-index: 1; }
+  .blocks-tasks .link-btn { color: var(--bad); }
   .outcome { color: var(--muted); }
   .findings { margin-top: 0.5rem; font-size: 0.88rem; }
   .findings ul { margin: 0.3rem 0 0; padding-left: 1.1rem; display: grid; gap: 0.2rem; }
@@ -444,8 +444,6 @@
   .link-btn { color: var(--accent); font-size: 0.88rem; font-weight: 550; }
   .link-btn:hover { text-decoration: underline; }
   .clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
-  .ask-card .answer { margin-top: 0; }
-  .ask-card .question { color: var(--text); }
 
   /* Board */
   .board-wrap { display: grid; gap: 0.8rem; min-height: 100%; align-content: start; }
@@ -473,7 +471,6 @@
   .ref.done { color: var(--ok); }
   .ref.working { color: var(--busy); }
   .ref.blocked { color: var(--bad); }
-  .ref.waiting_user { color: var(--warn); }
   .task .when { justify-self: end; }
   .task-facts { display: grid; grid-template-columns: auto 1fr; gap: 0.3rem 0.8rem; margin-top: 0.6rem; font-size: 0.85rem; }
   .task-facts dt { color: var(--muted); }
@@ -496,7 +493,7 @@
   .node.picked rect:first-child { stroke: var(--accent); stroke-width: 2; }
   .node.done { opacity: 0.6; }
   .node.working rect:first-child { stroke: var(--busy); }
-  .node.waiting_user rect:first-child, .node.proposed rect:first-child { stroke: var(--warn); stroke-dasharray: 4 3; }
+  .node.proposed rect:first-child { stroke: var(--warn); stroke-dasharray: 4 3; }
   .node.blocked rect:first-child { stroke: var(--bad); }
   .node-meta { fill: var(--muted); font-size: 11px; }
   .node-title { fill: var(--text); font-size: 13px; font-weight: 600; }
@@ -518,7 +515,12 @@
   .decision-card.blocking { box-shadow: var(--shadow), 0 0 0 1.5px var(--bad); }
   .decision-card-head { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
   .asker { display: inline-flex; gap: 0.4rem; align-items: center; font-size: 0.82rem; color: var(--muted); margin-right: auto; }
-  .decision-title { font-size: 1.05rem; }
+  .decision-title { font-size: 1.05rem; font-weight: 650; color: var(--text); }
+  /* The title opens the decision; its hit area covers the whole card, under the links to blocked tasks. */
+  .decision-card { position: relative; }
+  .decision-card .card-link::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+  .decision-card .card-link:focus-visible { outline: none; }
+  .decision-card:has(.card-link:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
   .decision-card p { margin: 0; font-size: 0.88rem; }
   .decision-card-foot { display: grid; gap: 0.4rem; }
   .option-chips { display: flex; flex-wrap: wrap; gap: 0.3rem; }

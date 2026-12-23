@@ -244,6 +244,91 @@ pub mod tests {
         )
     }
 
+    /// A database as it was before migration 0009, with a task waiting for the owner's answer the old way.
+    #[tokio::test]
+    async fn migration_0009_turns_waiting_questions_into_blocking_decisions() {
+        let dir = temp_dir("migrate-0009");
+        let options = SqliteConnectOptions::new()
+            .filename(dir.join("old.db"))
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        for sql in [
+            include_str!("../migrations/0001_schema.sql"),
+            include_str!("../migrations/0002_lead_and_backlog.sql"),
+            include_str!("../migrations/0003_pipeline_and_decision_rounds.sql"),
+            include_str!("../migrations/0004_runs_by_time.sql"),
+            include_str!("../migrations/0005_architect_plan.sql"),
+            include_str!("../migrations/0006_people_and_modes.sql"),
+            include_str!("../migrations/0007_team_roles.sql"),
+            include_str!("../migrations/0008_backlog_comments.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        }
+        let question = "¿Copio la nota a private/docs?\n\nLínea dos | con barra.";
+        sqlx::raw_sql(
+            "INSERT INTO projects(id, name, created_at, updated_at) VALUES (1, 'Murmuria', 0, 0);
+             INSERT INTO tasks(id, project_id, title, state, stage, created_at, updated_at, state_changed_at)
+               VALUES (2, 1, 'Carpeta target', 'todo', 'queued', 0, 0, 0),
+                      (3, 1, 'Ramas', 'todo', 'queued', 0, 0, 0),
+                      (4, 1, 'Otra', 'done', 'done', 0, 0, 0);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE tasks SET state = 'waiting_user', stage = 'waiting', waiting_for = ? WHERE id IN (2, 3)",
+        )
+        .bind(question)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../migrations/0009_task_questions_as_decisions.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let tasks: Vec<(i64, String, String, String, Option<i64>)> = sqlx::query_as(
+            "SELECT id, state, stage, waiting_for, blocked_by_decision FROM tasks ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            tasks[2],
+            (4, "done".into(), "done".into(), String::new(), None)
+        );
+        for (id, state, stage, waiting_for, by) in &tasks[..2] {
+            assert_eq!(
+                (state.as_str(), stage.as_str(), waiting_for.as_str()),
+                ("blocked", "blocked", "")
+            );
+            let d: (String, String, String, String, String, String, i64) = sqlx::query_as(
+                "SELECT d.title, d.context, d.weight, d.state, d.asked_by, g.title,
+                        (SELECT count(*) FROM decision_options o WHERE o.decision_id = d.id)
+                 FROM decisions d JOIN decision_groups g ON g.id = d.group_id WHERE d.id = ?",
+            )
+            .bind(by.expect("linked to its decision"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let title = if *id == 2 { "Carpeta target" } else { "Ramas" };
+            assert_eq!(d.0, format!("Tarea #{id}: {title}"));
+            assert_eq!(d.1, question, "the question's text is kept whole");
+            assert_eq!(
+                (d.2.as_str(), d.3.as_str(), d.4.as_str()),
+                ("blocking", "pending", "builder")
+            );
+            assert_eq!(d.5, format!("Tarea #{id} · {title}"));
+            assert_eq!(d.6, 2);
+        }
+        assert_ne!(tasks[0].4, tasks[1].4, "one decision per task");
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn projects_are_created_listed_and_names_are_unique() {
         let (db, dir) = store("projects").await;

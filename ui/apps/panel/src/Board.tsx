@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
+import { WaitingFor } from "./blocked";
 import { useState } from "react";
 import { api, type Graph, type Task, type TaskRun, type TaskState } from "./api";
 import { Avatar } from "./Avatar";
@@ -19,7 +19,7 @@ import {
 } from "./people";
 
 type Column = TaskState | "proposed";
-const COLUMNS: Column[] = ["proposed", "waiting_user", "todo", "working", "blocked", "paused", "done"];
+const COLUMNS: Column[] = ["proposed", "todo", "working", "blocked", "paused", "done"];
 
 const isProposed = (x: Task) => x.state === "todo" && x.stage === "proposed";
 const columnOf = (x: Task): Column => (isProposed(x) ? "proposed" : x.state);
@@ -174,13 +174,13 @@ function LaneRow({ task, runs, on }: { task: Task; runs: TaskRun[]; on: Switches
   );
 }
 
-function TaskCard(props: { task: Task; links: Links; byId: Map<number, Task>; on: Switches; open?: boolean }) {
+export function TaskCard(props: { task: Task; links: Links; byId: Map<number, Task>; on: Switches; open?: boolean }) {
   const { task, links: l, byId, on } = props;
   const client = useQueryClient();
   const refresh = () => client.invalidateQueries();
   const set = useMutation({ mutationFn: (s: TaskState) => api.setTaskState(task.id, s), onSettled: refresh });
   const approve = useMutation({ mutationFn: () => api.approveTask(task.id), onSettled: refresh });
-  const [open, setOpen] = useState(props.open ?? task.state === "waiting_user");
+  const [open, setOpen] = useState(props.open ?? false);
   const findings = useQuery({
     queryKey: ["findings", task.id, task.updated_at],
     queryFn: () => api.findings(task.id),
@@ -259,6 +259,7 @@ function TaskCard(props: { task: Task; links: Links; byId: Map<number, Task>; on
             )}
           </span>
         )}
+        <WaitingFor task={task} />
         <span className="muted small when">{ago(task.updated_at)}</span>
       </summary>
       {isProposed(task) && (
@@ -268,19 +269,10 @@ function TaskCard(props: { task: Task; links: Links; byId: Map<number, Task>; on
           </button>
         </div>
       )}
-      {task.state === "waiting_user" && (
-        // The board never asks: the question is answered in the chat with Trina.
-        <div className="answer">
-          <p className="question">{task.waiting_for}</p>
-          <Link to="/p/$projectId/$tab" params={{ projectId: String(task.project_id), tab: "chat" }} className="link-btn">
-            {t("board.answerInChat")} →
-          </Link>
-        </div>
-      )}
       {hold && <p className="hint cap-hold">{capText(hold)}</p>}
       {limitUntil !== null && paused && <p className="hint">{fmt("status.limitHeld", { provider: "Claude", when: at(limitUntil) })}</p>}
       {!hold && limitUntil === null && paused && <p className="hint">{t("task.cli")}</p>}
-      {task.state === "blocked" && task.outcome && (
+      {task.state === "blocked" && task.blocked_by_decision === null && task.outcome && (
         <p className="why">
           <strong>{t("task.why")}:</strong> {task.outcome}
         </p>

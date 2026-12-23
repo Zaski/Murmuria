@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Message } from "./api";
-import { collapse, tone } from "./Chat";
+import { collapse, tone, waitingDecision } from "./Chat";
 
 const msg = (id: number, author: "user" | "lead", kind: Message["kind"], body: string): Message => ({
   id,
@@ -32,9 +32,15 @@ describe("chat", () => {
   it("gives each message its look", () => {
     expect(tone(msg(1, "lead", "notice", "task_done|1|t|b"))).toBe("done");
     expect(tone(msg(1, "lead", "notice", "decision|3"))).toBe("ask");
-    expect(tone(msg(1, "lead", "notice", "task_waiting|1|t"))).toBe("ask");
+    expect(tone(msg(1, "lead", "notice", "task_waiting|1|t|4"))).toBe("ask");
     expect(tone(msg(1, "lead", "error", "lead_failed|x"))).toBe("problem");
     expect(tone(msg(1, "lead", "notice", "lead_limit|1|x"))).toBe("info");
     expect(tone(msg(1, "user", "text", "hola"))).toBe("talk");
+  });
+
+  it("finds the decision a task's question became", () => {
+    expect(waitingDecision("task_waiting|1|Precios|4")).toBe(4);
+    expect(waitingDecision("task_waiting|1|Precios")).toBeNull();
+    expect(waitingDecision("task_waiting|1|Precios|x")).toBeNull();
   });
 });

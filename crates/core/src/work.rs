@@ -19,7 +19,9 @@ pub struct ProjectSummary {
     /// Tasks held by a limit or a cap until they may go on.
     pub paused: i64,
     pub working: i64,
+    /// Tasks blocked until the owner makes a decision (the decision is counted among the pending ones).
     pub waiting: i64,
+    /// Tasks blocked for any other reason.
     pub blocked: i64,
     pub done: i64,
     pub pending_decisions: i64,
@@ -63,6 +65,8 @@ pub struct Task {
     pub created_by: String,
     pub paused_until: Option<i64>,
     pub pause_reason: String,
+    /// The decision the task waits for while blocked by an agent's question.
+    pub blocked_by_decision: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
     pub state_changed_at: i64,
@@ -110,6 +114,7 @@ fn normal() -> String {
     "normal".into()
 }
 
+/// waiting_user is no longer used: an agent's question is a decision, and its task is blocked by it.
 pub const TASK_STATES: &[&str] = &[
     "todo",
     "working",
@@ -215,6 +220,38 @@ pub struct Decision {
     pub updated_at: i64,
     #[sqlx(skip)]
     pub options: Vec<DecisionOption>,
+    /// The tasks blocked until this decision is made.
+    #[sqlx(skip)]
+    pub blocks: Vec<BlockedTask>,
+}
+
+/// A task a decision blocks.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BlockedTask {
+    pub task_id: i64,
+    pub title: String,
+}
+
+/// The tasks blocked by decisions, of one project or of one decision: (decision id, task).
+async fn blocked_tasks(
+    pool: &sqlx::SqlitePool,
+    project: Option<i64>,
+    decision: Option<i64>,
+) -> Result<Vec<(i64, BlockedTask)>, sqlx::Error> {
+    let rows: Vec<(i64, i64, String)> = sqlx::query_as(
+        "SELECT blocked_by_decision, id, title FROM tasks
+         WHERE state = 'blocked' AND blocked_by_decision IS NOT NULL
+           AND coalesce(?1, project_id) = project_id AND coalesce(?2, blocked_by_decision) = blocked_by_decision
+         ORDER BY id",
+    )
+    .bind(project)
+    .bind(decision)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(d, task_id, title)| (d, BlockedTask { task_id, title }))
+        .collect())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -289,7 +326,7 @@ macro_rules! decision_select {
 }
 
 /// Store a decision (or a new round of one) with its options, inside a transaction.
-async fn insert_decision(
+pub(crate) async fn insert_decision(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     project: i64,
     d: &NewDecision,
@@ -353,6 +390,14 @@ async fn insert_decision(
             .execute(&mut **tx)
             .await?;
     }
+    // A new round takes over the tasks the previous one blocked.
+    if let Some((prev, _, _)) = previous {
+        sqlx::query("UPDATE tasks SET blocked_by_decision = ? WHERE blocked_by_decision = ?")
+            .bind(id)
+            .bind(prev)
+            .execute(&mut **tx)
+            .await?;
+    }
     Ok(id)
 }
 
@@ -393,6 +438,11 @@ impl DecisionStore for Sqlite {
                 .bind(id)
                 .fetch_all(&self.pool)
                 .await?;
+        d.blocks = blocked_tasks(&self.pool, None, Some(id))
+            .await?
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
         Ok(Some(d))
     }
 
@@ -546,8 +596,8 @@ const SUMMARY: &str = "SELECT p.*,
   (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'todo' AND t.stage = 'proposed') AS proposed,
   (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'todo' AND t.pause_reason <> '') AS paused,
   (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'working') AS working,
-  (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'waiting_user') AS waiting,
-  (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'blocked') AS blocked,
+  (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'blocked' AND t.blocked_by_decision IS NOT NULL) AS waiting,
+  (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'blocked' AND t.blocked_by_decision IS NULL) AS blocked,
   (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.state = 'done') AS done,
   (SELECT count(*) FROM decisions d WHERE d.project_id = p.id AND d.state <> 'decided') AS pending_decisions,
   (SELECT count(*) FROM backlog b WHERE b.project_id = p.id AND b.state IN ('proposed', 'open', 'planned')) AS open_backlog,
@@ -617,11 +667,11 @@ impl WorkStore for Sqlite {
     async fn set_task_state(&self, id: i64, state: &str) -> Result<Option<Task>, sqlx::Error> {
         let now = now_ms();
         sqlx::query_as(
-            "UPDATE tasks SET state = ?, updated_at = ?, state_changed_at = CASE WHEN state = ? THEN state_changed_at ELSE ? END
-             WHERE id = ? RETURNING *",
+            "UPDATE tasks SET state = ?1, updated_at = ?2,
+               state_changed_at = CASE WHEN state = ?1 THEN state_changed_at ELSE ?2 END,
+               blocked_by_decision = CASE WHEN ?1 = 'blocked' THEN blocked_by_decision ELSE NULL END
+             WHERE id = ?3 RETURNING *",
         )
-        .bind(state)
-        .bind(now)
         .bind(state)
         .bind(now)
         .bind(id)
@@ -745,11 +795,17 @@ impl WorkStore for Sqlite {
         .bind(project)
         .fetch_all(&self.pool)
         .await?;
+        let blocked = blocked_tasks(&self.pool, Some(project), None).await?;
         for d in &mut all {
             d.options = options
                 .iter()
                 .filter(|o| o.decision_id == d.id)
                 .cloned()
+                .collect();
+            d.blocks = blocked
+                .iter()
+                .filter(|(id, _)| *id == d.id)
+                .map(|(_, t)| t.clone())
                 .collect();
         }
         Ok(all)

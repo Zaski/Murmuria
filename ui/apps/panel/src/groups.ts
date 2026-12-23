@@ -6,9 +6,10 @@ import type { ProjectSummary } from "./api";
 export const GROUPS = ["needs", "working", "queued", "paused", "idle", "archived"] as const;
 export type Group = (typeof GROUPS)[number];
 
-/** What the owner has to do in a project: decide, answer, unblock or approve. */
+/** What the owner has to do in a project: decide, unblock or approve. A task waiting for a decision is not counted
+ * again: its decision already is. */
 export function needs(p: ProjectSummary): number {
-  return p.pending_decisions + p.waiting + p.blocked + p.proposed;
+  return p.pending_decisions + p.blocked + p.proposed;
 }
 
 export function groupOf(p: ProjectSummary): Group {

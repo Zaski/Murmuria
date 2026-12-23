@@ -138,7 +138,6 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
         )
         .route("/api/projects/{id}/tasks", get(list_tasks::<S>))
         .route("/api/tasks/{id}", patch(update_task::<S>))
-        .route("/api/tasks/{id}/answer", post(answer_task::<S>))
         .route("/api/tasks/{id}/findings", get(task_findings::<S>))
         .route("/api/panic", post(panic::<S>))
         .route(
@@ -886,54 +885,6 @@ async fn update_task<S: Store>(
     Ok(Json(t))
 }
 
-#[derive(Deserialize)]
-struct Answer {
-    text: String,
-}
-
-/// The user answers what a builder asked: the answer joins the objective and the task goes back to the queue.
-async fn answer_task<S: Store>(
-    State(st): State<AppState<S>>,
-    Path(id): Path<i64>,
-    Json(a): Json<Answer>,
-) -> Result<Json<Task>, Failure> {
-    let text = a.text.trim();
-    if text.is_empty() {
-        return Err(invalid("text", "Write an answer"));
-    }
-    let t = st
-        .store
-        .task(id)
-        .await
-        .map_err(database)?
-        .ok_or_else(not_found)?;
-    let q = if t.waiting_for.is_empty() {
-        String::new()
-    } else {
-        format!("Question: {}\n", t.waiting_for)
-    };
-    let t = st
-        .store
-        .patch_task(
-            id,
-            pipeline::TaskPatch {
-                state: Some("todo".into()),
-                stage: Some("queued".into()),
-                waiting_for: Some(String::new()),
-                objective_append: Some(format!("{q}The user answered: {text}")),
-                paused_until: Some(None),
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(database)?
-        .ok_or_else(not_found)?;
-    st.emit("tasks", t.project_id, json!({}));
-    st.emit("projects", t.project_id, json!({}));
-    st.pipeline.kick();
-    Ok(Json(t))
-}
-
 async fn task_findings<S: Store>(
     State(st): State<AppState<S>>,
     Path(id): Path<i64>,
@@ -1134,7 +1085,27 @@ struct Choice {
     option_id: i64,
 }
 
-/// The user picks an option; the lead hears about it in the conversation.
+/// What a task blocked by a decision learns when the owner chooses: the question and the answer, for its objective.
+pub fn decided_text(d: &Decision) -> String {
+    let label = d
+        .options
+        .iter()
+        .find(|o| Some(o.id) == d.chosen)
+        .map(|o| o.label.trim())
+        .unwrap_or_default();
+    let mut text = String::new();
+    if !d.context.trim().is_empty() {
+        text.push_str(&format!("Question: {}\n", d.context.trim()));
+    }
+    text.push_str(&format!("The owner decided: {label}"));
+    if !d.comment.trim().is_empty() {
+        text.push_str(&format!(". Comment: {}", d.comment.trim()));
+    }
+    text
+}
+
+/// The user picks an option. The tasks the decision blocked go on with the answer; any other decision goes to the
+/// lead, in the conversation.
 async fn choose<S: Store>(
     State(st): State<AppState<S>>,
     Path(id): Path<i64>,
@@ -1146,21 +1117,42 @@ async fn choose<S: Store>(
         .await
         .map_err(database)?
         .ok_or_else(not_found)?;
-    let label = d
-        .options
-        .iter()
-        .find(|o| Some(o.id) == d.chosen)
-        .map(|o| o.label.clone())
-        .unwrap_or_default();
-    let note = format!("Decision «{}»: {}", d.title, label);
-    let _ = st
+    let released = st
         .store
-        .add_message(d.project_id, "user", "text", &note)
-        .await;
+        .release_blocked(d.id, &decided_text(&d))
+        .await
+        .map_err(database)?;
+    if released.is_empty() {
+        let label = d
+            .options
+            .iter()
+            .find(|o| Some(o.id) == d.chosen)
+            .map(|o| o.label.clone())
+            .unwrap_or_default();
+        let note = format!("Decision «{}»: {}", d.title, label);
+        let _ = st
+            .store
+            .add_message(d.project_id, "user", "text", &note)
+            .await;
+        st.emit("messages", d.project_id, json!({}));
+        spawn_lead(st.clone(), d.project_id);
+    } else {
+        crate::steps::note(format!(
+            "decision {}: released tasks {:?}",
+            d.id,
+            released.iter().map(|t| t.id).collect::<Vec<_>>()
+        ));
+        st.emit("tasks", d.project_id, json!({}));
+        st.pipeline.kick();
+    }
     st.emit("decisions", d.project_id, json!({}));
-    st.emit("messages", d.project_id, json!({}));
     st.emit("projects", d.project_id, json!({}));
-    spawn_lead(st.clone(), d.project_id);
+    let d = st
+        .store
+        .decision(d.id)
+        .await
+        .map_err(database)?
+        .unwrap_or(d);
     Ok(Json(d))
 }
 
@@ -2385,6 +2377,143 @@ mod tests {
             .await;
             assert_ne!(status, StatusCode::OK, "{bad}");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_question_blocks_its_task_until_the_owner_chooses_even_after_another_round() {
+        let (db, dir) = store("api-question").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha"})),
+        )
+        .await;
+        let pid = p["id"].as_i64().unwrap();
+        db.record_lead_turn(LeadTurn {
+            project_id: pid,
+            reply: "Vale".into(),
+            tasks: vec![crate::work::NewTask {
+                title: "Precios".into(),
+                objective: "Mostrar precios".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let task = db.tasks(pid).await.unwrap().remove(0);
+        let q = pipeline::Question::new("¿En euros o en dólares?\nEl cliente no lo dijo.", &[]);
+        let d1 = db.ask_for_task(&task, "builder", &q).await.unwrap();
+
+        let (_, list) = call(&app, "GET", &format!("/api/projects/{pid}/decisions"), None).await;
+        let d = &list[0];
+        assert_eq!(d["id"].as_i64(), Some(d1));
+        assert_eq!(
+            (
+                d["weight"].as_str(),
+                d["asked_by"].as_str(),
+                d["kind"].as_str()
+            ),
+            (Some("blocking"), Some("builder"), Some("technical"))
+        );
+        assert_eq!(
+            d["title"],
+            format!("Tarea #{}: ¿En euros o en dólares?", task.id)
+        );
+        assert_eq!(d["group_title"], format!("Tarea #{} · Precios", task.id));
+        assert_eq!(d["options"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            d["blocks"],
+            json!([{"task_id": task.id, "title": "Precios"}])
+        );
+        let (_, tasks) = call(&app, "GET", &format!("/api/projects/{pid}/tasks"), None).await;
+        assert_eq!(
+            (
+                tasks[0]["state"].as_str(),
+                tasks[0]["blocked_by_decision"].as_i64()
+            ),
+            (Some("blocked"), Some(d1))
+        );
+        let (_, all) = call(&app, "GET", "/api/projects", None).await;
+        assert_eq!(
+            (
+                all[0]["waiting"].as_i64(),
+                all[0]["blocked"].as_i64(),
+                all[0]["pending_decisions"].as_i64()
+            ),
+            (Some(1), Some(0), Some(1))
+        );
+        // The board cannot answer: the old route is gone.
+        let (status, _) = call(
+            &app,
+            "POST",
+            &format!("/api/tasks/{}/answer", task.id),
+            Some(json!({"text": "euros"})),
+        )
+        .await;
+        assert!(!status.is_success());
+
+        // Another round takes the block over.
+        let (_, d2) = call(
+            &app,
+            "POST",
+            &format!("/api/projects/{pid}/decisions"),
+            Some(
+                json!({"title": "¿Moneda?", "iterates": d1, "context": "¿En euros o en dólares?",
+                "options": [{"label": "Euros"}, {"label": "Dólares"}]}),
+            ),
+        )
+        .await;
+        let d2id = d2["id"].as_i64().unwrap();
+        assert_eq!(d2["blocks"].as_array().unwrap().len(), 1);
+        let (_, old) = call(&app, "GET", &format!("/api/decisions/{d1}"), None).await;
+        assert_eq!(old["blocks"], json!([]));
+        assert_eq!(
+            db.task(task.id).await.unwrap().unwrap().blocked_by_decision,
+            Some(d2id)
+        );
+
+        // Choosing releases the task with the answer; the lead is not called for it.
+        call(
+            &app,
+            "PATCH",
+            &format!("/api/decisions/{d2id}"),
+            Some(json!({"comment": "con el símbolo"})),
+        )
+        .await;
+        let euros = &d2["options"][0]["id"];
+        let (status, chosen) = call(
+            &app,
+            "POST",
+            &format!("/api/decisions/{d2id}/choose"),
+            Some(json!({"option_id": euros})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(chosen["blocks"], json!([]));
+        let t = db.task(task.id).await.unwrap().unwrap();
+        assert_eq!(
+            (t.state.as_str(), t.stage.as_str(), t.blocked_by_decision),
+            ("todo", "queued", None)
+        );
+        assert!(
+            t.objective.contains("Question: ¿En euros o en dólares?")
+                && t.objective
+                    .contains("The owner decided: Euros. Comment: con el símbolo"),
+            "{}",
+            t.objective
+        );
+        assert!(
+            db.messages(pid)
+                .await
+                .unwrap()
+                .iter()
+                .all(|m| m.author != "user"),
+            "the lead hears nothing of it"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
