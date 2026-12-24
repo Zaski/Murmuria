@@ -292,7 +292,7 @@ async fn a_handed_over_request_is_classified_convened_and_filed() {
     );
     assert_eq!(
         (first.model.as_str(), first.effort.as_str()),
-        ("fable", "high")
+        ("opus", "high")
     );
     assert!(first.key < -1_000_000_000);
 
@@ -1038,7 +1038,10 @@ async fn specialists_are_asked_once_and_their_answers_kept() {
         .into_iter()
         .find(|c| c.seat.role() == "specialist")
         .unwrap();
-    assert_eq!((spec.model.as_str(), spec.effort.as_str()), ("sonnet", ""));
+    assert_eq!(
+        (spec.model.as_str(), spec.effort.as_str()),
+        ("sonnet", "medium")
+    );
     let o = open(spec.message.text()).unwrap();
     assert_eq!(o.block("question"), Some("Which provider?"));
 }

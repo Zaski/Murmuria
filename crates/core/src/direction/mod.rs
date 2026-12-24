@@ -317,8 +317,8 @@ async fn conf<S: Store>(st: &AppState<S>, project: i64) -> Conf {
     };
     Conf {
         autopilot: text("project.mode", "auto") != "manual",
-        rumbo: (text("direction.model", "fable"), effort("direction.effort")),
-        head: (text("head.model", "fable"), effort("head.effort")),
+        rumbo: (text("direction.model", "opus"), effort("direction.effort")),
+        head: (text("head.model", "opus"), effort("head.effort")),
         specialist: (
             text("specialist.model", "sonnet"),
             effort("specialist.effort"),

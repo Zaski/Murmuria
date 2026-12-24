@@ -89,18 +89,18 @@ pub const KNOWN: &[Known] = &[
     },
     Known {
         key: "lead.model",
-        default: || json!("sonnet"),
+        default: || json!("opus"),
         valid: |v| providers::valid_for(v, Needs::Tools),
     },
     Known {
         key: "lead.effort",
-        default: || json!("auto"),
+        default: || json!("medium"),
         valid: effort,
     },
     Known {
         // Rumbo, the head of Project direction: classifies each request and convenes the departments.
         key: "direction.model",
-        default: || json!("fable"),
+        default: || json!("opus"),
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
     },
     Known {
@@ -111,7 +111,7 @@ pub const KNOWN: &[Known] = &[
     Known {
         // The department heads Rumbo asks in council.
         key: "head.model",
-        default: || json!("fable"),
+        default: || json!("opus"),
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
     },
     Known {
@@ -127,7 +127,7 @@ pub const KNOWN: &[Known] = &[
     },
     Known {
         key: "specialist.effort",
-        default: || json!("auto"),
+        default: || json!("medium"),
         valid: effort,
     },
     Known {
@@ -138,24 +138,24 @@ pub const KNOWN: &[Known] = &[
     },
     Known {
         key: "architect.model",
-        default: || json!("sonnet"),
+        default: || json!("opus"),
         valid: |v| providers::valid_for(v, Needs::Tools),
     },
     Known {
         key: "architect.effort",
-        default: || json!("auto"),
+        default: || json!("high"),
         valid: effort,
     },
     Known {
         // The product head checks every task that is not small, and every product task, against the owner's
         // request and the project's feature list before the architect plans it, while Product is on.
         key: "product_head.model",
-        default: || json!("sonnet"),
+        default: || json!("opus"),
         valid: |v| providers::valid_for(v, Needs::Tools),
     },
     Known {
         key: "product_head.effort",
-        default: || json!("auto"),
+        default: || json!("high"),
         valid: effort,
     },
     Known {
@@ -172,7 +172,7 @@ pub const KNOWN: &[Known] = &[
     },
     Known {
         key: "briefer.effort",
-        default: || json!("auto"),
+        default: || json!("medium"),
         valid: effort,
     },
     Known {
@@ -182,29 +182,29 @@ pub const KNOWN: &[Known] = &[
     },
     Known {
         key: "builder.effort",
-        default: || json!("auto"),
+        default: || json!("high"),
         valid: effort,
     },
     Known {
         key: "reviewer.model",
-        default: || json!("sonnet"),
+        default: || json!("opus"),
         valid: |v| providers::valid_for(v, Needs::Tools),
     },
     Known {
         key: "reviewer.effort",
-        default: || json!("auto"),
+        default: || json!("high"),
         valid: effort,
     },
     Known {
         // The final reviewer looks at the whole change once more before it is committed (tasks that are not
         // small), while Quality is on.
         key: "final_reviewer.model",
-        default: || json!("sonnet"),
+        default: || json!("opus"),
         valid: |v| providers::valid_for(v, Needs::Tools),
     },
     Known {
         key: "final_reviewer.effort",
-        default: || json!("auto"),
+        default: || json!("high"),
         valid: effort,
     },
     Known {
@@ -216,7 +216,7 @@ pub const KNOWN: &[Known] = &[
     },
     Known {
         key: "coach.effort",
-        default: || json!("auto"),
+        default: || json!("medium"),
         valid: effort,
     },
     Known {
@@ -308,7 +308,7 @@ mod tests {
     #[test]
     fn efforts_are_the_cli_levels_or_auto() {
         let k = known("builder.effort").expect("known key");
-        assert_eq!((k.default)(), json!("auto"));
+        assert_eq!((k.default)(), json!("high"));
         assert!((k.valid)(&json!("xhigh")));
         assert!(!(k.valid)(&json!("extreme")));
         assert_eq!(effort_flag(&json!("auto")), "");
