@@ -502,9 +502,9 @@ mod tests {
     #[test]
     fn a_summary_adds_up_by_role_and_by_task() {
         let rows = [
-            row("builder", Some(1), 10, 0.5),
+            row("starling", Some(1), 10, 0.5),
             row("reviewer", Some(1), 20, 0.25),
-            row("builder", Some(2), 30, 2.0),
+            row("starling", Some(2), 30, 2.0),
             row("lead", None, 40, 1.0),
         ];
         let titles = HashMap::from([(1, "Logo".to_owned()), (2, "Site".to_owned())]);
@@ -529,7 +529,11 @@ mod tests {
             .collect();
         assert_eq!(
             roles,
-            [("builder", 2.5, 2), ("lead", 1.0, 1), ("reviewer", 0.25, 1)]
+            [
+                ("starling", 2.5, 2),
+                ("lead", 1.0, 1),
+                ("reviewer", 0.25, 1)
+            ]
         );
         let mut sum = UsageTotals::default();
         s.by_role.iter().for_each(|r| sum.add(&r.totals));
@@ -552,13 +556,10 @@ mod tests {
 
     #[test]
     fn ties_go_by_role_and_by_id_and_nothing_gives_zeros() {
-        let rows = [
-            row("tester", Some(9), 1, 0.5),
-            row("architect", Some(3), 1, 0.5),
-        ];
+        let rows = [row("tester", Some(9), 1, 0.5), row("head", Some(3), 1, 0.5)];
         let s = summarize(&rows, &[], &HashMap::new(), None, None, 0, &TimeZone::UTC);
         let roles: Vec<&str> = s.by_role.iter().map(|r| r.role.as_str()).collect();
-        assert_eq!(roles, ["architect", "tester"]);
+        assert_eq!(roles, ["head", "tester"]);
         let ids: Vec<i64> = s.by_task.iter().map(|t| t.task_id).collect();
         assert_eq!(ids, [3, 9]);
         assert_eq!(s.by_task[0].title, "", "a task without a title");
@@ -759,7 +760,10 @@ mod tests {
 
     #[test]
     fn runs_without_a_task_count_in_the_series_and_add_up_sums_rows() {
-        let rows = [row("builder", Some(1), 10, 0.5), row("lead", None, 20, 1.0)];
+        let rows = [
+            row("starling", Some(1), 10, 0.5),
+            row("lead", None, 20, 1.0),
+        ];
         let t = add_up(&rows);
         assert_eq!((t.runs, t.tokens_in, t.cost_usd), (2, 30, 1.5));
         // A point carries no task: the lead's runs land in the series like any other.

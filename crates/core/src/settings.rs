@@ -63,7 +63,8 @@ pub const KNOWN: &[Known] = &[
         valid: |v| one_of(v, &["ask", "allowed", "never"]),
     },
     Known {
-        key: "tools.architect_may_choose",
+        // Whether the heads' work orders may use tools outside the owner's list.
+        key: "tools.heads_may_choose",
         default: || json!(false),
         valid: Value::is_boolean,
     },
@@ -109,10 +110,11 @@ pub const KNOWN: &[Known] = &[
         valid: effort,
     },
     Known {
-        // The department heads Rumbo asks in council.
+        // The department heads: in Rumbo's council and when they write the work orders of their piece. They read
+        // the project, so only a model with tools will do.
         key: "head.model",
         default: || json!("opus"),
-        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+        valid: |v| providers::valid_for(v, Needs::Tools),
     },
     Known {
         key: "head.effort",
@@ -131,57 +133,14 @@ pub const KNOWN: &[Known] = &[
         valid: effort,
     },
     Known {
-        // The architect plans every task that is not small before a builder starts it.
-        key: "architect.enabled",
-        default: || json!(true),
-        valid: Value::is_boolean,
-    },
-    Known {
-        key: "architect.model",
-        default: || json!("opus"),
-        valid: |v| providers::valid_for(v, Needs::Tools),
-    },
-    Known {
-        key: "architect.effort",
-        default: || json!("high"),
-        valid: effort,
-    },
-    Known {
-        // The product head checks every task that is not small, and every product task, against the owner's
-        // request and the project's feature list before the architect plans it, while Product is on.
-        key: "product_head.model",
-        default: || json!("opus"),
-        valid: |v| providers::valid_for(v, Needs::Tools),
-    },
-    Known {
-        key: "product_head.effort",
-        default: || json!("high"),
-        valid: effort,
-    },
-    Known {
-        // The briefer turns the objective and the plan into the builder's brief, for tasks that are not small.
-        key: "briefer.enabled",
-        default: || json!(true),
-        valid: Value::is_boolean,
-    },
-    Known {
-        // The briefer and the coach work from their prompt alone, so any provider's model will do.
-        key: "briefer.model",
-        default: || json!("sonnet"),
-        valid: |v| providers::valid_for(v, Needs::Text),
-    },
-    Known {
-        key: "briefer.effort",
-        default: || json!("medium"),
-        valid: effort,
-    },
-    Known {
-        key: "builder.model",
+        // The starlings that work the heads' work orders: what a head is shown as the default, and what the order
+        // Murmuria writes itself (when a head gives none it can use) runs on.
+        key: "starling.model",
         default: || json!("sonnet"),
         valid: |v| providers::valid_for(v, Needs::Tools),
     },
     Known {
-        key: "builder.effort",
+        key: "starling.effort",
         default: || json!("high"),
         valid: effort,
     },
@@ -233,7 +192,7 @@ pub const KNOWN: &[Known] = &[
     },
     Known {
         // Untracked paths of the project folder (private notes, local agent instructions) that every task's
-        // worktree gets too: copied read-only so a builder can read them but never change the real ones.
+        // worktree gets too: copied read-only so a starling can read them but never change the real ones.
         key: "worktree.links",
         default: || json!([]),
         valid: string_list,
@@ -307,7 +266,7 @@ mod tests {
 
     #[test]
     fn efforts_are_the_cli_levels_or_auto() {
-        let k = known("builder.effort").expect("known key");
+        let k = known("starling.effort").expect("known key");
         assert_eq!((k.default)(), json!("high"));
         assert!((k.valid)(&json!("xhigh")));
         assert!(!(k.valid)(&json!("extreme")));
@@ -318,26 +277,41 @@ mod tests {
 
     #[test]
     fn model_settings_take_refs_from_the_registry() {
-        let builder = known("builder.model").expect("known key");
+        let starling = known("starling.model").expect("known key");
         for ok in ["sonnet", "claude-opus-4-1", "ollama:qwen3.8:27b"] {
-            assert!((builder.valid)(&json!(ok)), "{ok}");
+            assert!((starling.valid)(&json!(ok)), "{ok}");
         }
         for bad in ["ollama:unknown", "qwen3.8:27b", "openai:gpt-5", "", " "] {
-            assert!(!(builder.valid)(&json!(bad)), "{bad}");
+            assert!(!(starling.valid)(&json!(bad)), "{bad}");
         }
         let coach = known("coach.model").expect("known key");
         assert!((coach.valid)(&json!("openai:gpt-5")));
         assert!((coach.valid)(&json!(
             "ollama:huihui_ai/qwen3.8-abliterated:27b"
         )));
-        assert!((known("briefer.model").unwrap().valid)(&json!(
-            "gemini:gemini-2.5-flash"
-        )));
+        // Heads read the project: only models with tools.
+        let head = known("head.model").unwrap();
+        assert!((head.valid)(&json!("fable")) && (head.valid)(&json!("ollama:qwen3.8:27b")));
+        assert!(!(head.valid)(&json!("gemini:gemini-2.5-flash")));
+        // The fixed stages the heads replaced are gone, and so are their settings.
+        for gone in [
+            "architect.enabled",
+            "architect.model",
+            "briefer.enabled",
+            "briefer.model",
+            "product_head.model",
+            "builder.model",
+            "builder.effort",
+            "tools.architect_may_choose",
+        ] {
+            assert!(known(gone).is_none(), "{gone}");
+        }
+        assert!(known("tools.heads_may_choose").is_some());
         assert!(!(known("lead.model").unwrap().valid)(&json!("xai:grok-4")));
         // A stored value the registry refuses falls back to the default.
-        let global = vec![("builder.model".to_owned(), json!("openai:gpt-5"))];
+        let global = vec![("starling.model".to_owned(), json!("openai:gpt-5"))];
         let all = effective(&global, &[]);
-        let e = get(&all, "builder.model");
+        let e = get(&all, "starling.model");
         assert_eq!((&e.value, e.source), (&json!("sonnet"), Source::Default));
     }
 

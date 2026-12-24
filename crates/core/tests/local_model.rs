@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use murmuria_core::claude::{Procs, find_claude};
 use murmuria_core::ollama::{MIN_VERSION, Readiness};
-use murmuria_core::pipeline::{BuildInput, ClaudeWorker, IDLE_TIMEOUT, Worker};
+use murmuria_core::orders::prompt::StarlingInput;
+use murmuria_core::pipeline::{ClaudeWorker, IDLE_TIMEOUT, Worker};
 use murmuria_core::runner::Models;
-use murmuria_core::work::Task;
 
 const MODEL: &str = "qwen3.8:27b";
 const TEXT: &str = "hello from a local starling";
@@ -33,7 +33,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 #[tokio::test]
-async fn a_builder_on_a_local_model_writes_the_file_it_was_asked_for() {
+async fn a_starling_on_a_local_model_writes_the_file_it_was_asked_for() {
     if std::env::var("MURMURIA_SKIP_LIVE_OLLAMA").is_ok_and(|v| v == "1") {
         return skip("MURMURIA_SKIP_LIVE_OLLAMA=1");
     }
@@ -84,21 +84,15 @@ async fn a_builder_on_a_local_model_writes_the_file_it_was_asked_for() {
         target_root: data.join("target"),
         models,
     };
-    let task = Task {
-        id: 4801,
-        project_id: 1,
-        title: "Say hello".into(),
-        objective: format!(
-            "Create a file named hello.txt in the project folder containing exactly this line: {TEXT}"
-        ),
-        done_when: format!("hello.txt exists and holds only `{TEXT}`."),
-        size: "small".into(),
-        ..Default::default()
-    };
     let out = worker
-        .build(BuildInput {
-            project_name: "Live".into(),
-            task,
+        .build(StarlingInput {
+            task_id: 4801,
+            project_id: 1,
+            title: "Say hello".into(),
+            what: format!(
+                "Create a file named hello.txt in the project folder containing exactly this line: {TEXT}"
+            ),
+            done_when: format!("hello.txt exists and holds only `{TEXT}`."),
             cwd: repo.clone(),
             git: true,
             model: format!("ollama:{MODEL}"),
@@ -122,7 +116,7 @@ async fn a_builder_on_a_local_model_writes_the_file_it_was_asked_for() {
     assert_eq!(out.reply.cost_usd, 0.0, "a local run costs nothing");
     assert_eq!(out.reply.model, MODEL);
     assert!(
-        log.starts_with(&format!("== builder for task 4801 (ollama {MODEL}) at ")),
+        log.starts_with(&format!("== starling for task 4801 (ollama {MODEL}) at ")),
         "{log}"
     );
     assert!(log.lines().count() > 2, "the CLI's output is in the log");

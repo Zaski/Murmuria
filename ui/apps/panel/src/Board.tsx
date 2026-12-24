@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
-import { api, type Department, type Graph, type Task, type TaskRun, type TaskState } from "./api";
+import { api, type Department, type Graph, type Lesson, type Task, type TaskRun, type TaskState, type WorkOrder } from "./api";
 import { Avatar } from "./Avatar";
 import { waitedDecision, waitingText } from "./blocked";
 import { capText, parseCap } from "./caps";
@@ -15,6 +15,7 @@ import {
   ROLES,
   type Role,
   roleName,
+  specialtyName,
   stageRole,
   type Switches,
   switches,
@@ -34,7 +35,9 @@ const COLUMNS: Column[] = ["proposed", "todo", "working", "blocked", "paused", "
 const SOMETIMES: Column[] = ["proposed", "blocked", "paused", "cancelled"];
 
 const isProposed = (x: Task) => x.state === "todo" && x.stage === "proposed";
-const columnOf = (x: Task): Column => (isProposed(x) ? "proposed" : x.state);
+/** A piece whose head has written its work orders waits in the working column until they are done. */
+const isOrdered = (x: Task) => x.state === "todo" && x.stage === "ordered";
+const columnOf = (x: Task): Column => (isProposed(x) ? "proposed" : isOrdered(x) ? "working" : x.state);
 
 /** Who waits for whom, and who was born from whom, as lookups. */
 type Links = { waitsFor: Map<number, number[]>; unblocks: Map<number, number[]>; runs: Map<number, TaskRun[]> };
@@ -55,9 +58,8 @@ export function Board({ id, task: focus }: { id: number; task?: number }) {
   const q = useQuery({ queryKey: ["tasks", id], queryFn: () => api.tasks(id) });
   const risen = useCostMarks(id, q);
   const g = useQuery({ queryKey: ["graph", id], queryFn: () => api.graph(id) });
-  const settings = useQuery({ queryKey: ["settings", id], queryFn: () => api.settings(id) });
   const departments = useDepartments(id).data?.departments;
-  const on = switches(settings.data, departments);
+  const on = switches(departments);
   const [view, setView] = useState<"columns" | "graph">("columns");
   const tasks = q.data ?? [];
   const l = links(g.data);
@@ -121,13 +123,13 @@ export function Board({ id, task: focus }: { id: number; task?: number }) {
       ) : (
         <GraphView tasks={tasks} links={l} byId={byId} on={on} departments={departments} />
       )}
-      <Lessons id={id} />
+      <Lessons id={id} departments={departments} />
     </div>
   );
 }
 
-/** The team memory: the lessons the coach kept for this project, each one switchable. */
-function Lessons({ id }: { id: number }) {
+/** The team memory: the lessons each department's coach kept for this project, grouped by department, each one switchable. */
+function Lessons({ id, departments }: { id: number; departments?: Department[] }) {
   const q = useQuery({ queryKey: ["lessons", id], queryFn: () => api.lessons(id) });
   const client = useQueryClient();
   const set = useMutation({
@@ -136,6 +138,7 @@ function Lessons({ id }: { id: number }) {
   });
   const all = q.data ?? [];
   const active = all.filter((l) => l.active).length;
+  const groups = lessonGroups(all, departments);
   return (
     <details className="card lessons" style={hueStyle(ROLES.coach.hue)}>
       <summary>
@@ -145,28 +148,45 @@ function Lessons({ id }: { id: number }) {
       {all.length === 0 ? (
         <p className="empty-line">{t("lessons.empty")}</p>
       ) : (
-        <ul>
-          {all.map((l) => (
-            <li key={l.id} className={l.active ? "" : "off"}>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={l.active}
-                  disabled={set.isPending}
-                  onChange={(e) => set.mutate({ lesson: l.id, active: e.target.checked })}
-                  aria-label={l.active ? t("lessons.on") : t("lessons.off")}
-                />{" "}
-                {l.text}
-              </label>{" "}
-              <span className="faint" title={new Date(l.created_at).toLocaleString()}>
-                {l.source_task !== null && fmt("lessons.fromTask", { id: l.source_task })}
-              </span>
-            </li>
-          ))}
-        </ul>
+        groups.map((g) => (
+          <section key={g.key} className="lesson-group" style={hueStyle(deptHue(g.key))}>
+            <h4>{g.name}</h4>
+            <ul>
+              {g.lessons.map((l) => (
+                <li key={l.id} className={l.active ? "" : "off"}>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={l.active}
+                      disabled={set.isPending}
+                      onChange={(e) => set.mutate({ lesson: l.id, active: e.target.checked })}
+                      aria-label={l.active ? t("lessons.on") : t("lessons.off")}
+                    />{" "}
+                    {l.text}
+                  </label>{" "}
+                  <span className="faint" title={new Date(l.created_at).toLocaleString()}>
+                    {l.source_task !== null && fmt("lessons.fromTask", { id: l.source_task })}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ))
       )}
     </details>
   );
+}
+
+/** The lessons by the department they belong to, in the departments' order; a department the project lost still shows by its key. */
+export function lessonGroups(lessons: Lesson[], departments?: Department[]): { key: string; name: string; lessons: Lesson[] }[] {
+  const order = new Map((departments ?? []).map((d, i) => [d.key, i]));
+  const keys = [...new Set(lessons.map((l) => l.department))].sort(
+    (x, y) => (order.get(x) ?? Infinity) - (order.get(y) ?? Infinity) || x.localeCompare(y),
+  );
+  return keys.map((key) => {
+    const d = departments?.find((x) => x.key === key);
+    return { key, name: d ? deptLabel(d) : key, lessons: lessons.filter((l) => l.department === key) };
+  });
 }
 
 /** The model and effort a run used, in words: "sonnet" or "sonnet, high effort". */
@@ -266,6 +286,8 @@ export function TaskCard(props: {
               ["done", t("task.done")],
               ["cancelled", t("task.cancel")],
             ];
+  // A piece lists the tasks its head wrote for it, the latest batch last.
+  const orders = task.order ? [] : [...byId.values()].filter((x) => x.parent_id === task.id && x.order).map((x) => x.id);
   const paused = task.state === "todo" && task.paused_until && task.paused_until > Date.now();
   const hold = task.state === "todo" ? parseCap(task.pause_reason) : null;
   const limitUntil = task.pause_reason.startsWith("limit|") ? Number(task.pause_reason.split("|")[1]) : null;
@@ -299,7 +321,7 @@ export function TaskCard(props: {
         <span className="title">{task.title}</span>
         <span className="task-people">
           <LaneRow task={task} runs={runs} on={on} />
-          {task.state === "working" && (
+          {(task.state === "working" || isOrdered(task)) && (
             <span className="chip busy">
               <span className="murmur" aria-hidden="true">
                 <i />
@@ -315,9 +337,14 @@ export function TaskCard(props: {
             {fmt("task.cost", { usd: usd(task.usage.cost_usd), runs: count("task.runs", task.usage.runs) })}
           </span>
         )}
-        {(waits.length > 0 || unblocks.length > 0 || task.parent_id) && (
+        {(waits.length > 0 || unblocks.length > 0 || task.parent_id || orders.length > 0) && (
           <span className="task-links">
             {task.parent_id && <span className="muted small">{fmt("board.childOf", { id: task.parent_id })}</span>}
+            {orders.length > 0 && (
+              <span className="small">
+                {t("board.orders")} {orders.map((w) => <Ref key={w} id={w} byId={byId} />)}
+              </span>
+            )}
             {waits.length > 0 && (
               <span className="small">
                 {t("board.waitsFor")} {waits.map((w) => <Ref key={w} id={w} byId={byId} />)}
@@ -397,16 +424,11 @@ export function TaskCard(props: {
       </dl>
       {task.plan && (
         <details className="plan">
-          <summary>{t("task.plan")}</summary>
+          <summary>{task.order ? t("task.plan") : fmt("task.headPlan", { head: dept?.head ?? roleName("head") })}</summary>
           <p className="pre">{task.plan}</p>
         </details>
       )}
-      {task.brief && (
-        <details className="plan">
-          <summary>{t("task.brief")}</summary>
-          <p className="pre">{task.brief}</p>
-        </details>
-      )}
+      {task.order && <OrderSheet order={task.order} department={dept} departments={props.departments} />}
       {task.branch && (
         <p className="small">
           {t("task.branch")}: <code>{task.branch}</code>
@@ -582,7 +604,81 @@ function GraphView(props: {
   );
 }
 
-/** What the builder said it did: the first paragraph on the card, the rest folded away, both with their formatting. */
+/** A song ref (`<department>.<specialty>`) as the owner reads it: the specialty's name, or the ref as it came. */
+export function songName(ref: string, departments?: Department[]): string {
+  const [key, spec] = [ref.slice(0, ref.indexOf(".")), ref.slice(ref.indexOf(".") + 1)];
+  const d = departments?.find((x) => x.key === key);
+  const s = d?.specialties.find((x) => x.key === spec);
+  return d && s ? specialtyName(d, s) : ref;
+}
+
+/** The work order behind a task, folded: who wrote it, who does it and how, what it touches, and what a report said. */
+export function OrderSheet({ order, department: dept, departments }: { order: WorkOrder; department?: Department; departments?: Department[] }) {
+  const spec = dept?.specialties.find((s) => s.key === order.specialty);
+  return (
+    <details className="plan order-sheet">
+      <summary>{t("order.title")}</summary>
+      <dl className="task-facts">
+        <dt>{t("order.code")}</dt>
+        <dd>
+          <code>{order.code}</code>
+          <span className="muted small">{fmt("order.from", { head: order.head, specialty: dept && spec ? specialtyName(dept, spec) : order.specialty })}</span>
+        </dd>
+        <dt>{t("order.brain")}</dt>
+        <dd>
+          <span className="chip">{brain(order.model, order.effort)}</span>
+          <span className="chip">{order.location === "local" ? t("order.local") : t("order.remote")}</span>
+          <span className="chip">{order.unrestricted ? t("order.unrestricted") : t("order.restricted")}</span>
+        </dd>
+        <dt>{t("order.formation")}</dt>
+        <dd>
+          {tx(`order.formation.${order.formation}`)}, {count("order.starlings", order.starlings)}, {count("order.rounds", order.rounds)}
+        </dd>
+        {order.files.length > 0 && (
+          <>
+            <dt>{t("order.files")}</dt>
+            <dd>
+              {order.files.map((x) => (
+                <code key={x}>{x}</code>
+              ))}
+            </dd>
+          </>
+        )}
+        {order.songs.length > 0 && (
+          <>
+            <dt>{t("board.songs")}</dt>
+            <dd>
+              {order.songs.map((x) => (
+                <span key={x} className="chip song">
+                  <Icon name="song" size={14} /> {songName(x, departments)}
+                </span>
+              ))}
+            </dd>
+          </>
+        )}
+        {order.why && (
+          <>
+            <dt>{t("order.why")}</dt>
+            <dd>{order.why}</dd>
+          </>
+        )}
+        {order.note && (
+          <>
+            <dt>{t("order.note")}</dt>
+            <dd>{order.note}</dd>
+          </>
+        )}
+      </dl>
+      {order.delivery && (
+        <Details label={t("order.delivery")}>
+          <Prose text={order.delivery} />
+        </Details>
+      )}
+    </details>
+  );
+}
+
+/** What the starling said it did: the first paragraph on the card, the rest folded away, both with their formatting. */
 function Summary({ text }: { text: string }) {
   const all = text.trim();
   const cut = all.search(/\n\s*\n/);

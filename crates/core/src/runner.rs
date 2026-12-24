@@ -699,11 +699,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_briefer_on_a_remote_model_reaches_it_with_the_stored_key() {
-        use crate::pipeline::{BriefInput, ClaudeWorker, Worker};
-        let dir = crate::db::tests::temp_dir("runner-briefer");
+    async fn the_coach_on_a_remote_model_reaches_it_with_the_stored_key() {
+        use crate::pipeline::RememberInput;
+        use crate::pipeline::{ClaudeWorker, Worker};
+        let dir = crate::db::tests::temp_dir("runner-coach");
         let answer = crate::openai::testing::answer(
-            r#"{"brief": "Build the button."}"#,
+            r#"{"lessons": ["Build the button."]}"#,
             serde_json::json!({}),
         );
         let (base, seen) = crate::openai::testing::serve(200, answer, vec![]).await;
@@ -724,7 +725,7 @@ mod tests {
             models: models.clone(),
         };
         let out = worker
-            .brief(BriefInput {
+            .remember(RememberInput {
                 task: crate::work::Task {
                     id: 7,
                     title: "Button".into(),
@@ -737,7 +738,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(out.brief, "Build the button.");
+        assert_eq!(out.lessons, ["Build the button."]);
         assert!(out.reply.cost_usd > 0.0);
         let (auth, body) = seen.lock().unwrap()[0].clone();
         assert_eq!(auth, format!("Bearer {key}"));

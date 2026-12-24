@@ -51,7 +51,7 @@ const values = (groups: ReturnType<typeof modelOptions>) => groups.flatMap((g) =
 
 describe("model choices", () => {
   it("offers Claude and the local models to a role with tools, never a provider without them", () => {
-    const groups = modelOptions(list, "builder", "sonnet");
+    const groups = modelOptions(list, "starling", "sonnet");
     expect(values(groups)).toEqual([
       "fable",
       "opus",
@@ -65,8 +65,8 @@ describe("model choices", () => {
     expect(local[1].label).toMatch(/^Qwen 3\.8 27B abliterated \(.+\)$/);
   });
 
-  it("adds a connected provider's offered models for the briefer and the coach", () => {
-    for (const role of ["briefer", "coach"]) {
+  it("adds a connected provider's offered models for the coach", () => {
+    for (const role of ["coach"]) {
       const v = values(modelOptions(list, role, "sonnet"));
       expect(v).toContain("openai:gpt-5");
       expect(v).not.toContain("openai:gpt-5-mini");
@@ -75,9 +75,9 @@ describe("model choices", () => {
   });
 
   it("always keeps the stored value, and works before the registry loads", () => {
-    const kept = modelOptions(list, "builder", "claude-opus-4-1");
+    const kept = modelOptions(list, "starling", "claude-opus-4-1");
     expect(kept.at(-1)?.options).toEqual([{ value: "claude-opus-4-1", label: "claude-opus-4-1" }]);
-    const remote = modelOptions(list, "builder", "openai:gpt-5");
+    const remote = modelOptions(list, "starling", "openai:gpt-5");
     expect(values(remote)).toContain("openai:gpt-5");
     expect(values(modelOptions([], "lead", "sonnet"))).toEqual(["fable", "opus", "sonnet", "haiku"]);
   });

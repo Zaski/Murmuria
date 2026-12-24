@@ -46,8 +46,8 @@ function samples({ i }: Mods) {
     },
     { body: `task_waiting|${TASK}|Precios`, line: i.fmt("notice.task_waiting", { title: "Precios" }), target: toDecisions },
     {
-      body: `question|${TASK}|${DECISION}|builder|Precios`,
-      line: i.fmt("notice.question", { who: who("builder"), title: "Precios" }),
+      body: `question|${TASK}|${DECISION}|starling|Precios`,
+      line: i.fmt("notice.question", { who: who("starling"), title: "Precios" }),
       target: { to: "decision", id: DECISION },
     },
     {
@@ -66,8 +66,8 @@ function samples({ i }: Mods) {
       target: { to: "doc", id: DOC, label: i.t("notice.seeChanges") },
     },
     {
-      body: `report|${DOC}|architect|Plan de precios`,
-      line: i.fmt("notice.report", { who: who("architect"), title: "Plan de precios" }),
+      body: `report|${DOC}|head|Plan de precios`,
+      line: i.fmt("notice.report", { who: who("head"), title: "Plan de precios" }),
       target: { to: "doc", id: DOC, label: i.t("notice.readReport") },
     },
     {
@@ -199,7 +199,7 @@ const decision = (id: number): Decision => ({
   comment: "",
   feedback_sent_at: null,
   superseded: false,
-  asked_by: "builder",
+  asked_by: "starling",
   kind: "technical",
   created_at: 0,
   updated_at: 0,
@@ -239,10 +239,10 @@ describe("a notice's button", () => {
     expect(await hrefs(`task_done|${TASK}|Precios|b`)).toEqual([`/p/1/board?task=${TASK}`]);
     expect(await hrefs(`limit|${until}|${PROVIDER}`)).toEqual(["/p/1/board"]);
     expect(await hrefs("task_cap|weekly|91|80|0")).toEqual(["/p/1/usage"]);
-    expect(await hrefs(`report|${DOC}|architect|Plan`)).toEqual([`/p/1/docs/${DOC}`]);
+    expect(await hrefs(`report|${DOC}|head|Plan`)).toEqual([`/p/1/docs/${DOC}`]);
     expect(await hrefs(`shared_left|${TASK}|${DOC}|notes|Precios`)).toEqual([`/p/1/docs/${DOC}`]);
-    expect(await hrefs(`question|${TASK}|${DECISION}|builder|Precios`)).toEqual([`/p/1/decisions/${DECISION}`]);
-    expect(await hrefs(`question|${TASK}|404|builder|Precios`)).toEqual(["/p/1/decisions"]);
+    expect(await hrefs(`question|${TASK}|${DECISION}|starling|Precios`)).toEqual([`/p/1/decisions/${DECISION}`]);
+    expect(await hrefs(`question|${TASK}|404|starling|Precios`)).toEqual(["/p/1/decisions"]);
     expect(await hrefs(`task_waiting|${TASK}|Precios`)).toEqual(["/p/1/decisions"]);
   });
 

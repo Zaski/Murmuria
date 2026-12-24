@@ -31,11 +31,11 @@ and no more. A department marked not available is not yours to convene.
 - coordination: relay when the work clearly passes from one head to the next; council when the problem is complex or \
 ambiguous and the heads should discuss the plan before it is split. In a council you propose, the heads object with \
 evidence and you rule; building always follows the relay order.
-- tasks: until the heads write their own work orders, you also write the tasks today's pipeline runs, at most twelve. \
-Each belongs to one convened department. title in `owner_language`, under ten words. objective: self-contained, in \
-English, so a builder who reads nothing else can do it. done_when: what can be checked. size: small for a trivial \
-change with no design choice, large for a broad change across many parts, normal otherwise. after: the earlier \
-tasks of your list (1 is the first) that must be done first.
+- tasks: the pieces you hand the convened heads, at most twelve: each head splits its piece into work orders for its \
+starlings. Each belongs to one convened department. title in `owner_language`, under ten words. objective: \
+self-contained, in English, so the head who reads it with your assignment knows what its department must deliver. \
+done_when: what can be checked. size: small for a trivial change with no design choice, large for a broad change \
+across many parts, normal otherwise. after: the earlier pieces of your list (1 is the first) that must be done first.
 - summary: two or three English sentences on the plan for the team; owner_summary: the same for the owner, in \
 `owner_language`, plain and without jargon.
 - decisions: in autopilot, settle every open item and every choice a head could make as a decision taken on the \
@@ -144,8 +144,8 @@ pub fn rumbo_message(i: &RumboInput) -> Sealed {
         )
         .say_if(
             !i.done_work.is_empty(),
-            "Each `done_work` is a task of the earlier plan that is done or running: it stays, so plan only what is \
-             left.",
+            "Each `done_work` is a piece of the earlier plan that is done or running, with what its head made of it: \
+             it stays, so plan only what is left.",
         )
         .say_if(
             !i.current_plan.trim().is_empty(),

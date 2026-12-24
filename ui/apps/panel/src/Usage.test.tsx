@@ -35,7 +35,7 @@ const seeded: UsageSummary = {
   to: null,
   totals: totals({ runs: 5, cost_usd: 3.5, tokens_in: 12_000, tokens_out: 3_000, tokens_cache: 40_000 }),
   by_role: [
-    { role: "builder", ...totals({ runs: 3, cost_usd: 2.5 }) },
+    { role: "starling", ...totals({ runs: 3, cost_usd: 2.5 }) },
     { role: "reviewer", ...totals({ runs: 2, cost_usd: 1 }) },
   ],
   by_task: [

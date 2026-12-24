@@ -68,7 +68,7 @@ pub const REFUSAL_PHRASES: &[&str] = &[
     "no puedo asistir",
 ];
 
-/// Phrases of a builder that says it stopped before the end, lowercase.
+/// Phrases of a starling that says it stopped before the end, lowercase.
 pub const UNFINISHED_PHRASES: &[&str] = &[
     "ran out of",
     "will continue",
@@ -81,13 +81,13 @@ pub const UNFINISHED_PHRASES: &[&str] = &[
     "no he terminado",
 ];
 
-/// Placeholders that mark unfinished code in the lines a builder added.
+/// Placeholders that mark unfinished code in the lines a starling added.
 pub const STUB_MARKERS: &[&str] = &["TODO", "unimplemented!", "todo!(", "NotImplemented"];
 
 /// A word that marks unfinished code, matched as a whole word in any case.
 pub const STUB_WORD: &str = "stub";
 
-/// A builder that changed nothing must say why in at least this many characters.
+/// A starling that changed nothing must say why in at least this many characters.
 pub const MIN_EXPLANATION: usize = 40;
 
 /// The same tool call this many times in a row is a loop.
@@ -102,13 +102,13 @@ pub const EDIT_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
 /// What one run left behind, for [`classify`].
 #[derive(Debug, Clone, Default)]
 pub struct Evidence<'a> {
-    /// The agent's summary (the builder's summary, the reviewer's summary or the architect's plan).
+    /// The agent's summary (a starling's, a reviewer's or a head's).
     pub summary: &'a str,
     /// The CLI's plain result text.
     pub result: &'a str,
     /// Whether the agent gave the structured answer it was asked for.
     pub structured: bool,
-    /// The change in the worktree after a builder run in Git; None for other roles or outside Git.
+    /// The change in the worktree after a starling run in Git; None for other roles or outside Git.
     pub diff: Option<&'a str>,
     /// The agent asked the user a question (it stopped on purpose).
     pub asked: bool,
@@ -201,7 +201,7 @@ fn has_word(line: &str, word: &str) -> bool {
     })
 }
 
-/// Partial work of a builder: no change and no explanation, placeholders in the lines it added, or a summary that
+/// Partial work of a starling: no change and no explanation, placeholders in the lines it added, or a summary that
 /// says it stopped before the end. A question to the user is not partial work.
 pub fn partial(summary: &str, diff: Option<&str>, asked: bool) -> Option<String> {
     if asked {
@@ -224,7 +224,7 @@ pub fn partial(summary: &str, diff: Option<&str>, asked: bool) -> Option<String>
     UNFINISHED_PHRASES
         .iter()
         .find(|p| said.contains(*p))
-        .map(|p| format!("the builder says it did not finish («{p}»)"))
+        .map(|p| format!("the starling says it did not finish («{p}»)"))
 }
 
 /// A loop: the same tool with the same input [`LOOP_IN_A_ROW`] times in a row, or [`LOOP_IN_ALL`] times in the run.
@@ -268,7 +268,8 @@ pub fn repeated(digest: &str, previous: Option<&str>) -> Option<String> {
         .then(|| "the same answer as the previous round".to_owned())
 }
 
-/// What a run came to, by priority: stalled, refusal, loop, repeated, then partial work (builders only).
+/// What a run came to, by priority: stalled, refusal, loop, repeated, then partial work (only a starling's change
+/// in Git, which has a diff to judge).
 pub fn classify(role: &str, e: &Evidence) -> Finding {
     if let Some(why) = e.stalled {
         return Finding::new(Outcome::Stalled, why.to_owned());
@@ -282,7 +283,8 @@ pub fn classify(role: &str, e: &Evidence) -> Finding {
     if let Some(why) = repeated(e.digest, e.previous) {
         return Finding::new(Outcome::Repeated, why);
     }
-    if role == "builder"
+    if role == "starling"
+        && e.diff.is_some()
         && let Some(why) = partial(e.summary, e.diff, e.asked)
     {
         return Finding::new(Outcome::Partial, why);
@@ -359,7 +361,7 @@ pub fn retry_note(f: &Finding) -> Retry {
     }
 }
 
-/// Why a task is blocked after a flagged run: «Builder run was refused twice: <reason>».
+/// Why a task is blocked after a flagged run: «Starling run was refused twice: <reason>».
 pub fn block_text(role: &str, f: &Finding) -> String {
     let (_, done) = phrases(f.outcome).unwrap_or(("", "was flagged"));
     format!("{} run {done}: {}", role_name(role), f.reason)
@@ -564,7 +566,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            classify("builder", &e),
+            classify("starling", &e),
             Finding::new(
                 Outcome::Stalled,
                 "the Claude CLI gave no output for 900 s".into()
@@ -577,11 +579,11 @@ mod tests {
             structured: true,
             ..Default::default()
         };
-        assert_eq!(classify("builder", &fine), Finding::ok());
+        assert_eq!(classify("starling", &fine), Finding::ok());
     }
 
     #[test]
-    fn classify_keeps_the_priority_and_judges_partial_work_only_for_builders() {
+    fn classify_keeps_the_priority_and_judges_partial_work_only_for_a_starlings_change() {
         let read = call("Read", json!({"file_path": "a.rs"}));
         let tools = vec![read.clone(), read.clone(), read];
         let d = digest("same");
@@ -593,28 +595,34 @@ mod tests {
             previous: Some(&d),
             ..Default::default()
         };
-        assert_eq!(classify("builder", &all).outcome, Outcome::Refusal);
+        assert_eq!(classify("starling", &all).outcome, Outcome::Refusal);
         let stalled = Evidence {
             stalled: Some("quiet"),
             ..all.clone()
         };
-        assert_eq!(classify("builder", &stalled).outcome, Outcome::Stalled);
+        assert_eq!(classify("starling", &stalled).outcome, Outcome::Stalled);
         let no_refusal = Evidence {
             structured: true,
             ..all.clone()
         };
-        assert_eq!(classify("builder", &no_refusal).outcome, Outcome::Loop);
+        assert_eq!(classify("starling", &no_refusal).outcome, Outcome::Loop);
         let no_loop = Evidence {
             tools: &[],
             ..no_refusal.clone()
         };
-        assert_eq!(classify("builder", &no_loop).outcome, Outcome::Repeated);
+        assert_eq!(classify("starling", &no_loop).outcome, Outcome::Repeated);
         let fresh = Evidence {
             previous: None,
             ..no_loop.clone()
         };
-        assert_eq!(classify("builder", &fresh).outcome, Outcome::Partial);
+        assert_eq!(classify("starling", &fresh).outcome, Outcome::Partial);
         assert_eq!(classify("reviewer", &fresh).outcome, Outcome::Ok);
+        // A report has no diff: what it delivers is judged by its text, not by a change.
+        let report = Evidence {
+            diff: None,
+            ..fresh.clone()
+        };
+        assert_eq!(classify("starling", &report).outcome, Outcome::Ok);
         assert_eq!(Outcome::Repeated.as_str(), "repeated");
     }
 
@@ -629,7 +637,7 @@ mod tests {
     fn a_first_failure_is_retried_once_with_its_reason() {
         for (outcome, open, _) in KINDS {
             let f = Finding::new(outcome, "why it failed".into());
-            let Some(Route::Retry(note)) = route("builder", &f, 0) else {
+            let Some(Route::Retry(note)) = route("starling", &f, 0) else {
                 panic!("{outcome:?} is retried the first time");
             };
             assert_eq!(
@@ -656,9 +664,9 @@ mod tests {
         let same = Finding::new(Outcome::Repeated, "the same answer".into());
         for earlier in [0, 1, 5] {
             assert_eq!(
-                route("builder", &same, earlier),
+                route("starling", &same, earlier),
                 Some(Route::Block(format!(
-                    "Builder run {BLOCK_REPEATED}: the same answer"
+                    "Starling run {BLOCK_REPEATED}: the same answer"
                 )))
             );
         }
@@ -666,14 +674,12 @@ mod tests {
 
     #[test]
     fn an_ok_run_is_not_routed() {
-        assert_eq!(route("builder", &Finding::ok(), 0), None);
+        assert_eq!(route("starling", &Finding::ok(), 0), None);
         assert_eq!(route("reviewer", &Finding::ok(), 3), None);
         let f = Finding::new(Outcome::Loop, "Read called 3 times".into());
         assert_eq!(
-            out_of_rounds("architect", &f, 3),
-            format!(
-                "Architect run flagged as loop {BLOCK_NO_ROUNDS} (3 used): Read called 3 times"
-            )
+            out_of_rounds("head", &f, 3),
+            format!("Head run flagged as loop {BLOCK_NO_ROUNDS} (3 used): Read called 3 times")
         );
         assert_eq!(role_name(""), "");
     }

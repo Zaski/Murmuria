@@ -656,8 +656,9 @@ impl DirectionStore for Sqlite {
     async fn size_costs(&self, project: i64) -> Result<Vec<(bool, String, f64)>, sqlx::Error> {
         let since = now_ms() - 90 * 24 * 3_600_000;
         sqlx::query_as(
-            "SELECT t.project_id = ?1, t.size, TOTAL(r.cost_usd) FROM tasks t JOIN runs r ON r.task_id = t.id
-             WHERE t.state = 'done' AND t.state_changed_at >= ?2 GROUP BY t.id",
+            "SELECT t.project_id = ?1, t.size, TOTAL(r.cost_usd) FROM tasks t
+             JOIN runs r ON r.task_id = t.id OR r.task_id IN (SELECT c.id FROM tasks c WHERE c.parent_id = t.id)
+             WHERE t.parent_id IS NULL AND t.state = 'done' AND t.state_changed_at >= ?2 GROUP BY t.id",
         )
         .bind(project)
         .bind(since)
@@ -696,10 +697,14 @@ impl DirectionStore for Sqlite {
             .bind(prev)
             .execute(&mut *tx)
             .await?;
-            // Work that has not started is replaced; what runs or is done stays. Same change as the owner's.
+            // Work that has not started is replaced; what runs or is done stays, and a piece whose head already wrote
+            // its work orders has started, with its orders. Same change as the owner's.
             saved.cancelled = sqlx::query_scalar(
                 "UPDATE tasks SET state = 'cancelled', updated_at = ?1, state_changed_at = ?1, blocked_by_decision = NULL
-                 WHERE request_id = ?2 AND state IN ('todo', 'paused') RETURNING id",
+                 WHERE request_id = ?2 AND state IN ('todo', 'paused') AND stage <> 'ordered'
+                   AND NOT EXISTS (SELECT 1 FROM tasks p WHERE p.id = tasks.parent_id AND p.stage = 'ordered'
+                                   AND p.state NOT IN ('done', 'cancelled'))
+                 RETURNING id",
             )
             .bind(now)
             .bind(request_id)

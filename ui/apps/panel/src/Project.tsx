@@ -137,7 +137,7 @@ function ProjectStatus({ p }: { p: ProjectSummary }) {
   const crew = [
     ...(p.lead_busy ? [{ key: "lead", role: "lead" as const, title: `${roleName("lead")}: ${t("chat.thinking")}` }] : []),
     ...working.map((x) => {
-      const role = stageRole(x.stage) ?? "builder";
+      const role = stageRole(x.stage) ?? "starling";
       return { key: `t${x.id}`, role, title: `${roleName(role)}: #${x.id} ${x.title}, ${tx(`stage.${x.stage}`)}` };
     }),
   ];

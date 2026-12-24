@@ -56,13 +56,11 @@ pub struct Task {
     pub outcome: String,
     pub size: String,
     pub branch: String,
-    /// The architect's plan, as readable text; empty when none was made.
+    /// For a piece, the summary of the work orders its head wrote; empty before that.
     pub plan: String,
-    /// The briefer's brief for the builder, as readable text; empty when none was made.
-    pub brief: String,
     /// The key of the department that owns the task (the house's or the project's own); empty when not said.
     pub department: String,
-    /// Who created it: the lead, the architect, a builder.
+    /// Who created it: the lead, Project direction, a head (a work order), a starling.
     pub created_by: String,
     pub paused_until: Option<i64>,
     pub pause_reason: String,
@@ -1082,6 +1080,18 @@ async fn reopen(
             Some(_) => Reopened::Running,
         });
     };
+    // A piece runs again from its head: the work orders it still had open are cancelled, so the head writes a new
+    // batch (what its done orders delivered stays).
+    if task.parent_id.is_none() {
+        sqlx::query(
+            "UPDATE tasks SET state = 'cancelled', blocked_by_decision = NULL, updated_at = ?2, state_changed_at = ?2
+             WHERE parent_id = ?1 AND state NOT IN ('done', 'cancelled')",
+        )
+        .bind(id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
     if from_round_zero {
         sqlx::query("UPDATE findings SET state = 'deferred' WHERE task_id = ? AND state = 'open'")
             .bind(id)
@@ -1726,7 +1736,8 @@ impl WorkStore for Sqlite {
         tasks: &[NewTask],
         manual: bool,
     ) -> Result<Vec<i64>, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        // It reads before it writes: take the write lock first, or a writer that commits in between fails it as busy.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let created =
             insert_tasks(&mut tx, project, owner_words, tasks, manual, "lead", None).await?;
         tx.commit().await?;
@@ -2215,7 +2226,7 @@ mod tests {
                 details: "Some details".into(),
                 trigger_note: "after v1".into(),
             },
-            "builder",
+            "starling",
             "proposed",
         )
         .await
@@ -2568,7 +2579,7 @@ mod tests {
     fn run_in(project: i64) -> Run {
         Run {
             project_id: project,
-            role: "builder".into(),
+            role: "starling".into(),
             cost_usd: 0.5,
             ok: true,
             started_at: 1,

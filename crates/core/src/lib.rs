@@ -17,6 +17,7 @@ pub mod keys;
 pub mod lead;
 pub mod ollama;
 pub mod openai;
+pub mod orders;
 pub mod pipeline;
 pub mod providers;
 pub mod requests;

@@ -5,7 +5,7 @@ import type { ModelCost, ModelHealth, ProviderHealth } from "./api";
 import { fmt, tx } from "./i18n";
 
 /** The roles that work from their prompt alone, so a provider without tools may take them. */
-export const TEXT_ROLES = ["briefer", "coach"];
+export const TEXT_ROLES = ["coach"];
 
 /** Claude's models, for a select drawn before the registry has loaded. */
 const CLAUDE = ["fable", "opus", "sonnet", "haiku"];

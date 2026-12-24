@@ -10,25 +10,50 @@ describe("i18n", () => {
   it("switches to a date after a week", () => {
     expect(ago(Date.now() - 9 * 86_400_000)).not.toMatch(/hace|ago/);
   });
-  it("has texts for the architect's stage, plan and settings", () => {
-    for (const k of ["stage.planning", "task.plan", "settings.architect.enabled", "settings.architect.model"]) {
+  it("has texts for a task's plan", () => {
+    for (const k of ["task.plan", "task.headPlan"]) {
       expect(tx(k)).not.toBe(k);
     }
   });
-  it("has texts for every role, and for the briefer's, final reviewer's and coach's stages and settings", () => {
+  it("has texts for every role, the head's and starling's stages and settings, and the work order sheet", () => {
     for (const r of Object.keys(ROLES)) expect(tx(`role.${r}`)).not.toBe(`role.${r}`);
     for (const k of [
-      "stage.briefing",
+      "stage.ordering",
+      "stage.ordered",
+      "stage.reporting",
       "stage.final_review",
-      "task.brief",
+      "task.headPlan",
       "task.unreviewed",
       "lessons.title",
-      "settings.briefer.enabled",
-      "settings.briefer.model",
+      "order.title",
+      "order.formation.solo",
+      "order.starlings.one",
+      "order.rounds.other",
+      "settings.starling.model",
+      "settings.tools.heads_may_choose",
       "settings.final_reviewer.model",
       "settings.coach.model",
     ]) {
       expect(tx(k)).not.toBe(k);
+    }
+  });
+  it("has no text left for the stages and roles work orders replaced", () => {
+    for (const k of [
+      "role.product_head",
+      "role.architect",
+      "role.briefer",
+      "role.builder",
+      "team.does.briefer",
+      "stage.briefing",
+      "stage.planning",
+      "stage.reviewing_product",
+      "task.brief",
+      "settings.architect.model",
+      "settings.briefer.model",
+      "settings.builder.model",
+      "settings.tools.architect_may_choose",
+    ]) {
+      expect(tx(k)).toBe(k);
     }
   });
 });

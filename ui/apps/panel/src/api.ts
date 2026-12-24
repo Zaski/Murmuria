@@ -38,6 +38,41 @@ export type Message = {
   created_at: number;
 };
 
+/** How the starlings of a work order work together; only `solo` runs today. */
+export type Formation = "solo" | "parallel" | "chorus" | "debate" | "relay";
+
+/** A work order: what a department head wrote for its starlings, one per task that is not a piece. */
+export type WorkOrder = {
+  task_id: number;
+  /** W-<piece>.<n>, the order's name in the plan and the history. */
+  code: string;
+  piece_id: number;
+  batch: number;
+  position: number;
+  specialty: string;
+  starlings: number;
+  formation: Formation;
+  rounds: number;
+  /** A model ref: `opus`, `claude-opus-5-5` or `ollama:qwen3.8:27b`. */
+  model: string;
+  effort: string;
+  location: "local" | "remote";
+  unrestricted: boolean;
+  /** Song refs, `<department>.<specialty>`. */
+  songs: string[];
+  files: string[];
+  /** Only when it changes how the work is done. */
+  why: string;
+  /** A change edits the project; a report is a text the later orders build on. */
+  delivers: "change" | "report";
+  /** What a report said, once it did. */
+  delivery: string;
+  /** What the code corrected in the head's order. */
+  note: string;
+  /** The name of the head who wrote it. */
+  head: string;
+};
+
 export type TaskState = "todo" | "working" | "blocked" | "paused" | "done" | "cancelled";
 
 export type Task = {
@@ -54,9 +89,8 @@ export type Task = {
   outcome: string;
   size: "small" | "normal" | "large";
   branch: string;
+  /** For a piece, what its head said of the work orders it wrote; empty before that. */
   plan: string;
-  /** The briefer's brief for the builder; empty when none was made. */
-  brief: string;
   /** The key of the department that owns it (see Department); empty when not said. */
   department: string;
   created_by: string;
@@ -67,6 +101,8 @@ export type Task = {
   created_at: number;
   updated_at: number;
   state_changed_at: number;
+  /** The order fields of a work order; null for a piece or any other task. */
+  order: WorkOrder | null;
   /** What the task's runs added up to so far. */
   usage: UsageTotals;
 };
@@ -227,6 +263,8 @@ export type Graph = { dependencies: [number, number][]; runs: TaskRun[] };
 export type Lesson = {
   id: number;
   project_id: number;
+  /** The department it belongs to: only its own head and starlings read it. */
+  department: string;
   text: string;
   source_task: number | null;
   created_at: number;

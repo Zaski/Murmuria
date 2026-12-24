@@ -46,6 +46,7 @@ pub trait Store:
     + RequestStore
     + DirectionStore
     + DraftStore
+    + crate::orders::OrderStore
 {
 }
 impl<
@@ -58,7 +59,8 @@ impl<
         + DepartmentStore
         + RequestStore
         + DirectionStore
-        + DraftStore,
+        + DraftStore
+        + crate::orders::OrderStore,
 > Store for T
 {
 }
@@ -556,7 +558,7 @@ async fn reject_task<S: Store>(
         .reject_task(id, &r.comment)
         .await
         .map_err(database)?;
-    requeued(&st, done)
+    requeued(&st, done).await
 }
 
 /// The owner runs a task again, from the next round or, with `from_round_zero`, from round 0.
@@ -571,7 +573,7 @@ async fn retry_task<S: Store>(
         .retry_task(id, r.from_round_zero)
         .await
         .map_err(database)?;
-    requeued(&st, done)
+    requeued(&st, done).await
 }
 
 /// A JSON body, or the type's default when there is none.
@@ -590,7 +592,7 @@ fn parse_body<T: Default + serde::de::DeserializeOwned>(body: &[u8]) -> Result<T
 }
 
 /// The answer to a reject or a retry: the task as it is now, or why nothing changed.
-fn requeued<S: Store>(st: &AppState<S>, done: Reopened) -> Result<Json<Task>, Failure> {
+async fn requeued<S: Store>(st: &AppState<S>, done: Reopened) -> Result<Json<Task>, Failure> {
     let task = match done {
         Reopened::Done(t) => *t,
         Reopened::Missing => return Err(not_found()),
@@ -611,8 +613,16 @@ fn requeued<S: Store>(st: &AppState<S>, done: Reopened) -> Result<Json<Task>, Fa
             ));
         }
     };
-    // A process left over from an earlier attempt stops now (as when the state is set by hand).
+    // A process left over from an earlier attempt stops now (as when the state is set by hand), and so do the
+    // starlings of a piece's work orders, which retrying the piece cancelled.
     crate::claude::kill_one(&st.pipeline.procs, task.id);
+    if task.parent_id.is_none() {
+        for t in st.store.tasks(task.project_id).await.unwrap_or_default() {
+            if t.parent_id == Some(task.id) {
+                crate::claude::kill_one(&st.pipeline.procs, t.id);
+            }
+        }
+    }
     st.emit("tasks", task.project_id, json!({"task": task}));
     st.emit("projects", task.project_id, json!({}));
     st.pipeline.kick();
@@ -1000,10 +1010,10 @@ pub fn preferences(all: &[settings::Effective]) -> String {
         .unwrap_or_default();
     format!(
         "small scripts in {languages} (when one falls short, use the next and note why in the backlog); \
-         prefer tools already installed: {}; installing new tools: {}; the architect may choose outside this list: {}",
+         prefer tools already installed: {}; installing new tools: {}; heads may choose outside this list: {}",
         get("tools.prefer_installed"),
         get("tools.installs"),
-        get("tools.architect_may_choose"),
+        get("tools.heads_may_choose"),
     )
 }
 
@@ -1345,12 +1355,13 @@ async fn lead_turn<S: Store>(
 
 // ---- Tasks ----------------------------------------------------------------------------------------------------
 
-/// A task as the board lists it: the task, and what all its runs added up to.
+/// A task as the board lists it: the task, what all its runs added up to and, for a work order, its order fields.
 #[derive(Serialize)]
 struct TaskView {
     #[serde(flatten)]
     task: Task,
     usage: UsageTotals,
+    order: Option<crate::orders::WorkOrderView>,
 }
 
 async fn list_tasks<S: Store>(
@@ -1366,11 +1377,13 @@ async fn list_tasks<S: Store>(
         .map_err(database)?
         .into_iter()
         .collect();
+    let mut orders = st.store.orders_of_project(id).await.map_err(database)?;
     Ok(Json(
         tasks
             .into_iter()
             .map(|task| TaskView {
                 usage: usage.remove(&task.id).unwrap_or_default(),
+                order: orders.remove(&task.id),
                 task,
             })
             .collect(),
@@ -1420,8 +1433,26 @@ async fn update_task<S: Store>(
     };
     // If an agent is on it, it stops now; the pipeline sees the new state and leaves it as it is.
     crate::claude::kill_one(&st.pipeline.procs, id);
-    if t.state == "cancelled" || t.state == "done" {
-        direction::after_task(&st, t.id).await;
+    match t.parent_id {
+        // A piece: its open work orders follow it, and the starlings on them stop too.
+        None => {
+            let follow = match t.state.as_str() {
+                "done" => "cancelled",
+                other => other,
+            };
+            for working in st.store.cascade(t.id, follow).await.map_err(database)? {
+                crate::claude::kill_one(&st.pipeline.procs, working);
+            }
+            if t.state == "cancelled" || t.state == "done" {
+                direction::after_task(&st, t.id).await;
+            }
+        }
+        // A work order that ends may be the last of its piece.
+        Some(piece) => {
+            if t.state == "cancelled" || t.state == "done" {
+                crate::orders::after_order(&st, piece).await;
+            }
+        }
     }
     st.emit("tasks", t.project_id, json!({}));
     st.emit("projects", t.project_id, json!({}));
@@ -1477,13 +1508,22 @@ async fn delete_task<S: Store>(
         .and_then(|p| p.folder)
         .filter(|f| !f.trim().is_empty())
         .map(std::path::PathBuf::from);
-    let warnings = pipeline::remove_worktree(
-        folder.as_deref(),
-        &st.pipeline.worktrees,
-        gone.project_id,
-        &gone,
-    )
-    .await;
+    // A work order shares its piece's worktree and branch: the piece owns them, and may now be finished.
+    let warnings = match gone.parent_id {
+        Some(piece) => {
+            crate::orders::after_order(&st, piece).await;
+            Vec::new()
+        }
+        None => {
+            pipeline::remove_worktree(
+                folder.as_deref(),
+                &st.pipeline.worktrees,
+                gone.project_id,
+                &gone,
+            )
+            .await
+        }
+    };
     crate::steps::note(format!("task {id} deleted (project {})", gone.project_id));
     st.emit("tasks", gone.project_id, json!({}));
     st.emit("projects", gone.project_id, json!({}));
@@ -1987,7 +2027,7 @@ async fn list_lessons<S: Store>(
 ) -> Result<Json<Vec<pipeline::Lesson>>, Failure> {
     must_exist(&st, id).await?;
     st.store
-        .lessons(id, false, 500)
+        .lessons(id, None, false, 500)
         .await
         .map(Json)
         .map_err(database)
@@ -2896,7 +2936,7 @@ mod tests {
         .unwrap();
         let task = db.tasks(pid).await.unwrap().remove(0);
         let q = pipeline::Question::new("Which file has the brand colours?", None);
-        let did = db.ask_for_task(&task, "builder", &q).await.unwrap();
+        let did = db.ask_for_task(&task, "starling", &q).await.unwrap();
         db.publish_decision(did, None).await.unwrap();
         call(
             &app,
@@ -2975,7 +3015,7 @@ mod tests {
         .unwrap();
         let task = db.tasks(pid).await.unwrap().remove(0);
         let q = pipeline::Question::new("Which one?", None);
-        let did = db.ask_for_task(&task, "builder", &q).await.unwrap();
+        let did = db.ask_for_task(&task, "starling", &q).await.unwrap();
         db.publish_decision(did, None).await.unwrap();
         let d = db.decision(did).await.unwrap().unwrap();
         let st = AppState::new(db.clone(), Arc::new(Silent));
@@ -3995,7 +4035,7 @@ mod tests {
                     details: "From the board".into(),
                     trigger_note: String::new(),
                 },
-                "builder",
+                "starling",
                 "proposed",
             )
             .await
@@ -4798,7 +4838,7 @@ mod tests {
             for from_zero in [false, true] {
                 let task = task_at(&db, &app, state, 1).await;
                 let q = pipeline::Question::new("Which colour?", None);
-                let did = db.ask_for_task(&task, "builder", &q).await.unwrap();
+                let did = db.ask_for_task(&task, "starling", &q).await.unwrap();
                 db.publish_decision(did, None).await.unwrap();
                 sqlx::query(
                     "UPDATE tasks SET state = ?1, stage = ?1, pause_reason = 'limit|1|x', paused_until = ?2,
@@ -4959,6 +4999,7 @@ mod tests {
         let id = p["id"].as_i64().unwrap();
         db.add_lessons(
             id,
+            "engineering",
             None,
             &["Run the tests first".into(), "Keep it short".into()],
         )
@@ -4967,6 +5008,10 @@ mod tests {
         let (status, all) = call(&app, "GET", &format!("/api/projects/{id}/lessons"), None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(all[0]["text"], "Keep it short", "the newest first");
+        assert_eq!(
+            all[0]["department"], "engineering",
+            "each lesson says whose it is"
+        );
         let lesson = all[1]["id"].as_i64().unwrap();
         let (status, off) = call(
             &app,
@@ -4979,7 +5024,7 @@ mod tests {
             (status, off["active"].clone()),
             (StatusCode::OK, json!(false))
         );
-        assert_eq!(db.lessons(id, true, 20).await.unwrap().len(), 1);
+        assert_eq!(db.lessons(id, None, true, 20).await.unwrap().len(), 1);
         assert_eq!(
             call(
                 &app,
@@ -5237,7 +5282,7 @@ mod tests {
         .unwrap();
         let task = db.tasks(pid).await.unwrap().remove(0);
         let q = pipeline::Question::new("¿En euros o en dólares?\nEl cliente no lo dijo.", None);
-        let d1 = db.ask_for_task(&task, "builder", &q).await.unwrap();
+        let d1 = db.ask_for_task(&task, "starling", &q).await.unwrap();
         db.publish_decision(d1, None).await.unwrap();
 
         let (_, list) = call(&app, "GET", &format!("/api/projects/{pid}/decisions"), None).await;
@@ -5249,7 +5294,7 @@ mod tests {
                 d["asked_by"].as_str(),
                 d["kind"].as_str()
             ),
-            (Some("blocking"), Some("builder"), Some("technical"))
+            (Some("blocking"), Some("starling"), Some("technical"))
         );
         assert_eq!(d["title"], "¿En euros o en dólares?");
         assert_eq!(d["group_title"], "Precios");
@@ -5565,7 +5610,7 @@ mod tests {
             .record_run(Run {
                 project_id: pid,
                 task_id: Some(tasks[0].id),
-                role: "builder".into(),
+                role: "starling".into(),
                 cost_usd: 0.25,
                 ok: true,
                 started_at: now_ms(),
@@ -5617,7 +5662,7 @@ mod tests {
             &db,
             pid,
             Some(logo),
-            "builder",
+            "starling",
             (100, 10, 1),
             0.5,
             1000,
@@ -5639,7 +5684,7 @@ mod tests {
             &db,
             pid,
             Some(site),
-            "builder",
+            "starling",
             (300, 30, 3),
             2.0,
             3000,
@@ -5650,7 +5695,7 @@ mod tests {
             &db,
             pid,
             Some(logo),
-            "builder",
+            "starling",
             (400, 40, 4),
             0.5,
             4000,
@@ -5664,7 +5709,7 @@ mod tests {
             &db,
             other,
             Some(other_tasks[0].id),
-            "builder",
+            "starling",
             (9, 9, 9),
             8.0,
             9,
@@ -5721,7 +5766,11 @@ mod tests {
             .collect();
         assert_eq!(
             roles,
-            [("builder", 3.0, 3), ("lead", 1.0, 1), ("reviewer", 0.25, 1)]
+            [
+                ("starling", 3.0, 3),
+                ("lead", 1.0, 1),
+                ("reviewer", 0.25, 1)
+            ]
         );
         // The lead's run has no task: in the totals and by role, not by task.
         assert_eq!(

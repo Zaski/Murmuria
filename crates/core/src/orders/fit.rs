@@ -1,0 +1,1081 @@
+//! A head's work orders as pure rules: the vocabulary, the check of every field against the departments data and
+//! the model registry, the order the code writes when the head gives none it can use, and the piece's plan text.
+//! The head proposes; this code decides what is kept, and says what it changed in the order's note.
+
+use serde::Deserialize;
+
+use crate::departments::{DepartmentView, SpecialtyView};
+use crate::pipeline::MAX_ROUNDS;
+use crate::providers::{self, Cost, Location};
+use crate::work::{NewDecision, Task};
+
+/// How the starlings of an order work together.
+pub const FORMATIONS: &[&str] = &["solo", "parallel", "chorus", "debate", "relay"];
+/// The formations the pipeline runs today; a head is offered only these, and any other becomes solo.
+pub const RUNNABLE_FORMATIONS: &[&str] = &["solo"];
+/// What an order delivers: a change to the project, or a text other orders and heads build on.
+pub const DELIVERS: &[&str] = &["change", "report"];
+pub const SIZES: &[&str] = &["small", "normal", "large"];
+pub const MAX_ORDERS: usize = 8;
+pub const MAX_STARLINGS: i64 = 4;
+pub const MAX_SONGS: usize = 5;
+pub const MAX_FILES: usize = 30;
+pub const MAX_SETTLED: usize = 10;
+
+const TITLE_CHARS: usize = 120;
+const WHAT_CHARS: usize = 4000;
+const DONE_CHARS: usize = 2000;
+const WHY_CHARS: usize = 1000;
+const FILE_CHARS: usize = 300;
+const SUMMARY_CHARS: usize = 1500;
+const LINE_CHARS: usize = 300;
+
+/// One order as the head wrote it.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct OrderAnswer {
+    pub title: String,
+    pub specialty: String,
+    pub starlings: i64,
+    pub formation: String,
+    pub rounds: i64,
+    pub model: String,
+    pub effort: String,
+    pub location: String,
+    pub unrestricted: bool,
+    pub songs: Vec<String>,
+    pub what: String,
+    pub done_when: String,
+    pub files: Vec<String>,
+    pub why: String,
+    pub delivers: String,
+    pub size: String,
+    /// The positions (1 is the first) of earlier orders of the same list whose delivery this one needs.
+    pub after: Vec<i64>,
+}
+
+/// The head's whole answer.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct HeadAnswer {
+    pub summary: String,
+    /// The choices it settled itself, one line each.
+    pub settled: Vec<String>,
+    pub needs_user: String,
+    /// The question for the owner, read apart from the rest so a malformed one never loses the orders.
+    #[serde(skip)]
+    pub question: Option<NewDecision>,
+    pub orders: Vec<OrderAnswer>,
+}
+
+/// A checked work order, ready to be stored.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Order {
+    /// 1 is the first of its batch.
+    pub position: i64,
+    pub title: String,
+    pub specialty: String,
+    pub starlings: i64,
+    pub formation: String,
+    pub rounds: i64,
+    pub model: String,
+    pub effort: String,
+    /// local or remote.
+    pub location: String,
+    pub unrestricted: bool,
+    /// Song refs, `<department>.<specialty>`.
+    pub songs: Vec<String>,
+    pub what: String,
+    pub done_when: String,
+    pub files: Vec<String>,
+    pub why: String,
+    pub delivers: String,
+    pub size: String,
+    /// Positions of earlier orders of the batch.
+    pub after: Vec<i64>,
+    /// What the code changed in the head's order, one sentence each, joined by «; ».
+    pub note: String,
+}
+
+/// A model a head may give an order: from the registry (those with tools), or the configured starling model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Offered {
+    pub model_ref: String,
+    pub label: String,
+    pub location: Location,
+    pub restricted: bool,
+    pub tier: u8,
+    /// plan, free or metered.
+    pub cost: &'static str,
+}
+
+impl Offered {
+    pub fn location_key(&self) -> &'static str {
+        match self.location {
+            Location::Local => "local",
+            Location::Remote => "remote",
+        }
+    }
+
+    /// One line about it for the head's message.
+    pub fn line(&self) -> String {
+        format!(
+            "{}: {}, {}, {}, tier {} of 5, cost {}",
+            self.model_ref,
+            self.label,
+            self.location_key(),
+            if self.restricted {
+                "restricted"
+            } else {
+                "unrestricted"
+            },
+            self.tier,
+            self.cost
+        )
+    }
+}
+
+/// The models a head may choose from: every registry model that works with tools (Claude's and the local ones), plus
+/// the configured starling model when it is a full Claude id the registry does not list (remote, restricted, the most
+/// capable tier).
+pub fn offered_models(starling_model: &str) -> Vec<Offered> {
+    let mut out: Vec<Offered> = providers::MODELS
+        .iter()
+        .filter(|m| m.tools)
+        .map(|m| Offered {
+            model_ref: m.model_ref.to_owned(),
+            label: m.label.to_owned(),
+            location: m.location,
+            restricted: m.restricted,
+            tier: m.tier,
+            cost: match m.cost {
+                Cost::Plan => "plan",
+                Cost::Free => "free",
+                Cost::Metered { .. } => "metered",
+            },
+        })
+        .collect();
+    let r = starling_model.trim();
+    if let Some((p, None)) = providers::resolve(r)
+        && p.id == "claude"
+        && !out.iter().any(|o| o.model_ref == r)
+    {
+        out.push(Offered {
+            model_ref: r.to_owned(),
+            label: r.to_owned(),
+            location: Location::Remote,
+            restricted: true,
+            tier: 5,
+            cost: "plan",
+        });
+    }
+    out
+}
+
+/// A song a starling may carry: its ref and its name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Song {
+    pub reference: String,
+    pub name: String,
+}
+
+/// Every song of the project's departments: their specialties of kind song or both.
+pub fn songs_of(departments: &[DepartmentView]) -> Vec<Song> {
+    departments
+        .iter()
+        .flat_map(|d| {
+            d.specialties
+                .iter()
+                .filter(|s| s.kind == "song" || s.kind == "both")
+                .map(move |s| Song {
+                    reference: format!("{}.{}", d.key, s.key),
+                    name: s.name.clone(),
+                })
+        })
+        .collect()
+}
+
+/// The specialties a starling of the department can have: kind starling or both.
+pub fn starling_specialties(d: &DepartmentView) -> Vec<&SpecialtyView> {
+    d.specialties
+        .iter()
+        .filter(|s| s.kind == "starling" || s.kind == "both")
+        .collect()
+}
+
+/// What the orders are checked against.
+#[derive(Debug, Clone, Copy)]
+pub struct FitContext<'a> {
+    /// The head's own department.
+    pub department: &'a DepartmentView,
+    pub songs: &'a [Song],
+    pub models: &'a [Offered],
+    /// The starling model and effort settings: what the code's own order uses.
+    pub fallback_model: &'a str,
+    pub fallback_effort: &'a str,
+    pub piece_size: &'a str,
+}
+
+pub(crate) fn clip(s: &str, max: usize) -> String {
+    let s = s.trim();
+    match s.char_indices().nth(max) {
+        Some((i, _)) => s[..i].trim_end().to_owned(),
+        None => s.to_owned(),
+    }
+}
+
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A project path a starling may be pointed at: relative, inside the project, not empty.
+fn clean_file(f: &str) -> Option<String> {
+    let f = f.trim().replace('\\', "/");
+    let drive = f.chars().nth(1) == Some(':');
+    let climbs = f.split('/').any(|part| part == "..");
+    (!f.is_empty() && !f.starts_with('/') && !drive && !climbs && f.chars().count() <= FILE_CHARS)
+        .then_some(f)
+}
+
+/// The location a model runs in, when the ref is known.
+fn location_of(models: &[Offered], r: &str) -> Option<&'static str> {
+    if let Some(m) = models.iter().find(|m| m.model_ref == r) {
+        return Some(m.location_key());
+    }
+    match providers::resolve(r) {
+        Some((p, _)) => Some(match p.location {
+            Location::Local => "local",
+            Location::Remote => "remote",
+        }),
+        None => None,
+    }
+}
+
+/// The model an order gets: the head's when it runs where the order says and, for an unrestricted order, accepts
+/// everything; otherwise the most capable that does. None when no offered model does.
+fn pick_model<'m>(
+    models: &'m [Offered],
+    wanted: &str,
+    location: &str,
+    unrestricted: bool,
+) -> Option<&'m Offered> {
+    let fits = |m: &&Offered| m.location_key() == location && (!unrestricted || !m.restricted);
+    if let Some(m) = models
+        .iter()
+        .find(|m| m.model_ref == wanted.trim())
+        .filter(fits)
+    {
+        return Some(m);
+    }
+    models.iter().filter(fits).max_by_key(|m| m.tier)
+}
+
+/// Check the head's orders. Ok with the orders kept, each with a note of what was changed; Err with the reasons when
+/// none can be used.
+pub fn fit(a: &HeadAnswer, ctx: &FitContext) -> Result<Vec<Order>, Vec<String>> {
+    let mut reasons = Vec::new();
+    let mut kept: Vec<Order> = Vec::new();
+    // The head's position of each kept order, to map `after`.
+    let mut from: Vec<(i64, i64)> = Vec::new();
+    let specialties = starling_specialties(ctx.department);
+    if a.orders.is_empty() {
+        reasons.push("the answer has no work orders".to_owned());
+    }
+    for (i, o) in a.orders.iter().enumerate() {
+        let theirs = i as i64 + 1;
+        let what = clip(&o.what, WHAT_CHARS);
+        if what.is_empty() {
+            reasons.push(format!("order {theirs} says nothing to do"));
+            continue;
+        }
+        if kept.len() >= MAX_ORDERS {
+            reasons.push(format!(
+                "order {theirs} is past the limit of {MAX_ORDERS} orders"
+            ));
+            continue;
+        }
+        let mut note: Vec<String> = Vec::new();
+        let mut title = clip(&one_line(&o.title), TITLE_CHARS);
+        if title.is_empty() {
+            title = clip(&one_line(&what), TITLE_CHARS);
+        }
+        // The specialty: one of the department's own a starling can have.
+        let asked = o.specialty.trim().to_ascii_lowercase();
+        let specialty = match specialties
+            .iter()
+            .find(|s| s.key == asked || s.name.eq_ignore_ascii_case(o.specialty.trim()))
+        {
+            Some(s) => s.key.clone(),
+            None => {
+                let fallback = specialties
+                    .first()
+                    .map(|s| s.key.clone())
+                    .unwrap_or_else(|| ctx.department.key.clone());
+                note.push(format!(
+                    "specialty «{}» is not one of {}'s starling specialties: {fallback}",
+                    one_line(&o.specialty),
+                    ctx.department.key
+                ));
+                fallback
+            }
+        };
+        // The formation: only what runs today.
+        let asked = o.formation.trim().to_ascii_lowercase();
+        let formation = if RUNNABLE_FORMATIONS.contains(&asked.as_str()) {
+            asked
+        } else {
+            if !asked.is_empty() {
+                note.push(format!("formation {asked} does not run yet: solo"));
+            }
+            "solo".to_owned()
+        };
+        let starlings = match formation.as_str() {
+            "solo" => 1,
+            "debate" => 2,
+            _ => o.starlings.clamp(2, MAX_STARLINGS),
+        };
+        if o.starlings != 0 && o.starlings != starlings {
+            note.push(format!(
+                "{} starlings do not fit {formation}: {starlings}",
+                o.starlings
+            ));
+        }
+        let rounds = if o.rounds < 1 {
+            MAX_ROUNDS
+        } else {
+            o.rounds.min(MAX_ROUNDS)
+        };
+        if o.rounds > MAX_ROUNDS {
+            note.push(format!("{} rounds: at most {MAX_ROUNDS}", o.rounds));
+        }
+        // Where it runs, and a model that runs there and accepts the work.
+        let asked = o.location.trim().to_ascii_lowercase();
+        let location = if asked == "local" || asked == "remote" {
+            asked
+        } else {
+            let derived = location_of(ctx.models, &o.model).unwrap_or("remote");
+            if !asked.is_empty() {
+                note.push(format!("location «{asked}» is unknown: {derived}"));
+            }
+            derived.to_owned()
+        };
+        let Some(model) = pick_model(ctx.models, &o.model, &location, o.unrestricted) else {
+            reasons.push(format!(
+                "order {theirs} needs a {location}{} model and there is none",
+                if o.unrestricted { " unrestricted" } else { "" }
+            ));
+            continue;
+        };
+        if model.model_ref != o.model.trim() {
+            note.push(format!(
+                "model «{}» does not fit a {location}{} order: {}",
+                one_line(&o.model),
+                if o.unrestricted { " unrestricted" } else { "" },
+                model.model_ref
+            ));
+        }
+        let effort = o.effort.trim().to_ascii_lowercase();
+        let effort = if crate::settings::EFFORTS.contains(&effort.as_str()) {
+            effort
+        } else {
+            if !effort.is_empty() {
+                note.push(format!("effort «{effort}» is unknown: auto"));
+            }
+            "auto".to_owned()
+        };
+        let mut songs: Vec<String> = Vec::new();
+        for s in &o.songs {
+            let s = s.trim();
+            if !ctx.songs.iter().any(|k| k.reference == s) {
+                note.push(format!("song «{}» is unknown: dropped", one_line(s)));
+            } else if !songs.iter().any(|k| k == s) {
+                if songs.len() >= MAX_SONGS {
+                    note.push(format!("more than {MAX_SONGS} songs: {s} dropped"));
+                } else {
+                    songs.push(s.to_owned());
+                }
+            }
+        }
+        let mut files: Vec<String> = Vec::new();
+        for f in &o.files {
+            match clean_file(f) {
+                Some(f) if files.len() < MAX_FILES => {
+                    if !files.contains(&f) {
+                        files.push(f);
+                    }
+                }
+                Some(_) => {}
+                None if f.trim().is_empty() => {}
+                None => note.push(format!(
+                    "file «{}» is not a path inside the project: dropped",
+                    one_line(f)
+                )),
+            }
+        }
+        if o.files.len() > MAX_FILES {
+            note.push(format!("more than {MAX_FILES} files: the rest dropped"));
+        }
+        let asked = o.delivers.trim().to_ascii_lowercase();
+        let delivers = if DELIVERS.contains(&asked.as_str()) {
+            asked
+        } else {
+            "change".to_owned()
+        };
+        let asked = o.size.trim().to_ascii_lowercase();
+        let size = if SIZES.contains(&asked.as_str()) {
+            asked
+        } else if SIZES.contains(&ctx.piece_size) {
+            ctx.piece_size.to_owned()
+        } else {
+            "normal".to_owned()
+        };
+        let position = kept.len() as i64 + 1;
+        let mut after: Vec<i64> = Vec::new();
+        for n in &o.after {
+            match from.iter().find(|(theirs, _)| theirs == n) {
+                Some((_, ours)) if *ours < position => {
+                    if !after.contains(ours) {
+                        after.push(*ours);
+                    }
+                }
+                _ => note.push(format!("after {n} is not an earlier order: dropped")),
+            }
+        }
+        from.push((theirs, position));
+        kept.push(Order {
+            position,
+            title,
+            specialty,
+            starlings,
+            formation,
+            rounds,
+            model: model.model_ref.clone(),
+            effort,
+            location,
+            unrestricted: o.unrestricted,
+            songs,
+            what,
+            done_when: clip(&o.done_when, DONE_CHARS),
+            files,
+            why: clip(&o.why, WHY_CHARS),
+            delivers,
+            size,
+            after,
+            note: note.join("; "),
+        });
+    }
+    if kept.is_empty() {
+        Err(reasons)
+    } else {
+        Ok(kept)
+    }
+}
+
+/// The piece's own objective, without what Project direction told its head.
+pub fn own_objective(piece: &Task) -> &str {
+    let o = piece.objective.as_str();
+    match o.find(crate::direction::plan::FROM_DIRECTION) {
+        Some(i) => o[..i].trim_end(),
+        None => o.trim_end(),
+    }
+}
+
+/// The order the code writes when the head gives none it can use: the whole piece, solo, on the starling settings.
+pub fn fallback_order(piece: &Task, ctx: &FitContext) -> Order {
+    let specialty = starling_specialties(ctx.department)
+        .first()
+        .map(|s| s.key.clone())
+        .unwrap_or_else(|| ctx.department.key.clone());
+    let model = ctx.fallback_model.trim();
+    let location = location_of(ctx.models, model).unwrap_or("remote");
+    let effort = if crate::settings::EFFORTS.contains(&ctx.fallback_effort) {
+        ctx.fallback_effort
+    } else {
+        "auto"
+    };
+    let what = own_objective(piece);
+    Order {
+        position: 1,
+        title: clip(&one_line(&piece.title), TITLE_CHARS),
+        specialty,
+        starlings: 1,
+        formation: "solo".into(),
+        rounds: MAX_ROUNDS,
+        model: if model.is_empty() { "sonnet" } else { model }.to_owned(),
+        effort: effort.to_owned(),
+        location: location.to_owned(),
+        unrestricted: false,
+        songs: Vec::new(),
+        what: clip(
+            if what.is_empty() { &piece.title } else { what },
+            WHAT_CHARS,
+        ),
+        done_when: clip(&piece.done_when, DONE_CHARS),
+        files: Vec::new(),
+        why: String::new(),
+        delivers: "change".into(),
+        size: if SIZES.contains(&piece.size.as_str()) {
+            piece.size.clone()
+        } else {
+            "normal".into()
+        },
+        after: Vec::new(),
+        note: "the head gave no usable work order: Murmuria wrote one for the whole piece".into(),
+    }
+}
+
+/// A work order's code: `W-<piece>.<position>`.
+pub fn code(piece_id: i64, position: i64) -> String {
+    format!("W-{piece_id}.{position}")
+}
+
+/// The head's summary, clipped.
+pub fn summary(s: &str) -> String {
+    clip(s, SUMMARY_CHARS)
+}
+
+/// The settled lines, each on one line, clipped, at most [`MAX_SETTLED`].
+pub fn settled_lines(v: &[String]) -> Vec<String> {
+    v.iter()
+        .map(|s| clip(&one_line(s), LINE_CHARS))
+        .filter(|s| !s.is_empty())
+        .take(MAX_SETTLED)
+        .collect()
+}
+
+/// The piece's plan as the panel shows it: the summary, what was settled and one line per order.
+pub fn render_plan(piece_id: i64, summary: &str, settled: &[String], orders: &[Order]) -> String {
+    let mut out = String::new();
+    if !summary.trim().is_empty() {
+        out.push_str(summary.trim());
+        out.push_str("\n\n");
+    }
+    if !settled.is_empty() {
+        out.push_str("Settled:\n");
+        for s in settled {
+            out.push_str(&format!("- {s}\n"));
+        }
+        out.push('\n');
+    }
+    out.push_str("Work orders:\n");
+    for o in orders {
+        let after = if o.after.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", after {}",
+                o.after
+                    .iter()
+                    .map(|n| code(piece_id, *n))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        };
+        out.push_str(&format!(
+            "- {} {} ({}, {}, {}/{}, {}{after}): {}\n",
+            code(piece_id, o.position),
+            o.specialty,
+            o.delivers,
+            o.formation,
+            o.model,
+            o.effort,
+            o.location,
+            o.title
+        ));
+    }
+    out.trim_end().to_owned()
+}
+
+/// What the head's answer comes to once the mode is applied: in manual mode a head settles nothing, so whatever it
+/// would have settled becomes part of its question to the owner.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HeadCall {
+    pub settled: Vec<String>,
+    /// The question for the owner, empty when there is none.
+    pub ask: String,
+    /// What the manual mode moved from settled to the question.
+    pub confirm: Vec<String>,
+}
+
+pub fn head_call(settled: &[String], needs_user: &str, manual: bool) -> HeadCall {
+    let mut call = HeadCall {
+        settled: settled_lines(settled),
+        ask: needs_user.trim().to_owned(),
+        confirm: Vec::new(),
+    };
+    if manual && !call.settled.is_empty() {
+        call.confirm = std::mem::take(&mut call.settled);
+        let list = confirm_list(&call.confirm);
+        call.ask = if call.ask.is_empty() {
+            format!("The project is in manual mode, so these choices are yours to confirm:\n{list}")
+        } else {
+            format!(
+                "{}\n\nAlso yours to confirm (manual mode):\n{list}",
+                call.ask
+            )
+        };
+    }
+    call
+}
+
+pub fn confirm_list(choices: &[String]) -> String {
+    choices
+        .iter()
+        .map(|c| format!("- {c}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::departments::Source;
+
+    fn dept() -> DepartmentView {
+        let sp = |key: &str, name: &str, kind: &str| SpecialtyView {
+            key: key.into(),
+            name: name.into(),
+            kind: kind.into(),
+        };
+        DepartmentView {
+            key: "engineering".into(),
+            area: "create".into(),
+            position: 1,
+            custom: false,
+            name: "Engineering".into(),
+            head: "Bit".into(),
+            portrait: None,
+            provisional: false,
+            activation: "on_demand".into(),
+            specialties: vec![
+                sp("architecture", "Architecture and systems", "starling"),
+                sp("implementation", "Implementation", "starling"),
+                sp("optimisation", "Optimisation", "both"),
+                sp("clean_code", "Clean code", "song"),
+            ],
+            active: true,
+            locked: false,
+            source: Source::Default,
+            changed_at: None,
+            owner: None,
+            rumbo: None,
+        }
+    }
+
+    fn songs() -> Vec<Song> {
+        songs_of(&[dept()])
+    }
+
+    fn order(what: &str) -> OrderAnswer {
+        OrderAnswer {
+            title: "Do it".into(),
+            specialty: "implementation".into(),
+            starlings: 1,
+            formation: "solo".into(),
+            rounds: 2,
+            model: "sonnet".into(),
+            effort: "medium".into(),
+            location: "remote".into(),
+            what: what.into(),
+            done_when: "tests pass".into(),
+            delivers: "change".into(),
+            size: "small".into(),
+            ..Default::default()
+        }
+    }
+
+    fn run(orders: Vec<OrderAnswer>, starling: &str) -> Result<Vec<Order>, Vec<String>> {
+        let d = dept();
+        let s = songs();
+        let m = offered_models(starling);
+        let ctx = FitContext {
+            department: &d,
+            songs: &s,
+            models: &m,
+            fallback_model: "sonnet",
+            fallback_effort: "auto",
+            piece_size: "normal",
+        };
+        fit(
+            &HeadAnswer {
+                orders,
+                ..Default::default()
+            },
+            &ctx,
+        )
+    }
+
+    fn one(o: OrderAnswer) -> Order {
+        run(vec![o], "sonnet").unwrap().remove(0)
+    }
+
+    #[test]
+    fn a_clean_order_is_kept_as_it_is() {
+        let o = one(order("Write the parser"));
+        assert_eq!(o.position, 1);
+        assert_eq!(
+            (
+                o.specialty.as_str(),
+                o.formation.as_str(),
+                o.starlings,
+                o.rounds
+            ),
+            ("implementation", "solo", 1, 2)
+        );
+        assert_eq!(
+            (o.model.as_str(), o.effort.as_str(), o.location.as_str()),
+            ("sonnet", "medium", "remote")
+        );
+        assert_eq!((o.delivers.as_str(), o.size.as_str()), ("change", "small"));
+        assert!(o.note.is_empty(), "{}", o.note);
+    }
+
+    #[test]
+    fn an_order_without_anything_to_do_is_dropped() {
+        let e = run(vec![order("  ")], "sonnet").unwrap_err();
+        assert!(e[0].contains("says nothing to do"), "{e:?}");
+        assert!(run(vec![], "sonnet").unwrap_err()[0].contains("no work orders"));
+    }
+
+    #[test]
+    fn an_empty_title_becomes_a_clip_of_what_to_do() {
+        let mut a = order(&"Write the parser for the menu ".repeat(10));
+        a.title = " ".into();
+        let o = one(a);
+        assert!(o.title.starts_with("Write the parser"));
+        assert!(o.title.chars().count() <= TITLE_CHARS);
+    }
+
+    #[test]
+    fn a_specialty_outside_the_department_or_a_song_becomes_its_first_starling_specialty() {
+        let mut a = order("x");
+        a.specialty = "illustration".into();
+        let o = one(a);
+        assert_eq!(o.specialty, "architecture");
+        assert!(o.note.contains("illustration"), "{}", o.note);
+        // A song-only specialty changes how the work is done; it is never a starling of its own.
+        let mut a = order("x");
+        a.specialty = "clean_code".into();
+        assert_eq!(one(a).specialty, "architecture");
+        // A specialty of kind both is a starling too, and its name works as well as its key.
+        let mut a = order("x");
+        a.specialty = "Optimisation".into();
+        assert_eq!(one(a).specialty, "optimisation");
+    }
+
+    #[test]
+    fn a_department_without_starling_specialties_uses_its_own_key() {
+        let mut d = dept();
+        d.specialties.retain(|s| s.kind == "song");
+        let (s, m) = (songs(), offered_models("sonnet"));
+        let ctx = FitContext {
+            department: &d,
+            songs: &s,
+            models: &m,
+            fallback_model: "sonnet",
+            fallback_effort: "auto",
+            piece_size: "normal",
+        };
+        let a = HeadAnswer {
+            orders: vec![order("x")],
+            ..Default::default()
+        };
+        assert_eq!(fit(&a, &ctx).unwrap()[0].specialty, "engineering");
+        assert_eq!(
+            fallback_order(&Task::default(), &ctx).specialty,
+            "engineering"
+        );
+    }
+
+    #[test]
+    fn a_formation_that_does_not_run_yet_becomes_solo_with_one_starling() {
+        for f in ["chorus", "parallel", "debate", "relay", "swarm"] {
+            let mut a = order("x");
+            a.formation = f.into();
+            a.starlings = 3;
+            let o = one(a);
+            assert_eq!((o.formation.as_str(), o.starlings), ("solo", 1), "{f}");
+            assert!(o.note.contains(&format!("formation {f}")), "{}", o.note);
+        }
+        let mut a = order("x");
+        a.formation = "SOLO".into();
+        a.starlings = 4;
+        let o = one(a);
+        assert_eq!((o.formation.as_str(), o.starlings), ("solo", 1));
+        assert!(o.note.contains("4 starlings"));
+    }
+
+    #[test]
+    fn rounds_are_clamped_to_the_brakes() {
+        let mut a = order("x");
+        a.rounds = 9;
+        let o = one(a);
+        assert_eq!(o.rounds, MAX_ROUNDS);
+        assert!(o.note.contains("9 rounds"));
+        let mut a = order("x");
+        a.rounds = 0;
+        assert_eq!(one(a).rounds, MAX_ROUNDS);
+        let mut a = order("x");
+        a.rounds = 1;
+        assert_eq!(one(a).rounds, 1);
+    }
+
+    #[test]
+    fn an_unknown_effort_becomes_auto() {
+        let mut a = order("x");
+        a.effort = "turbo".into();
+        let o = one(a);
+        assert_eq!(o.effort, "auto");
+        assert!(o.note.contains("turbo"));
+        let mut a = order("x");
+        a.effort = "XHIGH".into();
+        assert_eq!(one(a).effort, "xhigh");
+    }
+
+    #[test]
+    fn a_full_claude_id_is_offered_as_remote_and_restricted() {
+        let id = "claude-opus-5-5";
+        let m = offered_models(id);
+        let full = m.iter().find(|o| o.model_ref == id).expect("offered");
+        assert_eq!(
+            (full.location, full.restricted, full.tier),
+            (Location::Remote, true, 5)
+        );
+        let mut a = order("x");
+        a.model = id.into();
+        let o = run(vec![a], id).unwrap().remove(0);
+        assert_eq!((o.model.as_str(), o.location.as_str()), (id, "remote"));
+        assert!(o.note.is_empty(), "{}", o.note);
+        // Not configured, it is not on offer, and the order gets the most capable remote model instead.
+        let mut a = order("x");
+        a.model = id.into();
+        assert_eq!(one(a).model, "fable");
+        // Text-only models of other providers are never offered: they cannot work in a worktree.
+        assert!(
+            !offered_models("sonnet")
+                .iter()
+                .any(|o| o.model_ref.starts_with("openai:"))
+        );
+    }
+
+    #[test]
+    fn a_model_that_runs_elsewhere_is_swapped_for_one_that_runs_there() {
+        let mut a = order("x");
+        a.location = "local".into();
+        a.model = "sonnet".into();
+        let o = one(a);
+        assert_eq!(o.model, "ollama:qwen3.8:27b");
+        assert_eq!(o.location, "local");
+        assert!(o.note.contains("does not fit a local order"), "{}", o.note);
+        // No location given: the model's own.
+        let mut a = order("x");
+        a.location = String::new();
+        a.model = "ollama:qwen3.8:27b".into();
+        assert_eq!(one(a).location, "local");
+    }
+
+    #[test]
+    fn an_unrestricted_local_order_gets_the_abliterated_model() {
+        let mut a = order("x");
+        a.location = "local".into();
+        a.unrestricted = true;
+        a.model = "ollama:qwen3.8:27b".into();
+        let o = one(a);
+        assert_eq!(o.model, "ollama:huihui_ai/qwen3.8-abliterated:27b");
+        assert!(o.unrestricted);
+    }
+
+    #[test]
+    fn a_remote_unrestricted_order_cannot_be_used() {
+        let mut a = order("x");
+        a.unrestricted = true;
+        let e = run(vec![a.clone()], "sonnet").unwrap_err();
+        assert!(e[0].contains("remote unrestricted"), "{e:?}");
+        // Another order of the list still goes.
+        let kept = run(vec![a, order("y")], "sonnet").unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!((kept[0].what.as_str(), kept[0].position), ("y", 1));
+    }
+
+    #[test]
+    fn songs_are_known_refs_without_repeats_and_at_most_five() {
+        let mut a = order("x");
+        a.songs = vec![
+            "engineering.clean_code".into(),
+            "engineering.clean_code".into(),
+            "engineering.optimisation".into(),
+            "art.illustration".into(),
+        ];
+        let o = one(a);
+        assert_eq!(
+            o.songs,
+            ["engineering.clean_code", "engineering.optimisation"]
+        );
+        assert!(o.note.contains("art.illustration"));
+        let mut d = dept();
+        for i in 0..8 {
+            d.specialties.push(SpecialtyView {
+                key: format!("s{i}"),
+                name: format!("S{i}"),
+                kind: "song".into(),
+            });
+        }
+        let s = songs_of(&[d.clone()]);
+        let m = offered_models("sonnet");
+        let ctx = FitContext {
+            department: &d,
+            songs: &s,
+            models: &m,
+            fallback_model: "sonnet",
+            fallback_effort: "auto",
+            piece_size: "normal",
+        };
+        let mut a = order("x");
+        a.songs = s.iter().map(|k| k.reference.clone()).collect();
+        let got = fit(
+            &HeadAnswer {
+                orders: vec![a],
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(got[0].songs.len(), MAX_SONGS);
+    }
+
+    #[test]
+    fn files_stay_inside_the_project() {
+        let mut a = order("x");
+        a.files = vec![
+            "src/main.rs".into(),
+            " ui\\app.tsx ".into(),
+            "/etc/passwd".into(),
+            "D:/data/report.txt".into(),
+            "../outside.txt".into(),
+            "src/../../up.txt".into(),
+            "".into(),
+            "src/main.rs".into(),
+        ];
+        let o = one(a);
+        assert_eq!(o.files, ["src/main.rs", "ui/app.tsx"]);
+        assert_eq!(o.note.matches("not a path inside the project").count(), 4);
+        let mut a = order("x");
+        a.files = (0..40).map(|i| format!("f{i}.txt")).collect();
+        let o = one(a);
+        assert_eq!(o.files.len(), MAX_FILES);
+        assert!(o.note.contains("more than 30 files"));
+    }
+
+    #[test]
+    fn delivers_defaults_to_a_change_and_size_to_the_pieces() {
+        let mut a = order("x");
+        a.delivers = "poem".into();
+        a.size = "huge".into();
+        let o = one(a);
+        assert_eq!((o.delivers.as_str(), o.size.as_str()), ("change", "normal"));
+        let mut a = order("x");
+        a.delivers = "Report".into();
+        assert_eq!(one(a).delivers, "report");
+    }
+
+    #[test]
+    fn after_keeps_only_earlier_orders_of_the_list() {
+        let mut first = order("a");
+        first.after = vec![1, 2];
+        let mut dropped = order("b");
+        dropped.what = String::new();
+        let mut third = order("c");
+        third.after = vec![1, 2, 3, 9];
+        let got = run(vec![first, dropped, third], "sonnet").unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(got[0].after.is_empty());
+        // The head's 3rd is the 2nd kept; its «after 1» maps to the 1st, the dropped 2nd and itself go.
+        assert_eq!((got[1].position, got[1].after.clone()), (2, vec![1]));
+        assert_eq!(got[1].note.matches("is not an earlier order").count(), 3);
+    }
+
+    #[test]
+    fn at_most_eight_orders_are_kept() {
+        let all: Vec<OrderAnswer> = (0..11).map(|i| order(&format!("o{i}"))).collect();
+        let got = run(all, "sonnet").unwrap();
+        assert_eq!(got.len(), MAX_ORDERS);
+        assert_eq!(got.last().unwrap().position, 8);
+    }
+
+    #[test]
+    fn the_code_made_order_covers_the_piece_without_what_direction_told_its_head() {
+        let d = dept();
+        let (s, m) = (songs(), offered_models("sonnet"));
+        let ctx = FitContext {
+            department: &d,
+            songs: &s,
+            models: &m,
+            fallback_model: "ollama:qwen3.8:27b",
+            fallback_effort: "high",
+            piece_size: "large",
+        };
+        let piece = Task {
+            id: 4,
+            title: "Menú".into(),
+            objective: format!(
+                "Build the menu{}R-1, engineering):\nAssignment: SECRET",
+                crate::direction::plan::FROM_DIRECTION
+            ),
+            done_when: "it shows".into(),
+            size: "large".into(),
+            ..Default::default()
+        };
+        let o = fallback_order(&piece, &ctx);
+        assert_eq!(o.what, "Build the menu");
+        assert_eq!(
+            (o.model.as_str(), o.location.as_str(), o.effort.as_str()),
+            ("ollama:qwen3.8:27b", "local", "high")
+        );
+        assert_eq!(
+            (o.formation.as_str(), o.rounds, o.size.as_str()),
+            ("solo", 3, "large")
+        );
+        assert!(!o.note.is_empty());
+    }
+
+    #[test]
+    fn the_plan_text_names_every_order_by_its_code() {
+        let mut a = order("a");
+        a.title = "Plan".into();
+        a.delivers = "report".into();
+        let mut b = order("b");
+        b.title = "Build".into();
+        b.after = vec![1];
+        let got = run(vec![a, b], "sonnet").unwrap();
+        let text = render_plan(12, "Two steps", &["chose sonnet".into()], &got);
+        assert!(text.starts_with("Two steps\n\nSettled:\n- chose sonnet\n\nWork orders:\n"));
+        assert!(
+            text.contains("- W-12.1 implementation (report, solo, sonnet/medium, remote): Plan")
+        );
+        assert!(text.contains(
+            "- W-12.2 implementation (change, solo, sonnet/medium, remote, after W-12.1): Build"
+        ));
+        assert_eq!(code(3, 2), "W-3.2");
+    }
+
+    #[test]
+    fn manual_mode_moves_what_the_head_would_settle_into_its_question() {
+        let settled = vec!["Use sonnet\nfor the parser".to_owned(), " ".to_owned()];
+        let auto = head_call(&settled, "", false);
+        assert_eq!(auto.settled, ["Use sonnet for the parser"]);
+        assert!(auto.ask.is_empty());
+        let manual = head_call(&settled, "", true);
+        assert!(manual.settled.is_empty());
+        assert_eq!(manual.confirm, ["Use sonnet for the parser"]);
+        assert!(
+            manual
+                .ask
+                .contains("yours to confirm:\n- Use sonnet for the parser")
+        );
+        let both = head_call(&settled, "Which colour?", true);
+        assert!(
+            both.ask
+                .starts_with("Which colour?\n\nAlso yours to confirm (manual mode):\n- Use")
+        );
+    }
+}

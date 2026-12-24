@@ -480,6 +480,9 @@
   .lessons li label { display: flex; gap: 0.5rem; align-items: baseline; }
   .lessons li input { width: auto; }
   .lessons li.off { opacity: 0.5; }
+  .lessons .lesson-group { margin-top: 0.8rem; }
+  .lessons .lesson-group h4 { margin: 0; font-size: 0.86rem; color: var(--text-2); }
+  .order-sheet .task-facts code { margin-right: 0.3rem; overflow-wrap: anywhere; }
   details.plan summary { cursor: pointer; font-size: 0.84rem; color: var(--accent-text); margin-top: 0.5rem; }
 
   .graph-wrap { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 360px); gap: 0.9rem; align-items: start; }

@@ -11,7 +11,7 @@ const entry = (state: BacklogEntry["state"], over: Partial<BacklogEntry> = {}): 
   details: "",
   state,
   trigger_note: "",
-  author: "builder",
+  author: "starling",
   created_at: 0,
   updated_at: 0,
   open_decision_id: null,

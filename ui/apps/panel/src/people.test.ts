@@ -3,52 +3,41 @@ import { modelName } from "./Board";
 import { deptHue, deptLabel, lane, specialtyName, stageRole, switches } from "./people";
 import { tx } from "./i18n";
 
+const order = (delivers: "change" | "report") => ({ delivers });
+
 describe("lane", () => {
-  it("runs every role in order for a task that is not small", () => {
-    expect(lane({ size: "normal" })).toEqual([
-      "product_head",
-      "architect",
-      "briefer",
-      "builder",
-      "lookout",
-      "reviewer",
-      "final_reviewer",
+  it("shows a piece as its head's, who splits it into work orders", () => {
+    expect(lane({ size: "normal", order: null })).toEqual(["head"]);
+    expect(lane({ size: "normal" })).toEqual(["head"]);
+  });
+  it("runs a change order from its starling through the lookout, the reviewer and the final reviewer", () => {
+    expect(lane({ size: "normal", order: order("change") })).toEqual(["starling", "lookout", "reviewer", "final_reviewer"]);
+  });
+  it("leaves out the final reviewer when its department is off", () => {
+    const off = switches([
+      { key: "quality", active: false },
+      { key: "engineering", active: true },
     ]);
+    expect(lane({ size: "large", order: order("change") }, off)).toEqual(["starling", "lookout", "reviewer"]);
+    expect(lane({ size: "normal", order: order("change") }, { final_reviewer: false })).toEqual(["starling", "lookout", "reviewer"]);
+    expect(switches([{ key: "quality", active: true }])).toEqual({ final_reviewer: true });
+    expect(switches([])).toEqual({ final_reviewer: true });
   });
-  it("leaves out the roles that are switched off", () => {
-    // The architect and the briefer by their settings; the product head and the final review by their departments.
-    const off = switches(
-      [
-        { key: "architect.enabled", value: false },
-        { key: "briefer.enabled", value: true },
-      ],
-      [
-        { key: "product", active: false },
-        { key: "quality", active: false },
-        { key: "engineering", active: true },
-      ],
-    );
-    expect(lane({ size: "large" }, off)).toEqual(["briefer", "builder", "lookout", "reviewer"]);
-    expect(lane({ size: "normal" }, { briefer: false })).toEqual([
-      "product_head",
-      "architect",
-      "builder",
-      "lookout",
-      "reviewer",
-      "final_reviewer",
-    ]);
+  it("sends small orders straight from the starling to the lookout, whatever the switches", () => {
+    expect(lane({ size: "small", order: order("change") }, switches([]))).toEqual(["starling", "lookout"]);
   });
-  it("sends small tasks straight to the builder, whatever the switches", () => {
-    expect(lane({ size: "small" }, switches([]))).toEqual(["builder", "lookout"]);
+  it("gives a report order only its starling, for it changes nothing to look at", () => {
+    expect(lane({ size: "normal", order: order("report") })).toEqual(["starling"]);
   });
-  it("sends a small product task past the product head first", () => {
-    expect(lane({ size: "small", department: "product" })).toEqual(["product_head", "builder", "lookout"]);
-    expect(lane({ size: "small", department: "product" }, { product_head: false })).toEqual(["builder", "lookout"]);
-  });
-  it("knows who works at the new stages", () => {
-    expect(stageRole("briefing")).toBe("briefer");
-    expect(stageRole("reviewing_product")).toBe("product_head");
+  it("knows who works at each stage", () => {
+    expect(stageRole("ordering")).toBe("head");
+    expect(stageRole("building")).toBe("starling");
+    expect(stageRole("reporting")).toBe("starling");
+    expect(stageRole("checking")).toBe("lookout");
+    expect(stageRole("reviewing")).toBe("reviewer");
     expect(stageRole("final_review")).toBe("final_reviewer");
+    expect(stageRole("ordered")).toBeNull();
+    for (const gone of ["briefing", "planning", "reviewing_product"]) expect(stageRole(gone)).toBeNull();
   });
 });
 

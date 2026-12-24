@@ -842,15 +842,16 @@ pub fn fallback(r: &RequestView, departments: &[DepartmentView]) -> Plan {
     }
 }
 
-/// A task's objective as the pipeline gets it: the task's own, then what Project direction told its head (the
-/// assignment, the slice of context and the points it covers), so the architect and the builder read it too.
+/// Where a piece's own objective ends and what Project direction told its head begins.
+pub const FROM_DIRECTION: &str = "\n\nFrom Project direction (";
+
+/// A piece's objective as the pipeline gets it: the piece's own, then what Project direction told its head (the
+/// assignment, the slice of context and the points it covers), so the head reads it with the piece. A starling never
+/// gets this part: it reads only its work order.
 pub fn task_objective(code: &str, t: &PlannedTask, m: Option<&Member>, r: &RequestView) -> String {
     let mut s = t.objective.clone();
     let Some(m) = m else { return s };
-    s.push_str(&format!(
-        "\n\nFrom Project direction ({code}, {}):",
-        m.department
-    ));
+    s.push_str(&format!("{FROM_DIRECTION}{code}, {}):", m.department));
     if !m.assignment.is_empty() {
         s.push_str(&format!("\nAssignment: {}", m.assignment));
     }

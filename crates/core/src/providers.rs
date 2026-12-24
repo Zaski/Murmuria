@@ -311,10 +311,10 @@ pub enum Needs {
     Text,
 }
 
-/// The roles that work from their prompt alone: the briefer and the coach. Every other role uses tools.
+/// The roles that work from their prompt alone: the coach. Every other role uses tools.
 pub fn role_needs(role: &str) -> Needs {
     match role {
-        "briefer" | "coach" => Needs::Text,
+        "coach" => Needs::Text,
         _ => Needs::Tools,
     }
 }
@@ -433,9 +433,10 @@ mod tests {
 
     #[test]
     fn text_roles_take_any_model_and_tool_roles_only_the_clis() {
-        assert_eq!(role_needs("briefer"), Needs::Text);
+        assert_eq!(role_needs("briefer"), Needs::Tools, "no such role any more");
+        assert_eq!(role_needs("head"), Needs::Tools);
         assert_eq!(role_needs("coach"), Needs::Text);
-        assert_eq!(role_needs("builder"), Needs::Tools);
+        assert_eq!(role_needs("starling"), Needs::Tools);
         assert_eq!(role_needs("lead"), Needs::Tools);
         for (v, tools, text) in [
             ("sonnet", true, true),

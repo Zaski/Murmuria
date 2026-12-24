@@ -593,6 +593,35 @@ async fn revoking_a_choice_plans_the_request_again() {
         .unwrap()
         .id;
     s.db.set_task_state(design, "done").await.unwrap();
+    // Its head wrote an order and a summary: Rumbo reads what the head made of the piece, never its orders.
+    sqlx::query(
+        "INSERT INTO head_plans(piece_id, batch, department, summary, settled, created_at)
+         VALUES (?, 1, 'uiux', 'SECRET-HEAD-SUMMARY', '', 0)",
+    )
+    .bind(design)
+    .execute(&s.db.pool)
+    .await
+    .unwrap();
+    let order: i64 = sqlx::query_scalar(
+        "INSERT INTO tasks(project_id, parent_id, title, objective, department, created_by, stage, state,
+                           created_at, updated_at, state_changed_at)
+         VALUES (?, ?, 'Order', 'SECRET-ORDER-WHAT', 'uiux', 'head', 'done', 'done', 0, 0, 0) RETURNING id",
+    )
+    .bind(s.project)
+    .bind(design)
+    .fetch_one(&s.db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO work_orders(task_id, piece_id, batch, position, specialty, starlings, formation, rounds, model,
+                                 effort, location, why, created_at)
+         VALUES (?, ?, 1, 1, 'flows', 1, 'solo', 3, 'sonnet', 'auto', 'remote', 'SECRET-ORDER-WHY', 0)",
+    )
+    .bind(order)
+    .bind(design)
+    .execute(&s.db.pool)
+    .await
+    .unwrap();
     let d =
         s.db.decisions(s.project)
             .await
@@ -653,7 +682,14 @@ async fn revoking_a_choice_plans_the_request_again() {
             .is_some_and(|t| t.contains("«Bizum» instead of «Stripe»"))
     );
     assert_eq!(o.all("owner_decision"), ["Con qué se cobra: Bizum"]);
-    assert_eq!(o.all("done_work"), ["Pantallas sencillas [done] (uiux)"]);
+    assert_eq!(
+        o.all("done_work"),
+        ["Pantallas sencillas [done] (uiux): SECRET-HEAD-SUMMARY"]
+    );
+    assert!(
+        !replan.message.text().contains("SECRET-ORDER"),
+        "Rumbo never reads the work orders"
+    );
     assert!(o.block("current_plan").is_some());
 
     assert_eq!(
@@ -857,7 +893,7 @@ async fn the_estimate_uses_this_projects_finished_tasks_once_there_are_enough() 
         s.db.add_run(Run {
             project_id: s.project,
             task_id: Some(*id),
-            role: "builder".into(),
+            role: "starling".into(),
             cost_usd: 1.5,
             ok: true,
             started_at: now_ms(),
@@ -1059,7 +1095,7 @@ async fn finished_work_releases_its_head_and_warns_once_when_over_the_estimate()
     s.db.add_run(Run {
         project_id: s.project,
         task_id: Some(design),
-        role: "builder".into(),
+        role: "starling".into(),
         cost_usd: 50.0,
         ok: true,
         started_at: now_ms(),
@@ -1139,4 +1175,67 @@ fn free_text_never_adds_a_field_to_a_notice() {
     assert_eq!(title, "Web / tienda // y más/cosas");
     let body = format!("kickoff|1|7|{title}");
     assert_eq!(body.split('|').count(), 4);
+}
+
+#[tokio::test]
+async fn the_estimate_costs_a_piece_with_its_work_orders_as_one_task() {
+    let fake = Fake::new(|_, _| Ok(answer("improvement", "relay")));
+    let s = setup("dir-costs-orders", fake).await;
+    let pieces =
+        s.db.file_tasks(
+            s.project,
+            "",
+            &(0..3)
+                .map(|i| crate::work::NewTask {
+                    title: format!("Earlier {i}"),
+                    objective: "o".into(),
+                    size: "normal".into(),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>(),
+            false,
+        )
+        .await
+        .unwrap();
+    for piece in &pieces {
+        // The head's call costs a quarter, its order a dollar and a quarter: 1.5 for the piece, as before.
+        let order: i64 = sqlx::query_scalar(
+            "INSERT INTO tasks(project_id, parent_id, title, objective, department, created_by, stage, state,
+                               size, created_at, updated_at, state_changed_at)
+             VALUES (?, ?, 'Order', 'o', 'engineering', 'head', 'done', 'done', 'normal', 0, 0, ?) RETURNING id",
+        )
+        .bind(s.project)
+        .bind(piece)
+        .bind(now_ms())
+        .fetch_one(&s.db.pool)
+        .await
+        .unwrap();
+        for (task, cost, role) in [(*piece, 0.25, "head"), (order, 1.25, "starling")] {
+            s.db.add_run(Run {
+                project_id: s.project,
+                task_id: Some(task),
+                role: role.into(),
+                cost_usd: cost,
+                ok: true,
+                started_at: now_ms(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        s.db.set_task_state(*piece, "done").await.unwrap();
+    }
+    let costs = s.db.size_costs(s.project).await.unwrap();
+    assert_eq!(costs.len(), 3, "the orders are not tasks of their own");
+    assert!(
+        costs
+            .iter()
+            .all(|(_, size, usd)| size == "normal" && (usd - 1.5).abs() < 1e-9),
+        "{costs:?}"
+    );
+    let n = hand_over(&s).await;
+    run_pending(&s.st, s.project).await;
+    let v = s.db.plan_view(s.project, n).await.unwrap().unwrap();
+    assert_eq!(v.estimate.basis, "project");
+    assert!((v.estimate.usd - 3.25).abs() < 1e-9, "{}", v.estimate.usd);
 }

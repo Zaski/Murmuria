@@ -2,7 +2,7 @@
 // placeholders until the art is done; every view takes them from here so the art can replace them in one place.
 
 import { useQuery } from "@tanstack/react-query";
-import { api, type Department, type Specialty, type Task } from "./api";
+import { api, type Department, type Specialty, type Task, type WorkOrder } from "./api";
 import { tx } from "./i18n";
 
 export type Role =
@@ -10,10 +10,7 @@ export type Role =
   | "direction"
   | "head"
   | "specialist"
-  | "product_head"
-  | "architect"
-  | "briefer"
-  | "builder"
+  | "starling"
   | "reviewer"
   | "final_reviewer"
   | "lookout"
@@ -49,10 +46,7 @@ export const ROLES: Record<Role, { hue: number; mark: string; guide?: Guide }> =
   direction: { hue: 60, mark: "R", guide: "rumbo" },
   head: { hue: 170, mark: "J" },
   specialist: { hue: 215, mark: "E" },
-  product_head: { hue: 20, mark: "D", guide: "diana" },
-  architect: { hue: 280, mark: "B", guide: "bit" },
-  briefer: { hue: 240, mark: "E" },
-  builder: { hue: 200, mark: "C" },
+  starling: { hue: 200, mark: "E" },
   reviewer: { hue: 150, mark: "R" },
   final_reviewer: { hue: 120, mark: "V", guide: "visto" },
   lookout: { hue: 330, mark: "V", guide: "vigia" },
@@ -111,22 +105,19 @@ export function roleName(r: string): string {
   return r in ROLES ? tx(`role.${r}`) : r;
 }
 
-/** Who works on a task at each stage. */
+/** Who works on a task at each stage: the head writes the work orders, a starling does each one. */
 export function stageRole(stage: string): Role | null {
   switch (stage) {
-    case "reviewing_product":
-      return "product_head";
-    case "planning":
-      return "architect";
-    case "briefing":
-      return "briefer";
+    case "ordering":
+      return "head";
     case "final_review":
       return "final_reviewer";
     case "preparing":
     case "building":
     case "fixing":
+    case "reporting":
     case "committing":
-      return "builder";
+      return "starling";
     case "checking":
       return "lookout";
     case "reviewing":
@@ -137,37 +128,23 @@ export function stageRole(stage: string): Role | null {
 }
 
 /** Which switchable roles are on; a missing one counts as on. */
-export type Switches = Partial<Record<"product_head" | "architect" | "briefer" | "final_reviewer", boolean>>;
+export type Switches = Partial<Record<"final_reviewer", boolean>>;
 
-/**
- * The roles that can be switched off: the architect and the briefer by their settings (`<role>.enabled`), the
- * product head and the final reviewer by their departments (Product and Quality).
- */
-export function switches(
-  settings: { key: string; value: unknown }[] | undefined,
-  departments?: Pick<Department, "key" | "active">[],
-): Switches {
-  const on = (r: string) => settings?.find((s) => s.key === `${r}.enabled`)?.value !== false;
-  const dept = (k: string) => departments?.find((d) => d.key === k)?.active !== false;
-  return {
-    product_head: dept("product"),
-    architect: on("architect"),
-    briefer: on("briefer"),
-    final_reviewer: dept("quality"),
-  };
+/** The roles that can be switched off: the final reviewer, by its department (Quality). */
+export function switches(departments?: Pick<Department, "key" | "active">[]): Switches {
+  return { final_reviewer: departments?.find((d) => d.key === "quality")?.active !== false };
 }
 
 /**
- * The path a task follows: small ones skip the architect, the briefer and both reviews (record 0003). The product
- * head sees every task that is not small, and every product task even when small.
+ * Who a task goes through. A piece is its head's, who splits it into work orders. A report order is one starling's
+ * reading. A change order goes from its starling to the lookout, and unless it is small (record 0003) through the
+ * reviewer and the final reviewer.
  */
-export function lane(task: Pick<Task, "size"> & { department?: string }, on: Switches = {}): Role[] {
-  const product = on.product_head !== false && (task.size !== "small" || task.department === "product");
-  if (task.size === "small") return product ? ["product_head", "builder", "lookout"] : ["builder", "lookout"];
-  const roles: Role[] = product ? ["product_head"] : [];
-  if (on.architect !== false) roles.push("architect");
-  if (on.briefer !== false) roles.push("briefer");
-  roles.push("builder", "lookout", "reviewer");
+export function lane(task: Pick<Task, "size"> & { order?: Pick<WorkOrder, "delivers"> | null }, on: Switches = {}): Role[] {
+  if (!task.order) return ["head"];
+  if (task.order.delivers === "report") return ["starling"];
+  if (task.size === "small") return ["starling", "lookout"];
+  const roles: Role[] = ["starling", "lookout", "reviewer"];
   if (on.final_reviewer !== false) roles.push("final_reviewer");
   return roles;
 }

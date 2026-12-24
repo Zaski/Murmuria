@@ -597,28 +597,38 @@ async fn run_job<S: Store>(
         .await
         .unwrap_or_default()
         .iter()
-        .filter(|t| t.state != "done" && t.state != "cancelled")
+        .filter(|t| t.parent_id.is_none() && t.state != "done" && t.state != "cancelled")
         .take(40)
         .map(|t| format!("- task [{}] {}\n", t.state, notice_part(&t.title)))
         .collect();
     let owner_decisions: Vec<String> = input.fixed.iter().map(store::Fixed::line).collect();
     let fixed: Vec<String> = input.fixed.iter().map(|f| f.title.clone()).collect();
+    // What each head made of its piece, in its own summary; the work orders themselves stay with the head.
+    let made_of = match &input.current {
+        Some(c) => st.store.head_summaries(c.id).await.unwrap_or_default(),
+        None => Default::default(),
+    };
     let done_work: Vec<String> = input
         .current
         .iter()
         .flat_map(|c| c.tasks.iter())
         .filter(|t| {
-            t.task_state
-                .as_deref()
-                .is_some_and(|s| !["todo", "paused", "cancelled"].contains(&s))
+            let state = t.task_state.as_deref().unwrap_or_default();
+            let ordered = t.task_stage.as_deref() == Some("ordered");
+            !state.is_empty()
+                && state != "cancelled"
+                && (ordered || !["todo", "paused"].contains(&state))
         })
         .map(|t| {
-            format!(
-                "{} [{}] ({})",
-                t.title,
-                t.task_state.as_deref().unwrap_or_default(),
-                t.department
-            )
+            let state = match (t.task_state.as_deref(), t.task_stage.as_deref()) {
+                (Some("todo"), Some("ordered")) => "working",
+                (s, _) => s.unwrap_or_default(),
+            };
+            let line = format!("{} [{state}] ({})", t.title, t.department);
+            match t.task_id.and_then(|id| made_of.get(&id)) {
+                Some(s) => format!("{line}: {}", notice_part(s)),
+                None => line,
+            }
         })
         .collect();
     let current = input

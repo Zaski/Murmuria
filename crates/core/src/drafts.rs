@@ -1141,7 +1141,7 @@ mod tests {
             n,
             title: format!("¿Dónde guardamos los datos ({n})?"),
             topic: format!("dónde guardar los datos {n}"),
-            summary: "El builder pregunta dónde guardar los datos.".into(),
+            summary: "El estornino pregunta dónde guardar los datos.".into(),
             why: "Hace falta para seguir.".into(),
             improves: "Los datos no se pierden.".into(),
             context: "<div class=\"grid\"><div class=\"card\">A</div></div>".into(),
@@ -1246,7 +1246,7 @@ mod tests {
         let task = &tasks[0];
         let did = st
             .store
-            .ask_for_task(task, "builder", &asked())
+            .ask_for_task(task, "starling", &asked())
             .await
             .unwrap();
         let blocked = st.store.task(task.id).await.unwrap().unwrap();
@@ -1278,7 +1278,7 @@ mod tests {
         assert!(!d.why.is_empty() && !d.improves.is_empty());
         assert_eq!(
             (d.asked_by.as_str(), d.kind.as_str()),
-            ("builder", "technical")
+            ("starling", "technical")
         );
         assert!(d.options.len() >= 2);
         assert_eq!(
@@ -1312,7 +1312,7 @@ mod tests {
         assert_eq!(
             questions(&st, p).await,
             vec![format!(
-                "question|{}|{did}|builder|dónde guardar los datos 1",
+                "question|{}|{did}|starling|dónde guardar los datos 1",
                 task.id
             )]
         );
@@ -1360,13 +1360,13 @@ mod tests {
         .await;
         let first = st
             .store
-            .ask_for_task(&tasks[0], "builder", &asked())
+            .ask_for_task(&tasks[0], "starling", &asked())
             .await
             .unwrap();
         spawn_writer(st.clone(), p);
         let second = st
             .store
-            .ask_for_task(&tasks[1], "architect", &asked())
+            .ask_for_task(&tasks[1], "head", &asked())
             .await
             .unwrap();
         spawn_writer(st.clone(), p);
@@ -1379,13 +1379,13 @@ mod tests {
                 .iter()
                 .map(|d| d.author.as_str())
                 .collect::<Vec<_>>(),
-            ["builder", "architect"]
+            ["starling", "head"]
         );
         assert_eq!(
             (a.written_by.as_str(), b.written_by.as_str()),
             ("trina", "trina")
         );
-        assert_eq!(b.asked_by, "architect");
+        assert_eq!(b.asked_by, "head");
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(questions(&st, p).await.len(), 2);
         assert_eq!(lead.calls.load(Ordering::SeqCst), 1);
@@ -1400,7 +1400,7 @@ mod tests {
         let (st, p, tasks, dir) = setup("drafts-failing", lead.clone(), Duration::ZERO, 1).await;
         let did = st
             .store
-            .ask_for_task(&tasks[0], "builder", &asked())
+            .ask_for_task(&tasks[0], "starling", &asked())
             .await
             .unwrap();
         spawn_writer(st.clone(), p);
@@ -1410,7 +1410,7 @@ mod tests {
         assert_eq!(d.title, "Storage", "the starling's own words");
         assert_eq!(
             questions(&st, p).await,
-            vec![format!("question|{}|{did}|builder|Storage", tasks[0].id)]
+            vec![format!("question|{}|{did}|starling|Storage", tasks[0].id)]
         );
         let runs = st.store.usage_points(p, None, None).await.unwrap();
         assert_eq!(runs.len(), 2, "both failed calls are on record");
@@ -1456,7 +1456,7 @@ mod tests {
         let (st, p, tasks, dir) = setup("drafts-restart", lead.clone(), Duration::ZERO, 1).await;
         let did = st
             .store
-            .ask_for_task(&tasks[0], "builder", &asked())
+            .ask_for_task(&tasks[0], "starling", &asked())
             .await
             .unwrap();
         sqlx::query("UPDATE decisions SET write_attempts = 2 WHERE id = ?")
@@ -1482,7 +1482,7 @@ mod tests {
         let (st, p, tasks, dir) = setup("drafts-limit", lead.clone(), Duration::ZERO, 1).await;
         let did = st
             .store
-            .ask_for_task(&tasks[0], "builder", &asked())
+            .ask_for_task(&tasks[0], "starling", &asked())
             .await
             .unwrap();
         crate::usage::hit(&st.limits, "claude", "usage limit reached", now_ms());
@@ -1533,7 +1533,7 @@ mod tests {
                 title: "Calc".into(),
                 ..Default::default()
             },
-            "product_head",
+            "head",
         );
         let draft = NewDecision {
             kind: "product".into(),
@@ -1549,7 +1549,7 @@ mod tests {
                 f.decision.asked_by.as_str(),
                 f.decision.group.as_str()
             ),
-            ("product", "product_head", "Calc"),
+            ("product", "head", "Calc"),
             "who asks, the kind and the group stay the draft's"
         );
         assert_eq!((f.decision.iterates, f.decision.decided), (None, None));
@@ -1686,7 +1686,7 @@ mod tests {
                 DraftIn {
                     n: 1,
                     kind: DraftKind::Decision,
-                    author: "product_head".into(),
+                    author: "head".into(),
                     task_title: "Calc".into(),
                     task_objective: "Compute tips".into(),
                     task_request: "Quiero propinas".into(),
@@ -1721,7 +1721,7 @@ mod tests {
             "Spanish",
             "Plain words",
             "Draft 1: a question",
-            "Raised by: product head",
+            "Raised by: head",
             "Quiero propinas",
             "Which rounding?",
             "\"Rounding\"",
@@ -1751,7 +1751,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_builders_report_is_hidden_until_it_is_written_and_announced_once() {
+    async fn a_starlings_report_is_hidden_until_it_is_written_and_announced_once() {
         use axum::body::Body;
         use axum::http::{Request, StatusCode};
         use http_body_util::BodyExt;
@@ -1775,7 +1775,7 @@ mod tests {
             .uri(format!("/api/projects/{p}/docs"))
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({"kind": "report", "title": "Overnight", "body": "all green", "author": "builder"})
+                json!({"kind": "report", "title": "Overnight", "body": "all green", "author": "starling"})
                     .to_string(),
             ))
             .unwrap();
@@ -1820,12 +1820,12 @@ mod tests {
                 docs[0].written_by.as_str(),
                 docs[0].author.as_str()
             ),
-            ("Informe de la noche", "trina", "builder")
+            ("Informe de la noche", "trina", "starling")
         );
         assert!(docs[0].draft.contains("Overnight"));
         assert_eq!(
             notices().await,
-            vec![format!("report|{id}|builder|Informe de la noche")]
+            vec![format!("report|{id}|starling|Informe de la noche")]
         );
         let seen = lead.seen.lock().unwrap()[0].clone();
         assert_eq!(seen.drafts[0].kind, DraftKind::Report);

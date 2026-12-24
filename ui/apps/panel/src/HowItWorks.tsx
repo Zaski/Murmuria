@@ -27,13 +27,12 @@ const ES = {
   trinaDo: "La única voz: apunta lo que pides como un encargo, te pregunta solo lo crítico y te cuenta cómo va.",
   rumboDo: "Dirige cada encargo: decide qué es, convoca a los departamentos que hacen falta y les dice a cada uno lo suyo. Lo grande o costoso espera tu visto bueno.",
   heads: "Jefes",
-  headsDo: "Conocen el porqué completo, preparan el encargo y revisan la entrega.",
+  headsDo: "Conocen el porqué completo, leen su parte del plan de Rumbo, redactan las fichas de encargo y guardan la memoria de su departamento. Nunca hacen el trabajo.",
   starlings: "Estorninos",
-  starlingsDo: "Hacen el trabajo con un encargo concreto.",
+  starlingsDo: "Hacen el trabajo leyendo solo su ficha de encargo.",
   path: "Cómo viaja una tarea",
-  pathHint: "Cada paso lo hace un estornino con su modelo y su esfuerzo. Si la revisión encuentra fallos, vuelve al builder con la lista: como mucho 3 rondas.",
-  small: "Las tareas pequeñas van directas: builder y vigía de secretos.",
-  off: "Apagado",
+  pathHint: "Cada paso lo hace un estornino con su modelo y su esfuerzo. Si la revisión encuentra fallos, vuelve al estornino con la lista: como mucho 3 rondas.",
+  small: "Las tareas pequeñas van directas: estornino y vigía de secretos.",
   always: "Siempre activo",
   rounds: "hasta 3 rondas",
   lookoutDo: "Revisa cada cambio antes de guardarlo y de subirlo: ningún secreto sale.",
@@ -85,13 +84,12 @@ const EN: Words = {
   trinaDo: "The one voice: takes down what you ask as a request, asks you only what is critical and tells you how it goes.",
   rumboDo: "Directs each request: decides what it is, convenes the departments it needs and tells each one its part. Big or costly work waits for your go-ahead.",
   heads: "Heads",
-  headsDo: "Know the whole why, prepare the brief and review the delivery.",
+  headsDo: "Know the whole why, read their part of Rumbo's plan, write the work orders and keep their department's memory. They never do the work.",
   starlings: "Starlings",
-  starlingsDo: "Do the work from a concrete brief.",
+  starlingsDo: "Do the work reading only their work order.",
   path: "How a task travels",
-  pathHint: "Each step is a starling with its model and effort. If the review finds faults, it goes back to the builder with the list: 3 rounds at most.",
-  small: "Small tasks go straight through: builder and secrets lookout.",
-  off: "Off",
+  pathHint: "Each step is a starling with its model and effort. If the review finds faults, it goes back to the starling with the list: 3 rounds at most.",
+  small: "Small tasks go straight through: starling and secrets lookout.",
   always: "Always on",
   rounds: "up to 3 rounds",
   lookoutDo: "Checks every change before it is saved and pushed: no secret gets out.",
@@ -99,9 +97,9 @@ const EN: Words = {
   departmentsHint: "Sixteen departments in four areas, each with its head. Every task carries its own, and in each project you switch them on or off in Team.",
   planned: "Planned",
   songs: "Songs",
-  songsHint: "A song is know-how taught to a starling: Python, brand tone, accessibility… The head picks which ones each brief carries, so no context is loaded for nothing.",
+  songsHint: "A song is know-how taught to a starling: Python, brand tone, accessibility… The head picks which ones each work order carries, so no context is loaded for nothing.",
   songNow: "Secrets lookout, on every task",
-  songLibrary: "A library of songs picked per brief",
+  songLibrary: "A library of songs picked per work order",
   models: "Models",
   modelsHint: "Each role works with a model and an effort; change them in Settings.",
   modelsCloud: "Claude: Fable, Opus, Sonnet and Haiku",
@@ -129,9 +127,8 @@ const EN: Words = {
   toParity: "See parity",
 };
 
-const PATH: Role[] = ["product_head", "architect", "briefer", "builder", "lookout", "reviewer", "final_reviewer", "coach"];
-// Switched by settings; the product head, the final reviewer and the coach follow their departments per project.
-const SWITCHABLE = new Set<Role>(["architect", "briefer"]);
+// The final reviewer and the coach follow their departments per project.
+const PATH: Role[] = ["head", "starling", "lookout", "reviewer", "final_reviewer", "coach"];
 
 /** A murmuration drawn as marks along two crossing curves: the house's picture of a team that moves as one. */
 function Flock() {
@@ -171,17 +168,16 @@ export function HowItWorks() {
   const [picked, setView] = useState<"vision" | "today" | null>(null);
   const view = vision ? (picked ?? "vision") : "today";
   const get = (key: string) => settings.data?.find((s) => s.key === key)?.value;
-  const on = (r: Role) => !SWITCHABLE.has(r) || get(`${r}.enabled`) !== false;
   const model = (r: Role) => {
     const m = get(`${r}.model`);
     return typeof m === "string" ? brain(m, String(get(`${r}.effort`) ?? "")) : null;
   };
   const step = (r: Role) => (
-    <li key={r} className={`how-step${on(r) ? "" : " off"}`}>
+    <li key={r} className="how-step">
       <Avatar role={r} size={30} />
       <strong>{roleName(r)}</strong>
       <span className="muted">{r === "lookout" ? w.lookoutDo : tx(`team.does.${r}`)}</span>
-      <span className="faint">{on(r) ? (model(r) ?? w.always) : w.off}</span>
+      <span className="faint">{model(r) ?? w.always}</span>
     </li>
   );
   return (
@@ -245,16 +241,14 @@ export function HowItWorks() {
           </li>
           <li>
             <span className="how-pair">
-              <Avatar role="product_head" size={28} />
-              <Avatar role="architect" size={28} />
+              <Avatar role="head" size={28} />
             </span>
             <strong>{w.heads}</strong>
             <span className="muted">{w.headsDo}</span>
           </li>
           <li>
             <span className="how-pair">
-              <Avatar role="briefer" size={28} />
-              <Avatar role="builder" size={28} />
+              <Avatar role="starling" size={28} />
               <Avatar role="reviewer" size={28} />
             </span>
             <strong>{w.starlings}</strong>
@@ -268,7 +262,7 @@ export function HowItWorks() {
         <p className="hint">{w.pathHint}</p>
         <ol className="how-path">{PATH.map(step)}</ol>
         <p className="faint how-loop">
-          <Icon name="retry" size={15} /> {roleName("reviewer")} → {roleName("builder")}: {w.rounds}. {w.small}
+          <Icon name="retry" size={15} /> {roleName("reviewer")} → {roleName("starling")}: {w.rounds}. {w.small}
         </p>
       </section>
 

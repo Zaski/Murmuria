@@ -55,7 +55,7 @@ export function GlobalSettings() {
 const GROUPS: { title: string; keys: string[] }[] = [
   {
     title: "settings.tools",
-    keys: ["tools.script_languages", "tools.prefer_installed", "tools.installs", "tools.architect_may_choose"],
+    keys: ["tools.script_languages", "tools.prefer_installed", "tools.installs", "tools.heads_may_choose"],
   },
   { title: "settings.usage", keys: ["usage.five_hour_budget_usd", "usage.weekly_budget_usd"] },
   { title: "settings.worktrees", keys: ["worktree.links"] },
@@ -70,10 +70,7 @@ const TEAM: { role: Role; key: string; switchable: boolean; department?: string 
   { role: "direction", key: "direction", switchable: false },
   { role: "head", key: "head", switchable: false },
   { role: "specialist", key: "specialist", switchable: false },
-  { role: "product_head", key: "product_head", switchable: false, department: "product" },
-  { role: "architect", key: "architect", switchable: true },
-  { role: "briefer", key: "briefer", switchable: true },
-  { role: "builder", key: "builder", switchable: false },
+  { role: "starling", key: "starling", switchable: false },
   { role: "reviewer", key: "reviewer", switchable: false },
   { role: "final_reviewer", key: "final_reviewer", switchable: false, department: "quality" },
   { role: "coach", key: "coach", switchable: false, department: "improvement" },

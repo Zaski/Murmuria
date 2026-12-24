@@ -18,7 +18,7 @@ const base: Task = {
   size: "normal",
   branch: "",
   plan: "",
-  brief: "",
+  order: null,
   department: "",
   created_by: "lead",
   paused_until: null,

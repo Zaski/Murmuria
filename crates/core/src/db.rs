@@ -599,6 +599,190 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A database as it was before migration 0024: lessons without a department, the three fixed stages' settings
+    /// and the old role names in the history.
+    #[tokio::test]
+    async fn migration_0024_gives_lessons_a_department_and_renames_roles_and_settings() {
+        let dir = temp_dir("migrate-0024");
+        let options = SqliteConnectOptions::new()
+            .filename(dir.join("old.db"))
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        for m in MIGRATOR.iter().filter(|m| m.version < 24) {
+            sqlx::raw_sql(m.sql.as_ref()).execute(&pool).await.unwrap();
+        }
+        sqlx::raw_sql(
+            "INSERT INTO projects(id, name, created_at, updated_at) VALUES (1, 'A', 0, 0);
+             INSERT INTO tasks(id, project_id, title, department, brief, created_at, updated_at, state_changed_at)
+               VALUES (1, 1, 'a', 'uiux', 'old brief', 0, 0, 0), (2, 1, 'b', '', '', 0, 0, 0);
+             INSERT INTO team_memory(id, project_id, text, source_task, created_at, active)
+               VALUES (1, 1, 'from a uiux task', 1, 0, 1), (2, 1, 'from a task with none', 2, 0, 0),
+                      (3, 1, 'from nowhere', NULL, 0, 1);
+             INSERT INTO settings(project_id, key, value, updated_at) VALUES
+               (NULL, 'builder.model', '\"opus\"', 0), (1, 'builder.effort', '\"high\"', 0),
+               (NULL, 'tools.architect_may_choose', 'true', 0), (NULL, 'architect.model', '\"opus\"', 0),
+               (1, 'briefer.effort', '\"low\"', 0), (NULL, 'product_head.enabled', 'false', 0),
+               (NULL, 'coach.model', '\"sonnet\"', 0);
+             INSERT INTO runs(project_id, role, provider, model, ok, started_at) VALUES
+               (1, 'builder', 'claude', 'm', 1, 0), (1, 'architect', 'claude', 'm', 1, 0),
+               (1, 'briefer', 'claude', 'm', 1, 0), (1, 'product_head', 'claude', 'm', 1, 0),
+               (1, 'reviewer', 'claude', 'm', 1, 0);
+             INSERT INTO decisions(id, project_id, title, asked_by, created_at, updated_at) VALUES
+               (1, 1, 'q1', 'builder', 0, 0), (2, 1, 'q2', 'architect', 0, 0), (3, 1, 'q3', 'lead', 0, 0);
+             INSERT INTO docs(project_id, kind, title, author, created_at, updated_at) VALUES
+               (1, 'report', 'r1', 'builder', 0, 0), (1, 'report', 'r2', 'product_head', 0, 0);
+             INSERT INTO messages(project_id, author, body, created_at) VALUES
+               (1, 'lead', 'question|1|1|builder|Which?', 0), (1, 'lead', 'report|1|2|architect|Done', 0),
+               (1, 'lead', 'question|1|3|briefer|Which?', 0), (1, 'lead', 'The |builder| is a word', 0);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let migration = MIGRATOR
+            .iter()
+            .find(|m| m.version == 24)
+            .expect("migration 0024");
+        sqlx::raw_sql(migration.sql.as_ref())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let lessons: Vec<(i64, String, i64)> =
+            sqlx::query_as("SELECT id, department, active FROM team_memory ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            lessons,
+            [
+                (1, "uiux".into(), 1),
+                (2, "engineering".into(), 0),
+                (3, "engineering".into(), 1)
+            ],
+            "a lesson takes its task's department, else engineering, and keeps its switch"
+        );
+        let settings: Vec<String> = sqlx::query_scalar("SELECT key FROM settings ORDER BY key")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            settings,
+            [
+                "coach.model",
+                "starling.effort",
+                "starling.model",
+                "tools.heads_may_choose"
+            ]
+        );
+        let kept: String =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'starling.model'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(kept, "\"opus\"");
+        let one = |sql: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>(sql)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            one("SELECT role FROM runs ORDER BY id").await,
+            ["starling", "head", "head", "head", "reviewer"]
+        );
+        assert_eq!(
+            one("SELECT asked_by FROM decisions ORDER BY id").await,
+            ["starling", "head", "lead"]
+        );
+        assert_eq!(
+            one("SELECT author FROM docs ORDER BY id").await,
+            ["starling", "head"]
+        );
+        assert_eq!(
+            one("SELECT body FROM messages ORDER BY id").await,
+            [
+                "question|1|1|starling|Which?",
+                "report|1|2|head|Done",
+                "question|1|3|head|Which?",
+                "The |builder| is a word"
+            ],
+            "only the who-part of a question or a report is renamed"
+        );
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('tasks')")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(!columns.iter().any(|c| c == "brief"), "the brief is gone");
+
+        // The limits are in the database as well as in the code.
+        let order = |extra: &str| {
+            format!(
+                "INSERT INTO work_orders(task_id, piece_id, batch, position, specialty, starlings, formation, rounds, model,
+                   effort, location, created_at) VALUES (2, 1, 1, 1, 'x', {extra})"
+            )
+        };
+        for (what, values) in [
+            ("four rounds", "1, 'solo', 4, 'sonnet', 'auto', 'remote', 0"),
+            (
+                "a solo with two starlings",
+                "2, 'solo', 3, 'sonnet', 'auto', 'remote', 0",
+            ),
+            (
+                "a debate with three",
+                "3, 'debate', 3, 'sonnet', 'auto', 'remote', 0",
+            ),
+            ("a swarm", "1, 'swarm', 3, 'sonnet', 'auto', 'remote', 0"),
+            (
+                "an unknown effort",
+                "1, 'solo', 3, 'sonnet', 'huge', 'remote', 0",
+            ),
+            (
+                "an unknown place",
+                "1, 'solo', 3, 'sonnet', 'auto', 'moon', 0",
+            ),
+        ] {
+            assert!(
+                sqlx::query(sqlx::AssertSqlSafe(order(values)))
+                    .execute(&pool)
+                    .await
+                    .is_err(),
+                "{what}"
+            );
+        }
+        sqlx::query(sqlx::AssertSqlSafe(order(
+            "1, 'solo', 3, 'sonnet', 'auto', 'remote', 0",
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            sqlx::query(sqlx::AssertSqlSafe(order(
+                "2, 'chorus', 3, 'sonnet', 'auto', 'remote', 0"
+            )))
+            .execute(&pool)
+            .await
+            .is_err(),
+            "the same position of the same batch twice"
+        );
+        for department in ["", "  ", "Has Space", "UPPER"] {
+            assert!(
+                sqlx::query("INSERT INTO team_memory(project_id, department, text, created_at) VALUES (1, ?, 't', 0)")
+                    .bind(department)
+                    .execute(&pool)
+                    .await
+                    .is_err(),
+                "«{department}» is not a department"
+            );
+        }
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn projects_are_created_listed_and_names_are_unique() {
         let (db, dir) = store("projects").await;
