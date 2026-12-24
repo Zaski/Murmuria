@@ -408,12 +408,16 @@ async fn setup_with(
     (st, repo, p, t, dir)
 }
 
-/// Run the scheduler until the task leaves the pipeline. Up to 30 s: with the whole suite running at once a task of
-/// three full rounds can take well over 10 s; a quick one returns at once. A piece whose head wrote its work orders
+/// How long a test waits for a task before it gives up. With the whole suite running at once an integration, some
+/// seventy Git commands, can take over 30 s; a quick task returns at once.
+const PATIENCE: Duration = Duration::from_secs(120);
+
+/// Run the scheduler until the task leaves the pipeline, for at most [`PATIENCE`]. A piece whose head wrote its work orders
 /// settles with them: it is returned once it is done or cancelled, or else the first of its orders that stopped
 /// short (blocked, waiting for the user, paused).
 pub(crate) async fn settle(st: &AppState<Sqlite>, t: i64) -> Task {
-    for _ in 0..600 {
+    let started = std::time::Instant::now();
+    while started.elapsed() < PATIENCE {
         tick(st).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         let task = st.store.task(t).await.unwrap().unwrap();
@@ -4796,7 +4800,8 @@ async fn a_file_of_the_owner_in_the_way_pauses_the_task_and_main_stays() {
     std::fs::write(repo.join("tip.cr"), "the owner's own\n").unwrap();
     let start = sh(&repo, &["rev-parse", "main"]);
     let mut seen = None;
-    for _ in 0..400 {
+    let started = std::time::Instant::now();
+    while started.elapsed() < PATIENCE {
         tick(&st).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         let task = st.store.task(t).await.unwrap().unwrap();
