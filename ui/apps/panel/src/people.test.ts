@@ -36,6 +36,7 @@ describe("lane", () => {
     expect(stageRole("checking")).toBe("lookout");
     expect(stageRole("reviewing")).toBe("reviewer");
     expect(stageRole("final_review")).toBe("final_reviewer");
+    expect(stageRole("integrating")).toBe("integrator");
     expect(stageRole("ordered")).toBeNull();
     for (const gone of ["briefing", "planning", "reviewing_product"]) expect(stageRole(gone)).toBeNull();
   });

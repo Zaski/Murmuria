@@ -147,7 +147,8 @@ For a question:
 - If something improves the product, ask how or when to do it (now or later), never whether to do it.
 - options: 2 to 4, the recommended one first and marked recommended, each with a label of a few words, a one-line \
 summary, details, and honest pros and cons as short phrases separated by «; ». No obvious cons that every change has, \
-such as using more usage or tokens.
+such as using more usage or tokens. In of, give the number the draft gave that option (1 for the first it lists), \
+whatever its new label or place.
 - Keep every fact, option and constraint of the draft: change the wording, not the substance. When the draft has no \
 options because the owner must provide something (a name, a text, an account), keep it without options.
 - recommendation: why the recommended option, in one sentence.
@@ -169,7 +170,12 @@ no private data.";
 /// The JSON shape of the writer's answer (Claude Code's structured output).
 pub fn schema() -> Value {
     let text = json!({"type": "string"});
-    let options = crate::work::ask_schema()["properties"]["options"].clone();
+    let mut options = crate::work::ask_schema()["properties"]["options"].clone();
+    // Which of the draft's options each one is, so what an option does follows it through a new wording.
+    options["items"]["properties"]["of"] = json!({"type": "integer"});
+    if let Some(required) = options["items"]["required"].as_array_mut() {
+        required.push(json!("of"));
+    }
     let fields = [
         "n",
         "title",
@@ -255,6 +261,19 @@ fn draft_text(d: &DraftIn) -> String {
             "The question as it shaped it (JSON):\n{}\n",
             serde_json::to_string_pretty(&q.decision).unwrap_or_default()
         ));
+        if !q.decision.options.is_empty() {
+            let numbered: Vec<String> = q
+                .decision
+                .options
+                .iter()
+                .enumerate()
+                .map(|(i, o)| format!("{} {}", i + 1, o.label.trim()))
+                .collect();
+            p.push_str(&format!(
+                "Its options are numbered in this order: {}.\n",
+                numbered.join("; ")
+            ));
+        }
     }
     if let Some(r) = &d.report {
         p.push_str(&format!("Report title: {}\n", r.title.trim()));
@@ -414,10 +433,34 @@ pub fn fit_decision(draft: &NewDecision, w: &Written) -> Option<Fitted> {
     if !clean_html(&w.context) || !options.iter().all(|o| clean_html(&o.body)) {
         return None;
     }
+    // What an option does (the integrator's keep or discard) belongs to the draft's option, found by its number,
+    // never by its label: the lead may word and order them as it likes, but each must say which it is.
+    let effects: &[&str] = if draft.asked_by == crate::work::KEPT_ASKER {
+        crate::work::KEPT_EFFECTS
+    } else {
+        &[]
+    };
+    if !effects.is_empty() {
+        let mut seen: Vec<i64> = options.iter().map(|o| o.of).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        let valid = |n: i64| n >= 1 && (n as usize) <= effects.len();
+        // Both choices must reach the owner: every effect is covered exactly once.
+        if seen.len() != options.len()
+            || seen.len() != effects.len()
+            || !seen.iter().all(|&n| valid(n))
+        {
+            return None;
+        }
+    }
     for o in &mut options {
         o.label = t(&o.label);
         o.cons = plain_cons(&o.cons);
-        o.effect = String::new();
+        o.effect = if effects.is_empty() {
+            String::new()
+        } else {
+            effects[(o.of - 1) as usize].to_owned()
+        };
         // A picture the starling attached stays with its option.
         if o.media.trim().is_empty() {
             o.media = draft
@@ -586,7 +629,7 @@ impl DraftStore for Sqlite {
                         sqlx::query(
                             "INSERT INTO decision_options(decision_id, label, pros, cons, body, media, summary,
                                recommended, effect)
-                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, '')",
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         )
                         .bind(id)
                         .bind(o.label.trim())
@@ -596,6 +639,7 @@ impl DraftStore for Sqlite {
                         .bind(o.media.trim())
                         .bind(o.summary.trim())
                         .bind(o.recommended)
+                        .bind(&o.effect)
                         .execute(&mut *tx)
                         .await?;
                     }
@@ -1447,6 +1491,109 @@ mod tests {
         assert_eq!(lead.calls.load(Ordering::SeqCst), 2);
         assert_eq!(d.written_by, "trina");
         assert_eq!(questions(&st, p).await.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The integrator's question about kept work, as its draft says it.
+    fn kept_draft() -> NewDecision {
+        crate::integrate::kept_decision(
+            &crate::work::Task {
+                id: 1,
+                title: "Calc".into(),
+                ..Default::default()
+            },
+            "kept/1-calc",
+            "a.txt",
+        )
+    }
+
+    #[test]
+    fn what_a_kept_work_option_does_follows_the_number_it_says_not_its_label_or_place() {
+        let draft = kept_draft();
+        assert_eq!(draft.asked_by, "integrator");
+        // The lead words them in Spanish and swaps them: the second option of the draft is first now.
+        let mut w = written(1);
+        let mut discard = option("Descartar el trabajo", false);
+        discard.of = 2;
+        let mut keep = option("Guardar la rama", true);
+        keep.of = 1;
+        w.options = vec![keep.clone(), discard.clone()];
+        let f = fit_decision(&draft, &w).unwrap();
+        assert_eq!(
+            f.decision
+                .options
+                .iter()
+                .map(|o| (o.label.as_str(), o.effect.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("Guardar la rama", "keep_work"),
+                ("Descartar el trabajo", "drop_work")
+            ]
+        );
+        // The recommended one may come second in the draft and still be first in the lead's version.
+        discard.recommended = true;
+        keep.recommended = false;
+        w.options = vec![keep.clone(), discard.clone()];
+        let f = fit_decision(&draft, &w).unwrap();
+        assert_eq!(
+            (
+                f.decision.options[0].label.as_str(),
+                f.decision.options[0].effect.as_str()
+            ),
+            ("Descartar el trabajo", "drop_work")
+        );
+        // An option that does not say which it is, or says one twice or one that is not there, sends it back.
+        keep.of = 0;
+        w.options = vec![keep.clone(), discard.clone()];
+        assert!(fit_decision(&draft, &w).is_none());
+        keep.of = 2;
+        w.options = vec![keep.clone(), discard.clone()];
+        assert!(fit_decision(&draft, &w).is_none());
+        keep.of = 3;
+        w.options = vec![keep.clone(), discard.clone()];
+        assert!(fit_decision(&draft, &w).is_none());
+        // Dropping one of the two choices would hide it from the owner.
+        keep.of = 1;
+        w.options = vec![keep, discard];
+        w.options.truncate(1);
+        assert!(fit_decision(&draft, &w).is_none());
+        // Other askers' questions have no effects.
+        let f = fit_decision(&asked().ask, &written(1)).unwrap();
+        assert!(f.decision.options.iter().all(|o| o.effect.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn the_leads_version_of_the_kept_work_question_keeps_what_each_option_does() {
+        let lead = Arc::new(Writer::new(Box::new(|_, _| {
+            let mut w = written(1);
+            let mut discard = option("Descartar el trabajo", false);
+            discard.of = 2;
+            let mut keep = option("Guardar la rama", true);
+            keep.of = 1;
+            w.options = vec![discard, keep];
+            Ok(vec![w])
+        })));
+        let (st, p, tasks, dir) = setup("drafts-kept", lead.clone(), Duration::ZERO, 1).await;
+        let did = st
+            .store
+            .add_kept_decision(&tasks[0], kept_draft())
+            .await
+            .unwrap();
+        let drafts = st.store.pending_drafts(p).await.unwrap();
+        assert_eq!(write_drafts(&st, p, drafts).await, 1);
+        let d = published(&st, did).await;
+        assert_eq!(d.written_by, "trina");
+        let by_label: Vec<(&str, &str)> = d
+            .options
+            .iter()
+            .map(|o| (o.label.as_str(), o.effect.as_str()))
+            .collect();
+        assert!(
+            by_label.contains(&("Guardar la rama", "keep_work"))
+                && by_label.contains(&("Descartar el trabajo", "drop_work")),
+            "{by_label:?}"
+        );
+        assert_eq!(st.store.kept_task_of(did).await.unwrap(), Some(tasks[0].id));
         let _ = std::fs::remove_dir_all(dir);
     }
 

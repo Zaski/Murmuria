@@ -170,6 +170,7 @@ type ReportFn = Box<dyn Fn(usize, &StarlingInput) -> Result<ReportOut, CallError
 type ReviewFn = Box<dyn Fn(usize, &ReviewInput) -> Result<ReviewOut, CallError> + Send + Sync>;
 type RememberFn =
     Box<dyn Fn(usize, &RememberInput) -> Result<RememberOut, CallError> + Send + Sync>;
+type ResolveFn = Box<dyn Fn(usize, &ResolveInput) -> Result<ResolveOut, CallError> + Send + Sync>;
 
 /// A worker that follows a script; `slow` makes each build take a moment, to stop it midway. The head writes one
 /// change order that mirrors its piece, the final reviewer approves and the coach keeps nothing unless a test says
@@ -181,6 +182,8 @@ pub(crate) struct Scripted {
     pub(crate) report: ReportFn,
     pub(crate) final_review: ReviewFn,
     pub(crate) remember: RememberFn,
+    pub(crate) resolve: ResolveFn,
+    pub(crate) resolves: AtomicUsize,
     pub(crate) heads: AtomicUsize,
     pub(crate) reports: AtomicUsize,
     pub(crate) builds: AtomicUsize,
@@ -210,6 +213,8 @@ impl Scripted {
                 })
             }),
             remember: Box::new(|_, _| Ok(RememberOut::default())),
+            resolve: Box::new(|_, _| Err(CallError::NotInstalled)),
+            resolves: AtomicUsize::new(0),
             heads: AtomicUsize::new(0),
             reports: AtomicUsize::new(0),
             builds: AtomicUsize::new(0),
@@ -250,6 +255,10 @@ impl Worker for Scripted {
     fn review(&self, i: ReviewInput) -> WorkFuture<'_, ReviewOut> {
         let n = self.reviews.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move { (self.review)(n, &i) })
+    }
+    fn resolve(&self, i: ResolveInput) -> WorkFuture<'_, ResolveOut> {
+        let n = self.resolves.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { (self.resolve)(n, &i) })
     }
 }
 
@@ -385,6 +394,10 @@ async fn setup_with(
     .await
     .unwrap();
     let t = db.tasks(p).await.unwrap()[0].id;
+    // Most tests are about the work itself and look at its branch afterwards: integration is its own tests'.
+    db.set_setting(Some(p), "integration.enabled", Some(&json!(false)))
+        .await
+        .unwrap();
     let st = AppState::new(db, Arc::new(NoLead))
         .with_pipeline(Pipeline::new(
             Arc::new(worker),
@@ -440,7 +453,10 @@ pub(crate) async fn settle(st: &AppState<Sqlite>, t: i64) -> Task {
             }
         }
     }
-    panic!("the task did not settle");
+    panic!(
+        "the task did not settle: {:?}",
+        (st.store.task(t).await, st.store.task_events(t).await)
+    );
 }
 
 /// The work orders of a piece, first to last.
@@ -495,7 +511,7 @@ pub(crate) async fn start_order(st: &AppState<Sqlite>, piece: i64) -> i64 {
 pub(crate) async fn write_order(st: &AppState<Sqlite>, p: i64, piece: i64) -> i64 {
     let t = st
         .store
-        .claim_task(p, now_ms(), Some(piece))
+        .claim_task(p, now_ms(), Some(piece), &[])
         .await
         .unwrap()
         .expect("the piece is claimed");
@@ -842,6 +858,19 @@ fn every_role(
         ),
         ("reviewer", review_prompt(&review)),
         ("final reviewer", final_review_prompt(&review)),
+        (
+            "integrator",
+            resolve_prompt(&ResolveInput {
+                task: t.clone(),
+                conflicts: vec![text(17), text(18)],
+                main_log: text(19),
+                task_stat: text(20),
+                rules: rules.clone(),
+                lessons: lessons.clone(),
+                retry: retry.clone(),
+                ..Default::default()
+            }),
+        ),
         (
             "coach",
             remember_prompt(&RememberInput {
@@ -1627,20 +1656,31 @@ async fn a_task_waiting_for_a_decision_holds_back_the_tasks_after_it() {
     )
     .await
     .unwrap();
-    let first = db.claim_task(p, now_ms(), None).await.unwrap().unwrap();
+    let first = db
+        .claim_task(p, now_ms(), None, &[])
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(first.title, "Primero");
     let did = db
         .ask_for_task(&first, "starling", &Question::new("¿Sí?", None))
         .await
         .unwrap();
     assert!(
-        db.claim_task(p, now_ms(), None).await.unwrap().is_none(),
+        db.claim_task(p, now_ms(), None, &[])
+            .await
+            .unwrap()
+            .is_none(),
         "the next task waits for the blocked one"
     );
     db.release_blocked(did, "The owner decided: Sí")
         .await
         .unwrap();
-    let again = db.claim_task(p, now_ms(), None).await.unwrap().unwrap();
+    let again = db
+        .claim_task(p, now_ms(), None, &[])
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(again.id, first.id);
     assert!(again.objective.ends_with("The owner decided: Sí"));
     assert!(
@@ -1903,7 +1943,7 @@ async fn a_task_is_claimed_once_however_many_schedulers_race_for_it() {
     let tries: Vec<_> = (0..8)
         .map(|_| {
             let store = st.store.clone();
-            tokio::spawn(async move { store.claim_task(p, now, None).await.unwrap() })
+            tokio::spawn(async move { store.claim_task(p, now, None, &[]).await.unwrap() })
         })
         .collect();
     let mut won = Vec::new();
@@ -1919,7 +1959,11 @@ async fn a_task_is_claimed_once_however_many_schedulers_race_for_it() {
     );
     assert_eq!(st.store.task(t).await.unwrap().unwrap().state, "working");
     assert!(
-        st.store.claim_task(p, now, None).await.unwrap().is_none(),
+        st.store
+            .claim_task(p, now, None, &[])
+            .await
+            .unwrap()
+            .is_none(),
         "nothing else in the project starts while one task works"
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -2584,11 +2628,11 @@ async fn a_working_task_is_not_deleted_and_keeps_its_worktree_and_branch() {
     // Claimed, with its worktree made, but no agent moves it on: the state stays working.
     let task = st
         .store
-        .claim_task(p, now_ms(), None)
+        .claim_task(p, now_ms(), None, &[])
         .await
         .unwrap()
         .unwrap();
-    let (wt, branch) = worktree(&repo, &st.pipeline.worktrees, p, &task, &[])
+    let (wt, branch, _) = worktree(&repo, &st.pipeline.worktrees, p, &task, &[], "main")
         .await
         .unwrap();
     let (status, body) = http(&st, "DELETE", &format!("/api/tasks/{t}")).await;
@@ -2697,7 +2741,7 @@ async fn starting_now_ignores_a_short_retry_pause_but_not_a_limit() {
     assert!(body["until"].as_i64().unwrap() > now_ms());
     assert!(
         st.store
-            .claim_task(p, now_ms(), Some(t))
+            .claim_task(p, now_ms(), Some(t), &[])
             .await
             .unwrap()
             .is_none()
@@ -2706,7 +2750,7 @@ async fn starting_now_ignores_a_short_retry_pause_but_not_a_limit() {
     st.store.patch_task(t, pause("stalled")).await.unwrap();
     assert!(
         st.store
-            .claim_task(p, now_ms(), None)
+            .claim_task(p, now_ms(), None, &[])
             .await
             .unwrap()
             .is_none(),
@@ -2800,7 +2844,7 @@ async fn starting_now_says_why_a_task_cannot_start() {
     // Another task of the project is working.
     let other = add_task(&st, p, "Otra", vec![]).await;
     st.store
-        .claim_task(p, now_ms(), Some(other))
+        .claim_task(p, now_ms(), Some(other), &[])
         .await
         .unwrap()
         .unwrap();
@@ -4118,4 +4162,861 @@ async fn the_task_list_gives_each_work_order_its_fields_and_the_owner_moves_a_pi
     assert_eq!(piece.state, "cancelled", "no order left, none done");
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(dir2);
+}
+
+// ---- integration: from the reviewed branch to the base branch ----
+
+/// A project whose repository has a bare `origin` with main on it, and integration on (publishing when `push`).
+struct Integ {
+    st: AppState<Sqlite>,
+    repo: PathBuf,
+    origin: PathBuf,
+    p: i64,
+    t: i64,
+    dir: PathBuf,
+}
+
+async fn plug(st: &AppState<Sqlite>, repo: &Path, p: i64, dir: &Path, push: bool) -> PathBuf {
+    let origin = dir.join("origin.git");
+    std::fs::create_dir_all(&origin).unwrap();
+    sh(&origin, &["init", "-q", "--bare", "-b", "main"]);
+    let url = origin.to_string_lossy().to_string();
+    sh(repo, &["remote", "add", "origin", &url]);
+    sh(repo, &["push", "-q", "origin", "main"]);
+    for (k, v) in [
+        ("integration.enabled", json!(true)),
+        ("integration.push", json!(push)),
+    ] {
+        st.store.set_setting(Some(p), k, Some(&v)).await.unwrap();
+    }
+    origin
+}
+
+async fn integ_setup(tag: &str, worker: Scripted, push: bool) -> Integ {
+    let (st, repo, p, t, dir) = setup(tag, worker, "small").await;
+    let origin = plug(&st, &repo, p, &dir, push).await;
+    Integ {
+        st,
+        repo,
+        origin,
+        p,
+        t,
+        dir,
+    }
+}
+
+fn wt_dir(dir: &Path, p: i64, t: i64) -> PathBuf {
+    dir.join("worktrees")
+        .join(format!("p{p}"))
+        .join(format!("t{t}"))
+}
+
+/// A builder that writes one file and a reviewer that approves.
+fn writes_file(name: &'static str, body: &'static str, msg: &'static str) -> Scripted {
+    Scripted::new(
+        Box::new(move |_, i| {
+            std::fs::write(i.cwd.join(name), body).unwrap();
+            Ok(built("Done", msg))
+        }),
+        Box::new(|_, _| approve()),
+    )
+}
+
+/// A builder that writes a file of its own for each task.
+fn writes_per_task() -> Scripted {
+    Scripted::new(
+        Box::new(|_, i| {
+            std::fs::write(i.cwd.join(format!("task-{}.txt", i.task_id)), "work\n").unwrap();
+            Ok(built("Done", &format!("Work of task {}", i.task_id)))
+        }),
+        Box::new(|_, _| approve()),
+    )
+}
+
+fn rebase_in_progress(wt: &Path) -> bool {
+    ["rebase-merge", "rebase-apply"]
+        .iter()
+        .any(|d| wt.join(sh(wt, &["rev-parse", "--git-path", d])).exists())
+}
+
+async fn said(st: &AppState<Sqlite>, p: i64, start: &str) -> Vec<String> {
+    st.store
+        .messages(p)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.body)
+        .filter(|b| b.starts_with(start))
+        .collect()
+}
+
+fn lf(text: String) -> String {
+    text.replace("\r\n", "\n")
+}
+
+#[tokio::test]
+async fn a_reviewed_task_ends_as_one_commit_on_main_with_its_branch_and_worktree_gone() {
+    let it = integ_setup(
+        "integ-one",
+        writes_file("tip.cr", "puts 1\n", "Add the tip calculator"),
+        true,
+    )
+    .await;
+    let Integ {
+        st,
+        repo,
+        origin,
+        p,
+        t,
+        dir,
+    } = it;
+    let start = sh(&repo, &["rev-parse", "main"]);
+    let done = settle(&st, t).await;
+    assert_eq!(
+        (done.state.as_str(), done.integration.as_str()),
+        ("done", "integrated"),
+        "{done:?}"
+    );
+    assert_eq!(
+        sh(&repo, &["rev-list", "--count", &format!("{start}..main")]),
+        "1"
+    );
+    assert_eq!(
+        sh(&repo, &["log", "-1", "--format=%s", "main"]),
+        "Add the tip calculator"
+    );
+    let main = sh(&repo, &["rev-parse", "main"]);
+    assert_eq!(done.main_sha, main);
+    assert!(done.integrated_at.is_some());
+    assert_eq!(task_branches(&repo), "", "the branch is gone");
+    assert!(!wt_dir(&dir, p, t).exists(), "the worktree is gone");
+    assert!(
+        repo.join("tip.cr").is_file(),
+        "the owner's working copy moved with main"
+    );
+    assert_eq!(sh(&origin, &["rev-parse", "main"]), main, "published");
+    assert_eq!(
+        sh(&origin, &["branch", "--format=%(refname:short)"]),
+        "main",
+        "no task branch is left on the remote"
+    );
+    let notices = said(&st, p, "task_integrated|").await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].ends_with("|1"), "published: {}", notices[0]);
+    assert!(said(&st, p, "task_done|").await.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn without_the_permission_to_publish_main_moves_but_nothing_is_pushed() {
+    let Integ {
+        st,
+        repo,
+        origin,
+        p,
+        t,
+        dir,
+    } = integ_setup(
+        "integ-nopush",
+        writes_file("tip.cr", "puts 1\n", "Add the tip calculator"),
+        false,
+    )
+    .await;
+    let start = sh(&repo, &["rev-parse", "main"]);
+    let done = settle(&st, t).await;
+    assert_eq!(done.integration, "integrated");
+    assert_ne!(sh(&repo, &["rev-parse", "main"]), start);
+    assert_eq!(sh(&origin, &["rev-parse", "main"]), start);
+    assert!(said(&st, p, "task_integrated|").await[0].ends_with("|0"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A builder that changes the readme, while main changes the same line.
+fn conflicting(resolve: ResolveFn) -> Scripted {
+    let mut w = Scripted::new(
+        Box::new(|n, i| {
+            std::fs::write(i.cwd.join("README.md"), "Task version\n").unwrap();
+            if n == 0 {
+                let repo = i.cwd.ancestors().nth(3).unwrap().join("repo");
+                std::fs::write(repo.join("README.md"), "Main version\n").unwrap();
+                sh(&repo, &["commit", "-q", "-a", "-m", "Reword the readme"]);
+            }
+            Ok(built("Reworded", "Reword the readme for the task"))
+        }),
+        Box::new(|_, _| approve()),
+    );
+    w.resolve = resolve;
+    w
+}
+
+#[tokio::test]
+async fn a_forced_conflict_is_resolved_by_the_integrator() {
+    let worker = conflicting(Box::new(|_, i| {
+        assert_eq!(i.conflicts, vec!["README.md".to_owned()]);
+        assert!(i.main_log.contains("Reword the readme"), "{}", i.main_log);
+        std::fs::write(i.cwd.join("README.md"), "Both versions\n").unwrap();
+        Ok(ResolveOut {
+            resolved: true,
+            summary: "Kept both".into(),
+            ..Default::default()
+        })
+    }));
+    let Integ {
+        st,
+        repo,
+        p,
+        t,
+        dir,
+        ..
+    } = integ_setup("integ-conflict", worker, false).await;
+    let start = sh(&repo, &["rev-parse", "main"]);
+    let done = settle(&st, t).await;
+    assert_eq!(
+        (done.state.as_str(), done.integration.as_str()),
+        ("done", "integrated"),
+        "{done:?}"
+    );
+    // Main's own commit, then the task's, on top of it.
+    assert_eq!(
+        sh(&repo, &["rev-list", "--count", &format!("{start}..main")]),
+        "2"
+    );
+    assert_eq!(lf(sh(&repo, &["show", "main:README.md"])), "Both versions");
+    assert_eq!(
+        sh(&repo, &["log", "-1", "--format=%s", "main"]),
+        "Reword the readme for the task"
+    );
+    let runs = st.store.task_runs(p).await.unwrap();
+    assert_eq!(runs.iter().filter(|r| r.role == "integrator").count(), 1);
+    assert_eq!(task_branches(&repo), "");
+    assert!(!wt_dir(&dir, p, t).exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_conflict_the_integrator_cannot_resolve_stops_after_two_tries_and_leaves_main_alone() {
+    let worker = conflicting(Box::new(|_, _| {
+        Ok(ResolveOut {
+            resolved: false,
+            summary: "These two cannot be merged".into(),
+            ..Default::default()
+        })
+    }));
+    let Integ {
+        st,
+        repo,
+        origin,
+        p,
+        t,
+        dir,
+    } = integ_setup("integ-conflict-stuck", worker, true).await;
+    let start = sh(&repo, &["rev-parse", "main"]);
+    let done = settle(&st, t).await;
+    assert_eq!(
+        (done.state.as_str(), done.integration.as_str()),
+        ("blocked", "failed"),
+        "{done:?}"
+    );
+    let runs = st.store.task_runs(p).await.unwrap();
+    assert_eq!(
+        runs.iter().filter(|r| r.role == "integrator").count(),
+        crate::integrate::MAX_RESOLVES
+    );
+    // Main has only the commit made meanwhile, and the remote still has what it had.
+    assert_eq!(
+        sh(&repo, &["rev-list", "--count", &format!("{start}..main")]),
+        "1"
+    );
+    assert_eq!(
+        sh(&repo, &["log", "-1", "--format=%s", "main"]),
+        "Reword the readme"
+    );
+    assert_eq!(sh(&origin, &["rev-parse", "main"]), start);
+    let wt = wt_dir(&dir, p, t);
+    assert!(wt.is_dir(), "the work is still there");
+    assert!(!rebase_in_progress(&wt), "no rebase is left halfway");
+    assert_eq!(sh(&wt, &["status", "--porcelain"]), "");
+    let notices = said(&st, p, "integration_failed|").await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].starts_with(&format!("integration_failed|{t}|conflict|")),
+        "{}",
+        notices[0]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_migration_number_taken_meanwhile_is_renumbered() {
+    let worker = Scripted::new(
+        Box::new(|n, i| {
+            let mig = i.cwd.join("migrations");
+            std::fs::create_dir_all(&mig).unwrap();
+            std::fs::write(mig.join("0005_b.sql"), "CREATE TABLE b(x);\n").unwrap();
+            std::fs::write(i.cwd.join("notes.md"), "see migrations/0005_b.sql\n").unwrap();
+            if n == 0 {
+                let repo = i.cwd.ancestors().nth(3).unwrap().join("repo");
+                std::fs::write(
+                    repo.join("migrations").join("0005_a.sql"),
+                    "CREATE TABLE a(x);\n",
+                )
+                .unwrap();
+                sh(&repo, &["add", "-A"]);
+                sh(&repo, &["commit", "-q", "-m", "Add table a"]);
+            }
+            Ok(built("Added table b", "Add table b"))
+        }),
+        Box::new(|_, _| approve()),
+    );
+    let Integ {
+        st,
+        repo,
+        p,
+        t,
+        dir,
+        ..
+    } = integ_setup("integ-migration", worker, false).await;
+    std::fs::create_dir_all(repo.join("migrations")).unwrap();
+    std::fs::write(
+        repo.join("migrations").join("0004_x.sql"),
+        "CREATE TABLE x(x);\n",
+    )
+    .unwrap();
+    sh(&repo, &["add", "-A"]);
+    sh(&repo, &["commit", "-q", "-m", "Add table x"]);
+    let done = settle(&st, t).await;
+    assert_eq!(done.integration, "integrated", "{done:?}");
+    let files = sh(&repo, &["ls-tree", "--name-only", "main:migrations/"]);
+    assert_eq!(
+        files.lines().collect::<Vec<_>>(),
+        ["0004_x.sql", "0005_a.sql", "0006_b.sql"]
+    );
+    assert_eq!(
+        lf(sh(&repo, &["show", "main:migrations/0006_b.sql"])),
+        "CREATE TABLE b(x);"
+    );
+    assert_eq!(
+        lf(sh(&repo, &["show", "main:notes.md"])),
+        "see migrations/0006_b.sql",
+        "what named the old file names the new one"
+    );
+    assert_eq!(
+        sh(&repo, &["log", "-1", "--format=%s", "main"]),
+        "Add table b"
+    );
+    let events = st.store.task_events(t).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "integration"
+                && e.note.contains("0005_b.sql -> migrations/0006_b.sql")),
+        "{events:?}"
+    );
+    let _ = (p, std::fs::remove_dir_all(dir));
+}
+
+async fn set_checks(st: &AppState<Sqlite>, p: i64, run: Option<&str>) {
+    let v = run.map_or(json!([]), |r| json!([{"dir": "", "run": r}]));
+    st.store
+        .set_setting(Some(p), "integration.checks", Some(&v))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn failing_checks_stop_the_task_before_main_or_the_remote_move() {
+    let Integ {
+        st,
+        repo,
+        origin,
+        p,
+        t,
+        dir,
+    } = integ_setup(
+        "integ-checks",
+        writes_file("tip.cr", "puts 1\n", "Add the tip calculator"),
+        true,
+    )
+    .await;
+    set_checks(&st, p, Some("git rev-parse --verify no-such-ref")).await;
+    let start = sh(&repo, &["rev-parse", "main"]);
+    let done = settle(&st, t).await;
+    assert_eq!(
+        (done.state.as_str(), done.integration.as_str()),
+        ("blocked", "failed"),
+        "{done:?}"
+    );
+    assert_eq!(sh(&repo, &["rev-parse", "main"]), start);
+    assert_eq!(sh(&origin, &["rev-parse", "main"]), start);
+    assert!(!repo.join("tip.cr").exists());
+    let notices = said(&st, p, "integration_failed|").await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].starts_with(&format!("integration_failed|{t}|checks|")),
+        "{}",
+        notices[0]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn vigia_stops_a_commit_with_a_co_author_before_anything_is_pushed() {
+    let Integ {
+        st,
+        repo,
+        origin,
+        p,
+        t,
+        dir,
+    } = integ_setup(
+        "integ-vigia",
+        writes_file(
+            "tip.cr",
+            "puts 1\n",
+            "Add the tip calculator\n\nCo-authored-by: Someone <someone@example.com>",
+        ),
+        true,
+    )
+    .await;
+    let start = sh(&repo, &["rev-parse", "main"]);
+    let done = settle(&st, t).await;
+    assert_eq!(
+        (done.state.as_str(), done.integration.as_str()),
+        ("blocked", "failed"),
+        "{done:?}"
+    );
+    assert_eq!(sh(&repo, &["rev-parse", "main"]), start);
+    assert_eq!(sh(&origin, &["rev-parse", "main"]), start);
+    let notices = said(&st, p, "integration_failed|").await;
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.starts_with(&format!("integration_failed|{t}|vigia|"))),
+        "{notices:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_task_that_overlaps_an_unintegrated_branch_waits_until_it_is_integrated() {
+    let Integ {
+        st,
+        repo,
+        p,
+        t: a,
+        dir,
+        ..
+    } = integ_setup("integ-overlap", writes_per_task(), false).await;
+    set_checks(&st, p, Some("git rev-parse --verify no-such-ref")).await;
+    assert_eq!(settle(&st, a).await.integration, "failed");
+    let b = add_task(&st, p, "Otra", vec![]).await;
+    for _ in 0..6 {
+        tick(&st).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let waiting = st.store.task(b).await.unwrap().unwrap();
+    assert_eq!(waiting.state, "todo", "it did not start");
+    assert_eq!(
+        crate::integrate::held(&st.store, p).await,
+        vec![b],
+        "held back, and not the task that is waited for"
+    );
+    let (status, body) = http(&st, "POST", &format!("/api/tasks/{b}/run")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], json!("waits_for_integration"), "{body}");
+    // The checks are fixed and the earlier task integrates: now the other one starts.
+    set_checks(&st, p, None).await;
+    st.store.retry_task(a, false).await.unwrap();
+    let first = settle(&st, a).await;
+    assert_eq!(first.integration, "integrated", "{first:?}");
+    assert!(crate::integrate::held(&st.store, p).await.is_empty());
+    let second = settle(&st, b).await;
+    assert_eq!(second.integration, "integrated", "{second:?}");
+    assert_eq!(
+        sh(&repo, &["rev-list", "--count", "main"]),
+        "3",
+        "the first commit and one per task"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_dependent_task_starts_from_main_once_its_dependency_is_integrated() {
+    let Integ {
+        st,
+        repo,
+        p,
+        t: a,
+        dir,
+        ..
+    } = integ_setup("integ-after", writes_per_task(), false).await;
+    let b = add_task(&st, p, "Después", vec![a]).await;
+    // Finished but not integrated does not count as met.
+    st.store.set_task_state(a, "done").await.unwrap();
+    sqlx::query("UPDATE tasks SET integration = 'pending' WHERE id = ?")
+        .bind(a)
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(st.store.unmet_dependencies(b).await.unwrap(), vec![a]);
+    sqlx::query("UPDATE tasks SET integration = 'integrated' WHERE id = ?")
+        .bind(a)
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+    assert!(st.store.unmet_dependencies(b).await.unwrap().is_empty());
+    // The real thing: after A is integrated, B starts from the new main.
+    st.store.retry_task(a, true).await.unwrap();
+    let first = settle(&st, a).await;
+    assert_eq!(first.integration, "integrated", "{first:?}");
+    let second = settle(&st, b).await;
+    assert_eq!(second.integration, "integrated", "{second:?}");
+    assert_eq!(second.base_sha, first.main_sha);
+    assert_eq!(
+        sh(
+            &repo,
+            &["rev-list", "--count", &format!("{}..main", first.main_sha)]
+        ),
+        "1"
+    );
+    // Each file carries the number of the work order that wrote it.
+    for piece in [a, b] {
+        let o = first_order(&st, piece).await.id;
+        assert!(repo.join(format!("task-{o}.txt")).is_file());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn two_commits_of_a_task_become_one_on_main() {
+    let worker = Scripted::new(
+        Box::new(|_, i| {
+            std::fs::write(i.cwd.join("a.txt"), "one\n").unwrap();
+            sh(&i.cwd, &["add", "-A"]);
+            sh(&i.cwd, &["commit", "-q", "-m", "Part one"]);
+            std::fs::write(i.cwd.join("b.txt"), "two\n").unwrap();
+            Ok(built("Done", "Part two"))
+        }),
+        Box::new(|_, _| approve()),
+    );
+    let Integ {
+        st, repo, t, dir, ..
+    } = integ_setup("integ-squash", worker, false).await;
+    let start = sh(&repo, &["rev-parse", "main"]);
+    let done = settle(&st, t).await;
+    assert_eq!(done.integration, "integrated", "{done:?}");
+    assert_eq!(
+        sh(&repo, &["rev-list", "--count", &format!("{start}..main")]),
+        "1"
+    );
+    let files = sh(&repo, &["show", "--name-only", "--format=", "main"]);
+    assert!(
+        files.contains("a.txt") && files.contains("b.txt"),
+        "{files}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_owners_own_changes_in_the_main_checkout_move_with_it_and_a_clash_waits() {
+    let Integ {
+        st,
+        repo,
+        p,
+        t,
+        dir,
+        ..
+    } = integ_setup(
+        "integ-owner",
+        writes_file("tip.cr", "puts 1\n", "Add the tip calculator"),
+        false,
+    )
+    .await;
+    // The owner has an edit and a new file open, none of them what the task touches.
+    std::fs::write(repo.join("README.md"), "Alpha\nmine\n").unwrap();
+    std::fs::write(repo.join("mine.txt"), "mine\n").unwrap();
+    let done = settle(&st, t).await;
+    assert_eq!(done.integration, "integrated", "{done:?}");
+    assert!(repo.join("tip.cr").is_file());
+    assert_eq!(
+        lf(std::fs::read_to_string(repo.join("README.md")).unwrap()),
+        "Alpha\nmine\n"
+    );
+    assert!(repo.join("mine.txt").is_file());
+    let status = sh(&repo, &["status", "--porcelain"]);
+    assert!(
+        status.contains("README.md") && status.contains("mine.txt"),
+        "{status}"
+    );
+    let _ = (p, std::fs::remove_dir_all(dir));
+}
+
+#[tokio::test]
+async fn a_file_of_the_owner_in_the_way_pauses_the_task_and_main_stays() {
+    let Integ {
+        st,
+        repo,
+        p,
+        t,
+        dir,
+        ..
+    } = integ_setup(
+        "integ-busy",
+        writes_file("tip.cr", "puts 1\n", "Add the tip calculator"),
+        false,
+    )
+    .await;
+    std::fs::write(repo.join("tip.cr"), "the owner's own\n").unwrap();
+    let start = sh(&repo, &["rev-parse", "main"]);
+    let mut seen = None;
+    for _ in 0..400 {
+        tick(&st).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let task = st.store.task(t).await.unwrap().unwrap();
+        let busy = st.pipeline.running.lock().unwrap().contains_key(&t);
+        if !busy && !task.pause_reason.is_empty() {
+            seen = Some(task);
+            break;
+        }
+    }
+    let last = st.store.task(t).await.unwrap();
+    let task = seen.unwrap_or_else(|| panic!("the task never paused: {last:?}"));
+    assert_eq!(task.pause_reason, "main_busy", "{task:?}");
+    assert_eq!(sh(&repo, &["rev-parse", "main"]), start);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tip.cr")).unwrap(),
+        "the owner's own\n"
+    );
+    assert_ne!(task.integration, "integrated");
+    let _ = (p, std::fs::remove_dir_all(dir));
+}
+
+#[tokio::test]
+async fn a_cancelled_tasks_unfinished_work_is_kept_on_a_branch_with_a_decision() {
+    let (st, repo, p, t, dir) = setup(
+        "integ-kept",
+        writes_file("tip.cr", "puts 1\n", "Add the tip calculator"),
+        "small",
+    )
+    .await;
+    let done = settle(&st, t).await;
+    assert_eq!(done.state, "done");
+    let wt = wt_dir(&dir, p, t);
+    // The owner cancels it while something is still uncommitted in its worktree.
+    std::fs::write(wt.join("scratch.txt"), "half done\n").unwrap();
+    st.store.set_task_state(t, "cancelled").await.unwrap();
+    let kept = crate::integrate::leftovers(&st, t)
+        .await
+        .expect("something was kept");
+    assert!(kept.starts_with(&format!("kept/{t}-")), "{kept}");
+    assert!(!wt.exists(), "the worktree is gone");
+    assert_eq!(task_branches(&repo), "");
+    assert_eq!(
+        lf(sh(&repo, &["show", &format!("{kept}:scratch.txt")])),
+        "half done"
+    );
+    assert!(sh(&repo, &["log", "-1", "--format=%s", &kept]).starts_with("Work in progress"),);
+    let task = st.store.task(t).await.unwrap().unwrap();
+    assert_eq!(
+        (task.integration.as_str(), task.branch.as_str()),
+        ("kept", kept.as_str())
+    );
+    // A decision for the owner, from the integrator, that blocks nothing.
+    let did: i64 = count(&st, "SELECT id FROM decisions WHERE kept_task = ?", t).await;
+    // This lead cannot write, so the question comes out as the integrator drafted it.
+    let d = published(&st, did).await;
+    assert_eq!(d.asked_by, "integrator");
+    assert_eq!(d.options.len(), 2);
+    assert_eq!(d.options[0].effect, "keep_work");
+    assert_eq!(d.options[1].effect, "drop_work");
+    assert_eq!(
+        count(
+            &st,
+            "SELECT count(*) FROM tasks WHERE blocked_by_decision = ?",
+            did
+        )
+        .await,
+        0,
+        "nothing waits for the answer"
+    );
+    // Keeping changes nothing; discarding deletes the kept branch.
+    let keep = d.options[0].id;
+    let chosen = st.store.choose(did, keep, "owner").await.unwrap().unwrap();
+    assert!(crate::integrate::owner_chose(&st, &chosen).await);
+    assert!(sh(&repo, &["branch", "--list", &kept]).contains(&kept));
+    let drop = chosen.options[1].id;
+    let chosen = st.store.choose(did, drop, "owner").await.unwrap().unwrap();
+    assert!(crate::integrate::owner_chose(&st, &chosen).await);
+    assert_eq!(sh(&repo, &["branch", "--list", "kept/*"]), "");
+    let task = st.store.task(t).await.unwrap().unwrap();
+    assert_eq!((task.integration.as_str(), task.branch.as_str()), ("", ""));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_sweep_deletes_branches_already_in_main_and_never_the_others() {
+    let Integ {
+        st,
+        repo,
+        p,
+        t,
+        dir,
+        ..
+    } = integ_setup(
+        "integ-sweep",
+        writes_file("tip.cr", "puts 1\n", "Add the tip calculator"),
+        true,
+    )
+    .await;
+    let git_in = |args: &[&str]| sh(&repo, args);
+    // A branch whose commit main has (cherry-picked: another hash, the same change).
+    git_in(&["checkout", "-q", "-b", "task/50-old"]);
+    std::fs::write(repo.join("old.txt"), "old\n").unwrap();
+    git_in(&["add", "-A"]);
+    git_in(&["commit", "-q", "-m", "Old work"]);
+    git_in(&["checkout", "-q", "main"]);
+    git_in(&["cherry-pick", "task/50-old"]);
+    // Work that main does not have, and one that a live task owns.
+    git_in(&["checkout", "-q", "-b", "task/51-new"]);
+    std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+    git_in(&["add", "-A"]);
+    git_in(&["commit", "-q", "-m", "New work"]);
+    git_in(&["checkout", "-q", "main"]);
+    git_in(&["branch", "task/52-live"]);
+    git_in(&["branch", "kept/53-old"]);
+    git_in(&["branch", "feature/mine"]);
+    git_in(&["push", "-q", "origin", "task/50-old"]);
+    sqlx::query("UPDATE tasks SET branch = 'task/52-live' WHERE id = ?")
+        .bind(t)
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+    let project = st.store.project(p).await.unwrap().unwrap();
+    let mut gone = crate::integrate::sweep(&st, &project, &repo).await;
+    gone.sort();
+    assert_eq!(
+        gone,
+        vec!["kept/53-old", "origin/task/50-old", "task/50-old"]
+    );
+    let left = sh(&repo, &["branch", "--format=%(refname:short)"]);
+    let mut left: Vec<&str> = left.lines().collect();
+    left.sort();
+    assert_eq!(
+        left,
+        ["feature/mine", "main", "task/51-new", "task/52-live"]
+    );
+    let remote = sh(&repo, &["ls-remote", "--heads", "origin"]);
+    assert!(
+        !remote.contains("task/50-old"),
+        "also off the remote: {remote}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_linked_repository_is_published_to_its_own_remote() {
+    let (st, repo, p, t, dir) = with_notes("integ-notes").await;
+    plug(&st, &repo, p, &dir, true).await;
+    let notes = repo.join("notes");
+    let url = dir.join("notes.git");
+    std::fs::create_dir_all(&url).unwrap();
+    sh(&url, &["init", "-q", "--bare", "-b", "main"]);
+    let u = url.to_string_lossy().to_string();
+    sh(&notes, &["remote", "add", "origin", &u]);
+    sh(&notes, &["push", "-q", "-u", "origin", "main"]);
+    let done = settle(&st, t).await;
+    assert_eq!(done.integration, "integrated", "{done:?}");
+    assert_eq!(
+        sh(&url, &["rev-parse", "main"]),
+        sh(&notes, &["rev-parse", "HEAD"]),
+        "the note's commit is on its own remote"
+    );
+    assert_eq!(
+        sh(&notes, &["log", "-1", "--format=%s"]),
+        "Add the tip and its note"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A head that writes `n` change orders for its piece.
+fn head_of(n: usize) -> HeadFn {
+    Box::new(move |k, i| {
+        let mut out = mirrored(k, i);
+        let one = out.answer.orders[0].clone();
+        out.answer.orders = (1..=n)
+            .map(|p| OrderAnswer {
+                title: format!("Part {p}"),
+                ..one.clone()
+            })
+            .collect();
+        Ok(out)
+    })
+}
+
+#[tokio::test]
+async fn a_piece_is_integrated_once_when_its_last_order_ends_as_one_commit() {
+    let mut worker = writes_per_task();
+    worker.head = head_of(2);
+    let Integ {
+        st,
+        repo,
+        p,
+        t,
+        dir,
+        ..
+    } = integ_setup("integ-orders", worker, false).await;
+    let start = sh(&repo, &["rev-parse", "main"]);
+    let done = settle(&st, t).await;
+    assert_eq!(
+        (done.state.as_str(), done.integration.as_str()),
+        ("done", "integrated"),
+        "{done:?}"
+    );
+    let orders = orders_of(&st, t).await;
+    assert_eq!(orders.len(), 2);
+    assert!(
+        orders
+            .iter()
+            .all(|o| o.state == "done" && o.integration.is_empty()),
+        "an order is never integrated on its own: {orders:?}"
+    );
+    assert_eq!(
+        sh(&repo, &["rev-list", "--count", &format!("{start}..main")]),
+        "1",
+        "both orders reach main as one commit"
+    );
+    for o in &orders {
+        assert!(repo.join(format!("task-{}.txt", o.id)).is_file());
+    }
+    assert_eq!(said(&st, p, "task_integrated|").await.len(), 1);
+    assert!(said(&st, p, "task_done|").await.is_empty());
+    assert!(
+        done.outcome.contains("Part 1") && done.outcome.contains("Part 2"),
+        "{}",
+        done.outcome
+    );
+    assert_eq!(task_branches(&repo), "");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn cancelling_one_order_leaves_the_piece_its_branch_and_its_finished_work() {
+    let mut worker = writes_per_task();
+    worker.head = head_of(2);
+    let Integ {
+        st, repo, t, dir, ..
+    } = integ_setup("integ-cancel-order", worker, false).await;
+    let first = order_of(&st, t).await;
+    let second = orders_of(&st, t).await[1].id;
+    st.store.set_task_state(second, "cancelled").await.unwrap();
+    assert_eq!(
+        crate::integrate::leftovers(&st, second).await,
+        None,
+        "the branch is the piece's"
+    );
+    let done = settle(&st, t).await;
+    assert_eq!(done.integration, "integrated", "{done:?}");
+    assert!(repo.join(format!("task-{first}.txt")).is_file());
+    assert_eq!(sh(&repo, &["branch", "--list", "kept/*"]), "");
+    let _ = std::fs::remove_dir_all(dir);
 }

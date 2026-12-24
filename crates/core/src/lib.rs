@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod caps;
+pub mod checks;
 pub mod claude;
 pub mod db;
 pub mod departments;
@@ -13,6 +14,7 @@ pub mod drafts;
 pub mod envelope;
 pub mod health;
 pub mod instance;
+pub mod integrate;
 pub mod keys;
 pub mod lead;
 pub mod ollama;
@@ -25,4 +27,5 @@ pub mod runner;
 pub mod settings;
 pub mod steps;
 pub mod usage;
+pub mod vigia;
 pub mod work;

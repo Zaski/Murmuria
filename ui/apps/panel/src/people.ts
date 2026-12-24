@@ -13,6 +13,7 @@ export type Role =
   | "starling"
   | "reviewer"
   | "final_reviewer"
+  | "integrator"
   | "lookout"
   | "coach"
   | "user"
@@ -49,6 +50,7 @@ export const ROLES: Record<Role, { hue: number; mark: string; guide?: Guide }> =
   starling: { hue: 200, mark: "E" },
   reviewer: { hue: 150, mark: "R" },
   final_reviewer: { hue: 120, mark: "V", guide: "visto" },
+  integrator: { hue: 185, mark: "I" },
   lookout: { hue: 330, mark: "V", guide: "vigia" },
   coach: { hue: 80, mark: "S", guide: "silbo" },
   user: { hue: 265, mark: "" },
@@ -122,6 +124,8 @@ export function stageRole(stage: string): Role | null {
       return "lookout";
     case "reviewing":
       return "reviewer";
+    case "integrating":
+      return "integrator";
     default:
       return null;
   }

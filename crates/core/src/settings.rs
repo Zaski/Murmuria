@@ -44,6 +44,57 @@ pub fn effort_flag(v: &Value) -> String {
     }
 }
 
+/// A folder inside the project: relative, never climbing out of it, with no drive.
+pub fn relative_dir(dir: &str) -> bool {
+    let d = dir.trim();
+    !d.starts_with(['/', '\\'])
+        && !d.contains(':')
+        && !d.split(['/', '\\']).any(|part| part == "..")
+}
+
+/// The project's checks before a task reaches the base branch: each a command (split at spaces, no shell) run in a
+/// folder of the worktree.
+fn checks(v: &Value) -> bool {
+    v.as_array().is_some_and(|a| {
+        a.iter().all(|c| {
+            c.get("run")
+                .and_then(Value::as_str)
+                .is_some_and(|r| !r.trim().is_empty())
+                && match c.get("dir") {
+                    None | Some(Value::Null) => true,
+                    Some(d) => d.as_str().is_some_and(relative_dir),
+                }
+        })
+    })
+}
+
+/// A branch name with no spaces (so no argument can be split in two by it).
+fn branch_name(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| {
+        !s.trim().is_empty()
+            && !s.contains(char::is_whitespace)
+            && !s.starts_with('-')
+            && !s.contains("..")
+    })
+}
+
+/// The licences Vigía lets a new dependency have: permissive ones (SPDX identifiers).
+pub const PERMISSIVE_LICENCES: &[&str] = &[
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "MPL-2.0",
+    "CC0-1.0",
+    "Unlicense",
+    "BSL-1.0",
+];
+
 /// Every setting, in the order the interface shows them (record 0007 for the tools).
 pub const KNOWN: &[Known] = &[
     Known {
@@ -197,6 +248,55 @@ pub const KNOWN: &[Known] = &[
         default: || json!([]),
         valid: string_list,
     },
+    Known {
+        // Integration: a task that passed review is rebased on the base branch, checked and moved onto it. Off, the
+        // branch is left as it is, as before.
+        key: "integration.enabled",
+        default: || json!(true),
+        valid: Value::is_boolean,
+    },
+    Known {
+        // The branch tasks start from and are integrated into.
+        key: "integration.base",
+        default: || json!("main"),
+        valid: branch_name,
+    },
+    Known {
+        // Publishing is the owner's choice per project: with it on, the base branch (and the linked repositories
+        // that have an upstream) are pushed after Vigía has looked at what goes out.
+        key: "integration.push",
+        default: || json!(false),
+        valid: Value::is_boolean,
+    },
+    Known {
+        key: "integration.remote",
+        default: || json!("origin"),
+        valid: branch_name,
+    },
+    Known {
+        // The project's own checks, run in the integrated worktree before the base branch moves:
+        // `[{"dir": "ui/apps/panel", "run": "pnpm exec vitest run"}]`. Empty runs none.
+        key: "integration.checks",
+        default: || json!([]),
+        valid: checks,
+    },
+    Known {
+        // Resolves a conflict between a task and the base branch, with write tools inside the task's worktree.
+        key: "integrator.model",
+        default: || json!("opus"),
+        valid: |v| providers::valid_for(v, Needs::Tools),
+    },
+    Known {
+        key: "integrator.effort",
+        default: || json!("high"),
+        valid: effort,
+    },
+    Known {
+        // The licences a new dependency may have before a task is integrated; any other, or none, stops it.
+        key: "vigia.licences",
+        default: || json!(PERMISSIVE_LICENCES),
+        valid: string_list,
+    },
 ];
 
 pub fn known(key: &str) -> Option<&'static Known> {
@@ -313,6 +413,72 @@ mod tests {
         let all = effective(&global, &[]);
         let e = get(&all, "starling.model");
         assert_eq!((&e.value, e.source), (&json!("sonnet"), Source::Default));
+    }
+
+    #[test]
+    fn integration_settings_have_safe_defaults_and_validators() {
+        let all = effective(&[], &[]);
+        assert_eq!(get(&all, "integration.enabled").value, json!(true));
+        assert_eq!(get(&all, "integration.push").value, json!(false));
+        assert_eq!(get(&all, "integration.base").value, json!("main"));
+        assert_eq!(get(&all, "integration.remote").value, json!("origin"));
+        assert_eq!(get(&all, "integration.checks").value, json!([]));
+        assert_eq!(get(&all, "integrator.model").value, json!("opus"));
+        assert_eq!(get(&all, "integrator.effort").value, json!("high"));
+        let licences = get(&all, "vigia.licences").value.clone();
+        assert!(licences.as_array().unwrap().contains(&json!("MIT")));
+        assert!(
+            !licences
+                .as_array()
+                .unwrap()
+                .contains(&json!("GPL-3.0-only"))
+        );
+
+        let base = known("integration.base").unwrap();
+        assert!((base.valid)(&json!("release")));
+        for bad in ["", " ", "my branch", "-x", "a..b"] {
+            assert!(!(base.valid)(&json!(bad)), "{bad:?}");
+        }
+        assert!(!(base.valid)(&json!(1)));
+        let checks = known("integration.checks").unwrap();
+        assert!((checks.valid)(&json!([])));
+        assert!((checks.valid)(&json!([
+            {"run": "cargo test --workspace"},
+            {"dir": "ui/apps/panel", "run": "pnpm exec vitest run"},
+            {"dir": "", "run": "git --version"}
+        ])));
+        for bad in [
+            json!([{"dir": "../outside", "run": "x"}]),
+            json!([{"dir": "a/../../b", "run": "x"}]),
+            json!([{"dir": "ui\\..\\x", "run": "x"}]),
+            json!([{"dir": "/etc", "run": "x"}]),
+            json!([{"dir": "C:\\x", "run": "x"}]),
+            json!([{"dir": "ui", "run": ""}]),
+            json!([{"dir": "ui", "run": "  "}]),
+            json!([{"dir": "ui"}]),
+            json!([{"dir": 3, "run": "x"}]),
+            json!(["cargo test"]),
+            json!("cargo test"),
+        ] {
+            assert!(!(checks.valid)(&bad), "{bad}");
+        }
+        // The integrator writes files, so only a model that takes tools.
+        let model = known("integrator.model").unwrap();
+        assert!((model.valid)(&json!("sonnet")));
+        assert!(!(model.valid)(&json!("openai:gpt-5")));
+    }
+
+    #[test]
+    fn no_default_model_is_outside_the_default_set() {
+        // Every role defaults to opus, sonnet or haiku.
+        for k in KNOWN.iter().filter(|k| k.key.ends_with(".model")) {
+            let v = (k.default)();
+            assert!(
+                matches!(v.as_str(), Some("opus" | "sonnet" | "haiku")),
+                "{} defaults to {v}",
+                k.key
+            );
+        }
     }
 
     #[test]

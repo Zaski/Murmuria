@@ -167,6 +167,7 @@ pub trait OrderStore: Clone + Send + Sync + 'static {
     fn finish_piece(
         &self,
         piece_id: i64,
+        touches: Option<&str>,
     ) -> impl Future<Output = Result<Option<(Task, String)>, sqlx::Error>> + Send;
     /// The owner paused (`paused`), resumed (`todo`) or cancelled (`cancelled`) a piece: its open orders follow.
     /// Returns the ids of those that were working, so their agents can be stopped.
@@ -410,7 +411,11 @@ impl OrderStore for Sqlite {
             .map(|_| ())
     }
 
-    async fn finish_piece(&self, piece_id: i64) -> Result<Option<(Task, String)>, sqlx::Error> {
+    async fn finish_piece(
+        &self,
+        piece_id: i64,
+        touches: Option<&str>,
+    ) -> Result<Option<(Task, String)>, sqlx::Error> {
         let now = now_ms();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let waiting: Option<i64> = sqlx::query_scalar(
@@ -448,15 +453,25 @@ impl OrderStore for Sqlite {
                 )
             })
             .collect();
-        let state = if done.is_empty() { "cancelled" } else { "done" };
+        // Finished work that has a branch to move goes back to the queue: the piece is done once it is integrated.
+        let touches = touches.filter(|_| !done.is_empty());
+        let (state, stage) = match (done.is_empty(), touches) {
+            (true, _) => ("cancelled", "cancelled"),
+            (false, Some(_)) => ("todo", "queued"),
+            (false, None) => ("done", "done"),
+        };
         let task: Task = sqlx::query_as(
-            "UPDATE tasks SET state = ?2, stage = ?2, outcome = ?3, updated_at = ?4, state_changed_at = ?4
+            "UPDATE tasks SET state = ?2, stage = ?5, outcome = ?3, updated_at = ?4, state_changed_at = ?4,
+               integration = CASE WHEN ?6 IS NULL THEN integration ELSE 'pending' END,
+               touches = coalesce(?6, touches)
              WHERE id = ?1 RETURNING *",
         )
         .bind(piece_id)
         .bind(state)
         .bind(done.join("\n"))
         .bind(now)
+        .bind(stage)
+        .bind(touches)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;

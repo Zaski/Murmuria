@@ -29,6 +29,8 @@ const task: Task = {
   paused_until: null,
   pause_reason: "",
   blocked_by_decision: 5,
+  integration: "",
+  main_sha: "",
   created_at: 0,
   updated_at: 0,
   state_changed_at: 0,

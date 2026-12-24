@@ -98,6 +98,10 @@ export type Task = {
   pause_reason: string;
   /** The decision the task waits for, while an agent's question blocks it. */
   blocked_by_decision: number | null;
+  /** Where its finished work is on its way to the main branch: empty, pending, integrated, failed or kept. */
+  integration: "" | "pending" | "integrated" | "failed" | "kept";
+  /** The commit that moved the main branch, once integrated. */
+  main_sha: string;
   created_at: number;
   updated_at: number;
   state_changed_at: number;

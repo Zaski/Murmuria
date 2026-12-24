@@ -40,6 +40,16 @@ export function noticeText(m: Pick<Message, "body">): string {
       const [, title, branch] = rest;
       return fmt(branch ? "notice.task_done" : "notice.task_done_here", { title: title ?? "" });
     }
+    // `task_integrated|<task>|<title>|<short commit>|<1 when published>` and `integration_failed|<task>|<kind>|<title>`.
+    case "task_integrated": {
+      const [, title, , pushed] = rest;
+      return fmt(pushed === "1" ? "notice.task_integrated_pushed" : "notice.task_integrated", { title: title ?? "" });
+    }
+    case "integration_failed": {
+      const [, kind, ...title] = rest;
+      const known = ["conflict", "checks", "vigia"].includes(kind ?? "");
+      return fmt(known ? `notice.integration_failed.${kind}` : "notice.integration_failed", { title: title.join("/") });
+    }
     case "task_waiting":
     case "task_blocked":
       return fmt(`notice.${code}`, { title: rest[1] ?? "" });
@@ -127,6 +137,8 @@ export function noticeTarget(m: Pick<Message, "body">): NoticeTarget {
   };
   switch (code) {
     case "task_done":
+    case "task_integrated":
+    case "integration_failed":
     case "task_blocked":
     case "answered":
       return task(rest[0]);
@@ -158,10 +170,10 @@ export function noticeTarget(m: Pick<Message, "body">): NoticeTarget {
   return null;
 }
 
-/** The detail a notice keeps for its tooltip: a finished task's branch, or how far a cap's usage went. */
+/** The detail a notice keeps for its tooltip: a finished task's branch or commit, or how far a cap's usage went. */
 export function noticeHint(m: Pick<Message, "body">): string {
   const { code, rest } = split(m.body);
-  if (code === "task_done") return rest[2] ?? "";
+  if (code === "task_done" || code === "task_integrated") return rest[2] ?? "";
   if (code === "task_cap" || code === "lead_cap") {
     const hold = parseCap(m.body);
     return hold ? capText(hold) : "";

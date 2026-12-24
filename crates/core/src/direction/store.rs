@@ -702,6 +702,7 @@ impl DirectionStore for Sqlite {
             saved.cancelled = sqlx::query_scalar(
                 "UPDATE tasks SET state = 'cancelled', updated_at = ?1, state_changed_at = ?1, blocked_by_decision = NULL
                  WHERE request_id = ?2 AND state IN ('todo', 'paused') AND stage <> 'ordered'
+                   AND integration NOT IN ('pending', 'failed')
                    AND NOT EXISTS (SELECT 1 FROM tasks p WHERE p.id = tasks.parent_id AND p.stage = 'ordered'
                                    AND p.state NOT IN ('done', 'cancelled'))
                  RETURNING id",
@@ -1009,7 +1010,10 @@ impl DirectionStore for Sqlite {
         .await?;
         let tasks: Vec<TaskRow> = sqlx::query_as(
             "SELECT d.position, d.department, d.title, d.objective, d.done_when, d.size, d.after, d.task_id,
-                    t.state AS task_state, t.stage AS task_stage
+                    t.state AS task_state,
+                    -- Finished and waiting to be integrated is started work, like a piece waiting for its orders.
+                    CASE WHEN t.integration IN ('pending', 'failed') AND t.state IN ('todo', 'paused')
+                         THEN 'ordered' ELSE t.stage END AS task_stage
              FROM direction_tasks d LEFT JOIN tasks t ON t.id = d.task_id WHERE d.plan_id = ? ORDER BY d.position",
         )
         .bind(p.id)

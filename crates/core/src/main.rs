@@ -138,6 +138,11 @@ async fn main() -> ExitCode {
     for project in state.store.draft_projects().await.unwrap_or_default() {
         drafts::spawn_writer(state.clone(), project);
     }
+    // Branches whose work is already in the base branch (a task merged by hand, one left by a crash) are deleted.
+    {
+        let state = state.clone();
+        tokio::spawn(async move { murmuria_core::integrate::sweep_all(&state).await });
+    }
     // Answers that were pending when Murmuria stopped.
     for project in state
         .store

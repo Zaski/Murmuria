@@ -127,8 +127,9 @@ const EN: Words = {
   toParity: "See parity",
 };
 
-// The final reviewer and the coach follow their departments per project.
-const PATH: Role[] = ["head", "starling", "lookout", "reviewer", "final_reviewer", "coach"];
+// The final reviewer and the coach follow their departments per project. The integrator comes last: once, when every
+// work order of the piece is done.
+const PATH: Role[] = ["head", "starling", "lookout", "reviewer", "final_reviewer", "coach", "integrator"];
 
 /** A murmuration drawn as marks along two crossing curves: the house's picture of a team that moves as one. */
 function Flock() {

@@ -32,6 +32,8 @@ describe("chat", () => {
 
   it("gives each message its look", () => {
     expect(tone(msg(1, "lead", "notice", "task_done|1|t|b"))).toBe("done");
+    expect(tone(msg(1, "lead", "notice", "task_integrated|1|t|abc1234|1"))).toBe("done");
+    expect(tone(msg(1, "lead", "notice", "integration_failed|1|checks|t"))).toBe("problem");
     expect(tone(msg(1, "lead", "notice", "decision|3"))).toBe("ask");
     expect(tone(msg(1, "lead", "notice", "task_waiting|1|t|4"))).toBe("ask");
     expect(tone(msg(1, "lead", "error", "lead_failed|x"))).toBe("problem");

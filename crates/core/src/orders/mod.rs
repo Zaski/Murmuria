@@ -293,10 +293,12 @@ async fn head_stage<S: Store>(
     }
 }
 
-/// After an order ends (done, cancelled or deleted): when it was the last open one of its piece, the piece is done
-/// (or cancelled) and posts its one notice, and its request's plan hears of it.
+/// After an order ends (done, cancelled or deleted): when it was the last open one of its piece, the piece goes back
+/// to the queue to be integrated, or, with nothing to integrate, it is done (or cancelled), posts its one notice and
+/// its request's plan hears of it.
 pub(crate) async fn after_order<S: Store>(st: &AppState<S>, piece_id: i64) {
-    let finished = match st.store.finish_piece(piece_id).await {
+    let touches = crate::integrate::to_integrate(st, piece_id).await;
+    let finished = match st.store.finish_piece(piece_id, touches.as_deref()).await {
         Ok(f) => f,
         Err(e) => {
             crate::steps::note(format!("task {piece_id}: cannot finish the piece: {e}"));
@@ -312,6 +314,18 @@ pub(crate) async fn after_order<S: Store>(st: &AppState<S>, piece_id: i64) {
     ));
     st.emit("tasks", piece.project_id, json!({"task": piece}));
     st.emit("projects", piece.project_id, json!({}));
+    if piece.state == "todo" {
+        // What its orders did, for the notice of its integration: a stopped integration replaces the outcome.
+        let _ = st
+            .store
+            .add_task_event(piece.id, "committed", &piece.outcome)
+            .await;
+        st.pipeline.kick();
+        return;
+    }
+    if piece.state == "cancelled" && !crate::integrate::busy(st, piece.id).await {
+        crate::integrate::leftovers(st, piece.id).await;
+    }
     if piece.state == "done" {
         pipeline::task_notice(
             st,

@@ -314,7 +314,7 @@ async fn an_order_is_stored_only_while_its_piece_is_working_and_with_its_limits(
     // Not claimed: the piece is not working, so nothing is stored.
     assert_eq!(new(&[stored(1, "A")]).await.unwrap(), None);
     st.store
-        .claim_task(p, now_ms(), Some(t))
+        .claim_task(p, now_ms(), Some(t), &[])
         .await
         .unwrap()
         .unwrap();
@@ -354,7 +354,7 @@ async fn a_piece_waiting_for_its_orders_is_not_claimed_and_ends_with_the_last_of
     let worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
     let (st, _repo, p, t, dir) = setup("orders-finish", worker, "small").await;
     st.store
-        .claim_task(p, now_ms(), Some(t))
+        .claim_task(p, now_ms(), Some(t), &[])
         .await
         .unwrap()
         .unwrap();
@@ -380,20 +380,24 @@ async fn a_piece_waiting_for_its_orders_is_not_claimed_and_ends_with_the_last_of
     // The scheduler picks an order, never the piece that waits for them.
     let claimed = st
         .store
-        .claim_task(p, now_ms(), None)
+        .claim_task(p, now_ms(), None, &[])
         .await
         .unwrap()
         .unwrap();
     assert_eq!(claimed.id, ids[0]);
     st.store.set_task_state(ids[0], "done").await.unwrap();
     assert_eq!(
-        st.store.finish_piece(t).await.unwrap().map(|x| x.0.id),
+        st.store
+            .finish_piece(t, None)
+            .await
+            .unwrap()
+            .map(|x| x.0.id),
         None,
         "one is still open"
     );
     let claimed = st
         .store
-        .claim_task(p, now_ms(), None)
+        .claim_task(p, now_ms(), None, &[])
         .await
         .unwrap()
         .unwrap();
@@ -401,7 +405,7 @@ async fn a_piece_waiting_for_its_orders_is_not_claimed_and_ends_with_the_last_of
     st.store.set_task_state(ids[1], "cancelled").await.unwrap();
     let (ended, _) = st
         .store
-        .finish_piece(t)
+        .finish_piece(t, None)
         .await
         .unwrap()
         .expect("the last order ended");
@@ -410,13 +414,17 @@ async fn a_piece_waiting_for_its_orders_is_not_claimed_and_ends_with_the_last_of
         ended.outcome.contains(&format!("W-{t}.1")) && !ended.outcome.contains(&format!("W-{t}.2"))
     );
     assert_eq!(
-        st.store.finish_piece(t).await.unwrap().map(|x| x.0.id),
+        st.store
+            .finish_piece(t, None)
+            .await
+            .unwrap()
+            .map(|x| x.0.id),
         None,
         "it ends once"
     );
     assert!(
         st.store
-            .claim_task(p, now_ms(), None)
+            .claim_task(p, now_ms(), None, &[])
             .await
             .unwrap()
             .is_none()
@@ -430,7 +438,7 @@ async fn a_piece_whose_orders_are_all_cancelled_is_cancelled() {
     let (st, _repo, p, t, dir) = setup("orders-cancelled", worker, "small").await;
     let o = crate::pipeline::tests::write_order(&st, p, t).await;
     st.store.set_task_state(o, "cancelled").await.unwrap();
-    let (ended, _) = st.store.finish_piece(t).await.unwrap().unwrap();
+    let (ended, _) = st.store.finish_piece(t, None).await.unwrap().unwrap();
     assert_eq!(
         (ended.state.as_str(), ended.stage.as_str()),
         ("cancelled", "cancelled")
@@ -444,7 +452,7 @@ async fn the_owner_pausing_or_cancelling_a_piece_reaches_its_open_orders() {
     let worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
     let (st, _repo, p, t, dir) = setup("orders-cascade", worker, "small").await;
     st.store
-        .claim_task(p, now_ms(), Some(t))
+        .claim_task(p, now_ms(), Some(t), &[])
         .await
         .unwrap()
         .unwrap();
@@ -463,7 +471,7 @@ async fn the_owner_pausing_or_cancelling_a_piece_reaches_its_open_orders() {
         .unwrap();
     st.store.set_task_state(ids[0], "done").await.unwrap();
     st.store
-        .claim_task(p, now_ms(), None)
+        .claim_task(p, now_ms(), None, &[])
         .await
         .unwrap()
         .unwrap();

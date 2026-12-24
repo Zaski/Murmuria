@@ -294,6 +294,7 @@ export function TaskCard(props: {
   const dept = props.departments?.find((d) => d.key === task.department);
   const hue = dept ? deptHue(dept) : null;
   const modelWait = task.pause_reason.startsWith("model|") ? modelWaitText(task.pause_reason) : null;
+  const mainWait = task.pause_reason === "main_busy" || task.pause_reason === "main_moved" ? tx(`task.pause.${task.pause_reason}`) : null;
   const unreviewed = task.state === "done" && runs.some((r) => r.note === "skipped");
   const roles = new Map<string, { n: number; model: string; effort: string }>();
   for (const r of runs.filter((r) => r.note !== "skipped"))
@@ -389,7 +390,8 @@ export function TaskCard(props: {
       {hold && <p className="hint cap-hold">{capText(hold)}</p>}
       {limitUntil !== null && paused && <p className="hint">{fmt("status.limitHeld", { provider: "Claude", when: at(limitUntil) })}</p>}
       {modelWait !== null && paused && <p className="hint">{modelWait}</p>}
-      {!hold && limitUntil === null && modelWait === null && paused && <p className="hint">{t("task.cli")}</p>}
+      {mainWait !== null && paused && <p className="hint">{mainWait}</p>}
+      {!hold && limitUntil === null && modelWait === null && mainWait === null && paused && <p className="hint">{t("task.cli")}</p>}
       {task.state === "blocked" && !waiting && task.outcome && (
         <p className="why">
           <strong>{t("task.why")}:</strong> {task.outcome}
@@ -412,6 +414,14 @@ export function TaskCard(props: {
                   <span className="faint">{brain(v.model, v.effort)}</span>
                 </span>
               ))}
+            </dd>
+          </>
+        )}
+        {task.integration && (
+          <>
+            <dt>{t("task.integration")}</dt>
+            <dd>
+              {fmt(`task.integration.${task.integration}`, { sha: task.main_sha.slice(0, 7), branch: task.branch })}
             </dd>
           </>
         )}

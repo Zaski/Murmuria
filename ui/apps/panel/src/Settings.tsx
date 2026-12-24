@@ -59,6 +59,7 @@ const GROUPS: { title: string; keys: string[] }[] = [
   },
   { title: "settings.usage", keys: ["usage.five_hour_budget_usd", "usage.weekly_budget_usd"] },
   { title: "settings.worktrees", keys: ["worktree.links"] },
+  { title: "settings.integration", keys: ["integration.enabled", "integration.push", "integration.checks"] },
 ];
 
 /**
@@ -73,6 +74,7 @@ const TEAM: { role: Role; key: string; switchable: boolean; department?: string 
   { role: "starling", key: "starling", switchable: false },
   { role: "reviewer", key: "reviewer", switchable: false },
   { role: "final_reviewer", key: "final_reviewer", switchable: false, department: "quality" },
+  { role: "integrator", key: "integrator", switchable: false },
   { role: "coach", key: "coach", switchable: false, department: "improvement" },
 ];
 const EFFORTS = ["auto", "low", "medium", "high", "xhigh", "max"];
@@ -298,6 +300,7 @@ function Control({ s, save }: { s: Setting; save: (k: string, v: unknown) => voi
     );
   if (s.key.startsWith("usage.")) return <Budget s={s} save={save} />;
   if (s.key === "worktree.links") return <Paths s={s} save={save} />;
+  if (s.key === "integration.checks") return <Checks s={s} save={save} />;
   if (s.key.endsWith(".model"))
     return (
       <div className="segmented" role="radiogroup">
@@ -391,6 +394,53 @@ function Languages({ s, save }: { s: Setting; save: (k: string, v: unknown) => v
       >
         <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="rust, node, bash…" />
         <button disabled={!draft.trim()}>{t("lang.add")}</button>
+      </form>
+    </div>
+  );
+}
+
+type Check = { dir: string; run: string };
+
+/** The commands that must pass before a task is integrated: each runs in a folder of the project (empty: its root). */
+function Checks({ s, save }: { s: Setting; save: (k: string, v: unknown) => void }) {
+  const list = (Array.isArray(s.value) ? s.value : []) as Check[];
+  const [dir, setDir] = useState("");
+  const [run, setRun] = useState("");
+  return (
+    <div className="languages">
+      <p className="hint">{t("settings.integration.checksHint")}</p>
+      {list.length === 0 ? (
+        <p className="hint">{t("settings.integration.checksNone")}</p>
+      ) : (
+        <ol>
+          {list.map((c, i) => (
+            <li key={`${c.dir}|${c.run}`}>
+              <code className="lang">
+                {c.dir ? `${c.dir}: ` : ""}
+                {c.run}
+              </code>
+              <button className="icon" aria-label={t("lang.remove")} onClick={() => save(s.key, list.filter((_, j) => j !== i))}>
+                ×
+              </button>
+            </li>
+          ))}
+        </ol>
+      )}
+      <form
+        className="row"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const next = { dir: dir.trim(), run: run.trim() };
+          if (next.run && !list.some((c) => c.dir === next.dir && c.run === next.run)) save(s.key, [...list, next]);
+          setDir("");
+          setRun("");
+        }}
+      >
+        <input value={dir} onChange={(e) => setDir(e.target.value)} placeholder={t("settings.integration.checkDir")} aria-label={t("settings.integration.checkDir")} />
+        <input value={run} onChange={(e) => setRun(e.target.value)} placeholder="cargo test --workspace" aria-label={t("settings.integration.checkRun")} />
+        <button className="small" disabled={!run.trim()}>
+          {t("lang.add")}
+        </button>
       </form>
     </div>
   );

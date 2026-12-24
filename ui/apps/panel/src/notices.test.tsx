@@ -40,6 +40,31 @@ function samples({ i }: Mods) {
       target: { to: "task", id: TASK },
     },
     {
+      body: `task_integrated|${TASK}|Calculadora de propinas|abc1234|0`,
+      line: i.fmt("notice.task_integrated", { title: "Calculadora de propinas" }),
+      target: { to: "task", id: TASK },
+    },
+    {
+      body: `task_integrated|${TASK}|Calculadora de propinas|abc1234|1`,
+      line: i.fmt("notice.task_integrated_pushed", { title: "Calculadora de propinas" }),
+      target: { to: "task", id: TASK },
+    },
+    ...["conflict", "checks", "vigia"].map((kind) => ({
+      body: `integration_failed|${TASK}|${kind}|Calculadora de propinas`,
+      line: i.fmt(`notice.integration_failed.${kind}`, { title: "Calculadora de propinas" }),
+      target: { to: "task", id: TASK },
+    })),
+    {
+      body: `integration_failed|${TASK}|conflict|Precios|y más`,
+      line: i.fmt("notice.integration_failed.conflict", { title: "Precios/y más" }),
+      target: { to: "task", id: TASK },
+    },
+    {
+      body: `integration_failed|${TASK}|something_new|Precios`,
+      line: i.fmt("notice.integration_failed", { title: "Precios" }),
+      target: { to: "task", id: TASK },
+    },
+    {
       body: `task_waiting|${TASK}|Precios|${DECISION}`,
       line: i.fmt("notice.task_waiting", { title: "Precios" }),
       target: { to: "decision", id: DECISION },
@@ -163,6 +188,8 @@ describe("chat notices in Trina's words", () => {
   it("keeps the detail for the tooltip and the technical disclosure", async () => {
     const { n, i } = await load("es");
     expect(n.noticeHint(message(`task_done|${TASK}|Precios|murmuria/task-${TASK}`))).toBe(`murmuria/task-${TASK}`);
+    expect(n.noticeHint(message(`task_integrated|${TASK}|Precios|abc1234|1`))).toBe("abc1234");
+    expect(n.noticeHint(message(`integration_failed|${TASK}|checks|Precios`))).toBe("");
     expect(n.noticeHint(message("task_cap|weekly|91|80|0"))).toBe(
       i.fmt("caps.hold.raise", { window: i.t("caps.window.weekly"), used: 91, cap: 80, when: "" }),
     );
@@ -237,6 +264,8 @@ describe("a notice's button", () => {
     expect(await hrefs(`task_blocked|${TASK}|Precios`)).toEqual([`/p/1/board?task=${TASK}`]);
     expect(await hrefs(`answered|${TASK}|${DECISION}|Euros|Precios`)).toEqual([`/p/1/board?task=${TASK}`]);
     expect(await hrefs(`task_done|${TASK}|Precios|b`)).toEqual([`/p/1/board?task=${TASK}`]);
+    expect(await hrefs(`task_integrated|${TASK}|Precios|abc1234|0`)).toEqual([`/p/1/board?task=${TASK}`]);
+    expect(await hrefs(`integration_failed|${TASK}|conflict|Precios`)).toEqual([`/p/1/board?task=${TASK}`]);
     expect(await hrefs(`limit|${until}|${PROVIDER}`)).toEqual(["/p/1/board"]);
     expect(await hrefs("task_cap|weekly|91|80|0")).toEqual(["/p/1/usage"]);
     expect(await hrefs(`report|${DOC}|head|Plan`)).toEqual([`/p/1/docs/${DOC}`]);

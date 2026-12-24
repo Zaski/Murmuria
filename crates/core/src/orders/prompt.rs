@@ -143,7 +143,7 @@ fn with_retry(e: Envelope, retry: &Option<detect::Retry>) -> Envelope {
     }
 }
 
-fn keep_to(e: Envelope, rules: &[String], lessons: &[String]) -> Envelope {
+pub(crate) fn keep_to(e: Envelope, rules: &[String], lessons: &[String]) -> Envelope {
     e.say_if(!rules.is_empty() || !lessons.is_empty(), SAY_KEEP)
         .items("owner_rule", rules.iter().map(String::as_str))
         .items("lesson", lessons.iter().map(String::as_str))

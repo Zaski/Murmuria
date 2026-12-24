@@ -71,6 +71,24 @@ pub struct Task {
     pub state_changed_at: i64,
     /// The request it was filed for, when Project direction filed it.
     pub request_id: Option<i64>,
+    /// Where the task stands in Integration: empty (not started, or switched off), pending (committed, waiting to
+    /// be moved onto the base branch), integrated, failed (stopped; running it again repeats the integration) or
+    /// kept (its unfinished work sits on a `kept/` branch).
+    pub integration: String,
+    /// The commit its worktree started from.
+    pub base_sha: String,
+    /// Its commit on the base branch once integrated.
+    pub main_sha: String,
+    pub integrated_at: Option<i64>,
+    /// The paths its branch changes, as a JSON list (`touches()` reads it).
+    pub touches: String,
+}
+
+impl Task {
+    /// The paths the task's branch changes; empty when none are known yet.
+    pub fn touches(&self) -> Vec<String> {
+        serde_json::from_str(&self.touches).unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -149,6 +167,11 @@ macro_rules! backlog_select {
 pub const BACKLOG_EFFECTS: &[&str] = &["", "planned", "dropped"];
 /// What a kickoff decision's option does to its plan: go ahead, or do not go on.
 pub const KICKOFF_EFFECTS: &[&str] = &["go", "dropped"];
+/// What an option of the decision about a cancelled task's kept work does: keep the branch, or delete it. The
+/// order is the draft's: the option at the same position in the draft has the same effect.
+pub const KEPT_EFFECTS: &[&str] = &["keep_work", "drop_work"];
+/// Who asks the decision about kept work.
+pub const KEPT_ASKER: &str = "integrator";
 /// The purposes a decision may have (see `Decision::purpose`).
 pub const DECISION_PURPOSES: &[&str] = &["", "kickoff", "behalf"];
 
@@ -336,6 +359,10 @@ pub struct NewOption {
     /// What choosing it does to the decision's backlog entry; only a backlog decision sets it.
     #[serde(skip)]
     pub effect: String,
+    /// In the lead's version of a draft: the number (from 1) of the draft's option this one is, so what the draft's
+    /// option does (its effect) follows the option whatever its label or place. 0 when not said.
+    #[serde(default, skip_serializing)]
+    pub of: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -494,7 +521,16 @@ pub(crate) async fn insert_decision(
             _ => Vec::new(),
         };
     let kickoff = d.purpose == "kickoff";
+    let kept = d.asked_by == KEPT_ASKER;
     let effect_of = |o: &NewOption| -> String {
+        // The decision about kept work: set by the core only (`effect` never comes from outside).
+        if kept {
+            return if KEPT_EFFECTS.contains(&o.effect.as_str()) {
+                o.effect.clone()
+            } else {
+                String::new()
+            };
+        }
         if kickoff {
             return if KICKOFF_EFFECTS.contains(&o.effect.as_str()) {
                 o.effect.clone()
@@ -1059,6 +1095,11 @@ async fn reopen(
         "UPDATE tasks SET state = 'todo', stage = 'queued', outcome = '', pause_reason = '', paused_until = NULL,
            blocked_by_decision = NULL, waiting_for = '',
            review_round = CASE WHEN ?2 THEN 0 ELSE min(review_round + 1, ?3) END,
+           -- Running a task again repeats its integration only when it failed or is pending; from round zero, with
+           -- the owner's comment, or after it was integrated or kept, there is new work to do and integrate.
+           integration = CASE WHEN ?2 OR ?5 OR integration IN ('integrated', 'kept') THEN '' ELSE integration END,
+           main_sha = CASE WHEN integration = 'integrated' THEN '' ELSE main_sha END,
+           integrated_at = CASE WHEN integration = 'integrated' THEN NULL ELSE integrated_at END,
            state_changed_at = ?4, updated_at = ?4
          WHERE id = ?1 AND state <> 'working' AND stage <> 'proposed' RETURNING *",
     )
@@ -1066,6 +1107,7 @@ async fn reopen(
     .bind(from_round_zero)
     .bind(crate::pipeline::MAX_ROUNDS - 1)
     .bind(now)
+    .bind(finding.is_some())
     .fetch_optional(&mut *tx)
     .await?;
     let Some(task) = task else {

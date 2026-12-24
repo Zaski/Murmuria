@@ -6,14 +6,19 @@
 //! a starling works each order, reading only its order: a change order goes on to the lookout -> reviewer -> final
 //! reviewer (one last look before the commit) -> commit -> coach (keeps a few short lessons for the order's
 //! department); a report order answers with a text the later orders of the piece read. When the last order is
-//! finished, the piece is done. Heads, the final reviewer and the coach read the project but change nothing; small
-//! orders skip every review by an agent.
+//! finished, the piece goes back to the queue for its integration, once for all its orders: rebase onto the base
+//! branch, conflicts resolved by the integrator, migrations renumbered, the project's checks, Vigía, then the base
+//! branch moves onto the piece's one commit and is pushed when the project allows it; the worktree and the branch go,
+//! and the piece is done. Heads, the final reviewer and the coach read the project but change nothing; small orders
+//! skip every review by an agent.
 //!
 //! One task at a time per project (and a few at most overall). In a Git repository each piece gets its own worktree
 //! and branch, `task/<id>-<slug>`, which its orders share, so the owner's working copy is never touched; Murmuria
-//! commits there after each order's review and the owner merges (record 0002). A starling edits and runs checks but
-//! cannot commit, push or merge; the secrets lookout scans what would be committed; then a reviewer reads the change,
-//! for at most the order's rounds (record 0003).
+//! commits there after each order's review and then integrates the piece (record 0002; `crate::integrate`). A
+//! starling edits and runs checks but cannot commit, push, rebase or merge; the secrets lookout scans what would be
+//! committed; then a reviewer reads the change, for at most the order's rounds (record 0003).
+//! A queued task waits while a finished but unintegrated branch touches the same paths, and a task that depends on
+//! another starts only once that one is integrated.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -186,6 +191,35 @@ pub struct ReviewOut {
     pub reply: Reply,
 }
 
+/// What the integrator is given when a task's rebase onto the base branch stops on conflicts. It stands in the
+/// task's worktree, in the middle of that rebase.
+#[derive(Debug, Clone, Default)]
+pub struct ResolveInput {
+    pub task: Task,
+    /// The files Git could not merge, relative to the worktree.
+    pub conflicts: Vec<String>,
+    /// What the base branch changed since the task started, one line per commit.
+    pub main_log: String,
+    /// What the task changed: its files with their sizes.
+    pub task_stat: String,
+    pub rules: Vec<String>,
+    pub lessons: Vec<String>,
+    pub cwd: PathBuf,
+    pub model: String,
+    /// low, medium, high, xhigh or max; empty leaves it to the CLI.
+    pub effort: String,
+    /// Why the previous attempt is being retried, when it is.
+    pub retry: Option<detect::Retry>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResolveOut {
+    /// Every conflicted file was resolved.
+    pub resolved: bool,
+    pub summary: String,
+    pub reply: Reply,
+}
+
 pub type WorkFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, CallError>> + Send + 'a>>;
 
 pub trait Worker: Send + Sync + 'static {
@@ -198,6 +232,11 @@ pub trait Worker: Send + Sync + 'static {
     fn review(&self, input: ReviewInput) -> WorkFuture<'_, ReviewOut>;
     fn final_review(&self, input: ReviewInput) -> WorkFuture<'_, ReviewOut>;
     fn remember(&self, input: RememberInput) -> WorkFuture<'_, RememberOut>;
+    /// The integrator: resolve the conflicts of a rebase with judgement, with write tools inside the worktree. A
+    /// worker without one says the CLI is missing.
+    fn resolve(&self, _input: ResolveInput) -> WorkFuture<'_, ResolveOut> {
+        Box::pin(async { Err(CallError::NotInstalled) })
+    }
 }
 
 /// A worker for when there is none: every call says the CLI is missing.
@@ -247,6 +286,21 @@ pointer.
 - It works in light and dark themes and on a narrow screen; nothing relies on colour alone.
 - No filler: no uppercase labels, decorative separators, low-value timestamps or counts.";
 
+pub const INTEGRATOR: &str = "You are the integrator in Murmuria, a studio where a team of AI agents (starlings) builds \
+what the user asks. A task has passed review and Murmuria is moving its commit onto the project's base branch, but the \
+base branch changed the same places since the task started, so Git stopped with conflicts. You are inside the task's \
+worktree, in the middle of that rebase.
+- Resolve every file in `conflicts`: keep what the task set out to do and what the base branch changed since, and merge \
+them with judgement. Never just take one side, unless the other side's change is truly obsolete.
+- Edit the files directly. Leave no conflict markers: no line that starts with seven less-than signs, seven equals \
+signs or seven greater-than signs.
+- Run no git command: Murmuria stages the files and continues the rebase itself, and then runs the project's checks.
+- Stay inside the current folder. Never write secrets, tokens, personal paths or private data into files. Rust builds go \
+to the shared folder in CARGO_TARGET_DIR: leave that variable as it is.
+- resolved is true only when every listed file is resolved. When you cannot resolve one without a choice only the owner \
+can make, change nothing more and answer resolved false, saying why in summary.
+- summary: what you decided for each file, in the language of the task.";
+
 pub const COACH: &str = "You are the coach in Murmuria, the team's memory. A work order has just finished. You get \
 what it asked, what the starling did, the review findings and the agent calls it took, and you keep at most 3 short \
 lessons that will help the department's next orders go right the first time: a convention of this project, a check \
@@ -277,6 +331,11 @@ fn review_schema() -> Value {
             "required": ["severity", "text"],
             "properties": {"severity": {"type": "string", "enum": ["blocking", "major", "minor"]}, "text": text}}}
     }})
+}
+
+fn resolve_schema() -> Value {
+    json!({"type": "object", "additionalProperties": false, "required": ["resolved", "summary"],
+        "properties": {"resolved": {"type": "boolean"}, "summary": {"type": "string"}}})
 }
 
 fn remember_schema() -> Value {
@@ -398,6 +457,25 @@ pub fn remember_prompt(i: &RememberInput) -> Sealed {
         .items("run", i.runs.iter().map(String::as_str))
         .items("lesson", i.lessons.iter().map(String::as_str))
         .seal()
+}
+
+pub fn resolve_prompt(i: &ResolveInput) -> Sealed {
+    let e = Envelope::new(INTEGRATOR)
+        .say(SAY_REVIEWED_TASK)
+        .say("`conflicts` lists the files Git could not merge, one per line.")
+        .say(
+            "`main_changes`, when present, is what the base branch changed since the task started, and \
+             `task_change`, when present, is what the task changed.",
+        );
+    let e = task_blocks(e, &i.task)
+        .data("conflicts", i.conflicts.join("\n"))
+        .data_opt("main_changes", i.main_log.as_str())
+        .data_opt("task_change", i.task_stat.as_str());
+    with_retry(
+        crate::orders::prompt::keep_to(e, &i.rules, &i.lessons),
+        &i.retry,
+    )
+    .seal()
 }
 
 /// The blocks both reviews read: the order, what the starling said and ran, the round and the change.
@@ -706,6 +784,52 @@ impl Worker for ClaudeWorker {
         })
     }
 
+    fn resolve(&self, i: ResolveInput) -> WorkFuture<'_, ResolveOut> {
+        Box::pin(async move {
+            // The builder's tools, the same denied commands, and no installers: the integrator never adds tools.
+            let mut deny: Vec<&str> = NEVER.to_vec();
+            deny.extend(INSTALLERS);
+            let args = vec![
+                "--permission-mode".into(),
+                "acceptEdits".into(),
+                "--allowedTools".into(),
+                "Read,Glob,Grep,Edit,Write,MultiEdit,NotebookEdit,TodoWrite,Bash".into(),
+                "--disallowedTools".into(),
+                deny.join(","),
+            ];
+            let env = crate::runner::run_agent(
+                &self.models,
+                crate::runner::AgentCall {
+                    exe: self.exe.as_deref(),
+                    cwd: &i.cwd,
+                    model: &i.model,
+                    effort: &i.effort,
+                    schema: Some(resolve_schema()),
+                    args,
+                    message: resolve_prompt(&i),
+                    what: format!("integrator for task {}", i.task.id),
+                    timeout: self.build_timeout,
+                    trace: true,
+                    idle_timeout: Some(self.idle_timeout),
+                    track: Some((&self.procs, i.task.id)),
+                    env: self.env(i.task.project_id),
+                    log: Some(crate::runner::task_log(i.task.id)),
+                    text_only: false,
+                },
+            )
+            .await?;
+            Ok(ResolveOut {
+                resolved: env.structured["resolved"].as_bool().unwrap_or(false),
+                summary: env.structured["summary"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+                reply: env,
+            })
+        })
+    }
+
     fn review(&self, i: ReviewInput) -> WorkFuture<'_, ReviewOut> {
         Box::pin(async move {
             let mut deny: Vec<&str> = NEVER.to_vec();
@@ -759,6 +883,22 @@ pub struct TaskPatch {
     pub pause_reason: Option<String>,
     pub branch: Option<String>,
     pub plan: Option<String>,
+    /// Where the task stands in Integration (see `Task::integration`); `Some("")` clears it.
+    pub integration: Option<String>,
+    pub base_sha: Option<String>,
+    pub main_sha: Option<String>,
+    pub integrated_at: Option<i64>,
+    /// The paths its branch changes, as a JSON list.
+    pub touches: Option<String>,
+}
+
+/// One task as the scheduler sees it when it holds back overlapping work.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct IntegrationRow {
+    pub id: i64,
+    pub state: String,
+    pub integration: String,
+    pub touches: String,
 }
 
 pub trait PipelineStore: Clone + Send + Sync + 'static {
@@ -766,13 +906,34 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
     /// Take the project's next task (or only the task `only`) in one atomic step: it becomes working, and no other
     /// caller can take it, or any task of the same project, until it leaves working. A task named in `only` is not
     /// held back by a short retry pause, but still by a provider limit's pause, its dependencies, a task already
-    /// working in the project and the owner's go-ahead.
+    /// working in the project and the owner's go-ahead. A dependency is met when the task it waits for is cancelled,
+    /// or done and not waiting to be integrated. `held` are queued tasks that wait for another task's integration
+    /// (`crate::integrate::held`); they are left out in the same statement, so the claim stays atomic.
     fn claim_task(
         &self,
         project: i64,
         now: i64,
         only: Option<i64>,
+        held: &[i64],
     ) -> impl Future<Output = Result<Option<Task>, sqlx::Error>> + Send;
+    /// What the scheduler needs to hold back overlapping tasks: the project's tasks whose integration is pending or
+    /// failed, and its queued tasks, with the paths they touch.
+    fn integration_view(
+        &self,
+        project: i64,
+    ) -> impl Future<Output = Result<Vec<IntegrationRow>, sqlx::Error>> + Send;
+    /// The decision that asks what to do with a cancelled task's kept work, stored as a hidden draft for the lead
+    /// to write. It blocks nothing: no task waits for it. Returns its id.
+    fn add_kept_decision(
+        &self,
+        task: &Task,
+        d: NewDecision,
+    ) -> impl Future<Output = Result<i64, sqlx::Error>> + Send;
+    /// The task a decision is about, when it asks what to do with a cancelled task's kept work.
+    fn kept_task_of(
+        &self,
+        decision: i64,
+    ) -> impl Future<Output = Result<Option<i64>, sqlx::Error>> + Send;
     /// Delete a task that is not working (nor has a working subtask), in one step so nothing can claim it in
     /// between. Its dependencies and findings go with it; its runs, processes, lessons and backlog entries stay,
     /// unlinked. None when there was no such task to delete.
@@ -785,7 +946,7 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         &self,
         id: i64,
     ) -> impl Future<Output = Result<Vec<(i64, String)>, sqlx::Error>> + Send;
-    /// The tasks this one waits for that are neither done nor cancelled, by id.
+    /// The tasks this one waits for that are not cancelled, nor done and past their integration, by id.
     fn unmet_dependencies(
         &self,
         id: i64,
@@ -991,6 +1152,7 @@ impl PipelineStore for Sqlite {
         project: i64,
         now: i64,
         only: Option<i64>,
+        held: &[i64],
     ) -> Result<Option<Task>, sqlx::Error> {
         // One statement, so SQLite runs the choice and the change as one write: two callers cannot both win.
         sqlx::query_as(
@@ -1004,15 +1166,62 @@ impl PipelineStore for Sqlite {
                       OR (?3 IS NOT NULL AND t.pause_reason NOT LIKE 'limit|%'))
                  AND NOT EXISTS (SELECT 1 FROM tasks w WHERE w.project_id = t.project_id AND w.state = 'working')
                  AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks o ON o.id = d.depends_on
-                                 WHERE d.task_id = t.id AND o.state NOT IN ('done', 'cancelled'))
+                                 WHERE d.task_id = t.id
+                                   AND NOT (o.state = 'cancelled'
+                                            OR (o.state = 'done' AND o.integration NOT IN ('pending', 'failed'))))
+                 AND t.id NOT IN (SELECT value FROM json_each(?4))
                ORDER BY t.id LIMIT 1)
              RETURNING *",
         )
         .bind(project)
         .bind(now)
         .bind(only)
+        .bind(serde_json::to_string(held).unwrap_or_else(|_| "[]".into()))
         .fetch_optional(&self.pool)
         .await
+    }
+
+    async fn integration_view(&self, project: i64) -> Result<Vec<IntegrationRow>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT id, state, integration, touches FROM tasks
+             WHERE project_id = ?1
+               AND ((integration IN ('pending', 'failed') AND state <> 'cancelled') OR state = 'todo')
+             ORDER BY id",
+        )
+        .bind(project)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    async fn add_kept_decision(&self, task: &Task, d: NewDecision) -> Result<i64, sqlx::Error> {
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
+        let id = insert_decision(&mut tx, task.project_id, &d, now).await?;
+        // A hidden draft until the lead has written it for the owner (`crate::drafts`). Unlike a starling's question
+        // it blocks nothing: the task is cancelled, and the decision only says what happens to its branch.
+        let draft = crate::drafts::DecisionDraft {
+            task_id: task.id,
+            text: String::new(),
+            decision: d,
+        };
+        sqlx::query(
+            "UPDATE decisions SET weight = 'normal', drafting = 1, draft = ?, kept_task = ? WHERE id = ?",
+        )
+        .bind(serde_json::to_string(&draft).unwrap_or_default())
+        .bind(task.id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    async fn kept_task_of(&self, decision: i64) -> Result<Option<i64>, sqlx::Error> {
+        sqlx::query_scalar("SELECT kept_task FROM decisions WHERE id = ?")
+            .bind(decision)
+            .fetch_optional(&self.pool)
+            .await
+            .map(Option::flatten)
     }
 
     async fn delete_task(&self, id: i64) -> Result<Option<Task>, sqlx::Error> {
@@ -1039,7 +1248,9 @@ impl PipelineStore for Sqlite {
     async fn unmet_dependencies(&self, id: i64) -> Result<Vec<i64>, sqlx::Error> {
         sqlx::query_scalar(
             "SELECT o.id FROM task_dependencies d JOIN tasks o ON o.id = d.depends_on
-             WHERE d.task_id = ? AND o.state NOT IN ('done', 'cancelled') ORDER BY o.id",
+             WHERE d.task_id = ?
+               AND NOT (o.state = 'cancelled' OR (o.state = 'done' AND o.integration NOT IN ('pending', 'failed')))
+             ORDER BY o.id",
         )
         .bind(id)
         .fetch_all(&self.pool)
@@ -1185,6 +1396,9 @@ impl PipelineStore for Sqlite {
                waiting_for = coalesce(?4, waiting_for), review_round = coalesce(?5, review_round),
                paused_until = CASE WHEN ?6 THEN ?7 ELSE paused_until END, pause_reason = coalesce(?8, pause_reason),
                branch = coalesce(?9, branch), plan = coalesce(?12, plan),
+               integration = coalesce(?13, integration), base_sha = coalesce(?14, base_sha),
+               main_sha = coalesce(?15, main_sha), integrated_at = coalesce(?16, integrated_at),
+               touches = coalesce(?17, touches),
                updated_at = ?10
              WHERE id = ?11 RETURNING *",
         )
@@ -1200,6 +1414,11 @@ impl PipelineStore for Sqlite {
         .bind(now)
         .bind(id)
         .bind(p.plan)
+        .bind(p.integration)
+        .bind(p.base_sha)
+        .bind(p.main_sha)
+        .bind(p.integrated_at)
+        .bind(p.touches)
         .fetch_optional(&self.pool)
         .await
     }
@@ -1562,14 +1781,17 @@ pub fn branch_name(task: &Task) -> String {
     }
 }
 
-/// The task's worktree on its branch, made or reused, with the project's linked paths.
-async fn worktree(
+/// The task's worktree on its branch, made or reused, with the project's linked paths. A new branch starts from
+/// the base branch (`integration.base`) when it exists, otherwise from HEAD; the commit it started from comes back
+/// (None when the branch already existed).
+pub(crate) async fn worktree(
     folder: &Path,
     root: &Path,
     project: i64,
     task: &Task,
     links: &[String],
-) -> Result<(PathBuf, String), String> {
+    base: &str,
+) -> Result<(PathBuf, String, Option<String>), String> {
     let branch = if task.branch.is_empty() {
         branch_name(task)
     } else {
@@ -1578,6 +1800,7 @@ async fn worktree(
     let path = root
         .join(format!("p{project}"))
         .join(format!("t{}", task.id));
+    let mut started = None;
     if !path.join(".git").exists() {
         let _ = std::fs::create_dir_all(path.parent().unwrap_or(root));
         let _ = git(folder, &["worktree", "prune"]).await;
@@ -1596,7 +1819,23 @@ async fn worktree(
         if exists {
             git(folder, &["worktree", "add", &p, &branch]).await?;
         } else {
-            git(folder, &["worktree", "add", "-b", &branch, &p, "HEAD"]).await?;
+            // From the base branch, so the task never carries commits of the owner's own HEAD that are not there.
+            let from = match git(
+                folder,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{base}^{{commit}}"),
+                ],
+            )
+            .await
+            {
+                Ok(sha) if !sha.is_empty() => sha,
+                _ => git(folder, &["rev-parse", "HEAD"]).await?,
+            };
+            git(folder, &["worktree", "add", "-b", &branch, &p, &from]).await?;
+            started = Some(from);
         }
     }
     for rel in links.iter().filter_map(|r| clean_link(r)) {
@@ -1621,12 +1860,14 @@ async fn worktree(
         }
         let _ = copy_tree(&src, &dst, !repo);
     }
-    Ok((path, branch))
+    Ok((path, branch, started))
 }
 
-/// Remove a task's worktree and its local branch (`-D`: a done task's branch may not be merged; the remote is
-/// never touched). Safe to repeat: a task that never had a worktree or a branch gives nothing to do. Returns what
-/// could not be cleaned, for the owner; never fails.
+/// Remove a task's worktree and its local `task/` branch (`-D`, because the owner asked to delete the task; the
+/// remote is never touched here, and a `kept/` branch is never deleted: only the owner's answer drops it).
+/// Integration calls it only for a branch whose work is already in the base branch. Safe to repeat: a task that
+/// never had a worktree or a branch gives nothing to do. Returns what could not be cleaned, for the owner; never
+/// fails.
 pub async fn remove_worktree(
     folder: Option<&Path>,
     root: &Path,
@@ -1694,15 +1935,16 @@ pub async fn remove_worktree(
         if let Err(e) = git(folder, &["branch", "-D", &branch]).await {
             warnings.push(format!("The branch {branch} could not be deleted: {e}"));
         }
-    } else if !task.branch.is_empty() {
-        // The task recorded a branch that is gone: someone removed it by hand.
+    } else if !task.branch.is_empty() && task.integration != "integrated" {
+        // The task recorded a branch that is gone: someone removed it by hand (an integrated task's branch is
+        // deleted on purpose, as soon as its work is in the base branch).
         warnings.push(format!("The branch {branch} no longer existed"));
     }
     warnings
 }
 
 /// A linked path as given in `worktree.links`, or None when it is empty or climbs out of the folder.
-fn clean_link(rel: &str) -> Option<&str> {
+pub(crate) fn clean_link(rel: &str) -> Option<&str> {
     let rel = rel.trim().trim_matches(['/', '\\']);
     (!rel.is_empty() && !rel.contains("..")).then_some(rel)
 }
@@ -1714,7 +1956,7 @@ fn is_shared_repo(folder: &Path, rel: &str) -> bool {
 }
 
 /// The linked repositories of a project, as clean relative paths.
-fn shared_repos<'a>(folder: &Path, links: &'a [String]) -> Vec<&'a str> {
+pub(crate) fn shared_repos<'a>(folder: &Path, links: &'a [String]) -> Vec<&'a str> {
     links
         .iter()
         .filter_map(|r| clean_link(r))
@@ -1957,7 +2199,9 @@ pub async fn tick<S: crate::api::Store>(st: &crate::api::AppState<S>) {
         if hold_for_caps(st, p.id).await {
             continue;
         }
-        if let Ok(Some(task)) = st.store.claim_task(p.id, now_ms(), None).await {
+        // Work that touches what a finished, not yet integrated branch touches waits for that branch.
+        let held = crate::integrate::held(&st.store, p.id).await;
+        if let Ok(Some(task)) = st.store.claim_task(p.id, now_ms(), None, &held).await {
             launch(st, p, task);
         }
     }
@@ -2039,6 +2283,9 @@ pub(crate) enum Stop {
     /// An agent (the role) asks the owner: the task is blocked by a decision until they choose.
     Waiting(&'static str, Box<Question>),
     Blocked(String),
+    /// Integration stopped and left the base branch untouched: why it stopped (`conflict`, `checks` or `vigia`) and
+    /// the reason in English. The task is blocked, and running it again repeats the integration only.
+    Unintegrated(&'static str, String),
     Pause(&'static str),
     /// The role's model cannot take the call yet (a local model still downloading, Ollama down, a provider busy):
     /// the model id and the state code. The task waits and tries again.
@@ -2158,12 +2405,12 @@ pub(crate) async fn task_notice<S: crate::api::Store>(
 /// with what the agent's output says.
 #[derive(Debug, Clone)]
 pub(crate) struct Launch {
-    project: i64,
-    task: i64,
-    role: &'static str,
-    model: String,
-    effort: String,
-    started: i64,
+    pub(crate) project: i64,
+    pub(crate) task: i64,
+    pub(crate) role: &'static str,
+    pub(crate) model: String,
+    pub(crate) effort: String,
+    pub(crate) started: i64,
 }
 
 impl Launch {
@@ -2188,14 +2435,14 @@ impl Launch {
 
 /// What a run came to, for its row: its outcome (empty when it was not judged), its note and its answer's digest.
 #[derive(Debug, Default)]
-struct Ending {
-    outcome: String,
-    note: String,
-    digest: String,
+pub(crate) struct Ending {
+    pub(crate) outcome: String,
+    pub(crate) note: String,
+    pub(crate) digest: String,
 }
 
 /// Record a call's run with what it was launched with; `env` holds what the call gave (empty when it gave nothing).
-async fn record<S: crate::api::Store>(
+pub(crate) async fn record<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     l: &Launch,
     env: &Reply,
@@ -2408,6 +2655,8 @@ struct Done {
     summary: String,
     branch: String,
     cwd: PathBuf,
+    /// Its commit on the base branch, when Integration moved it there.
+    integrated: Option<crate::integrate::Integrated>,
 }
 
 pub(crate) async fn patch<S: crate::api::Store>(
@@ -2450,6 +2699,7 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
             summary,
             branch,
             cwd,
+            integrated,
         }) => {
             let done = patch(
                 st,
@@ -2464,14 +2714,34 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
             .await;
             let _ = st.store.close_findings(id, "fixed").await;
             let task = done.unwrap_or(task);
-            match task.parent_id {
-                // A work order: its piece posts the one notice, once its last order is finished. The order is
-                // done whatever the coach does: its errors stay inside.
-                Some(piece) => {
+            match (task.parent_id, &integrated) {
+                // A work order: its piece is integrated and posts the one notice, once its last order is finished.
+                // The order is done whatever the coach does: its errors stay inside.
+                (Some(piece), _) => {
                     coach(st, p, task, summary, cwd).await;
                     crate::orders::after_order(st, piece).await;
                 }
-                None => {
+                // A piece whose work is on the base branch now.
+                (None, Some(i)) => {
+                    task_notice(
+                        st,
+                        p.id,
+                        id,
+                        format!(
+                            "task_integrated|{id}|{title}|{}|{}",
+                            i.short(),
+                            u8::from(i.pushed)
+                        ),
+                        &summary,
+                    )
+                    .await;
+                    // Its request's plan releases the heads whose work is over.
+                    crate::direction::after_task(st, id).await;
+                    // Its branch and worktree are of no use any more, and the sweep drops every other branch whose
+                    // work is already there.
+                    crate::integrate::clean_up(st, p, &task).await;
+                }
+                (None, None) => {
                     task_notice(
                         st,
                         p.id,
@@ -2480,7 +2750,6 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
                         &summary,
                     )
                     .await;
-                    // Its request's plan releases the heads whose work is over.
                     crate::direction::after_task(st, id).await;
                 }
             }
@@ -2491,6 +2760,37 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
                 st.emit(kind, p.id, json!({}));
             }
             st.pipeline.kick();
+        }
+        Err(Stop::Unintegrated(kind, why)) => {
+            crate::steps::note(format!(
+                "task {id}: not integrated ({kind}): {}",
+                why.lines().next().unwrap_or("")
+            ));
+            let note: String = why.chars().take(600).collect();
+            let _ = st
+                .store
+                .add_task_event(id, "integration", &format!("{kind}: {note}"))
+                .await;
+            patch(
+                st,
+                id,
+                TaskPatch {
+                    state: Some("blocked".into()),
+                    stage: Some("integrating".into()),
+                    outcome: Some(why.clone()),
+                    integration: Some("failed".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            task_notice(
+                st,
+                p.id,
+                id,
+                format!("integration_failed|{id}|{kind}|{title}"),
+                &why,
+            )
+            .await;
         }
         Err(Stop::Waiting(role, q)) => {
             crate::steps::note(format!("task {id}: blocked by a question of the {role}"));
@@ -2602,8 +2902,15 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
             )
             .await;
         }
-        // The owner moved it out of working (paused, cancelled, done): their state stands.
-        Err(Stop::Withdrawn) => {}
+        // The owner moved it out of working (paused, cancelled, done): their state stands. A cancelled task has let
+        // go of its worktree now: whatever it left unfinished is kept, with a question for the owner.
+        Err(Stop::Withdrawn) => {
+            // A work order's worktree is its piece's: it is kept when the piece itself was cancelled.
+            let owner = task.parent_id.unwrap_or(id);
+            if matches!(st.store.task(owner).await, Ok(Some(t)) if t.state == "cancelled") {
+                crate::integrate::leftovers(st, owner).await;
+            }
+        }
     }
 }
 
@@ -2756,7 +3063,7 @@ pub(crate) fn setting(all: &[crate::settings::Effective], key: &str) -> Value {
 
 /// Install the JavaScript dependencies of the task's worktree ([`crate::deps`]), put what happened in its history
 /// and the core's log, and return what its builder must be told, if anything. Never fails the task.
-async fn install_deps<S: crate::api::Store>(
+pub(crate) async fn install_deps<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     project: i64,
     task: i64,
@@ -2827,19 +3134,32 @@ async fn install_deps<S: crate::api::Store>(
     prompt
 }
 
-/// Where a task works: the worktree of `owner` (the piece, which its work orders share) on its branch, made or reused,
-/// with the project's linked paths; or the project folder outside Git. The branch is recorded on `task`.
+/// Where a task works: the worktree of `owner` (the piece, which its work orders share) on its branch, made from
+/// `base` or reused, with the project's linked paths; or the project folder outside Git. The branch is recorded on `task`.
 async fn place<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     p: &Project,
     folder: &Path,
     links: &[String],
+    base: &str,
     owner: &Task,
     task: &mut Task,
 ) -> Result<(PathBuf, String), Stop> {
-    let (wt, branch) = worktree(folder, &st.pipeline.worktrees, p.id, owner, links)
+    let (wt, branch, started) = worktree(folder, &st.pipeline.worktrees, p.id, owner, links, base)
         .await
         .map_err(Stop::Blocked)?;
+    // A branch just made starts from the base branch's tip: that commit is where the piece's own work begins.
+    if started.is_some() {
+        let fix = TaskPatch {
+            base_sha: started,
+            ..Default::default()
+        };
+        if let Some(t) = patch(st, owner.id, fix).await
+            && t.id == task.id
+        {
+            *task = t;
+        }
+    }
     if task.branch != branch {
         let fix = TaskPatch {
             branch: Some(branch.clone()),
@@ -2923,14 +3243,38 @@ async fn work<S: crate::api::Store>(
         })
         .unwrap_or_default();
     let git = is_repo(&folder).await;
+    let integ = crate::integrate::Config::of(&eff);
     let Some(piece_id) = task.parent_id else {
         // A piece: its head writes the work orders, reading the piece's worktree.
-        let cwd = if git {
+        let (cwd, branch) = if git {
             let piece = task.clone();
-            place(st, p, &folder, &links, &piece, &mut task).await?.0
+            place(st, p, &folder, &links, &integ.base, &piece, &mut task).await?
         } else {
-            folder.clone()
+            (folder.clone(), String::new())
         };
+        // A piece whose orders are all done only has its integration left (or left again: it failed, it was stopped,
+        // or a restart cut it).
+        if matches!(task.integration.as_str(), "pending" | "failed") {
+            let summary = crate::integrate::committed_summary(st, &task).await;
+            let integrated = if git && integ.enabled {
+                crate::integrate::run(st, p, &task, &cwd, &folder, &links, &eff).await?
+            } else {
+                None
+            };
+            if integrated.is_none() {
+                let fix = TaskPatch {
+                    integration: Some(String::new()),
+                    ..Default::default()
+                };
+                patch(st, task.id, fix).await;
+            }
+            return Ok(Done {
+                summary,
+                branch,
+                cwd,
+                integrated,
+            });
+        }
         return Err(crate::orders::order_piece(st, p, task, &eff, cwd).await);
     };
     let Some(order) = st.store.work_order(task.id).await.ok().flatten() else {
@@ -2941,7 +3285,7 @@ async fn work<S: crate::api::Store>(
     };
     // Every order of a piece works in the piece's worktree, on its branch, so each sees what the ones before did.
     let (cwd, branch) = if git {
-        place(st, p, &folder, &links, &piece, &mut task).await?
+        place(st, p, &folder, &links, &integ.base, &piece, &mut task).await?
     } else {
         (folder.clone(), String::new())
     };
@@ -3145,6 +3489,7 @@ async fn work<S: crate::api::Store>(
                     summary: format!("{}\n\n(no changes to commit)", built.summary),
                     branch: String::new(),
                     cwd,
+                    integrated: None,
                 });
             }
             diff
@@ -3326,6 +3671,7 @@ async fn work<S: crate::api::Store>(
                 summary: built.summary,
                 branch: String::new(),
                 cwd,
+                integrated: None,
             });
         }
         patch(st, task.id, stage("committing")).await;
@@ -3352,6 +3698,7 @@ async fn work<S: crate::api::Store>(
             summary: built.summary,
             branch,
             cwd,
+            integrated: None,
         });
     }
 }
@@ -3422,6 +3769,7 @@ async fn report<S: crate::api::Store>(
         summary,
         branch: String::new(),
         cwd: input.cwd,
+        integrated: None,
     })
 }
 
@@ -3470,7 +3818,7 @@ async fn leave_shared<S: crate::api::Store>(
     }
 }
 
-async fn git_commit(wt: &Path, msg: &str) -> Result<(), String> {
+pub(crate) async fn git_commit(wt: &Path, msg: &str) -> Result<(), String> {
     git(wt, &["add", "-A"]).await?;
     let file = wt.join(".git-murmuria-msg");
     std::fs::write(&file, msg).map_err(|e| e.to_string())?;

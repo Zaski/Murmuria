@@ -1454,10 +1454,17 @@ async fn update_task<S: Store>(
             }
         }
     }
+    // A cancelled task that was not running has nothing that will let go of its worktree later: whatever it left
+    // unfinished is kept now. A running one is kept by the pipeline when it stops.
+    if t.state == "cancelled" && !crate::integrate::busy(&st, t.id).await {
+        crate::integrate::leftovers(&st, t.id).await;
+    }
     st.emit("tasks", t.project_id, json!({}));
     st.emit("projects", t.project_id, json!({}));
     st.pipeline.kick();
-    Ok(Json(t))
+    Ok(Json(
+        st.store.task(t.id).await.map_err(database)?.unwrap_or(t),
+    ))
 }
 
 fn task_running() -> Failure {
@@ -1549,9 +1556,13 @@ enum NotNow {
     AwaitingApproval,
     NoFolder,
     ProjectPaused,
-    ProviderLimit { until: i64 },
+    ProviderLimit {
+        until: i64,
+    },
     Cap(crate::usage::Over),
     Dependencies(Vec<i64>),
+    /// Its paths overlap those of a finished branch that is not integrated yet.
+    WaitsForIntegration,
     ProjectBusy,
     ParallelFull,
 }
@@ -1566,6 +1577,7 @@ impl NotNow {
             NotNow::ProviderLimit { .. } => "provider_limit",
             NotNow::Cap(_) => "cap",
             NotNow::Dependencies(_) => "dependencies",
+            NotNow::WaitsForIntegration => "waits_for_integration",
             NotNow::ProjectBusy => "project_busy",
             NotNow::ParallelFull => "parallel_full",
         }
@@ -1579,7 +1591,12 @@ impl NotNow {
             NotNow::ProjectPaused => "The project is paused: switch it back on first",
             NotNow::ProviderLimit { .. } => "The provider's usage limit is in force",
             NotNow::Cap(_) => "The project has reached its usage cap",
-            NotNow::Dependencies(_) => "This task waits for other tasks that are not done",
+            NotNow::Dependencies(_) => {
+                "This task waits for other tasks that are not done and integrated"
+            }
+            NotNow::WaitsForIntegration => {
+                "This task touches what a finished branch changed, and waits until that one is integrated"
+            }
             NotNow::ProjectBusy => "Another task of this project is working",
             NotNow::ParallelFull => "As many tasks as allowed are already running",
         }
@@ -1623,9 +1640,10 @@ async fn run_task_now<S: Store>(
     if let Some(why) = not_now(&st, &task, &project, now).await.map_err(db)? {
         return Err(why.into_response());
     }
+    let held = crate::integrate::held(&st.store, project.id).await;
     let Some(claimed) = st
         .store
-        .claim_task(project.id, now, Some(id))
+        .claim_task(project.id, now, Some(id), &held)
         .await
         .map_err(db)?
     else {
@@ -1681,6 +1699,12 @@ async fn not_now<S: Store>(
     let unmet = st.store.unmet_dependencies(task.id).await?;
     if !unmet.is_empty() {
         return Ok(Some(NotNow::Dependencies(unmet)));
+    }
+    if crate::integrate::held(&st.store, project.id)
+        .await
+        .contains(&task.id)
+    {
+        return Ok(Some(NotNow::WaitsForIntegration));
     }
     let busy = st.pipeline.running_in(project.id)
         || st
@@ -2135,6 +2159,8 @@ async fn choose<S: Store>(
         // Gathered for the recovery plan: nobody is called for each answer.
     } else if direction::owner_chose(&st, &d).await {
         // Project direction's own: it goes ahead, stops or plans again; Trina is not called.
+    } else if crate::integrate::owner_chose(&st, &d).await {
+        // What to do with a cancelled task's kept work: the branch stays or goes; Trina is not called.
     } else if released.is_empty() {
         let label = d
             .options
@@ -3514,7 +3540,12 @@ mod tests {
             ("design", "lead")
         );
         // Proposed tasks are not claimed until the owner lets them go.
-        assert!(db.claim_task(id, now_ms(), None).await.unwrap().is_none());
+        assert!(
+            db.claim_task(id, now_ms(), None, &[])
+                .await
+                .unwrap()
+                .is_none()
+        );
         let (status, _) = call(
             &app,
             "POST",
@@ -3524,7 +3555,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
-            db.claim_task(id, now_ms(), None)
+            db.claim_task(id, now_ms(), None, &[])
                 .await
                 .unwrap()
                 .map(|t| t.id),
