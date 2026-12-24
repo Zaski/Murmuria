@@ -60,8 +60,8 @@ pub struct Task {
     pub plan: String,
     /// The briefer's brief for the builder, as readable text; empty when none was made.
     pub brief: String,
-    /// The department the task belongs to (empty: not said).
-    pub domain: String,
+    /// The key of the department that owns the task (the house's or the project's own); empty when not said.
+    pub department: String,
     /// Who created it: the lead, the architect, a builder.
     pub created_by: String,
     pub paused_until: Option<i64>,
@@ -71,6 +71,8 @@ pub struct Task {
     pub created_at: i64,
     pub updated_at: i64,
     pub state_changed_at: i64,
+    /// The request it was filed for, when Project direction filed it.
+    pub request_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -83,7 +85,7 @@ pub struct NewTask {
     /// small (no review by another agent), normal or large.
     #[serde(default = "normal")]
     pub size: String,
-    /// The department it belongs to (see DEPARTMENTS); empty when not said.
+    /// The key of the department that owns it; kept only when the project has that department, else empty.
     #[serde(default)]
     pub department: String,
     /// Existing tasks (ids) that must be done first.
@@ -93,20 +95,6 @@ pub struct NewTask {
     #[serde(default)]
     pub after_new: Vec<i64>,
 }
-
-/// The departments a task can belong to.
-pub const DEPARTMENTS: &[&str] = &[
-    "direction",
-    "product",
-    "architecture",
-    "frontend",
-    "backend",
-    "data",
-    "security",
-    "quality",
-    "operations",
-    "art",
-];
 
 /// The kinds of decision, for filtering.
 pub const DECISION_KINDS: &[&str] = &["product", "design", "technical", "process", "cost"];
@@ -161,6 +149,19 @@ macro_rules! backlog_select {
 
 /// What a backlog decision's option does to its entry.
 pub const BACKLOG_EFFECTS: &[&str] = &["", "planned", "dropped"];
+/// What a kickoff decision's option does to its plan: go ahead, or do not go on.
+pub const KICKOFF_EFFECTS: &[&str] = &["go", "dropped"];
+/// The purposes a decision may have (see `Decision::purpose`).
+pub const DECISION_PURPOSES: &[&str] = &["", "kickoff", "behalf"];
+
+/// Free text made safe for one part of a chat notice: the panel splits a notice's body at `|`, so each one becomes
+/// `/`, and every run of white space is one space.
+pub fn notice_part(text: &str) -> String {
+    text.replace('|', "/")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 /// Why a decision on a backlog entry could not be opened.
 #[derive(Debug)]
@@ -268,6 +269,13 @@ pub struct Decision {
     pub recommendation: String,
     /// The backlog entry this decision accepts or drops.
     pub backlog_id: Option<i64>,
+    /// The request it belongs to, when Project direction asked it.
+    pub request_id: Option<i64>,
+    /// Empty for an ordinary decision; kickoff (the go-ahead on a request's plan) or behalf (a choice Project
+    /// direction made or proposes for the owner).
+    pub purpose: String,
+    /// For a behalf decision, how it was reached: alone, heads or specialist.
+    pub basis: String,
     #[sqlx(skip)]
     pub options: Vec<DecisionOption>,
     /// The tasks blocked until this decision is made.
@@ -353,6 +361,15 @@ pub struct NewDecision {
     /// The backlog entry the decision is about; only a backlog decision sets it, and a new round inherits it.
     #[serde(skip)]
     pub backlog_id: Option<i64>,
+    /// The request it belongs to; only Project direction sets it, from inside the core.
+    #[serde(skip)]
+    pub request_id: Option<i64>,
+    /// kickoff or behalf (see `Decision::purpose`); only Project direction sets it.
+    #[serde(skip)]
+    pub purpose: String,
+    /// How a behalf decision was reached; only Project direction sets it.
+    #[serde(skip)]
+    pub basis: String,
 }
 
 /// The JSON shape of a question for the owner, shared by the lead and every starling that may ask.
@@ -398,20 +415,26 @@ pub struct Run {
     pub outcome: String,
     /// A short hash of the run's answer, to tell a repeat of the previous round.
     pub digest: String,
+    /// The request the run worked for (Project direction's calls).
+    pub request_id: Option<i64>,
 }
 
-/// Everything one lead turn produced, written in one transaction.
+/// Everything one turn of Trina's produced, written in one transaction.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LeadTurn {
     pub project_id: i64,
     pub reply: String,
-    pub request: String,
-    pub tasks: Vec<NewTask>,
+    /// The owner's words the turn answered (the request's original).
+    pub owner_words: String,
+    /// The request the turn wrote, checked by the code; it is linked to the reply.
+    pub request: Option<crate::requests::Fitted>,
+    /// Glossary entries learned in the turn, checked by the code.
+    pub terms: Vec<crate::requests::NewTerm>,
+    /// The glossary entries the owner's words used, recorded on the request.
+    pub used_terms: Vec<i64>,
     pub backlog: Vec<NewBacklog>,
     pub decisions: Vec<NewDecision>,
     pub session_id: Option<String>,
-    /// Manual mode: new tasks wait for the owner's go-ahead.
-    pub manual: bool,
 }
 
 /// A decision with its group's title and whether a later round revises it (a literal, for `concat!`).
@@ -464,7 +487,15 @@ pub(crate) async fn insert_decision(
             .await?,
             _ => Vec::new(),
         };
+    let kickoff = d.purpose == "kickoff";
     let effect_of = |o: &NewOption| -> String {
+        if kickoff {
+            return if KICKOFF_EFFECTS.contains(&o.effect.as_str()) {
+                o.effect.clone()
+            } else {
+                String::new()
+            };
+        }
         if backlog.is_none() {
             return String::new();
         }
@@ -494,8 +525,8 @@ pub(crate) async fn insert_decision(
     };
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO decisions(project_id, title, kind, group_id, context, round, previous_id, created_at, updated_at,
-           asked_by, summary, recommendation, backlog_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+           asked_by, summary, recommendation, backlog_id, request_id, purpose, basis)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(project)
     .bind(d.title.trim())
@@ -518,6 +549,13 @@ pub(crate) async fn insert_decision(
     .bind(d.summary.trim())
     .bind(d.recommendation.trim())
     .bind(backlog)
+    .bind(d.request_id)
+    .bind(if DECISION_PURPOSES.contains(&d.purpose.as_str()) {
+        d.purpose.as_str()
+    } else {
+        ""
+    })
+    .bind(d.basis.trim())
     .fetch_one(&mut **tx)
     .await?;
     for (i, o) in d.options.iter().enumerate() {
@@ -553,6 +591,81 @@ pub(crate) async fn insert_decision(
             .await?;
     }
     Ok(id)
+}
+
+/// File tasks inside a transaction and return their ids, in order: the one way tasks are filed. Each goes in a
+/// department the project has (else none), after the existing tasks and the earlier new ones it names; manual mode
+/// files them as proposals the owner approves. `created_by` says who filed them and `request_id` the request they
+/// are for.
+pub(crate) async fn insert_tasks(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    project: i64,
+    owner_words: &str,
+    tasks: &[NewTask],
+    manual: bool,
+    created_by: &str,
+    request_id: Option<i64>,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let now = now_ms();
+    let mut created: Vec<i64> = Vec::new();
+    for task in tasks.iter().filter(|t| !t.title.trim().is_empty()) {
+        // Only a department the project has: the house's or one of its own.
+        let known: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM departments WHERE key = ? AND (project_id IS NULL OR project_id = ?))",
+        )
+        .bind(task.department.trim())
+        .bind(project)
+        .fetch_one(&mut **tx)
+        .await?;
+        let department = if known {
+            task.department.trim().to_owned()
+        } else {
+            String::new()
+        };
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO tasks(project_id, title, objective, done_when, request, size, department, created_by, stage,
+                               created_at, updated_at, state_changed_at, request_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        )
+        .bind(project)
+        .bind(task.title.trim())
+        .bind(task.objective.trim())
+        .bind(task.done_when.trim())
+        .bind(owner_words)
+        .bind(if ["small", "normal", "large"].contains(&task.size.as_str()) {
+            task.size.as_str()
+        } else {
+            "normal"
+        })
+        .bind(&department)
+        .bind(created_by)
+        .bind(if manual { "proposed" } else { "queued" })
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .bind(request_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        // Only earlier tasks of the same project: no cycles, no reach into another project.
+        let earlier = task
+            .after_new
+            .iter()
+            .filter_map(|n| usize::try_from(*n).ok()?.checked_sub(1))
+            .filter_map(|i| created.get(i).copied());
+        for before in task.after_tasks.iter().copied().chain(earlier) {
+            sqlx::query(
+                "INSERT OR IGNORE INTO task_dependencies(task_id, depends_on)
+                 SELECT ?1, id FROM tasks WHERE id = ?2 AND project_id = ?3 AND id <> ?1",
+            )
+            .bind(id)
+            .bind(before)
+            .bind(project)
+            .execute(&mut **tx)
+            .await?;
+        }
+        created.push(id);
+    }
+    Ok(created)
 }
 
 pub const DOC_KINDS: &[&str] = &["maxim", "rule", "report", "note", "vision"];
@@ -1105,10 +1218,22 @@ pub trait WorkStore: Clone + Send + Sync + 'static {
         &self,
         project: i64,
     ) -> impl Future<Output = Result<Option<String>, sqlx::Error>> + Send;
+    /// Store Trina's turn in one transaction; with its request, the request's number, whose direction job is
+    /// queued in the same transaction.
     fn record_lead_turn(
         &self,
         turn: LeadTurn,
-    ) -> impl Future<Output = Result<Message, sqlx::Error>> + Send;
+    ) -> impl Future<Output = Result<(Message, Option<i64>), sqlx::Error>> + Send;
+    /// File tasks for the owner's words in one transaction and return their ids, in order: each in a department the
+    /// project has (else none), after the existing tasks and the earlier new ones it names. Manual mode files them
+    /// as proposals the owner approves.
+    fn file_tasks(
+        &self,
+        project: i64,
+        owner_words: &str,
+        tasks: &[NewTask],
+        manual: bool,
+    ) -> impl Future<Output = Result<Vec<i64>, sqlx::Error>> + Send;
     /// Stores a run and returns its id.
     fn add_run(&self, run: Run) -> impl Future<Output = Result<i64, sqlx::Error>> + Send;
     /// The project's usage version: the id of its latest run, or 0 when it has none. One index seek, no sums.
@@ -1574,56 +1699,23 @@ impl WorkStore for Sqlite {
             .await
     }
 
-    async fn record_lead_turn(&self, t: LeadTurn) -> Result<Message, sqlx::Error> {
+    async fn file_tasks(
+        &self,
+        project: i64,
+        owner_words: &str,
+        tasks: &[NewTask],
+        manual: bool,
+    ) -> Result<Vec<i64>, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let created =
+            insert_tasks(&mut tx, project, owner_words, tasks, manual, "lead", None).await?;
+        tx.commit().await?;
+        Ok(created)
+    }
+
+    async fn record_lead_turn(&self, t: LeadTurn) -> Result<(Message, Option<i64>), sqlx::Error> {
         let now = now_ms();
         let mut tx = self.pool.begin().await?;
-        let mut created: Vec<i64> = Vec::new();
-        for task in &t.tasks {
-            let id: i64 = sqlx::query_scalar(
-                "INSERT INTO tasks(project_id, title, objective, done_when, request, size, domain, created_by, stage,
-                                   created_at, updated_at, state_changed_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, 'lead', ?, ?, ?, ?) RETURNING id",
-            )
-            .bind(t.project_id)
-            .bind(task.title.trim())
-            .bind(task.objective.trim())
-            .bind(task.done_when.trim())
-            .bind(&t.request)
-            .bind(if ["small", "normal", "large"].contains(&task.size.as_str()) {
-                task.size.as_str()
-            } else {
-                "normal"
-            })
-            .bind(if DEPARTMENTS.contains(&task.department.as_str()) {
-                task.department.as_str()
-            } else {
-                ""
-            })
-            .bind(if t.manual { "proposed" } else { "queued" })
-            .bind(now)
-            .bind(now)
-            .bind(now)
-            .fetch_one(&mut *tx)
-            .await?;
-            // Only earlier tasks of the same project: no cycles, no reach into another project.
-            let earlier = task
-                .after_new
-                .iter()
-                .filter_map(|n| usize::try_from(*n).ok()?.checked_sub(1))
-                .filter_map(|i| created.get(i).copied());
-            for before in task.after_tasks.iter().copied().chain(earlier) {
-                sqlx::query(
-                    "INSERT OR IGNORE INTO task_dependencies(task_id, depends_on)
-                     SELECT ?1, id FROM tasks WHERE id = ?2 AND project_id = ?3 AND id <> ?1",
-                )
-                .bind(id)
-                .bind(before)
-                .bind(t.project_id)
-                .execute(&mut *tx)
-                .await?;
-            }
-            created.push(id);
-        }
         for e in &t.backlog {
             if !BACKLOG_KINDS.contains(&e.kind.as_str()) || e.title.trim().is_empty() {
                 continue;
@@ -1668,6 +1760,24 @@ impl WorkStore for Sqlite {
         .bind(now)
         .fetch_one(&mut *tx)
         .await?;
+        // The request rides on the reply, whose receipt shows it; what Trina learned comes with it.
+        // Project direction takes the request in the same transaction: it is never stored without its job.
+        let number = match &t.request {
+            Some(r) => {
+                let (id, number) = crate::requests::insert_request(
+                    &mut tx,
+                    t.project_id,
+                    r,
+                    Some(message.id),
+                    &t.used_terms,
+                )
+                .await?;
+                crate::direction::store::enqueue_in(&mut tx, id, "plan", "", None).await?;
+                Some(number)
+            }
+            None => None,
+        };
+        crate::requests::learn_terms(&mut tx, t.project_id, number, &t.terms).await?;
         // Each decision also shows in the chat, after the reply, so it can be answered there.
         for id in asked {
             sqlx::query(
@@ -1680,14 +1790,14 @@ impl WorkStore for Sqlite {
             .await?;
         }
         tx.commit().await?;
-        Ok(message)
+        Ok((message, number))
     }
 
     async fn add_run(&self, r: Run) -> Result<i64, sqlx::Error> {
         sqlx::query(
             "INSERT INTO runs(project_id, task_id, role, provider, model, effort, tokens_in, tokens_out, tokens_cache,
-               cost_usd, duration_ms, ok, note, started_at, outcome, digest)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               cost_usd, duration_ms, ok, note, started_at, outcome, digest, request_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(r.project_id)
         .bind(r.task_id)
@@ -1705,6 +1815,7 @@ impl WorkStore for Sqlite {
         .bind(r.started_at)
         .bind(r.outcome)
         .bind(r.digest)
+        .bind(r.request_id)
         .execute(&self.pool)
         .await
         .map(|done| done.last_insert_rowid())
@@ -1791,70 +1902,106 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lead_turn_writes_its_reply_tasks_backlog_and_decisions_together() {
+    async fn a_lead_turn_writes_its_reply_request_glossary_backlog_and_decisions_together() {
+        use crate::requests::{NewPoint, NewRequest, NewTerm, RequestStore, fit, fit_terms};
         let (db, dir) = store("work-turn").await;
         let p = project(&db, "Alpha").await;
-        db.add_message(p, "user", "text", "Build the login")
-            .await
-            .unwrap();
+        let words = "Build the login, the «portal» for my clients";
+        db.add_message(p, "user", "text", words).await.unwrap();
         assert_eq!(db.projects_waiting_for_the_lead().await.unwrap(), vec![p]);
         assert_eq!(db.unanswered(p).await.unwrap().len(), 1);
-        db.record_lead_turn(LeadTurn {
-            project_id: p,
-            reply: "On it.".into(),
-            request: "Build the login".into(),
-            tasks: vec![NewTask {
-                title: "Login form".into(),
-                objective: "A form".into(),
-                size: "normal".into(),
-                done_when: "It logs in".into(),
+        let request = fit(
+            &NewRequest {
+                title: "Login".into(),
+                owner_title: "Login".into(),
+                points: vec![NewPoint {
+                    kind: "must".into(),
+                    text: "A login form".into(),
+                    quotes: vec!["Build the login".into()],
+                    ..Default::default()
+                }],
                 ..Default::default()
+            },
+            words,
+            &[],
+        );
+        let terms = fit_terms(
+            &[NewTerm {
+                term: "portal".into(),
+                meaning: "the clients' area".into(),
             }],
-            backlog: vec![
-                NewBacklog {
-                    kind: "improvement".into(),
-                    title: "Remember me".into(),
-                    details: String::new(),
-                    trigger_note: String::new(),
-                },
-                NewBacklog {
-                    kind: "nonsense".into(),
-                    title: "Ignored".into(),
-                    details: String::new(),
-                    trigger_note: String::new(),
-                },
-            ],
-            decisions: vec![NewDecision {
-                title: "Password rules".into(),
-                options: vec![
-                    NewOption {
-                        label: "Strict".into(),
-                        pros: String::new(),
-                        cons: String::new(),
-                        ..Default::default()
+            words,
+        );
+        let (reply, number) = db
+            .record_lead_turn(LeadTurn {
+                project_id: p,
+                reply: "On it.".into(),
+                owner_words: words.into(),
+                request,
+                terms,
+                backlog: vec![
+                    NewBacklog {
+                        kind: "improvement".into(),
+                        title: "Remember me".into(),
+                        details: String::new(),
+                        trigger_note: String::new(),
                     },
-                    NewOption {
-                        label: "Loose".into(),
-                        pros: String::new(),
-                        cons: String::new(),
-                        ..Default::default()
+                    NewBacklog {
+                        kind: "nonsense".into(),
+                        title: "Ignored".into(),
+                        details: String::new(),
+                        trigger_note: String::new(),
                     },
                 ],
+                decisions: vec![NewDecision {
+                    title: "Password rules".into(),
+                    options: vec![
+                        NewOption {
+                            label: "Strict".into(),
+                            pros: String::new(),
+                            cons: String::new(),
+                            ..Default::default()
+                        },
+                        NewOption {
+                            label: "Loose".into(),
+                            pros: String::new(),
+                            cons: String::new(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                session_id: Some("s-1".into()),
                 ..Default::default()
-            }],
-            session_id: Some("s-1".into()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+            })
+            .await
+            .unwrap();
         assert!(db.unanswered(p).await.unwrap().is_empty());
         assert!(db.projects_waiting_for_the_lead().await.unwrap().is_empty());
         assert_eq!(db.lead_session(p).await.unwrap().as_deref(), Some("s-1"));
-        let tasks = db.tasks(p).await.unwrap();
+        assert!(db.tasks(p).await.unwrap().is_empty(), "Trina files no task");
+        assert_eq!(number, Some(1));
+        // The request is handed to Project direction with it: its job was queued in the same transaction.
+        let jobs: Vec<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT j.kind, j.done_at FROM direction_jobs j JOIN requests r ON r.id = j.request_id
+             WHERE r.project_id = ? AND r.number = 1",
+        )
+        .bind(p)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(jobs, [("plan".to_owned(), None)]);
+        let requests = db.requests(p).await.unwrap();
+        assert_eq!(requests.len(), 1);
         assert_eq!(
-            (tasks.len(), tasks[0].request.as_str()),
-            (1, "Build the login")
+            (requests[0].code.as_str(), requests[0].message_id),
+            ("R-1", Some(reply.id))
         );
+        let r = db.request(p, 1).await.unwrap().unwrap();
+        assert_eq!(r.original, words);
+        assert_eq!(r.points[0].sources[0].text, "Build the login");
+        let g = db.glossary(p).await.unwrap();
+        assert_eq!((g[0].term.as_str(), g[0].learned_in), ("portal", Some(1)));
         assert_eq!(db.backlog(p).await.unwrap().len(), 1);
         let d = db.decisions(p).await.unwrap();
         assert_eq!((d.len(), d[0].options.len()), (1, 2));
@@ -1880,7 +2027,63 @@ mod tests {
             .unwrap();
         assert!(db.choose(d[0].id, 9999, "owner").await.unwrap().is_none());
         let s = &db.project_summaries().await.unwrap()[0];
-        assert_eq!((s.todo, s.pending_decisions, s.open_backlog), (1, 0, 1));
+        assert_eq!((s.todo, s.pending_decisions, s.open_backlog), (0, 0, 1));
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn filed_tasks_keep_the_owners_words_known_departments_and_their_order() {
+        let (db, dir) = store("work-file-tasks").await;
+        let p = project(&db, "Alpha").await;
+        let ids = db
+            .file_tasks(
+                p,
+                "Build the login",
+                &[
+                    NewTask {
+                        title: "Login form".into(),
+                        objective: "A form".into(),
+                        size: "huge".into(),
+                        department: "engineering".into(),
+                        ..Default::default()
+                    },
+                    NewTask {
+                        title: "  ".into(),
+                        ..Default::default()
+                    },
+                    NewTask {
+                        title: "Copy".into(),
+                        department: "frontend".into(),
+                        after_new: vec![1, 2, 9],
+                        ..Default::default()
+                    },
+                ],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 2);
+        let tasks = db.tasks(p).await.unwrap();
+        let first = tasks.iter().find(|t| t.id == ids[0]).unwrap();
+        let second = tasks.iter().find(|t| t.id == ids[1]).unwrap();
+        assert_eq!(first.request, "Build the login");
+        assert_eq!(
+            (
+                first.size.as_str(),
+                first.department.as_str(),
+                first.stage.as_str()
+            ),
+            ("normal", "engineering", "proposed")
+        );
+        assert_eq!(second.department, "", "an unknown department is dropped");
+        let deps: Vec<i64> =
+            sqlx::query_scalar("SELECT depends_on FROM task_dependencies WHERE task_id = ?")
+                .bind(ids[1])
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(deps, [ids[0]]);
         db.pool.close().await;
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2276,21 +2479,15 @@ mod tests {
     async fn a_task_notice_is_never_posted_twice_in_a_row_even_after_a_restart() {
         let (db, dir) = store("work-notice-dedupe").await;
         let p = project(&db, "Alpha").await;
-        db.record_lead_turn(LeadTurn {
-            project_id: p,
-            reply: "Vale".into(),
-            tasks: ["One", "Two"]
-                .into_iter()
-                .map(|t| NewTask {
-                    title: t.into(),
-                    objective: t.into(),
-                    ..Default::default()
-                })
-                .collect(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+        let tasks: Vec<NewTask> = ["One", "Two"]
+            .into_iter()
+            .map(|t| NewTask {
+                title: t.into(),
+                objective: t.into(),
+                ..Default::default()
+            })
+            .collect();
+        db.file_tasks(p, "", &tasks, false).await.unwrap();
         let ids: Vec<i64> = db.tasks(p).await.unwrap().iter().map(|t| t.id).collect();
         let (one, two) = (ids[0], ids[1]);
         let post = |db: Sqlite, task: i64, body: &'static str, print: &'static str| async move {

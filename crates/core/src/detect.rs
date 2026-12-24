@@ -293,8 +293,8 @@ pub fn classify(role: &str, e: &Evidence) -> Finding {
 /// What the pipeline does with a flagged run: call again once with a note that says why, or block the task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
-    /// Call the agent again with this note at the end of its prompt.
-    Retry(String),
+    /// Call the agent again with this note in its message.
+    Retry(Retry),
     /// Block the task with this reason, shown on the board.
     Block(String),
 }
@@ -341,10 +341,22 @@ pub fn role_name(role: &str) -> String {
     }
 }
 
-/// The note a retried agent reads at the end of its prompt: «Previous attempt was refused: <reason>».
-pub fn retry_note(f: &Finding) -> String {
-    let (open, _) = phrases(f.outcome).unwrap_or(("Previous attempt", ""));
-    format!("{open}: {}. {RETRY_WARNING}", f.reason)
+/// What a retried agent is told: a fixed opening, said as an instruction with [`RETRY_WARNING`], and the reason, which
+/// comes from the run's output and so is only ever passed as data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Retry {
+    /// «Previous attempt was refused», per outcome.
+    pub open: &'static str,
+    pub reason: String,
+}
+
+/// The note a retried agent reads: «Previous attempt was refused» and its reason.
+pub fn retry_note(f: &Finding) -> Retry {
+    let (open, _) = phrases(f.outcome).unwrap_or(("Previous attempt failed", ""));
+    Retry {
+        open,
+        reason: f.reason.clone(),
+    }
 }
 
 /// Why a task is blocked after a flagged run: «Builder run was refused twice: <reason>».
@@ -620,11 +632,13 @@ mod tests {
             let Some(Route::Retry(note)) = route("builder", &f, 0) else {
                 panic!("{outcome:?} is retried the first time");
             };
-            assert!(
-                note.starts_with(&format!("{open}: why it failed")),
-                "{note}"
+            assert_eq!(
+                note,
+                Retry {
+                    open,
+                    reason: "why it failed".into()
+                }
             );
-            assert!(note.contains(RETRY_WARNING));
         }
         let phrases: std::collections::HashSet<_> = KINDS.iter().map(|k| k.1).collect();
         assert_eq!(phrases.len(), KINDS.len(), "each kind has its own phrase");

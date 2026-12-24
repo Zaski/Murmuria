@@ -58,6 +58,8 @@ export function connect(client: QueryClient): () => void {
           client.invalidateQueries({ queryKey: ["graph", p] });
           client.invalidateQueries({ queryKey: ["projects"] });
           client.invalidateQueries({ queryKey: ["usage-now"] });
+          client.invalidateQueries({ queryKey: ["plan", p] });
+          client.invalidateQueries({ queryKey: ["requests", p] });
           break;
         case "lessons":
           client.invalidateQueries({ queryKey: ["lessons", p] });
@@ -73,6 +75,8 @@ export function connect(client: QueryClient): () => void {
           break;
         case "decisions":
           client.invalidateQueries({ queryKey: [e.kind, p] });
+          // A plan shows its tasks' states and its decisions.
+          client.invalidateQueries({ queryKey: ["plan", p] });
           client.invalidateQueries({ queryKey: ["projects"] });
           break;
         case "usage":
@@ -84,6 +88,19 @@ export function connect(client: QueryClient): () => void {
           break;
         case "settings":
           client.invalidateQueries({ queryKey: ["settings"] });
+          break;
+        case "departments":
+          client.invalidateQueries({ queryKey: ["departments", p] });
+          client.invalidateQueries({ queryKey: ["tasks", p] });
+          break;
+        case "requests":
+        case "plan":
+          client.invalidateQueries({ queryKey: ["requests", p] });
+          client.invalidateQueries({ queryKey: ["request", p] });
+          client.invalidateQueries({ queryKey: ["plan", p] });
+          break;
+        case "glossary":
+          client.invalidateQueries({ queryKey: ["glossary", p] });
           break;
       }
     };

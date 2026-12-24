@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { useState } from "react";
 import { api, type Setting } from "./api";
 import { Avatar } from "./Avatar";
@@ -57,16 +58,22 @@ const GROUPS: { title: string; keys: string[] }[] = [
   { title: "settings.worktrees", keys: ["worktree.links"] },
 ];
 
-/** The roles that think, in the order they work on a task; the ones with a switch can be left out. */
-const TEAM: { role: Role; key: string; switchable: boolean }[] = [
+/**
+ * The roles that think, in the order they work on a task. The ones with a switch can be left out; the ones with a
+ * department work while their department is on in the project (switched in Team).
+ */
+const TEAM: { role: Role; key: string; switchable: boolean; department?: string }[] = [
   { role: "lead", key: "lead", switchable: false },
-  { role: "product_head", key: "product_head", switchable: true },
+  { role: "direction", key: "direction", switchable: false },
+  { role: "head", key: "head", switchable: false },
+  { role: "specialist", key: "specialist", switchable: false },
+  { role: "product_head", key: "product_head", switchable: false, department: "product" },
   { role: "architect", key: "architect", switchable: true },
   { role: "briefer", key: "briefer", switchable: true },
   { role: "builder", key: "builder", switchable: false },
   { role: "reviewer", key: "reviewer", switchable: false },
-  { role: "final_reviewer", key: "final_reviewer", switchable: true },
-  { role: "coach", key: "coach", switchable: true },
+  { role: "final_reviewer", key: "final_reviewer", switchable: false, department: "quality" },
+  { role: "coach", key: "coach", switchable: false, department: "improvement" },
 ];
 const MODELS = ["fable", "opus", "sonnet", "haiku"];
 const EFFORTS = ["auto", "low", "medium", "high", "xhigh", "max"];
@@ -100,6 +107,13 @@ function ThemeSetting() {
  * global one and can go back to it.
  */
 function TeamTable({ byKey, project, save }: { byKey: Map<string, Setting>; project?: number; save: (k: string, v: unknown) => void }) {
+  const departments = useQuery({
+    queryKey: ["departments", project],
+    queryFn: () => api.departments(project as number),
+    enabled: project !== undefined,
+  });
+  const deptOff = (key?: string) =>
+    key !== undefined && departments.data?.departments.find((d) => d.key === key)?.active === false;
   return (
     <section className="card team-wrap">
       <h3>{t("settings.team")}</h3>
@@ -115,12 +129,12 @@ function TeamTable({ byKey, project, save }: { byKey: Map<string, Setting>; proj
           </tr>
         </thead>
         <tbody>
-          {TEAM.map(({ role, key, switchable }) => {
+          {TEAM.map(({ role, key, switchable, department }) => {
             const model = byKey.get(`${key}.model`);
             const effort = byKey.get(`${key}.effort`);
             const enabled = byKey.get(`${key}.enabled`);
             const own = [model, effort, enabled].filter((s) => project !== undefined && s?.source === "project");
-            const off = switchable && enabled?.value === false;
+            const off = (switchable && enabled?.value === false) || deptOff(department);
             return (
               <tr key={role} className={off ? "off" : ""}>
                 <th scope="row">
@@ -143,6 +157,12 @@ function TeamTable({ byKey, project, save }: { byKey: Map<string, Setting>; proj
                       />
                       <span aria-hidden="true" />
                     </label>
+                  ) : department && project !== undefined ? (
+                    <Link to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "team" }} className="link small">
+                      {t("team.byDepartment")}
+                    </Link>
+                  ) : department ? (
+                    <span className="faint">{t("team.byDepartment")}</span>
                   ) : (
                     <span className="faint">{t("team.always")}</span>
                   )}

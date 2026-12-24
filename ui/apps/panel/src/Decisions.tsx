@@ -574,7 +574,9 @@ export function DecisionPage({ project, id }: { project: number; id: number }) {
               <Icon name="check" /> {fmt("decisions.teamChose", { label: chosen.label })}
             </span>
           )}
+          {shown.request_id !== null && <PlanChip project={project} request={shown.request_id} />}
         </div>
+        {st === "taken" && current && shown.purpose === "behalf" && <p className="hint">{t("plan.revokeHint")}</p>}
         {shown.context && shown.context !== shown.title && !isHtml(shown.context) && (
           <Details label={t("decisions.context")}>
             <p className="pre">{shown.context}</p>
@@ -681,6 +683,18 @@ export function DecisionPage({ project, id }: { project: number; id: number }) {
         <kbd>Esc</kbd> {t("keys.back")}
       </p>
     </article>
+  );
+}
+
+/** The way to the plan of the request a decision of Project direction's belongs to. */
+function PlanChip({ project, request }: { project: number; request: number }) {
+  const q = useQuery({ queryKey: ["requests", project], queryFn: () => api.requests(project) });
+  const r = q.data?.find((x) => x.id === request);
+  if (!r) return null;
+  return (
+    <Link className="chip info" to="/p/$projectId/requests/$number" params={{ projectId: String(project), number: String(r.number) }}>
+      <Icon name="docs" /> {fmt("plan.of", { code: r.code })}
+    </Link>
   );
 }
 

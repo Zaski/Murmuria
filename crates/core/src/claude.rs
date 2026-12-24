@@ -1,5 +1,6 @@
-//! Running the Claude Code CLI: one non-interactive call with a prompt on stdin and a JSON result, shared by the
-//! lead, the builders and the reviewers. Every call can be tracked by process id so a panic stops it at once.
+//! Running the Claude Code CLI: one non-interactive call with a sealed message on stdin (see `crate::envelope`) and
+//! a JSON result, shared by the lead, the builders and the reviewers. Every call can be tracked by process id so a
+//! panic stops it at once.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -31,7 +32,7 @@ pub struct ToolCall {
 
 /// The CLI's JSON result.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Envelope {
+pub struct Reply {
     /// The structured output when a JSON schema was given, else Null.
     pub structured: Value,
     pub result: String,
@@ -184,7 +185,7 @@ fn lost_session(text: &str) -> bool {
 }
 
 /// Read the CLI's JSON result (the last JSON line of its output).
-pub fn envelope(stdout: &str, stderr: &str, model: &str) -> Result<Envelope, CallError> {
+pub fn reply(stdout: &str, stderr: &str, model: &str) -> Result<Reply, CallError> {
     let line = stdout
         .lines()
         .rev()
@@ -234,7 +235,7 @@ pub fn envelope(stdout: &str, stderr: &str, model: &str) -> Result<Envelope, Cal
                 .map(|(k, _)| k.clone())
         })
         .unwrap_or_else(|| model.to_owned());
-    Ok(Envelope {
+    Ok(Reply {
         structured,
         result,
         session_id: data["session_id"].as_str().map(str::to_owned),
@@ -333,8 +334,10 @@ pub struct Call<'a> {
     /// How hard the model thinks: low, medium, high, xhigh or max; empty leaves it to the CLI.
     pub effort: &'a str,
     /// Arguments after `-p --output-format json|stream-json --model <model> --settings <SETTINGS> --strict-mcp-config`.
+    /// The message's system prompt is added after them.
     pub args: Vec<String>,
-    pub prompt: String,
+    /// The message: only a sealed one, so no prompt is ever put together by hand.
+    pub message: crate::envelope::Sealed,
     pub timeout: Duration,
     /// Stream the output (`stream-json`) to see the tool calls and catch a call that goes quiet.
     pub trace: bool,
@@ -349,7 +352,7 @@ pub struct Call<'a> {
 }
 
 /// Run a call and read its result.
-pub async fn run(call: Call<'_>) -> Result<Envelope, CallError> {
+pub async fn run(call: Call<'_>) -> Result<Reply, CallError> {
     let mut cmd = tokio::process::Command::new(call.exe);
     let format = if call.trace { "stream-json" } else { "json" };
     cmd.arg("-p")
@@ -357,6 +360,7 @@ pub async fn run(call: Call<'_>) -> Result<Envelope, CallError> {
         .args(["--settings", SETTINGS])
         .arg("--strict-mcp-config")
         .args(&call.args)
+        .args(["--append-system-prompt", call.message.system()])
         .current_dir(call.cwd)
         .envs(call.env.iter().map(|(k, v)| (k, v)))
         .stdin(std::process::Stdio::piped())
@@ -392,11 +396,11 @@ pub async fn run(call: Call<'_>) -> Result<Envelope, CallError> {
     }
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
-        let _ = stdin.write_all(call.prompt.as_bytes()).await;
+        let _ = stdin.write_all(call.message.text().as_bytes()).await;
     }
     step.say(format!(
         "prompt sent ({} bytes), waiting",
-        call.prompt.len()
+        call.message.text().len()
     ));
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -454,15 +458,15 @@ pub async fn run(call: Call<'_>) -> Result<Envelope, CallError> {
             )));
         }
     };
-    let mut env = envelope(&stdout, &stderr, call.model)?;
+    let mut out = reply(&stdout, &stderr, call.model)?;
     if call.trace {
-        env.tools = tool_calls(&stdout);
+        out.tools = tool_calls(&stdout);
     }
-    if env.duration_ms == 0 {
-        env.duration_ms = started.elapsed().as_millis() as i64;
+    if out.duration_ms == 0 {
+        out.duration_ms = started.elapsed().as_millis() as i64;
     }
-    env.effort = call.effort.to_owned();
-    Ok(env)
+    out.effort = call.effort.to_owned();
+    Ok(out)
 }
 
 /// Stop a process and everything it started.
@@ -517,7 +521,7 @@ mod tests {
         let text = "\"success\" You've hit your 5-hour limit · resets 1:10am (Europe/Madrid)";
         let data = json!({"is_error": true, "subtype": "success", "result": "You've hit your 5-hour limit · resets 1:10am (Europe/Madrid)"});
         assert!(matches!(
-            envelope(&data.to_string(), "", "m"),
+            reply(&data.to_string(), "", "m"),
             Err(CallError::Limit(_))
         ));
         let madrid = jiff::tz::TimeZone::get("Europe/Madrid").unwrap();
@@ -547,14 +551,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn the_envelope_reads_structure_usage_and_the_costliest_model() {
+    fn the_reply_reads_structure_usage_and_the_costliest_model() {
         let out = json!({
             "is_error": false, "result": "", "session_id": "abc", "total_cost_usd": 0.12, "duration_ms": 900,
             "usage": {"input_tokens": 10, "cache_creation_input_tokens": 5, "output_tokens": 7, "cache_read_input_tokens": 100},
             "modelUsage": {"claude-a": {"costUSD": 0.02}, "claude-b": {"costUSD": 0.10}},
             "structured_output": {"summary": "ok"}
         });
-        let e = envelope(&format!("noise\n{out}\n"), "", "sonnet").unwrap();
+        let e = reply(&format!("noise\n{out}\n"), "", "sonnet").unwrap();
         assert_eq!(e.structured["summary"], "ok");
         assert_eq!((e.tokens_in, e.tokens_out, e.tokens_cache), (15, 7, 100));
         assert_eq!(e.model, "claude-b");
@@ -588,7 +592,7 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(envelope(&out, "", "m").unwrap().result, "done");
+        assert_eq!(reply(&out, "", "m").unwrap().result, "done");
         assert!(tool_calls(&json!({"result": "x"}).to_string()).is_empty());
     }
 
@@ -616,15 +620,15 @@ mod tests {
     fn limits_and_lost_sessions_are_told_apart_from_failures() {
         let limit = json!({"is_error": true, "subtype": "error", "result": "Claude AI usage limit reached|1798239599"});
         assert!(matches!(
-            envelope(&limit.to_string(), "", "m"),
+            reply(&limit.to_string(), "", "m"),
             Err(CallError::Limit(_))
         ));
         assert_eq!(
-            envelope("", "No conversation found with session ID: x", "m"),
+            reply("", "No conversation found with session ID: x", "m"),
             Err(CallError::LostSession)
         );
         assert_eq!(
-            envelope(
+            reply(
                 "",
                 "Error: No deferred tool marker found in the resumed session.",
                 "m"
@@ -634,13 +638,10 @@ mod tests {
         let flagged = json!({"is_error": true, "subtype": "success",
             "result": "API Error: flagged. Start a new session, or later messages can be flagged too. Details: `[reasoning_extraction]`"});
         assert_eq!(
-            envelope(&flagged.to_string(), "", "m"),
+            reply(&flagged.to_string(), "", "m"),
             Err(CallError::LostSession),
             "a flagged session is left behind for a new one"
         );
-        assert!(matches!(
-            envelope("", "boom", "m"),
-            Err(CallError::Failed(_))
-        ));
+        assert!(matches!(reply("", "boom", "m"), Err(CallError::Failed(_))));
     }
 }

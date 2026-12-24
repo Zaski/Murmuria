@@ -3,6 +3,7 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import { api, DOC_KINDS, type Doc, type DocKind } from "./api";
 import { Avatar } from "./Avatar";
+import { Glossary } from "./Glossary";
 import { ago, fmt, t, tx } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { ROLES, type Role, roleName } from "./people";
@@ -22,6 +23,8 @@ export function authorName(a: string): string {
 export function Docs({ id, doc }: { id: number; doc?: number }) {
   const q = useQuery({ queryKey: ["docs", id], queryFn: () => api.docs(id) });
   const [draft, setDraft] = useState<DocKind | null>(null);
+  // The owner's words open in the page area, like a draft: no address of their own.
+  const [words, setWords] = useState(false);
   const all = q.data ?? [];
   const shown = doc ? all.find((d) => d.id === doc) : undefined;
   const groups: { key: string; docs: Doc[] }[] = [
@@ -31,7 +34,7 @@ export function Docs({ id, doc }: { id: number; doc?: number }) {
     { key: "report", docs: all.filter((d) => d.kind === "report") },
     { key: "note", docs: all.filter((d) => d.kind === "note") },
   ];
-  const open = doc !== undefined || draft !== null;
+  const open = doc !== undefined || draft !== null || words;
   // An open page takes the whole width (reports draw wide); the list stays one click away, as the owner left it.
   const [listed, setListed] = useState(() => localStorage.getItem("docs.list") === "shown");
   const list = () => {
@@ -42,9 +45,31 @@ export function Docs({ id, doc }: { id: number; doc?: number }) {
     <div className={`docs ${open ? "has-doc" : ""} ${open && !listed ? "reading" : ""}`}>
       <aside className="doc-list" aria-label={t("tab.docs")}>
         <p className="hint">{t("docs.intro")}</p>
-        <button className="primary new-doc" onClick={() => setDraft("maxim")}>
+        <button
+          className="primary new-doc"
+          onClick={() => {
+            setWords(false);
+            setDraft("maxim");
+          }}
+        >
           <Icon name="plus" /> {t("docs.new")}
         </button>
+        <ul>
+          <li>
+            <button
+              type="button"
+              className={`doc-link glossary-link ${words ? "on" : ""}`}
+              aria-pressed={words}
+              onClick={() => {
+                setDraft(null);
+                setWords(true);
+              }}
+            >
+              <Icon name="chat" size={16} />
+              <span className="title">{t("glossary.entry")}</span>
+            </button>
+          </li>
+        </ul>
         {groups.map(
           (g) =>
             g.docs.length > 0 && (
@@ -56,8 +81,11 @@ export function Docs({ id, doc }: { id: number; doc?: number }) {
                       <Link
                         to="/p/$projectId/docs/$docId"
                         params={{ projectId: String(id), docId: String(d.id) }}
-                        className={`doc-link ${d.id === doc ? "on" : ""} ${followed(d) && !d.active ? "off" : ""}`}
-                        onClick={() => setDraft(null)}
+                        className={`doc-link ${d.id === doc && !words ? "on" : ""} ${followed(d) && !d.active ? "off" : ""}`}
+                        onClick={() => {
+                          setDraft(null);
+                          setWords(false);
+                        }}
                       >
                         <Icon name={KIND_ICON[d.kind]} size={16} />
                         <span className="title">{d.title}</span>
@@ -74,6 +102,8 @@ export function Docs({ id, doc }: { id: number; doc?: number }) {
       <div className="doc">
         {draft !== null ? (
           <DocEditor project={id} kind={draft} onDone={() => setDraft(null)} />
+        ) : words ? (
+          <Glossary project={id} listed={listed} onList={list} onClose={() => setWords(false)} />
         ) : shown ? (
           <DocPage key={shown.id} project={id} d={shown} listed={listed} onList={list} />
         ) : doc !== undefined && q.isSuccess ? (

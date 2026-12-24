@@ -454,8 +454,14 @@ async fn install(
     }
 }
 
-/// What the task's history gets, as (kind, note), and what the builder is told, if anything. A folder already up
-/// to date says nothing.
+/// What the builder is told when an install failed; the folders and the reasons follow as the `deps_failed` data.
+pub const DEPS_FAILED: &str = "The JavaScript dependencies of the folders in `deps_failed` could not be installed \
+in this worktree (the reasons are in brackets there). Treat the checks that need them (such as tsc --noEmit -p ., \
+vitest run and vite build in those folders or the packages under them) as unavailable: do not try to install \
+anything yourself, and say in your summary that they were not run.";
+
+/// What the task's history gets, as (kind, note), and what the builder's `deps_failed` data is, if anything: the
+/// folders and why, «ui/apps/panel (npm was not found)». A folder already up to date says nothing.
 pub fn notes(reports: &[Report]) -> (Vec<(&'static str, String)>, Option<String>) {
     let mut history = Vec::new();
     let mut failed: Vec<(&str, &str)> = Vec::new();
@@ -473,14 +479,17 @@ pub fn notes(reports: &[Report]) -> (Vec<(&'static str, String)>, Option<String>
         }
     }
     let prompt = (!failed.is_empty()).then(|| {
-        let dirs = failed.iter().map(|(d, _)| *d).collect::<Vec<_>>().join(", ");
-        let why = failed.iter().map(|(_, w)| *w).collect::<Vec<_>>().join("; ");
-        format!(
-            "The JavaScript dependencies of {dirs} could not be installed in this worktree ({why}). Treat the \
-             checks that need them (such as tsc --noEmit -p ., vitest run and vite build in {dirs} or the packages \
-             under it) as unavailable: do not try to install anything yourself, and say in your summary that they \
-             were not run."
-        )
+        let dirs = failed
+            .iter()
+            .map(|(d, _)| *d)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let why = failed
+            .iter()
+            .map(|(_, w)| *w)
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!("{dirs} ({why})")
     });
     (history, prompt)
 }
@@ -751,8 +760,8 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert!(history.iter().all(|(k, _)| *k == "deps_failed"));
         let prompt = prompt.unwrap();
-        assert!(prompt.contains("tools, ui/apps/panel") && prompt.contains("exit code 1"));
-        assert!(prompt.contains("as unavailable") && prompt.contains("vitest run"));
+        assert!(prompt.starts_with("tools, ui/apps/panel (") && prompt.contains("exit code 1"));
+        assert!(DEPS_FAILED.contains("as unavailable") && DEPS_FAILED.contains("vitest run"));
         assert!(!prompt.contains("fake npm says hello"), "only the reason");
 
         install_all(&wt, &tools, &[], &logs, 3).await;

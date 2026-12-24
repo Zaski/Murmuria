@@ -14,15 +14,18 @@ import { groupOf } from "./groups";
 import { at, fmt, t, tx, usd } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { roleName, stageRole } from "./people";
+import { PlanPage } from "./Plan";
 import { SettingsPanel } from "./Settings";
+import { Team } from "./Team";
 import { Usage } from "./Usage";
 import { useUsageVersion } from "./usageVersion";
 
-export type Tab = "chat" | "board" | "usage" | "decisions" | "backlog" | "docs" | "settings";
-const TABS: Tab[] = ["chat", "decisions", "board", "usage", "backlog", "docs", "settings"];
+export type Tab = "chat" | "board" | "team" | "usage" | "decisions" | "backlog" | "docs" | "settings";
+const TABS: Tab[] = ["chat", "decisions", "board", "team", "usage", "backlog", "docs", "settings"];
 const TAB_ICON: Record<Tab, IconName> = {
   chat: "chat",
   board: "board",
+  team: "crew",
   usage: "gauge",
   decisions: "decisions",
   backlog: "ideas",
@@ -30,8 +33,8 @@ const TAB_ICON: Record<Tab, IconName> = {
   settings: "settings",
 };
 
-export function ProjectView(props: { id: number; tab: Tab; decision?: number; doc?: number; task?: number }) {
-  const { id, tab, decision, doc, task } = props;
+export function ProjectView(props: { id: number; tab: Tab; decision?: number; doc?: number; task?: number; request?: number }) {
+  const { id, tab, decision, doc, task, request } = props;
   const client = useQueryClient();
   const projects = useQuery({ queryKey: ["projects"], queryFn: api.projects });
   const archive = useMutation({
@@ -89,8 +92,9 @@ export function ProjectView(props: { id: number; tab: Tab; decision?: number; do
       </nav>
       <AwayDigest project={id} />
       <div className="tab-body" key={tab}>
-        {tab === "chat" && <Chat id={id} />}
+        {tab === "chat" && (request ? <PlanPage project={id} number={request} /> : <Chat id={id} />)}
         {tab === "board" && <Board id={id} task={task} />}
+        {tab === "team" && <Team id={id} />}
         {tab === "usage" && <Usage id={id} />}
         {tab === "decisions" && (decision ? <DecisionPage project={id} id={decision} /> : <Decisions id={id} />)}
         {tab === "backlog" && <Backlog id={id} />}

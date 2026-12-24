@@ -1,11 +1,15 @@
 // Who is who in the panel: Trina, the roles that work on a task and the departments. Names, colours and marks are
 // placeholders until the art is done; every view takes them from here so the art can replace them in one place.
 
-import { type Task } from "./api";
+import { useQuery } from "@tanstack/react-query";
+import { api, type Department, type Specialty, type Task } from "./api";
 import { tx } from "./i18n";
 
 export type Role =
   | "lead"
+  | "direction"
+  | "head"
+  | "specialist"
   | "product_head"
   | "architect"
   | "briefer"
@@ -42,6 +46,9 @@ export function portrait(g: Guide | undefined): string | null {
 /** A role's colour (a hue for oklch), the mark shown in its avatar, and its guide when a department head plays it. */
 export const ROLES: Record<Role, { hue: number; mark: string; guide?: Guide }> = {
   lead: { hue: 48, mark: "T", guide: "trina" },
+  direction: { hue: 60, mark: "R", guide: "rumbo" },
+  head: { hue: 170, mark: "J" },
+  specialist: { hue: 215, mark: "E" },
   product_head: { hue: 20, mark: "D", guide: "diana" },
   architect: { hue: 280, mark: "B", guide: "bit" },
   briefer: { hue: 240, mark: "E" },
@@ -54,56 +61,50 @@ export const ROLES: Record<Role, { hue: number; mark: string; guide?: Guide }> =
   claude: { hue: 35, mark: "" },
 };
 
-export const DEPARTMENTS = [
-  "direction",
-  "product",
-  "architecture",
-  "frontend",
-  "backend",
-  "data",
-  "security",
-  "quality",
-  "operations",
-  "art",
-] as const;
-export type Department = (typeof DEPARTMENTS)[number];
-
-const DEPT_HUE: Record<Department, number> = {
-  direction: 48,
+/** The house's department colours; a project's own departments take a steady one from their key. */
+export const DEPT_HUE: Record<string, number> = {
+  service: 48,
+  direction: 60,
   product: 20,
-  architecture: 280,
-  frontend: 200,
-  backend: 235,
-  data: 175,
-  security: 330,
-  quality: 150,
-  operations: 100,
+  engineering: 280,
+  uiux: 200,
+  research: 175,
   art: 0,
+  audiovisual: 310,
+  gamedesign: 100,
+  content: 35,
+  docs: 230,
+  quality: 150,
+  security: 330,
+  improvement: 80,
+  operations: 120,
+  analytics: 255,
 };
 
-/** The guide at the head of each department. */
-export const DEPT_GUIDE: Record<Department, Guide> = {
-  direction: "rumbo",
-  product: "diana",
-  architecture: "bit",
-  frontend: "bit",
-  backend: "bit",
-  data: "bit",
-  security: "vigia",
-  quality: "visto",
-  operations: "tictac",
-  art: "paleta",
-};
-
-export function deptHue(d: string): number | null {
-  return (DEPT_HUE as Record<string, number>)[d] ?? null;
+/** A department's colour: the house's own, or a steady one from a project department's key. */
+export function deptHue(d: Pick<Department, "key"> | string): number {
+  const key = typeof d === "string" ? d : d.key;
+  return DEPT_HUE[key] ?? projectHue(key);
 }
 
-/** A department as the panel shows it: its guide, then the department, as in "Paleta (Art)". */
-export function deptName(d: string): string {
-  if (!d) return tx("dept.none");
-  const g = (DEPT_GUIDE as Record<string, Guide>)[d];
-  return g ? `${GUIDES[g].name} (${tx(`dept.${d}`)})` : tx(`dept.${d}`);
+/** A department's name in the owner's language: the house's by key, a project's own as the owner wrote it. */
+export function deptName(d: Pick<Department, "key" | "name" | "custom">): string {
+  return d.custom ? d.name : tx(`dept.${d.key}`);
+}
+
+/** A department as the panel shows it: its head, then the department, as in «Paleta (Arte visual)». */
+export function deptLabel(d: Pick<Department, "key" | "name" | "custom" | "head"> | null | undefined): string {
+  return d ? `${d.head} (${deptName(d)})` : tx("dept.none");
+}
+
+/** A specialty's name in the owner's language: the house's by key, a project's own as written. */
+export function specialtyName(d: Pick<Department, "key" | "custom">, s: Specialty): string {
+  return d.custom ? s.name : tx(`spec.${d.key}.${s.key}`);
+}
+
+/** The project's departments with their state, refreshed when the core says they changed. */
+export function useDepartments(project: number) {
+  return useQuery({ queryKey: ["departments", project], queryFn: () => api.departments(project) });
 }
 
 export function roleName(r: string): string {
@@ -135,17 +136,24 @@ export function stageRole(stage: string): Role | null {
   }
 }
 
-/** Which switchable roles are on (settings `<role>.enabled`); a missing one counts as on. */
+/** Which switchable roles are on; a missing one counts as on. */
 export type Switches = Partial<Record<"product_head" | "architect" | "briefer" | "final_reviewer", boolean>>;
 
-/** The roles that can be switched off, read from the effective settings. */
-export function switches(settings: { key: string; value: unknown }[] | undefined): Switches {
+/**
+ * The roles that can be switched off: the architect and the briefer by their settings (`<role>.enabled`), the
+ * product head and the final reviewer by their departments (Product and Quality).
+ */
+export function switches(
+  settings: { key: string; value: unknown }[] | undefined,
+  departments?: Pick<Department, "key" | "active">[],
+): Switches {
   const on = (r: string) => settings?.find((s) => s.key === `${r}.enabled`)?.value !== false;
+  const dept = (k: string) => departments?.find((d) => d.key === k)?.active !== false;
   return {
-    product_head: on("product_head"),
+    product_head: dept("product"),
     architect: on("architect"),
     briefer: on("briefer"),
-    final_reviewer: on("final_reviewer"),
+    final_reviewer: dept("quality"),
   };
 }
 
@@ -153,8 +161,8 @@ export function switches(settings: { key: string; value: unknown }[] | undefined
  * The path a task follows: small ones skip the architect, the briefer and both reviews (record 0003). The product
  * head sees every task that is not small, and every product task even when small.
  */
-export function lane(task: Pick<Task, "size"> & { domain?: string }, on: Switches = {}): Role[] {
-  const product = on.product_head !== false && (task.size !== "small" || task.domain === "product");
+export function lane(task: Pick<Task, "size"> & { department?: string }, on: Switches = {}): Role[] {
+  const product = on.product_head !== false && (task.size !== "small" || task.department === "product");
   if (task.size === "small") return product ? ["product_head", "builder", "lookout"] : ["builder", "lookout"];
   const roles: Role[] = product ? ["product_head"] : [];
   if (on.architect !== false) roles.push("architect");

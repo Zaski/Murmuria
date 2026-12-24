@@ -24,7 +24,7 @@ const task: Task = {
   branch: "",
   plan: "",
   brief: "",
-  domain: "",
+  department: "",
   created_by: "lead",
   paused_until: null,
   pause_reason: "",
@@ -58,6 +58,9 @@ const decision = (id: number, over: Partial<Decision> = {}): Decision => ({
   summary: "",
   recommendation: "",
   backlog_id: null,
+  request_id: null,
+  purpose: "",
+  basis: "",
   options: [],
   blocks: [{ task_id: 1, title: "Precios" }],
   ...over,
@@ -239,6 +242,7 @@ describe("the cancelled column", () => {
       vi.spyOn(api, "graph").mockResolvedValue({ dependencies: [], runs: [] }),
       vi.spyOn(api, "settings").mockResolvedValue([]),
       vi.spyOn(api, "lessons").mockResolvedValue([]),
+      vi.spyOn(api, "departments").mockResolvedValue({ exposed: false, request: 0, departments: [] }),
     ];
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const root = createRootRoute({ component: () => <Board id={1} /> });

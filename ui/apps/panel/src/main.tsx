@@ -58,6 +58,14 @@ const decisionPage = createRoute({
     return <ProjectView id={Number(projectId)} tab="decisions" decision={Number(decisionId)} />;
   },
 });
+const requestPage = createRoute({
+  getParentRoute: () => root,
+  path: "/p/$projectId/requests/$number",
+  component: function RequestRoute() {
+    const { projectId, number } = requestPage.useParams();
+    return <ProjectView id={Number(projectId)} tab="chat" request={Number(number)} />;
+  },
+});
 const docPage = createRoute({
   getParentRoute: () => root,
   path: "/p/$projectId/docs/$docId",
@@ -69,7 +77,7 @@ const docPage = createRoute({
 const settings = createRoute({ getParentRoute: () => root, path: "/settings", component: GlobalSettings });
 const how = createRoute({ getParentRoute: () => root, path: "/how", component: HowItWorks });
 
-const router = createRouter({ routeTree: root.addChildren([home, project, decisionPage, docPage, projectTab, settings, how]) });
+const router = createRouter({ routeTree: root.addChildren([home, project, decisionPage, requestPage, docPage, projectTab, settings, how]) });
 
 declare module "@tanstack/react-router" {
   interface Register {

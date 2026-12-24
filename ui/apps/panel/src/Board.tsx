@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
-import { api, type Graph, type Task, type TaskRun, type TaskState } from "./api";
+import { api, type Department, type Graph, type Task, type TaskRun, type TaskState } from "./api";
 import { Avatar } from "./Avatar";
 import { waitedDecision, waitingText } from "./blocked";
 import { capText, parseCap } from "./caps";
@@ -9,7 +9,7 @@ import { ago, at, count, fmt, t, tx, usd } from "./i18n";
 import { Icon } from "./icons";
 import {
   deptHue,
-  deptName,
+  deptLabel,
   hueStyle,
   lane,
   ROLES,
@@ -18,6 +18,7 @@ import {
   stageRole,
   type Switches,
   switches,
+  useDepartments,
 } from "./people";
 import { CardControls } from "./CardControls";
 import { Details } from "./Decisions";
@@ -54,7 +55,8 @@ export function Board({ id, task: focus }: { id: number; task?: number }) {
   const risen = useCostMarks(id, q);
   const g = useQuery({ queryKey: ["graph", id], queryFn: () => api.graph(id) });
   const settings = useQuery({ queryKey: ["settings", id], queryFn: () => api.settings(id) });
-  const on = switches(settings.data);
+  const departments = useDepartments(id).data?.departments;
+  const on = switches(settings.data, departments);
   const [view, setView] = useState<"columns" | "graph">("columns");
   const tasks = q.data ?? [];
   const l = links(g.data);
@@ -106,6 +108,7 @@ export function Board({ id, task: focus }: { id: number; task?: number }) {
                     links={l}
                     byId={byId}
                     on={on}
+                    departments={departments}
                     open={task.id === focus || undefined}
                     risen={risen.has(task.id)}
                   />
@@ -115,7 +118,7 @@ export function Board({ id, task: focus }: { id: number; task?: number }) {
           })}
         </div>
       ) : (
-        <GraphView tasks={tasks} links={l} byId={byId} on={on} />
+        <GraphView tasks={tasks} links={l} byId={byId} on={on} departments={departments} />
       )}
       <Lessons id={id} />
     </div>
@@ -214,6 +217,8 @@ export function TaskCard(props: {
   links: Links;
   byId: Map<number, Task>;
   on: Switches;
+  /** The project's departments, to name and colour the card's own. */
+  departments?: Department[];
   open?: boolean;
   risen?: boolean;
 }) {
@@ -263,7 +268,8 @@ export function TaskCard(props: {
   const paused = task.state === "todo" && task.paused_until && task.paused_until > Date.now();
   const hold = task.state === "todo" ? parseCap(task.pause_reason) : null;
   const limitUntil = task.pause_reason.startsWith("limit|") ? Number(task.pause_reason.split("|")[1]) : null;
-  const hue = deptHue(task.domain);
+  const dept = props.departments?.find((d) => d.key === task.department);
+  const hue = dept ? deptHue(dept) : null;
   const unreviewed = task.state === "done" && runs.some((r) => r.note === "skipped");
   const roles = new Map<string, { n: number; model: string; effort: string }>();
   for (const r of runs.filter((r) => r.note !== "skipped"))
@@ -278,7 +284,7 @@ export function TaskCard(props: {
     >
       <summary title={fmt("task.updated", { when: ago(task.updated_at) })}>
         <span className="task-top">
-          {hue !== null && <span className="dept">{deptName(task.domain)}</span>}
+          {dept && <span className="dept">{deptLabel(dept)}</span>}
           {task.size === "small" && <span className="chip">{t("task.small")}</span>}
           {unreviewed && (
             <span className="chip" title={t("task.unreviewedHint")}>
@@ -468,7 +474,13 @@ export function layout(tasks: Task[], waitsFor: Map<number, number[]>) {
   return { pos, width: Math.max(width, NODE_W), height: Math.max(height, NODE_H) };
 }
 
-function GraphView(props: { tasks: Task[]; links: Links; byId: Map<number, Task>; on: Switches }) {
+function GraphView(props: {
+  tasks: Task[];
+  links: Links;
+  byId: Map<number, Task>;
+  on: Switches;
+  departments?: Department[];
+}) {
   const { links: l, byId } = props;
   const tasks = props.tasks.filter((x) => x.state !== "cancelled");
   const [picked, setPicked] = useState<number | null>(null);
@@ -524,7 +536,8 @@ function GraphView(props: { tasks: Task[]; links: Links; byId: Map<number, Task>
             })}
             {tasks.map((x) => {
               const p = pos.get(x.id)!;
-              const hue = deptHue(x.domain);
+              const dept = props.departments?.find((d) => d.key === x.department);
+              const hue = dept ? deptHue(dept) : null;
               const role = x.state === "working" ? stageRole(x.stage) : null;
               return (
                 <g
@@ -542,7 +555,7 @@ function GraphView(props: { tasks: Task[]; links: Links; byId: Map<number, Task>
                   <rect width="5" height={NODE_H} rx="2" className="stripe" />
                   <text x="14" y="20" className="node-meta">
                     #{x.id}
-                    <tspan dx="8">{deptName(x.domain)}</tspan>
+                    <tspan dx="8">{deptLabel(dept)}</tspan>
                     {role && <tspan dx="8">{roleName(role)}</tspan>}
                   </text>
                   <text x="14" y="40" className="node-title">
@@ -557,7 +570,7 @@ function GraphView(props: { tasks: Task[]; links: Links; byId: Map<number, Task>
       </div>
       <aside className="graph-side">
         {chosen ? (
-          <TaskCard key={chosen.id} task={chosen} links={l} byId={byId} on={props.on} open />
+          <TaskCard key={chosen.id} task={chosen} links={l} byId={byId} on={props.on} departments={props.departments} open />
         ) : (
           <p className="hint">{t("board.pick")}</p>
         )}

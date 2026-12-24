@@ -17,3 +17,19 @@ export function Avatar({ role, size = 28, busy = false }: { role: Role; size?: n
     </span>
   );
 }
+
+/**
+ * A department head's face: their portrait when they have one, else their initial on a disc of the department's
+ * colour. Decorative: the head's name is always written next to it.
+ */
+export function Face({ head, portrait: picture, hue, size = 40 }: { head: string; portrait: string | null; hue: number; size?: number }) {
+  return (
+    <span
+      className={`avatar orgchart-face ${picture ? "face" : ""}`}
+      style={{ "--hue": hue, width: size, height: size, fontSize: size * 0.45 } as React.CSSProperties}
+      aria-hidden="true"
+    >
+      {picture ? <img src={`/guides/${picture}.jpg`} alt="" /> : head.trim().charAt(0).toUpperCase()}
+    </span>
+  );
+}

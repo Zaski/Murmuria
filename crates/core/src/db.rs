@@ -523,6 +523,82 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A database as it was before migration 0019: tasks with the old labels and stages switched off by settings.
+    #[tokio::test]
+    async fn migration_0019_maps_old_labels_and_turns_stage_switches_into_departments() {
+        let dir = temp_dir("migrate-0019");
+        let options = SqliteConnectOptions::new()
+            .filename(dir.join("old.db"))
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        for m in MIGRATOR.iter().filter(|m| m.version < 19) {
+            sqlx::raw_sql(m.sql.as_ref()).execute(&pool).await.unwrap();
+        }
+        sqlx::raw_sql(
+            "INSERT INTO projects(id, name, created_at, updated_at) VALUES (1, 'A', 0, 0), (2, 'B', 0, 0), (3, 'C', 0, 0);
+             INSERT INTO tasks(id, project_id, title, domain, created_at, updated_at, state_changed_at)
+               VALUES (1, 1, 'a', 'frontend', 0, 0, 0), (2, 1, 'b', 'data', 0, 0, 0), (3, 1, 'c', 'art', 0, 0, 0),
+                      (4, 1, 'd', 'direction', 0, 0, 0), (5, 1, 'e', 'marketing', 0, 0, 0), (6, 1, 'f', '', 0, 0, 0),
+                      (7, 1, 'g', 'architecture', 0, 0, 0), (8, 1, 'h', 'quality', 0, 0, 0);
+             INSERT INTO settings(project_id, key, value, updated_at) VALUES
+               (NULL, 'final_reviewer.enabled', 'false', 0),
+               (1, 'product_head.enabled', 'false', 0),
+               (2, 'final_reviewer.enabled', 'true', 0),
+               (3, 'coach.enabled', 'false', 0),
+               (NULL, 'architect.enabled', 'false', 0);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!("../migrations/0019_departments.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let departments: Vec<String> =
+            sqlx::query_scalar("SELECT department FROM tasks ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            departments,
+            [
+                "engineering",
+                "engineering",
+                "art",
+                "direction",
+                "",
+                "",
+                "engineering",
+                "quality"
+            ]
+        );
+        let off: Vec<(i64, String, String, i64)> = sqlx::query_as(
+            "SELECT a.project_id, d.key, a.changed_by, a.active FROM department_activations a
+             JOIN departments d ON d.id = a.department_id WHERE a.request = 0 ORDER BY a.project_id, d.key",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            off,
+            [
+                (1, "product".into(), "owner".into(), 0),
+                (1, "quality".into(), "owner".into(), 0),
+                (3, "improvement".into(), "owner".into(), 0),
+                (3, "quality".into(), "owner".into(), 0),
+            ],
+            "project 2 keeps the final review on with its own value"
+        );
+        let left: Vec<String> = sqlx::query_scalar("SELECT key FROM settings ORDER BY key")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, ["architect.enabled"]);
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn projects_are_created_listed_and_names_are_unique() {
         let (db, dir) = store("projects").await;

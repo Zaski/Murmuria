@@ -19,8 +19,11 @@ use tokio::sync::broadcast;
 
 use crate::caps;
 use crate::db::{CapStore, NewCap, NewProject, Project, ProjectStore, Window, now_ms};
+use crate::departments::{self, By, DepartmentStore};
+use crate::direction::{self, DirectionStore, Director};
 use crate::lead::{Lead, LeadError, LeadInput};
 use crate::pipeline::{self, Pipeline, PipelineStore};
+use crate::requests::{self, RequestStore};
 use crate::settings;
 use crate::usage::UsageTotals;
 use crate::work::{
@@ -32,11 +35,28 @@ use crate::work::{
 
 /// Everything a request handler can reach.
 pub trait Store:
-    ProjectStore + CapStore + WorkStore + PipelineStore + DecisionStore + DocStore
+    ProjectStore
+    + CapStore
+    + WorkStore
+    + PipelineStore
+    + DecisionStore
+    + DocStore
+    + DepartmentStore
+    + RequestStore
+    + DirectionStore
 {
 }
-impl<T: ProjectStore + CapStore + WorkStore + PipelineStore + DecisionStore + DocStore> Store
-    for T
+impl<
+    T: ProjectStore
+        + CapStore
+        + WorkStore
+        + PipelineStore
+        + DecisionStore
+        + DocStore
+        + DepartmentStore
+        + RequestStore
+        + DirectionStore,
+> Store for T
 {
 }
 
@@ -50,6 +70,10 @@ pub struct AppState<S> {
     pub pipeline: Pipeline,
     /// Limits the providers reported (record 0003): while one lasts, no agent of that provider starts.
     pub limits: crate::usage::Limits,
+    /// Project direction (Rumbo, the heads in council and the specialists); None leaves its jobs waiting.
+    pub director: Option<Arc<dyn Director>>,
+    /// Projects whose direction jobs are being worked on now.
+    pub directing: Arc<Mutex<HashSet<i64>>>,
 }
 
 impl<S> AppState<S> {
@@ -61,11 +85,18 @@ impl<S> AppState<S> {
             busy: Arc::default(),
             pipeline: Pipeline::idle(),
             limits: Arc::default(),
+            director: None,
+            directing: Arc::default(),
         }
     }
 
     pub fn with_pipeline(mut self, pipeline: Pipeline) -> Self {
         self.pipeline = pipeline;
+        self
+    }
+
+    pub fn with_director(mut self, director: Arc<dyn Director>) -> Self {
+        self.director = Some(director);
         self
     }
 
@@ -207,6 +238,32 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
             patch(patch_doc::<S>).delete(delete_doc::<S>),
         )
         .route("/api/projects/{id}/media", get(media::<S>))
+        .route("/api/projects/{id}/requests", get(list_requests::<S>))
+        .route(
+            "/api/projects/{id}/requests/{number}",
+            get(get_request::<S>),
+        )
+        .route(
+            "/api/projects/{id}/requests/{number}/plan",
+            get(get_plan::<S>),
+        )
+        .route(
+            "/api/projects/{id}/glossary",
+            get(list_glossary::<S>).post(add_term::<S>),
+        )
+        .route(
+            "/api/glossary/{id}",
+            patch(patch_term::<S>).delete(delete_term::<S>),
+        )
+        .route("/api/departments", get(house_departments::<S>))
+        .route(
+            "/api/projects/{id}/departments",
+            get(list_departments::<S>).post(add_department::<S>),
+        )
+        .route(
+            "/api/projects/{id}/departments/{key}",
+            axum::routing::put(switch_department::<S>).delete(delete_department::<S>),
+        )
         .route(
             "/api/settings",
             get(get_settings::<S>).put(put_setting::<S>),
@@ -860,6 +917,34 @@ fn day(ms: i64) -> String {
 }
 
 /// One answer of the lead. Err(Some(wait)) asks to try again later; Err(None) gives up until the next message.
+/// How many of the latest requests Trina reads, so she can refer to or amend them.
+const RECENT_REQUESTS: i64 = 8;
+
+/// The departments Trina is told about and may hint on a point: those working in the project. When none of them
+/// could take a hint (a database that cannot say, or only Customer service and Direction left), the house's stand in,
+/// so the hint list in her answer's shape is never empty.
+async fn lead_departments<S: Store>(store: &S, project: i64) -> Vec<(String, String)> {
+    let hintable = |list: &[departments::DepartmentView]| {
+        list.iter()
+            .any(|d| !requests::NOT_HINTED.contains(&d.key.as_str()))
+    };
+    let active: Vec<departments::DepartmentView> = store
+        .departments(project, None)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| d.active)
+        .collect();
+    let list = if hintable(&active) {
+        active
+    } else {
+        store.house_departments().await.unwrap_or_default()
+    };
+    list.iter()
+        .map(|d| (d.key.clone(), departments::prompt_line(d)))
+        .collect()
+}
+
 async fn lead_turn<S: Store>(
     st: &AppState<S>,
     project: i64,
@@ -868,7 +953,7 @@ async fn lead_turn<S: Store>(
     let Ok(Some(p)) = st.store.project(project).await else {
         return Err(None);
     };
-    let request = pending
+    let owner_words = pending
         .iter()
         .map(|m| m.body.as_str())
         .collect::<Vec<_>>()
@@ -881,27 +966,33 @@ async fn lead_turn<S: Store>(
         .await
         .unwrap_or_default();
     let decisions = st.store.decisions(project).await.unwrap_or_default();
-    let mut context = String::new();
+    // The owner's rules go to the lead in blocks of their own; the state is one entry per line, every text in it
+    // flattened to one line, so no entry can pose as another.
     let rules = crate::work::owner_rules(&st.store, project).await;
-    if !rules.is_empty() {
-        context.push_str("The owner's maxims and rules for this project (always keep to them):\n");
-        for r in &rules {
-            context.push_str(&format!("- {r}\n"));
-        }
-    }
+    let mut context = String::new();
     for t in tasks
         .iter()
         .filter(|t| t.state != "done" && t.state != "cancelled")
         .take(40)
     {
-        context.push_str(&format!("- task #{} [{}] {}\n", t.id, t.state, t.title));
+        context.push_str(&format!(
+            "- task #{} [{}] {}\n",
+            t.id,
+            t.state,
+            one_line(&t.title, COMMENT_CHARS)
+        ));
     }
     for b in backlog
         .iter()
         .filter(|b| ["proposed", "open", "planned"].contains(&b.state.as_str()))
         .take(30)
     {
-        context.push_str(&format!("- backlog [{} {}] {}\n", b.kind, b.state, b.title));
+        context.push_str(&format!(
+            "- backlog [{} {}] {}\n",
+            b.kind,
+            b.state,
+            one_line(&b.title, COMMENT_CHARS)
+        ));
         let mine: Vec<&BacklogComment> = comments.iter().filter(|c| c.backlog_id == b.id).collect();
         for c in &mine[mine.len().saturating_sub(COMMENTS_PER_ENTRY)..] {
             context.push_str(&format!(
@@ -922,10 +1013,20 @@ async fn lead_turn<S: Store>(
             d.round,
             d.group_title
                 .as_ref()
-                .map(|g| format!(" (group «{g}»)"))
+                .map(|g| format!(" (group «{}»)", one_line(g, COMMENT_CHARS)))
                 .unwrap_or_default(),
-            d.title
+            one_line(&d.title, COMMENT_CHARS)
         ));
+    }
+    // What Project direction made of the latest requests, so Trina can tell the owner where each one stands.
+    for line in st
+        .store
+        .plan_lines(project, RECENT_REQUESTS)
+        .await
+        .unwrap_or_default()
+    {
+        context.push_str(&one_line(&line, COMMENT_CHARS * 2));
+        context.push('\n');
     }
     if let Some(over) = crate::usage::check(st, project, now_ms()).await {
         // Say it once; the retries in between stay quiet. A raised cap is noticed within a minute.
@@ -967,17 +1068,32 @@ async fn lead_turn<S: Store>(
         .and_then(|e| e.value.as_str())
         .unwrap_or("auto")
         .to_owned();
+    let departments = lead_departments(&st.store, project).await;
+    let keys: Vec<String> = departments.iter().map(|(k, _)| k.clone()).collect();
+    let glossary = st
+        .store
+        .glossary_for(project, &owner_words)
+        .await
+        .unwrap_or_default();
     let input = LeadInput {
         project_id: project,
         project_name: p.name.clone(),
         folder: p.folder.clone(),
-        request: request.clone(),
+        owner_words: owner_words.clone(),
         context,
+        rules,
         session: st.store.lead_session(project).await.ok().flatten(),
         model: model.clone(),
         effort: effort.clone(),
         preferences: preferences(&all),
-        mode: mode.clone(),
+        mode,
+        departments,
+        glossary: glossary.terms.iter().map(requests::Term::line).collect(),
+        recent: st
+            .store
+            .recent_briefs(project, RECENT_REQUESTS)
+            .await
+            .unwrap_or_default(),
     };
     let (launched_model, launched_effort) = (model, effort);
     let started = now_ms();
@@ -1004,29 +1120,50 @@ async fn lead_turn<S: Store>(
             } else {
                 out.reply
             };
+            // The code checks Trina's request and what she learned against the owner's words before anything is
+            // kept: the receipt says what really is in them.
+            let request = out
+                .request
+                .as_ref()
+                .and_then(|r| requests::fit(r, &owner_words, &keys));
             let turn = LeadTurn {
                 project_id: project,
                 reply,
+                terms: requests::fit_terms(&out.glossary, &owner_words),
+                used_terms: if request.is_some() {
+                    glossary.used
+                } else {
+                    Vec::new()
+                },
                 request,
-                tasks: out.tasks,
+                owner_words,
                 backlog: out.backlog,
                 decisions: out.decisions,
                 session_id: out.session_id,
-                manual: mode == "manual",
             };
-            if st.store.record_lead_turn(turn).await.is_err() {
+            let Ok((_, handed)) = st.store.record_lead_turn(turn).await else {
                 let _ = st
                     .store
                     .add_message(project, "lead", "error", "lead_failed|database")
                     .await;
                 st.emit("messages", project, json!({}));
                 return Err(None);
-            }
+            };
             st.record_run(run).await;
-            for kind in ["messages", "tasks", "backlog", "decisions", "projects"] {
+            // The request goes to Project direction, stored with its job in the same transaction.
+            if handed.is_some() {
+                direction::spawn_direction(st.clone(), project);
+            }
+            for kind in [
+                "messages",
+                "requests",
+                "glossary",
+                "backlog",
+                "decisions",
+                "projects",
+            ] {
                 st.emit(kind, project, json!({}));
             }
-            st.pipeline.kick();
             Ok(())
         }
         Err(e) => {
@@ -1140,6 +1277,9 @@ async fn update_task<S: Store>(
     };
     // If an agent is on it, it stops now; the pipeline sees the new state and leaves it as it is.
     crate::claude::kill_one(&st.pipeline.procs, id);
+    if t.state == "cancelled" || t.state == "done" {
+        direction::after_task(&st, t.id).await;
+    }
     st.emit("tasks", t.project_id, json!({}));
     st.emit("projects", t.project_id, json!({}));
     st.pipeline.kick();
@@ -1376,7 +1516,7 @@ async fn not_now<S: Store>(
 }
 
 /// What the owner said on a decision besides choosing: the general comment, then each starred or noted option.
-fn owner_notes(d: &Decision) -> String {
+pub(crate) fn owner_notes(d: &Decision) -> String {
     let mut text = String::new();
     if !d.comment.trim().is_empty() {
         text.push_str(&format!("General: {}\n", d.comment.trim()));
@@ -1449,6 +1589,9 @@ async fn patch_project<S: Store>(
     must_exist(&st, id).await?;
     if let Some(on) = p.autorun {
         st.store.set_autorun(Some(id), on).await.map_err(database)?;
+        if on {
+            direction::spawn_direction(st.clone(), id);
+        }
     }
     if let Some(on) = p.archived {
         st.store.set_archived(id, on).await.map_err(database)?;
@@ -1788,6 +1931,8 @@ async fn choose<S: Store>(
         .map_err(database)?;
     if d.kind == crate::work::PARITY {
         // Gathered for the recovery plan: nobody is called for each answer.
+    } else if direction::owner_chose(&st, &d).await {
+        // Project direction's own: it goes ahead, stops or plans again; Trina is not called.
     } else if released.is_empty() {
         let label = d
             .options
@@ -1943,6 +2088,15 @@ async fn send_feedback<S: Store>(
             st.emit(kind, d.project_id, json!({}));
         }
         st.pipeline.kick();
+        let d = st
+            .store
+            .decision(id)
+            .await
+            .map_err(database)?
+            .ok_or_else(not_found)?;
+        return Ok(Json(d));
+    }
+    if direction::owner_feedback(&st, &d).await {
         let d = st
             .store
             .decision(id)
@@ -2118,6 +2272,256 @@ async fn media<S: Store>(
         .into_response())
 }
 
+// ---- Departments ----------------------------------------------------------------------------------------------
+
+/// The house's departments, as every project starts with them.
+async fn house_departments<S: Store>(
+    State(st): State<AppState<S>>,
+) -> Result<Json<Vec<departments::DepartmentView>>, Failure> {
+    Ok(Json(st.store.house_departments().await.map_err(database)?))
+}
+
+#[derive(Deserialize)]
+struct DepartmentsQuery {
+    request: Option<i64>,
+}
+
+/// Request R-n, when one is asked: n is 1 or more.
+fn request_ok(request: Option<i64>) -> Result<i64, Failure> {
+    match request {
+        None => Ok(0),
+        Some(n) if n >= 1 => Ok(n),
+        Some(_) => Err(fail(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "A request number starts at 1",
+            Some("request"),
+        )),
+    }
+}
+
+/// The project's departments with their state for the project, or for one request with `?request=n`.
+async fn list_departments<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Query(q): Query<DepartmentsQuery>,
+) -> Result<Json<Value>, Failure> {
+    must_exist(&st, id).await?;
+    let request = request_ok(q.request)?;
+    let all = st
+        .store
+        .departments(id, Some(request))
+        .await
+        .map_err(database)?;
+    let exposed = st.store.project_exposed(id).await.map_err(database)?;
+    Ok(Json(
+        json!({"exposed": exposed, "request": request, "departments": all}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct DepartmentSwitch {
+    /// On, off, or null to clear the owner's choice and leave it to Rumbo or the default.
+    active: Option<bool>,
+    #[serde(default)]
+    request: Option<i64>,
+}
+
+/// The owner switches a department on or off. The API always records the owner: only the core itself records
+/// Rumbo's choices, so nothing that reaches the API can pass its choice off as the owner's or Rumbo's.
+async fn switch_department<S: Store>(
+    State(st): State<AppState<S>>,
+    Path((id, key)): Path<(i64, String)>,
+    Json(b): Json<DepartmentSwitch>,
+) -> Result<Json<departments::DepartmentView>, Failure> {
+    must_exist(&st, id).await?;
+    let request = request_ok(b.request)?;
+    let view = st
+        .store
+        .set_activation(id, request, &key, b.active, By::Owner)
+        .await
+        .map_err(|e| match e {
+            departments::ActivationError::NotFound => not_found(),
+            departments::ActivationError::Locked => fail(
+                StatusCode::CONFLICT,
+                "locked",
+                "This department always works in this project",
+                None,
+            ),
+            departments::ActivationError::Db(e) => database(e),
+        })?;
+    st.emit("departments", id, json!({}));
+    if request >= 1 {
+        direction::owner_team(&st, id, request, &key, b.active).await;
+    }
+    Ok(Json(view))
+}
+
+async fn add_department<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(d): Json<departments::NewDepartment>,
+) -> Result<(StatusCode, Json<departments::DepartmentView>), Failure> {
+    must_exist(&st, id).await?;
+    let view = st.store.add_department(id, d).await.map_err(|e| match e {
+        departments::AddError::Invalid(field) => fail(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            match field {
+                "name" => "Give the department a name of up to 60 characters",
+                "head" => "Give the department's head a name of up to 60 characters",
+                "area" => "The area is coordinate, create, care or operate",
+                _ => "Each specialty has a name of up to 60 characters and is a starling or a song",
+            },
+            Some(field),
+        ),
+        departments::AddError::Exists => fail(
+            StatusCode::CONFLICT,
+            "exists",
+            "The project already has a department with that name",
+            Some("name"),
+        ),
+        departments::AddError::Db(e) => database(e),
+    })?;
+    st.emit("departments", id, json!({}));
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// Remove one of the project's own departments; the house's can only be switched off.
+async fn delete_department<S: Store>(
+    State(st): State<AppState<S>>,
+    Path((id, key)): Path<(i64, String)>,
+) -> Result<StatusCode, Failure> {
+    must_exist(&st, id).await?;
+    st.store
+        .delete_department(id, &key)
+        .await
+        .map_err(|e| match e {
+            departments::DeleteError::NotFound => not_found(),
+            departments::DeleteError::House => fail(
+                StatusCode::CONFLICT,
+                "house",
+                "The house's departments can be switched off, not removed",
+                None,
+            ),
+            departments::DeleteError::Db(e) => database(e),
+        })?;
+    st.emit("departments", id, json!({}));
+    st.emit("tasks", id, json!({}));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- Requests and the glossary --------------------------------------------------------------------------------
+
+/// The project's requests, R-1 first, each with its receipt's counts.
+async fn list_requests<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<requests::RequestSummary>>, Failure> {
+    must_exist(&st, id).await?;
+    Ok(Json(st.store.requests(id).await.map_err(database)?))
+}
+
+/// One request with its points, the owner's words each one came from, the brief and the glossary it was read with.
+async fn get_request<S: Store>(
+    State(st): State<AppState<S>>,
+    Path((id, number)): Path<(i64, i64)>,
+) -> Result<Json<requests::RequestView>, Failure> {
+    must_exist(&st, id).await?;
+    let r = st
+        .store
+        .request(id, number)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    Ok(Json(r))
+}
+
+/// What Project direction made of R-n: its state (planning, replanning, kickoff, filed, done, dropped or fallback)
+/// and its latest plan, null while the first is being made.
+async fn get_plan<S: Store>(
+    State(st): State<AppState<S>>,
+    Path((id, number)): Path<(i64, i64)>,
+) -> Result<Json<Value>, Failure> {
+    must_exist(&st, id).await?;
+    let r = st
+        .store
+        .request(id, number)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    let plan = st.store.plan_view(id, number).await.map_err(database)?;
+    Ok(Json(json!({"state": r.summary.state, "plan": plan})))
+}
+
+async fn list_glossary<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<requests::Term>>, Failure> {
+    must_exist(&st, id).await?;
+    Ok(Json(st.store.glossary(id).await.map_err(database)?))
+}
+
+fn term_failure(e: requests::TermError) -> Failure {
+    match e {
+        requests::TermError::Invalid("term") => {
+            invalid("term", "Write the word, up to 80 characters")
+        }
+        requests::TermError::Invalid(_) => {
+            invalid("meaning", "Write what it means, up to 300 characters")
+        }
+        requests::TermError::Exists => fail(
+            StatusCode::CONFLICT,
+            "exists",
+            "That word is already in the glossary",
+            Some("term"),
+        ),
+        requests::TermError::Db(e) => database(e),
+    }
+}
+
+/// The owner adds one of their words to the glossary.
+async fn add_term<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(t): Json<requests::NewTerm>,
+) -> Result<(StatusCode, Json<requests::Term>), Failure> {
+    must_exist(&st, id).await?;
+    let t = st.store.add_term(id, t).await.map_err(term_failure)?;
+    st.emit("glossary", id, json!({}));
+    Ok((StatusCode::CREATED, Json(t)))
+}
+
+/// The owner fixes an entry; from then on it is theirs and Trina never changes it.
+async fn patch_term<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(p): Json<requests::TermPatch>,
+) -> Result<Json<requests::Term>, Failure> {
+    let t = st
+        .store
+        .edit_term(id, p)
+        .await
+        .map_err(term_failure)?
+        .ok_or_else(not_found)?;
+    st.emit("glossary", t.project_id, json!({}));
+    Ok(Json(t))
+}
+
+async fn delete_term<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, Failure> {
+    let project = st
+        .store
+        .delete_term(id)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    st.emit("glossary", project, json!({}));
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ---- Settings -------------------------------------------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -2201,20 +2605,32 @@ mod tests {
         }
     }
 
-    /// A lead that answers every request with one task and one backlog entry, and echoes its preferences.
+    /// A request with one point that quotes the owner's whole message.
+    fn quoting(words: &str) -> requests::NewRequest {
+        requests::NewRequest {
+            title: "Do it".into(),
+            owner_title: "Hazlo".into(),
+            language: "es".into(),
+            points: vec![requests::NewPoint {
+                kind: "must".into(),
+                text: "Do what the owner says".into(),
+                owner_text: words.into(),
+                quotes: vec![words.into()],
+                departments: vec!["engineering".into()],
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// A lead that turns every message into a request quoting it, adds one backlog entry, and echoes its
+    /// preferences.
     struct Scripted;
     impl Lead for Scripted {
         fn answer(&self, input: LeadInput) -> LeadFuture<'_> {
             Box::pin(async move {
                 Ok(LeadOutput {
-                    reply: format!("Recibido: {} ({})", input.request, input.preferences),
-                    tasks: vec![NewTask {
-                        title: "Do it".into(),
-                        objective: input.request.clone(),
-                        size: "normal".into(),
-                        done_when: "Done".into(),
-                        ..Default::default()
-                    }],
+                    reply: format!("Recibido: {} ({})", input.owner_words, input.preferences),
+                    request: Some(quoting(&input.owner_words)),
                     backlog: vec![NewBacklog {
                         kind: "improvement".into(),
                         title: "Later".into(),
@@ -2256,28 +2672,13 @@ mod tests {
         }
     }
 
-    /// A lead that plans two tasks, the second after the first, and asks one decision.
+    /// A lead that asks one decision.
     struct Planner;
     impl Lead for Planner {
         fn answer(&self, _input: LeadInput) -> LeadFuture<'_> {
             Box::pin(async move {
                 Ok(LeadOutput {
                     reply: "Hecho".into(),
-                    tasks: vec![
-                        NewTask {
-                            title: "First".into(),
-                            size: "normal".into(),
-                            department: "frontend".into(),
-                            ..Default::default()
-                        },
-                        NewTask {
-                            title: "Second".into(),
-                            size: "normal".into(),
-                            department: "nowhere".into(),
-                            after_new: vec![1],
-                            ..Default::default()
-                        },
-                    ],
                     decisions: vec![NewDecision {
                         title: "Colour".into(),
                         kind: "design".into(),
@@ -2312,16 +2713,16 @@ mod tests {
         )
         .await;
         let pid = p["id"].as_i64().unwrap();
-        db.record_lead_turn(LeadTurn {
-            project_id: pid,
-            reply: "Vale".into(),
-            tasks: vec![crate::work::NewTask {
+        db.file_tasks(
+            pid,
+            "",
+            &[crate::work::NewTask {
                 title: "Logo".into(),
                 objective: "Draw the logo".into(),
                 ..Default::default()
             }],
-            ..Default::default()
-        })
+            false,
+        )
         .await
         .unwrap();
         let task = db.tasks(pid).await.unwrap().remove(0);
@@ -2613,7 +3014,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_lead_files_departments_dependencies_and_decisions_and_manual_tasks_wait() {
+    async fn decisions_show_in_the_chat_and_manual_tasks_wait_for_the_go_ahead() {
         let (db, dir) = store("api-lead-plan").await;
         let app = router(AppState::new(db.clone(), Arc::new(Planner)));
         let (_, p) = call(
@@ -2646,11 +3047,39 @@ mod tests {
                 .starts_with("decision|"),
             "the decision shows in the chat"
         );
+        assert!(
+            db.tasks(id).await.unwrap().is_empty(),
+            "Trina files no task"
+        );
+        // Tasks filed in manual mode wait for the owner.
+        db.file_tasks(
+            id,
+            "Planea",
+            &[
+                NewTask {
+                    title: "First".into(),
+                    size: "normal".into(),
+                    department: "engineering".into(),
+                    ..Default::default()
+                },
+                NewTask {
+                    title: "Second".into(),
+                    size: "normal".into(),
+                    department: "frontend".into(),
+                    after_new: vec![1],
+                    ..Default::default()
+                },
+            ],
+            true,
+        )
+        .await
+        .unwrap();
         let tasks = db.tasks(id).await.unwrap();
         assert_eq!(tasks.len(), 2);
         assert_eq!(
-            (tasks[0].domain.as_str(), tasks[1].domain.as_str()),
-            ("frontend", "")
+            (tasks[0].department.as_str(), tasks[1].department.as_str()),
+            ("engineering", ""),
+            "an old label is no department"
         );
         assert!(
             tasks
@@ -2717,9 +3146,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_message_gets_the_leads_answer_with_its_tasks_and_backlog() {
+    async fn a_message_gets_trinas_answer_with_its_request_and_backlog_and_no_task() {
         let (db, dir) = store("api-lead").await;
-        let app = router(AppState::new(db, Arc::new(Scripted)));
+        let app = router(AppState::new(db.clone(), Arc::new(Scripted)));
         let (_, p) = call(
             &app,
             "POST",
@@ -2752,7 +3181,29 @@ mod tests {
         assert!(reply.starts_with("Recibido: Haz el login"));
         assert!(reply.contains("crystal > the project's own stack > python > go"));
         let (_, tasks) = call(&app, "GET", &format!("/api/projects/{id}/tasks"), None).await;
-        assert_eq!(tasks[0]["request"], "Haz el login");
+        assert_eq!(tasks, json!([]), "Trina files no task");
+        let (_, requests) = call(&app, "GET", &format!("/api/projects/{id}/requests"), None).await;
+        assert_eq!(requests[0]["code"], "R-1");
+        assert_eq!(requests[0]["message_id"], m["messages"][1]["id"]);
+        assert_eq!(
+            (requests[0]["points"].clone(), requests[0]["linked"].clone()),
+            (json!(1), json!(1))
+        );
+        let (_, r) = call(&app, "GET", &format!("/api/projects/{id}/requests/1"), None).await;
+        assert_eq!(r["original"], "Haz el login");
+        assert_eq!(
+            (r["points"].clone(), r["linked"].clone()),
+            (json!(1), json!(1))
+        );
+        assert_eq!(r["items"][0]["code"], "R1.1");
+        assert_eq!(r["items"][0]["sources"][0]["text"], "Haz el login");
+        assert_eq!(r["items"][0]["departments"], json!(["engineering"]));
+        assert!(
+            r["brief"]
+                .as_str()
+                .unwrap()
+                .starts_with("REQUEST R-1  Do it\n")
+        );
         let (_, backlog) = call(&app, "GET", &format!("/api/projects/{id}/backlog"), None).await;
         assert_eq!(
             (backlog[0]["author"].clone(), backlog[0]["state"].clone()),
@@ -2761,8 +3212,22 @@ mod tests {
         let (_, list) = call(&app, "GET", "/api/projects", None).await;
         assert_eq!(
             (list[0]["todo"].clone(), list[0]["open_backlog"].clone()),
-            (json!(1), json!(1))
+            (json!(0), json!(1))
         );
+        // Tasks come from elsewhere now; the task controls still hold.
+        let pid = id.as_i64().unwrap();
+        db.file_tasks(
+            pid,
+            "Haz el login",
+            &[NewTask {
+                title: "Login".into(),
+                ..Default::default()
+            }],
+            false,
+        )
+        .await
+        .unwrap();
+        let (_, tasks) = call(&app, "GET", &format!("/api/projects/{id}/tasks"), None).await;
         let task = &tasks[0]["id"];
         assert_eq!(
             call(
@@ -3291,6 +3756,432 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn departments_are_listed_switched_by_the_owner_and_added_by_projects() {
+        let (db, dir) = store("api-departments").await;
+        let st = AppState::new(db.clone(), Arc::new(Silent));
+        let mut rx = st.events.subscribe();
+        let app = router(st);
+        let (_, house) = call(&app, "GET", "/api/departments", None).await;
+        assert_eq!(house.as_array().unwrap().len(), 16);
+        assert_eq!(house[6]["head"], "Paleta");
+        let (_, p) = call(&app, "POST", "/api/projects", Some(json!({"name": "Web"}))).await;
+        let id = p["id"].as_i64().unwrap();
+        let base = format!("/api/projects/{id}/departments");
+        let (status, list) = call(&app, "GET", &base, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (&list["exposed"], &list["request"]),
+            (&json!(false), &json!(0))
+        );
+        assert_eq!(list["departments"].as_array().unwrap().len(), 16);
+        // The owner switches Quality off: recorded as the owner's, and the interfaces hear of it.
+        let (status, v) = call(
+            &app,
+            "PUT",
+            &format!("{base}/quality"),
+            Some(json!({"active": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (&v["active"], &v["source"], &v["owner"]),
+            (&json!(false), &json!("owner"), &json!(false))
+        );
+        let mut kinds = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            kinds.push((
+                e["kind"].as_str().unwrap_or("").to_owned(),
+                e["project_id"].clone(),
+            ));
+        }
+        assert!(kinds.contains(&("departments".into(), json!(id))));
+        assert!(!db.department_active(id, "quality").await.unwrap());
+        let who: String = sqlx::query_scalar(
+            "SELECT changed_by FROM department_activations WHERE project_id = ?",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(who, "owner");
+        // Per request, and the request number must be real.
+        let (_, r) = call(
+            &app,
+            "PUT",
+            &format!("{base}/art"),
+            Some(json!({"active": true, "request": 4})),
+        )
+        .await;
+        assert_eq!(r["active"], true);
+        let (_, r4) = call(&app, "GET", &format!("{base}?request=4"), None).await;
+        let art = r4["departments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["key"] == "art")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            (&art["active"], &art["source"]),
+            (&json!(true), &json!("owner"))
+        );
+        let (status, _) = call(&app, "GET", &format!("{base}?request=0"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Locked and unknown departments.
+        let (status, e) = call(
+            &app,
+            "PUT",
+            &format!("{base}/direction"),
+            Some(json!({"active": false})),
+        )
+        .await;
+        assert_eq!(
+            (status, &e["code"]),
+            (StatusCode::CONFLICT, &json!("locked"))
+        );
+        let (status, _) = call(
+            &app,
+            "PUT",
+            &format!("{base}/sales"),
+            Some(json!({"active": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // A department of the project's own.
+        let (status, v) = call(
+            &app,
+            "POST",
+            &base,
+            Some(json!({"name": "Ventas", "head": "Cobre", "area": "operate",
+                        "specialties": [{"name": "Ofertas", "kind": "song"}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(
+            (&v["key"], &v["custom"], &v["specialties"][0]["kind"]),
+            (&json!("ventas"), &json!(true), &json!("song"))
+        );
+        let (status, e) = call(
+            &app,
+            "POST",
+            &base,
+            Some(json!({"name": "Ventas", "head": "X"})),
+        )
+        .await;
+        assert_eq!(
+            (status, &e["code"]),
+            (StatusCode::CONFLICT, &json!("exists"))
+        );
+        let (status, e) = call(
+            &app,
+            "POST",
+            &base,
+            Some(json!({"name": "Legal", "head": " "})),
+        )
+        .await;
+        assert_eq!(
+            (status, &e["code"], &e["field"]),
+            (StatusCode::BAD_REQUEST, &json!("invalid"), &json!("head"))
+        );
+        // Removing: the house's stay, the project's own go.
+        let (status, e) = call(&app, "DELETE", &format!("{base}/art"), None).await;
+        assert_eq!(
+            (status, &e["code"]),
+            (StatusCode::CONFLICT, &json!("house"))
+        );
+        let (status, _) = call(&app, "DELETE", &format!("{base}/ventas"), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&app, "GET", "/api/projects/9999/departments", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A lead that records which departments it was offered and hints the given ones on its one point.
+    struct Offered(Arc<Mutex<Vec<String>>>, &'static [&'static str]);
+    impl Lead for Offered {
+        fn answer(&self, input: LeadInput) -> LeadFuture<'_> {
+            if let Ok(mut seen) = self.0.lock() {
+                *seen = input.departments.iter().map(|(k, _)| k.clone()).collect();
+            }
+            let mut request = quoting(&input.owner_words);
+            request.points[0].departments = self.1.iter().map(|d| d.to_string()).collect();
+            Box::pin(async move {
+                Ok(LeadOutput {
+                    reply: "Vale".into(),
+                    request: Some(request),
+                    model: "test".into(),
+                    ..LeadOutput::default()
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_lead_is_offered_only_the_departments_working_in_the_project() {
+        let (db, dir) = store("api-lead-departments").await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let app = router(AppState::new(
+            db.clone(),
+            Arc::new(Offered(
+                seen.clone(),
+                &["art", "quality", "service", "legal"],
+            )),
+        ));
+        let (_, p) = call(&app, "POST", "/api/projects", Some(json!({"name": "Shop"}))).await;
+        let id = p["id"].as_i64().unwrap();
+        call(
+            &app,
+            "PUT",
+            &format!("/api/projects/{id}/departments/quality"),
+            Some(json!({"active": false})),
+        )
+        .await;
+        call(
+            &app,
+            "POST",
+            &format!("/api/projects/{id}/messages"),
+            Some(json!({"text": "Una portada"})),
+        )
+        .await;
+        settle(&app, &p["id"], 2).await;
+        let offered = seen.lock().unwrap().clone();
+        assert_eq!(offered.len(), 15);
+        assert!(offered.contains(&"art".to_owned()) && !offered.contains(&"quality".to_owned()));
+        assert!(db.tasks(id).await.unwrap().is_empty());
+        // Only a working department stays as a hint: not one switched off, unknown, or Customer service.
+        let r = db.request(id, 1).await.unwrap().unwrap();
+        assert_eq!(r.points[0].departments, ["art"]);
+
+        // With every department that could take a hint switched off, the house's stand in.
+        for d in db.house_departments().await.unwrap() {
+            let _ = db
+                .set_activation(id, 0, &d.key, Some(false), By::Owner)
+                .await;
+        }
+        call(
+            &app,
+            "POST",
+            &format!("/api/projects/{id}/messages"),
+            Some(json!({"text": "Otra portada"})),
+        )
+        .await;
+        settle(&app, &p["id"], 4).await;
+        assert_eq!(seen.lock().unwrap().len(), 16);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A lead that writes a request quoting the owner and one words it never got, learns «la tienda» when the
+    /// owner says it, and keeps the glossary each turn was given.
+    struct Interpreter(Arc<Mutex<Vec<Vec<String>>>>);
+    impl Lead for Interpreter {
+        fn answer(&self, input: LeadInput) -> LeadFuture<'_> {
+            if let Ok(mut seen) = self.0.lock() {
+                seen.push(input.glossary.clone());
+            }
+            let mut request = quoting(&input.owner_words);
+            request.points.push(requests::NewPoint {
+                kind: "should".into(),
+                text: "Make it fast".into(),
+                owner_text: "Que vaya rápido".into(),
+                quotes: vec!["que vaya rapidísimo".into()],
+                departments: vec![],
+            });
+            let glossary = if input.owner_words.contains("la tienda") {
+                vec![
+                    requests::NewTerm {
+                        term: "la tienda".into(),
+                        meaning: "la tienda online de la panadería".into(),
+                    },
+                    requests::NewTerm {
+                        term: "el blog".into(),
+                        meaning: "never said".into(),
+                    },
+                ]
+            } else {
+                vec![]
+            };
+            Box::pin(async move {
+                Ok(LeadOutput {
+                    reply: "Apuntado".into(),
+                    request: Some(request),
+                    glossary,
+                    model: "test".into(),
+                    ..LeadOutput::default()
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_becomes_a_checked_request_and_what_trina_learns_reads_the_next_one() {
+        let (db, dir) = store("api-requests").await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let app = router(AppState::new(
+            db.clone(),
+            Arc::new(Interpreter(seen.clone())),
+        ));
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Panadería"})),
+        )
+        .await;
+        let id = p["id"].as_i64().unwrap();
+        let (_, other) = call(&app, "POST", "/api/projects", Some(json!({"name": "Otro"}))).await;
+        let other = other["id"].as_i64().unwrap();
+        call(
+            &app,
+            "POST",
+            &format!("/api/projects/{id}/messages"),
+            Some(json!({"text": "Quiero la tienda con tartas"})),
+        )
+        .await;
+        let m = settle(&app, &p["id"], 2).await;
+        let (_, list) = call(&app, "GET", &format!("/api/projects/{id}/requests"), None).await;
+        assert_eq!(list[0]["code"], "R-1");
+        assert_eq!(list[0]["message_id"], m["messages"][1]["id"]);
+        // The quote that was never written is not linked: 1 of 2.
+        assert_eq!(
+            (list[0]["points"].clone(), list[0]["linked"].clone()),
+            (json!(2), json!(1))
+        );
+        let (_, r1) = call(&app, "GET", &format!("/api/projects/{id}/requests/1"), None).await;
+        assert_eq!(r1["items"][1]["linked"], false);
+        assert_eq!(r1["items"][1]["sources"][0]["found"], false);
+        assert!(db.tasks(id).await.unwrap().is_empty(), "no task is filed");
+        // Only the term the owner wrote is learned.
+        let (_, g) = call(&app, "GET", &format!("/api/projects/{id}/glossary"), None).await;
+        assert_eq!(g.as_array().unwrap().len(), 1);
+        assert_eq!(
+            (
+                g[0]["term"].clone(),
+                g[0]["learned_in"].clone(),
+                g[0]["written_by"].clone()
+            ),
+            (json!("la tienda"), json!(1), json!("trina"))
+        );
+
+        // The next turn reads the glossary, and R-2 records the entry it used.
+        call(
+            &app,
+            "POST",
+            &format!("/api/projects/{id}/messages"),
+            Some(json!({"text": "Pon ofertas en La Tienda"})),
+        )
+        .await;
+        settle(&app, &p["id"], 4).await;
+        let given = seen.lock().unwrap().clone();
+        assert_eq!(given[0], Vec::<String>::new());
+        assert_eq!(given[1], ["la tienda: la tienda online de la panadería"]);
+        let (_, r2) = call(&app, "GET", &format!("/api/projects/{id}/requests/2"), None).await;
+        assert_eq!(r2["code"], "R-2");
+        assert_eq!(
+            r2["terms"],
+            json!([{"term": "la tienda", "meaning": "la tienda online de la panadería"}])
+        );
+        let (_, g) = call(&app, "GET", &format!("/api/projects/{id}/glossary"), None).await;
+        assert_eq!(g[0]["uses"], 1);
+
+        // Another project's request is not there.
+        let (status, _) = call(
+            &app,
+            "GET",
+            &format!("/api/projects/{other}/requests/1"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(&app, "GET", "/api/projects/9999/requests", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_owner_adds_fixes_and_removes_glossary_entries() {
+        let (db, dir) = store("api-glossary").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha"})),
+        )
+        .await;
+        let id = p["id"].as_i64().unwrap();
+        let base = format!("/api/projects/{id}/glossary");
+        let (status, t) = call(
+            &app,
+            "POST",
+            &base,
+            Some(json!({"term": "lo de mi madre", "meaning": "el panel de administración"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(t["written_by"], "owner");
+        let (status, e) = call(
+            &app,
+            "POST",
+            &base,
+            Some(json!({"term": "Lo de mi MADRE", "meaning": "otra"})),
+        )
+        .await;
+        assert_eq!(
+            (status, &e["code"]),
+            (StatusCode::CONFLICT, &json!("exists"))
+        );
+        let (status, e) = call(
+            &app,
+            "POST",
+            &base,
+            Some(json!({"term": " ", "meaning": "x"})),
+        )
+        .await;
+        assert_eq!(
+            (status, &e["field"]),
+            (StatusCode::UNPROCESSABLE_ENTITY, &json!("term"))
+        );
+        let (status, e) = call(
+            &app,
+            "POST",
+            &base,
+            Some(json!({"term": "x", "meaning": ""})),
+        )
+        .await;
+        assert_eq!(
+            (status, &e["field"]),
+            (StatusCode::UNPROCESSABLE_ENTITY, &json!("meaning"))
+        );
+        let tid = &t["id"];
+        let (status, t) = call(
+            &app,
+            "PATCH",
+            &format!("/api/glossary/{tid}"),
+            Some(json!({"meaning": "la administración de la tienda"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(t["meaning"], "la administración de la tienda");
+        let (_, list) = call(&app, "GET", &base, None).await;
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        let (status, _) = call(
+            &app,
+            "PATCH",
+            "/api/glossary/9999",
+            Some(json!({"meaning": "x"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(&app, "DELETE", &format!("/api/glossary/{tid}"), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&app, "DELETE", &format!("/api/glossary/{tid}"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(&app, "GET", "/api/projects/9999/glossary", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     async fn call(
         app: &Router,
         method: &str,
@@ -3318,16 +4209,16 @@ mod tests {
         let name = format!("Project {}", db.project_summaries().await.unwrap().len());
         let (_, p) = call(app, "POST", "/api/projects", Some(json!({"name": name}))).await;
         let pid = p["id"].as_i64().unwrap();
-        db.record_lead_turn(LeadTurn {
-            project_id: pid,
-            reply: "Vale".into(),
-            tasks: vec![NewTask {
+        db.file_tasks(
+            pid,
+            "",
+            &[NewTask {
                 title: "Logo".into(),
                 objective: "Draw the logo".into(),
                 ..Default::default()
             }],
-            ..Default::default()
-        })
+            false,
+        )
         .await
         .unwrap();
         let t = db.tasks(pid).await.unwrap().remove(0);
@@ -3951,16 +4842,16 @@ mod tests {
         )
         .await;
         let pid = p["id"].as_i64().unwrap();
-        db.record_lead_turn(LeadTurn {
-            project_id: pid,
-            reply: "Vale".into(),
-            tasks: vec![crate::work::NewTask {
+        db.file_tasks(
+            pid,
+            "",
+            &[crate::work::NewTask {
                 title: "Precios".into(),
                 objective: "Mostrar precios".into(),
                 ..Default::default()
             }],
-            ..Default::default()
-        })
+            false,
+        )
         .await
         .unwrap();
         let task = db.tasks(pid).await.unwrap().remove(0);
@@ -4221,21 +5112,15 @@ mod tests {
     async fn usage_project(db: &crate::db::Sqlite, app: &Router, name: &str) -> (i64, Vec<Task>) {
         let (_, p) = call(app, "POST", "/api/projects", Some(json!({"name": name}))).await;
         let pid = p["id"].as_i64().unwrap();
-        db.record_lead_turn(LeadTurn {
-            project_id: pid,
-            reply: "Vale".into(),
-            tasks: ["Logo", "Site", "Idle"]
-                .into_iter()
-                .map(|t| NewTask {
-                    title: t.into(),
-                    objective: t.into(),
-                    ..Default::default()
-                })
-                .collect(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+        let tasks: Vec<NewTask> = ["Logo", "Site", "Idle"]
+            .into_iter()
+            .map(|t| NewTask {
+                title: t.into(),
+                objective: t.into(),
+                ..Default::default()
+            })
+            .collect();
+        db.file_tasks(pid, "", &tasks, false).await.unwrap();
         (pid, db.tasks(pid).await.unwrap())
     }
 

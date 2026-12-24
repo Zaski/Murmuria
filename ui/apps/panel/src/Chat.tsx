@@ -8,6 +8,7 @@ import { at, fmt, stamp, t, tx } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { ROLES, type Role, roleName } from "./people";
 import { Prose } from "./prose";
+import { ReplyReceipt } from "./Receipt";
 
 /** What a message of Trina's is, by its look: talk, a finished job, a question, a problem or a notice. */
 export type Tone = "talk" | "done" | "ask" | "problem" | "info";
@@ -17,16 +18,22 @@ export function tone(m: Pick<Message, "author" | "kind" | "body">): Tone {
   if (m.author === "user" || m.kind === "text") return "talk";
   const code = m.body.split("|")[0];
   if (code === "task_done" || code === "answered") return "done";
-  if (code === "task_waiting" || code === "decision" || code === "question" || code === "shared_left") return "ask";
-  if (m.kind === "error" || ["task_blocked", "lead_failed", "lead_not_installed"].includes(code)) return "problem";
+  if (["task_waiting", "decision", "question", "shared_left", "kickoff", "budget_warn"].includes(code)) return "ask";
+  if (m.kind === "error" || ["task_blocked", "lead_failed", "lead_not_installed", "direction_failed", "budget_over"].includes(code))
+    return "problem";
   return "info";
 }
 
 const provider = "Claude";
 
 /** A notice as words. Limits carry when they lift: `limit|<ms>|<what the provider said>`. */
-function noticeText(m: Message): string {
+export function noticeText(m: Pick<Message, "body">): string {
   const [code, ...rest] = m.body.split("|");
+  // Project direction's: `kickoff|n|decision|title`, `budget_warn|n|decision|pct|title`, `replanned|n|version|title`,
+  // `direction_failed|n|title` and `budget_over|n|title`.
+  if (code === "kickoff" || code === "replanned") return fmt(`notice.${code}`, { title: rest.slice(2).join("|") });
+  if (code === "budget_warn") return fmt("notice.budget_warn", { pct: rest[2] ?? "", title: rest.slice(3).join("|") });
+  if (code === "direction_failed" || code === "budget_over") return fmt(`notice.${code}`, { title: rest.slice(1).join("|") });
   if (code === "task_done") {
     const [id, title, branch] = rest;
     return branch ? fmt("notice.task_done", { id, title, branch }) : fmt("notice.task_done_here", { id, title });
@@ -67,6 +74,14 @@ function noticeText(m: Message): string {
 export function waitingDecision(body: string): number | null {
   const id = Number(body.split("|")[3]);
   return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+/** The request whose plan a notice of Project direction's points at, if any. */
+export function noticePlan(body: string): number | null {
+  const [code, n] = body.split("|");
+  if (!["kickoff", "budget_warn", "replanned", "direction_failed", "budget_over"].includes(code)) return null;
+  const number = Number(n);
+  return Number.isInteger(number) && number > 0 ? number : null;
 }
 
 /** The decision a notice points at, if any. */
@@ -268,6 +283,7 @@ function ChatMessage({ m, project, times = 1, first }: { m: Message; project: nu
         <div className="bubble">
           {first && <span className="who">Trina</span>}
           <Prose text={m.body} />
+          <ReplyReceipt project={project} message={m.id} />
         </div>
       </div>
     );
@@ -282,6 +298,7 @@ function Notice({ m, project, times, when }: { m: Message; project: number; time
   const who = code === "question" ? rest[2] : code === "report" ? rest[1] : "";
   const asker = who in ROLES ? (who as Role) : null;
   const decision = noticeDecision(code, rest, m.body);
+  const plan = noticePlan(m.body);
   return (
     <div className={`event tone-${k}`} title={code === "task_done" && rest[2] ? `${when}\n${rest[2]}` : when}>
       {asker ? (
@@ -312,6 +329,15 @@ function Notice({ m, project, times, when }: { m: Message; project: number; time
             params={{ projectId: String(project), docId: code === "report" ? rest[0] : rest[1] }}
           >
             {code === "report" ? t("notice.readReport") : t("notice.seeChanges")} <Icon name="arrow" size={15} />
+          </Link>
+        )}
+        {plan !== null && (
+          <Link
+            className={code === "kickoff" || code === "budget_warn" ? "button small" : "link-btn"}
+            to="/p/$projectId/requests/$number"
+            params={{ projectId: String(project), number: String(plan) }}
+          >
+            {code === "kickoff" || code === "budget_warn" ? t("notice.decideKickoff") : t("notice.seePlan")} <Icon name="arrow" size={15} />
           </Link>
         )}
         {code === "task_waiting" && decision === null && (

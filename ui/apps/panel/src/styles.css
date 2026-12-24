@@ -741,6 +741,67 @@
   .only-narrow { display: none; }
   .only-wide { display: inline-flex; }
 
+  /* ---- Team: the org chart -------------------------------------------------------------------------------- */
+  .orgchart { display: grid; gap: 1rem; align-content: start; }
+  .orgchart-head { display: flex; gap: 0.8rem 1.2rem; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+  .orgchart-head .hint { margin: 0; max-width: 72ch; }
+  .orgchart-head button { display: inline-flex; gap: 0.4rem; align-items: center; }
+  .orgchart .card h3 { font-size: 0.95rem; font-weight: 650; margin: 0 0 0.4rem; }
+  /* Coordinate, Create, Care and Operate: one card each, their departments in as many columns as fit. */
+  .orgchart-rows {
+    list-style: none; margin: 0; padding: 0; display: grid; gap: 0.15rem 1rem; align-items: start;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+  }
+  .orgchart-dept { border-radius: var(--r-sm); min-width: 0; }
+  .orgchart-dept.open { background: var(--surface-2); }
+  .orgchart-row { display: flex; align-items: center; gap: 0.6rem; padding-right: 0.5rem; }
+  .orgchart-open {
+    flex: 1; min-width: 0; display: flex; gap: 0.7rem; align-items: center; text-align: left; padding: 0.45rem 0.5rem;
+    background: transparent; border-color: transparent; box-shadow: none; border-radius: var(--r-sm); min-height: 56px;
+    white-space: normal; font-weight: 400; justify-content: flex-start;
+  }
+  .orgchart-open:active:not(:disabled) { scale: 1; }
+  .orgchart-open:hover:not(:disabled) { background: var(--surface-2); }
+  .orgchart-dept.open .orgchart-open:hover:not(:disabled) { background: var(--surface-3); }
+  .orgchart-open > .icon-svg { flex: none; color: var(--text-3); margin-left: auto; transition: rotate 160ms var(--ease-out); }
+  .orgchart-open[aria-expanded="true"] > .icon-svg { rotate: 180deg; }
+  .orgchart-names { display: grid; min-width: 0; line-height: 1.35; }
+  /* The name may wrap (it never changes); the caption stays on one line, so switching never changes a row's height. */
+  .orgchart-name { overflow-wrap: anywhere; }
+  .orgchart-caption { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .orgchart-name strong { font-weight: 650; }
+  .orgchart-name .muted { font-weight: 400; }
+  .orgchart-caption { font-size: 0.8rem; }
+  .orgchart-dept.off .orgchart-face { opacity: 0.5; filter: grayscale(0.7); }
+  .orgchart-dept.off .orgchart-name { color: var(--text-2); }
+  /* The switch and «Siempre» share one width, so every row's end lines up. */
+  .orgchart-row > .switch, .orgchart-always { flex: none; width: 52px; }
+  .orgchart-row > .switch { width: 42px; margin-right: 10px; }
+  .orgchart-always { font-size: 0.8rem; text-align: center; }
+  .orgchart-details { display: grid; gap: 0.5rem; padding: 0.1rem 0.9rem 0.8rem calc(0.5rem + 40px + 0.7rem); }
+  .orgchart-details h4 { font-size: 0.82rem; font-weight: 600; color: var(--text-2); margin: 0.2rem 0 0; }
+  .orgchart-details p { margin: 0; }
+  .orgchart-specs { list-style: none; margin: 0; padding: 0; }
+  .orgchart-specs .chip { white-space: normal; }
+  .orgchart-specs .chip[data-kind="song"], .orgchart-specs .chip[data-kind="both"] { color: var(--info); }
+  .orgchart-actions { justify-content: flex-start; margin-top: 0.2rem; }
+  .orgchart-foot { display: flex; gap: 0.5rem; align-items: flex-start; font-size: 0.86rem; margin: 0; }
+  .orgchart-birds { flex: none; margin-top: 1px; }
+  .orgchart-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .orgchart-sheet { width: min(540px, 94vw); }
+  .orgchart-specs-edit { border: 0; padding: 0; margin: 0; display: grid; gap: 0.5rem; min-width: 0; }
+  .orgchart-specs-edit legend { font-size: 0.9rem; font-weight: 550; padding: 0; margin-bottom: 0.3rem; }
+  .orgchart-spec-row { display: flex; gap: 0.5rem; align-items: center; }
+  .orgchart-spec-row > input { flex: 1; min-width: 0; }
+  .orgchart-spec-row .toggle label { font-weight: 400; }
+  .orgchart-more { justify-self: start; display: inline-flex; gap: 0.35rem; align-items: center; }
+  .how-area { display: grid; gap: 0.35rem; }
+  .how-area > strong { font-size: 0.84rem; font-weight: 600; color: var(--text-2); }
+  @media (max-width: 700px) {
+    .orgchart-details { padding-left: 0.6rem; }
+    .orgchart-head button { width: 100%; justify-content: center; }
+  }
+
   /* ---- Settings ---------------------------------------------------------------------------------------------- */
   .settings { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 540px), 1fr)); align-items: start; }
   .settings > .team-wrap { grid-column: 1 / -1; }
@@ -921,6 +982,114 @@
     /* Their own two lines from the start: picking a bar or a range never pushes what is below. */
     .usage-trend-readout { flex-basis: 100%; min-height: 2.8em; align-content: flex-start; }
     .usage-trend-line { min-height: 2.8em; }
+  }
+}
+
+@layer components {
+  /* ---- The fidelity receipt under Trina's reply ------------------------------------------------------------- */
+  .receipt { display: grid; gap: 0.15rem; margin-top: 0.6rem; padding-top: 0.45rem; border-top: 1px solid var(--border); }
+  .receipt-row, .point-row {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 0.45rem;
+    min-height: 0; padding: 0.35rem 0.45rem; margin-inline: -0.45rem; width: calc(100% + 0.9rem);
+    background: transparent; border: none; box-shadow: none; text-align: left; white-space: normal; font-weight: 400;
+  }
+  .receipt-row:active:not(:disabled), .point-row:active:not(:disabled) { scale: 1; }
+  .receipt-name { font-weight: 650; font-size: 0.86rem; color: var(--text); }
+  .receipt-title { flex: 1 1 14ch; min-width: 0; font-size: 0.86rem; color: var(--text-2); }
+  .receipt-fold { color: var(--text-3); flex: none; }
+  .receipt-wait, .receipt-note { font-size: 0.78rem; color: var(--text-3); }
+  .receipt-body { display: grid; gap: 0.55rem; padding-top: 0.35rem; }
+  .receipt-points { list-style: none; display: grid; gap: 1px; }
+  .point-code { font-variant-numeric: tabular-nums; font-size: 0.78rem; font-weight: 650; color: var(--text-3); flex: none; min-width: 3.4em; }
+  .point-text { flex: 1 1 18ch; min-width: 0; font-size: 0.88rem; color: var(--text); }
+  .point-kind { font-size: 0.76rem; color: var(--text-3); }
+  .point-sources { display: grid; gap: 0.35rem; padding: 0.15rem 0 0.4rem 3.4em; }
+  .source { margin: 0; padding: 0.45rem 0.6rem; border-radius: var(--r-sm); background: var(--surface-2); font-size: 0.86rem; color: var(--text-2); line-height: 1.5; }
+  .source mark, .receipt-whole mark { background: var(--accent-soft); color: var(--accent-text); border-radius: 3px; padding: 0 1px; }
+  .source.missing { background: var(--warn-soft); color: var(--warn); }
+  .source.missing q { color: var(--text-2); }
+  .receipt-open h4 { font-size: 0.82rem; font-weight: 600; color: var(--text-2); margin-bottom: 0.2rem; }
+  .receipt-open ul { padding-left: 1.1rem; display: grid; gap: 0.15rem; font-size: 0.86rem; }
+  .receipt-whole { margin: 0.35rem 0 0; padding: 0.55rem 0.7rem; border-radius: var(--r-sm); background: var(--surface-2); font-size: 0.86rem; line-height: 1.55; }
+  .receipt-brief {
+    margin: 0.35rem 0 0; padding: 0.55rem 0.7rem; max-height: 18rem; overflow: auto; white-space: pre; border-radius: var(--r-sm);
+    font: 0.76rem/1.5 var(--mono); color: var(--text-2); background: var(--surface-2);
+  }
+  .receipt-terms { display: grid; gap: 0.3rem; margin: 0.35rem 0 0; font-size: 0.86rem; }
+  .receipt-terms dt { font-weight: 600; display: inline; }
+  .receipt-terms dt::after { content: ": "; }
+  .receipt-terms dd { display: inline; margin: 0; color: var(--text-2); }
+  @media (hover: hover) {
+    .receipt-row:hover:not(:disabled), .point-row:hover:not(:disabled) { background: var(--surface-2); }
+  }
+  @media (max-width: 700px) {
+    .point-sources { padding-left: 0; }
+    .receipt-brief { white-space: pre-wrap; }
+  }
+
+  /* ---- The owner's words (glossary) ------------------------------------------------------------------------ */
+  .doc-link.glossary-link { width: 100%; background: transparent; border: none; box-shadow: none; justify-content: flex-start; min-height: 0; font-weight: 400; }
+  .glossary { display: grid; gap: 0.9rem; min-width: 0; max-width: 72ch; }
+  .glossary-list { list-style: none; display: grid; gap: 1px; }
+  .term-row {
+    display: grid; grid-template-columns: minmax(8ch, 0.6fr) minmax(0, 1.4fr); gap: 0.2rem 1rem; align-items: baseline; width: 100%;
+    min-height: 0; padding: 0.6rem 0.7rem; background: transparent; border: none; box-shadow: none; text-align: left;
+    white-space: normal; font-weight: 400; justify-content: stretch;
+  }
+  .term-row:active:not(:disabled) { scale: 1; }
+  .term-word { font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+  .term-meaning { color: var(--text-2); overflow-wrap: anywhere; }
+  .term-who { grid-column: 2; font-size: 0.76rem; color: var(--text-3); }
+  .term-edit { display: grid; gap: 0.6rem; padding: 0.7rem; border-radius: var(--r); background: var(--surface-2); }
+  .term-edit label { display: grid; gap: 0.25rem; font-size: 0.84rem; font-weight: 550; }
+  .term-edit .actions { margin-top: 0; }
+  @media (hover: hover) { .term-row:hover:not(:disabled) { background: var(--surface-2); } }
+  @media (max-width: 640px) {
+    .term-row { grid-template-columns: minmax(0, 1fr); }
+    .term-who { grid-column: 1; }
+  }
+}
+
+@layer components {
+  /* A request's plan and its kickoff */
+  .plan-page h3 { font-size: 0.95rem; display: flex; gap: 0.5rem; align-items: baseline; }
+  .kickoff { display: grid; gap: 0.75rem; padding: 1rem; }
+  .kickoff textarea { width: 100%; }
+  .kickoff label { font-weight: 600; font-size: 0.9rem; }
+  .kickoff .actions { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; justify-content: flex-end; }
+  .kickoff .actions.kickoff-actions { justify-content: flex-start; }
+  .plan-estimate { display: grid; gap: 0.4rem; padding: 0.7rem 0.9rem; border-radius: var(--r); background: var(--surface-2); }
+  .plan-estimate p { margin: 0; }
+  .plan-estimate-head { display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }
+  .plan-estimate-head > span:first-of-type { font-variant-numeric: tabular-nums; font-weight: 650; }
+  .bar.wide { width: 100%; height: 8px; }
+  .plan-facts { display: flex; gap: 0.4rem; flex-wrap: wrap; }
+  .plan-section { display: grid; gap: 0.5rem; }
+  .plan-team { list-style: none; display: grid; gap: 0.4rem; }
+  .plan-member { border: 1px solid var(--border); border-radius: var(--r); background: var(--surface); }
+  .plan-member.done { opacity: 0.8; }
+  .plan-member-row {
+    display: flex; gap: 0.65rem; align-items: center; width: 100%; padding: 0.55rem 0.7rem; text-align: left;
+    background: transparent; border: 0; border-radius: inherit; color: inherit; cursor: pointer; min-height: 0;
+  }
+  .plan-member-row:hover { background: var(--surface-2); }
+  .plan-member-row > .icon-svg { color: var(--text-3); flex: none; margin-left: auto; }
+  .plan-member-name { display: grid; gap: 0.1rem; min-width: 0; flex: 1 1 auto; }
+  .plan-member-name .muted { font-size: 0.86rem; }
+  .plan-member-body { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.35rem 0.8rem; padding: 0 0.9rem 0.8rem 3.4rem; margin: 0; font-size: 0.88rem; }
+  .plan-member-body dt { color: var(--text-3); }
+  .plan-member-body dd { margin: 0; color: var(--text-2); }
+  .plan-left { list-style: none; display: grid; gap: 0.45rem; padding: 0.4rem 0 0.2rem; }
+  .plan-left li { display: grid; gap: 0.15rem; font-size: 0.88rem; }
+  .plan-left .chip { justify-self: start; }
+  .plan-dept { width: 10px; height: 10px; border-radius: 50%; background: var(--dept); flex: none; }
+  .plan-tasks .thread { grid-template-columns: auto minmax(0, 1fr) auto auto; }
+  .plan-round h4 { font-size: 0.84rem; color: var(--text-2); margin: 0.5rem 0 0; }
+  .plan-line { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
+  .plan-line.ask { color: var(--warn); }
+  @media (max-width: 640px) {
+    .plan-member-body { grid-template-columns: minmax(0, 1fr); padding-left: 0.9rem; }
+    .plan-member-row .faint { display: none; }
   }
 }
 

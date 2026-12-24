@@ -57,8 +57,8 @@ export type Task = {
   plan: string;
   /** The briefer's brief for the builder; empty when none was made. */
   brief: string;
-  /** The department (see people.ts); empty when not said. */
-  domain: string;
+  /** The key of the department that owns it (see Department); empty when not said. */
+  department: string;
   created_by: string;
   paused_until: number | null;
   pause_reason: string;
@@ -121,7 +121,8 @@ export type BacklogEntry = {
 };
 
 /** What choosing an option of a backlog decision does to its entry: "" leaves it proposed. */
-export type BacklogEffect = "" | "planned" | "dropped";
+/** What choosing an option does: to a backlog entry (planned, dropped) or to a plan at its kickoff (go, dropped). */
+export type BacklogEffect = "" | "planned" | "dropped" | "go";
 
 /** A decision on a proposed entry, already in the owner's language; the core adds the context. */
 export type BacklogDecisionRequest = {
@@ -185,6 +186,12 @@ export type Decision = {
   recommendation: string;
   /** The backlog entry this decision accepts or drops. */
   backlog_id: number | null;
+  /** The request it belongs to (its id), when Project direction asked it. */
+  request_id: number | null;
+  /** kickoff: the go-ahead on a request's plan; behalf: a choice Project direction made or proposes for the owner. */
+  purpose: "" | "kickoff" | "behalf";
+  /** For a behalf decision: alone, heads or specialist. */
+  basis: string;
   options: DecisionOption[];
   /** The tasks blocked until this decision is made. */
   blocks: BlockedTask[];
@@ -282,6 +289,241 @@ export type Doc = {
   updated_at: number;
 };
 
+export type Area = "coordinate" | "create" | "care" | "operate";
+export const AREAS: Area[] = ["coordinate", "create", "care", "operate"];
+/** How a department is on when nobody chose (see the core's departments module). */
+export type Activation = "always" | "on_demand" | "per_project" | "exposed" | "scheduled";
+
+/** A specialty: its own starling, a song a starling carries, or either. */
+export type Specialty = { key: string; name: string; kind: "starling" | "song" | "both" };
+
+/** A department with its head, its specialties and its state in a project (or one of its requests). */
+export type Department = {
+  key: string;
+  area: Area;
+  position: number;
+  /** One of the project's own, not the house's. */
+  custom: boolean;
+  /** English; house departments are named in the owner's language by key. */
+  name: string;
+  head: string;
+  /** The head's portrait under /guides, when it has one. */
+  portrait: string | null;
+  provisional: boolean;
+  activation: Activation;
+  specialties: Specialty[];
+  active: boolean;
+  /** Always on: nobody can switch it off here. */
+  locked: boolean;
+  source: "fixed" | "owner" | "rumbo" | "default";
+  changed_at: number | null;
+  /** The owner's own choice, if any. */
+  owner: boolean | null;
+  /** Rumbo's own choice, if any. */
+  rumbo: boolean | null;
+};
+
+export type DepartmentList = { exposed: boolean; request: number; departments: Department[] };
+
+export type NewDepartment = {
+  name: string;
+  head: string;
+  area: Area;
+  specialties: { name: string; kind: "starling" | "song" }[];
+};
+
+export type PointKind = "must" | "should" | "constraint" | "open";
+
+/** A request (R-n) as Trina wrote it from the owner's words, with its receipt's counts. */
+export type RequestSummary = {
+  id: number;
+  number: number;
+  /** R-n. */
+  code: string;
+  /** English, for the team. */
+  title: string;
+  owner_title: string;
+  /** received before Project direction's first job; then planning, replanning or its latest plan's state. */
+  state: RequestState;
+  /** Trina's reply that carries its receipt. */
+  message_id: number | null;
+  /** Numbered points (open items left out). */
+  points: number;
+  /** Numbered points whose every quote is in the owner's message. */
+  linked: number;
+  open: number;
+  created_at: number;
+  /** What Project direction made of it so far; null until its first plan. */
+  direction: DirectionBrief | null;
+};
+
+export type RequestState = "received" | "planning" | "replanning" | PlanState;
+export type PlanState = "kickoff" | "filed" | "done" | "dropped" | "superseded" | "fallback";
+export type RequestSize = "question" | "script" | "improvement" | "project";
+
+/** A request's latest plan, as the request list shows it. */
+export type DirectionBrief = {
+  version: number;
+  state: PlanState;
+  size: RequestSize;
+  types: string[];
+  coordination: "relay" | "council";
+  template: string;
+  /** The convened departments (also those already finished), in relay order. */
+  departments: string[];
+  week_pct: number | null;
+  fits: boolean;
+  /** The kickoff decision while the plan waits for the owner's go-ahead. */
+  kickoff_decision: number | null;
+  task_count: number;
+  tasks_done: number;
+  owner_summary: string;
+};
+
+export type PlanMember = {
+  department: string;
+  position: number;
+  state: "convened" | "dismissed" | "left_out" | "unavailable";
+  from_template: boolean;
+  why: string;
+  owner_why: string;
+  points: string[];
+  assignment: string;
+  context: string;
+  dismissed_at: number | null;
+  name: string;
+  head: string;
+  portrait: string | null;
+};
+
+export type PlannedTask = {
+  position: number;
+  department: string;
+  title: string;
+  objective: string;
+  done_when: string;
+  size: "small" | "normal" | "large";
+  after: number[];
+  task_id: number | null;
+  task_state: TaskState | null;
+  task_stage: string | null;
+};
+
+export type CouncilEntry = {
+  round: number;
+  department: string;
+  agreed: boolean;
+  objection: string;
+  evidence: string;
+  change: string;
+  ruling: "" | "accepted" | "partly" | "rejected";
+  reason: string;
+};
+
+export type Consult = { department: string; specialty: string; question: string; answer: string; evidence: string };
+
+/** A choice Project direction made or proposes for the owner. */
+export type BehalfChoice = {
+  id: number;
+  title: string;
+  summary: string;
+  state: Decision["state"];
+  decided_by: Decision["decided_by"];
+  basis: "alone" | "heads" | "specialist";
+  chosen_label: string;
+  recommended_label: string;
+  /** The owner chose another option than Rumbo's. */
+  revoked: boolean;
+};
+
+export type PlanEstimate = {
+  usd: number;
+  spent_usd: number;
+  basis: "project" | "house" | "defaults";
+  week_budget_usd: number;
+  week_pct: number | null;
+  used_pct: number | null;
+  left_pct: number | null;
+  fits: boolean;
+};
+
+/** Project direction's plan for a request: what it is, who works, how, at what cost, and what it decided. */
+export type PlanView = {
+  id: number;
+  request_id: number;
+  number: number;
+  version: number;
+  state: PlanState;
+  size: RequestSize;
+  types: string[];
+  criticality: "low" | "normal" | "high";
+  template: string;
+  coordination: "relay" | "council";
+  council_rounds: number;
+  consulted: boolean;
+  needs_owner: boolean;
+  summary: string;
+  owner_summary: string;
+  estimate: PlanEstimate;
+  kickoff: boolean;
+  /** The kickoff decision. */
+  decision_id: number | null;
+  uncovered: string[];
+  unsettled: string[];
+  owner_note: string;
+  team: PlanMember[];
+  tasks: PlannedTask[];
+  council: CouncilEntry[];
+  consults: Consult[];
+  decisions: BehalfChoice[];
+  created_at: number;
+  updated_at: number;
+};
+
+/** A quote of the owner's, with the words around it; `text` is exactly what they wrote, empty when not found. */
+export type Source = { quote: string; found: boolean; before: string; text: string; after: string };
+
+export type RequestPoint = {
+  /** R14.1; empty for an open item. */
+  code: string;
+  kind: PointKind;
+  text: string;
+  owner_text: string;
+  departments: string[];
+  linked: boolean;
+  sources: Source[];
+};
+
+/** A piece of the owner's message and the points (codes) that came from it. */
+export type Segment = { text: string; points: string[] };
+
+export type RequestView = RequestSummary & {
+  original: string;
+  language: string;
+  refers_to: string;
+  /** The numbered points (`points` is their count). */
+  items: RequestPoint[];
+  open_items: RequestPoint[];
+  segments: Segment[];
+  terms: { term: string; meaning: string }[];
+  /** The English brief the team reads. */
+  brief: string;
+};
+
+/** One of the owner's words and what it means in the project. */
+export type Term = {
+  id: number;
+  project_id: number;
+  term: string;
+  meaning: string;
+  learned_in: number | null;
+  written_by: "trina" | "owner";
+  uses: number;
+  last_used_at: number | null;
+  created_at: number;
+  updated_at: number;
+};
+
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(path, {
     method,
@@ -365,4 +607,27 @@ export const api = {
     call<Doc>("PATCH", `/api/docs/${doc}`, p),
   deleteDoc: (doc: number) => call<void>("DELETE", `/api/docs/${doc}`),
   caps: (id: number) => call<{ weekly: Cap; five_hour: Cap }>("GET", `/api/projects/${id}/caps`),
+  /** The house's departments, as every project starts with them. */
+  houseDepartments: () => call<Department[]>("GET", "/api/departments"),
+  departments: (project: number) => call<DepartmentList>("GET", `/api/projects/${project}/departments`),
+  /** The owner's choice for the project; null clears it (Rumbo or the default decides). 409 `locked`. */
+  setDepartment: (project: number, key: string, active: boolean | null) =>
+    call<Department>("PUT", `/api/projects/${project}/departments/${encodeURIComponent(key)}`, { active }),
+  /** 409 `exists` for a name the project already has; 400 `invalid` with the field. */
+  addDepartment: (project: number, d: NewDepartment) =>
+    call<Department>("POST", `/api/projects/${project}/departments`, d),
+  /** Only the project's own; 409 `house` for the house's. */
+  deleteDepartment: (project: number, key: string) =>
+    call<void>("DELETE", `/api/projects/${project}/departments/${encodeURIComponent(key)}`),
+  requests: (project: number) => call<RequestSummary[]>("GET", `/api/projects/${project}/requests`),
+  request: (project: number, n: number) => call<RequestView>("GET", `/api/projects/${project}/requests/${n}`),
+  /** Project direction's latest plan of R-n (null while the first is being made). 404 for no such request. */
+  plan: (project: number, n: number) =>
+    call<{ state: RequestState; plan: PlanView | null }>("GET", `/api/projects/${project}/requests/${n}/plan`),
+  glossary: (project: number) => call<Term[]>("GET", `/api/projects/${project}/glossary`),
+  /** 409 `exists` for a word already there; 422 `invalid` with the field. */
+  addTerm: (project: number, t: { term: string; meaning: string }) =>
+    call<Term>("POST", `/api/projects/${project}/glossary`, t),
+  patchTerm: (id: number, p: { term?: string; meaning?: string }) => call<Term>("PATCH", `/api/glossary/${id}`, p),
+  deleteTerm: (id: number) => call<void>("DELETE", `/api/glossary/${id}`),
 };

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ago, t, tx, txIn } from "./i18n";
+import { ago, keysIn, t, tx, txIn } from "./i18n";
 import { ROLES } from "./people";
 
 describe("i18n", () => {
@@ -25,13 +25,64 @@ describe("i18n", () => {
       "lessons.title",
       "settings.briefer.enabled",
       "settings.briefer.model",
-      "settings.final_reviewer.enabled",
       "settings.final_reviewer.model",
-      "settings.coach.enabled",
       "settings.coach.model",
     ]) {
       expect(tx(k)).not.toBe(k);
     }
+  });
+});
+
+describe("the organisation's words", () => {
+  const HOUSE = [
+    "service",
+    "direction",
+    "product",
+    "engineering",
+    "uiux",
+    "research",
+    "art",
+    "audiovisual",
+    "gamedesign",
+    "content",
+    "docs",
+    "quality",
+    "security",
+    "improvement",
+    "operations",
+    "analytics",
+  ];
+  it("exist in Spanish and in English, with no shouting or decorative dots", () => {
+    for (const prefix of ["dept.", "area.", "spec.", "activation.", "org."]) {
+      const es = keysIn("es", prefix).sort();
+      expect(es.length).toBeGreaterThan(0);
+      expect(keysIn("en", prefix).sort()).toEqual(es);
+      for (const k of es)
+        for (const l of ["es", "en"] as const) {
+          expect(txIn(l, k).trim()).not.toBe("");
+          expect(txIn(l, k)).not.toContain("·");
+          expect(txIn(l, k)).not.toMatch(/\b[A-ZÁÉÍÓÚÑ]{4,}\b/);
+        }
+    }
+    // The sixteen house departments and no old label; the 61 specialties; the four areas and five activations.
+    expect(keysIn("es", "dept.").sort()).toEqual([...HOUSE.map((d) => `dept.${d}`), "dept.none"].sort());
+    expect(keysIn("es", "spec.")).toHaveLength(61);
+    for (const k of keysIn("es", "spec.")) expect(HOUSE).toContain(k.split(".")[1]);
+    expect(keysIn("es", "area.").sort()).toEqual(["area.care", "area.coordinate", "area.create", "area.operate"]);
+    expect(keysIn("es", "activation.")).toHaveLength(5);
+    for (const k of ["tab.team", "team.byDepartment"]) for (const l of ["es", "en"] as const) expect(txIn(l, k)).not.toBe(k);
+  });
+  it("name departments differently in each language where the languages differ", () => {
+    const same = new Set(["uiux", "audiovisual", "gamedesign"]);
+    for (const d of HOUSE) {
+      const [es, en] = [txIn("es", `dept.${d}`), txIn("en", `dept.${d}`)];
+      if (same.has(d)) expect(es).toBe(en);
+      else expect(es).not.toBe(en);
+    }
+    expect(txIn("es", "dept.art")).toBe("Arte visual");
+    expect(txIn("en", "dept.art")).toBe("Visual art");
+    expect(txIn("es", "settings.team")).toBe("Modelos del equipo");
+    expect(txIn("en", "settings.team")).toBe("Team models");
   });
 });
 

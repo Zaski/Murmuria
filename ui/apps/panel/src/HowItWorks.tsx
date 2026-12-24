@@ -8,7 +8,8 @@ import { Avatar } from "./Avatar";
 import { brain } from "./Board";
 import { ago, lang, tx } from "./i18n";
 import { Icon, type IconName } from "./icons";
-import { DEPARTMENTS, deptName, type Role, roleName } from "./people";
+import { AREAS } from "./api";
+import { deptLabel, type Role, roleName } from "./people";
 import { Rich } from "./rich";
 
 type Words = typeof ES;
@@ -23,7 +24,8 @@ const ES = {
   who: "Quién es quién",
   you: "Tú",
   youDo: "Pides como te salga, decides lo importante y tienes siempre la última palabra.",
-  trinaDo: "La única voz: convierte lo que pides en tareas, te pregunta solo lo crítico y te cuenta cómo va.",
+  trinaDo: "La única voz: apunta lo que pides como un encargo, te pregunta solo lo crítico y te cuenta cómo va.",
+  rumboDo: "Dirige cada encargo: decide qué es, convoca a los departamentos que hacen falta y les dice a cada uno lo suyo. Lo grande o costoso espera tu visto bueno.",
   heads: "Jefes",
   headsDo: "Conocen el porqué completo, preparan el encargo y revisan la entrega.",
   starlings: "Estorninos",
@@ -36,9 +38,8 @@ const ES = {
   rounds: "hasta 3 rondas",
   lookoutDo: "Revisa cada cambio antes de guardarlo y de subirlo: ningún secreto sale.",
   departments: "Departamentos",
-  departmentsHint: "Cada tarea lleva su departamento. La primera Murmuria tenía 14 bandadas, cada una con su guía; las que faltan están en el informe de paridad.",
+  departmentsHint: "Dieciséis departamentos en cuatro áreas, cada uno con su jefe. Cada tarea lleva el suyo, y en cada proyecto los enciendes o apagas en Equipo.",
   planned: "Planeado",
-  missingFlocks: ["Investigación", "UI/UX", "Contenido y marketing", "Documentación", "Game design", "Mejora continua", "Servicios recurrentes", "Analítica"],
   songs: "Canciones",
   songsHint: "Una canción es un saber que se enseña a un estornino: Python, tono de marca, accesibilidad… El jefe elige cuáles lleva cada encargo, para no cargar contexto de más.",
   songNow: "Vigía de secretos, en todas las tareas",
@@ -53,6 +54,7 @@ const ES = {
   board: [
     ["chat", "Trina", "Tu conversación con el equipo."],
     ["board", "Tablero", "Las tareas, por estado y departamento."],
+    ["crew", "Equipo", "Los departamentos del proyecto, sus jefes y especialidades, y cuáles trabajan."],
     ["decisions", "Decisiones", "Lo que necesita tu respuesta y lo que el equipo decidió solo."],
     ["ideas", "Backlog", "Ideas, mejoras y fallos conocidos; tú y el equipo proponéis."],
     ["docs", "Docs", "Máximas, reglas e informes; el equipo los recibe en cada tarea."],
@@ -80,7 +82,8 @@ const EN: Words = {
   who: "Who is who",
   you: "You",
   youDo: "Ask however it comes out, decide what matters and always have the last word.",
-  trinaDo: "The one voice: turns what you ask into tasks, asks you only what is critical and tells you how it goes.",
+  trinaDo: "The one voice: takes down what you ask as a request, asks you only what is critical and tells you how it goes.",
+  rumboDo: "Directs each request: decides what it is, convenes the departments it needs and tells each one its part. Big or costly work waits for your go-ahead.",
   heads: "Heads",
   headsDo: "Know the whole why, prepare the brief and review the delivery.",
   starlings: "Starlings",
@@ -93,9 +96,8 @@ const EN: Words = {
   rounds: "up to 3 rounds",
   lookoutDo: "Checks every change before it is saved and pushed: no secret gets out.",
   departments: "Departments",
-  departmentsHint: "Every task carries its department. The first Murmuria had 14 flocks, each with its guide; the missing ones are in the parity report.",
+  departmentsHint: "Sixteen departments in four areas, each with its head. Every task carries its own, and in each project you switch them on or off in Team.",
   planned: "Planned",
-  missingFlocks: ["Research", "UI/UX", "Content and marketing", "Documentation", "Game design", "Continuous improvement", "Recurring services", "Analytics"],
   songs: "Songs",
   songsHint: "A song is know-how taught to a starling: Python, brand tone, accessibility… The head picks which ones each brief carries, so no context is loaded for nothing.",
   songNow: "Secrets lookout, on every task",
@@ -110,6 +112,7 @@ const EN: Words = {
   board: [
     ["chat", "Trina", "Your conversation with the team."],
     ["board", "Board", "The tasks, by state and department."],
+    ["crew", "Team", "The project's departments, their heads and specialties, and which ones work."],
     ["decisions", "Decisions", "What needs your answer and what the team decided alone."],
     ["ideas", "Backlog", "Ideas, improvements and known bugs; you and the team propose."],
     ["docs", "Docs", "Maxims, rules and reports; the team gets them with every task."],
@@ -127,7 +130,8 @@ const EN: Words = {
 };
 
 const PATH: Role[] = ["product_head", "architect", "briefer", "builder", "lookout", "reviewer", "final_reviewer", "coach"];
-const SWITCHABLE = new Set<Role>(["product_head", "architect", "briefer", "final_reviewer", "coach"]);
+// Switched by settings; the product head, the final reviewer and the coach follow their departments per project.
+const SWITCHABLE = new Set<Role>(["architect", "briefer"]);
 
 /** A murmuration drawn as marks along two crossing curves: the house's picture of a team that moves as one. */
 function Flock() {
@@ -157,6 +161,7 @@ function Planned({ w }: { w: Words }) {
 export function HowItWorks() {
   const w = lang === "es" ? ES : EN;
   const settings = useQuery({ queryKey: ["settings", "global"], queryFn: () => api.settings() });
+  const house = useQuery({ queryKey: ["departments", "house"], queryFn: () => api.houseDepartments() });
   // The parity review lives in a project: the first one that has it, Murmuria's own.
   const projects = useQuery({ queryKey: ["projects"], queryFn: () => api.projects() });
   const home = projects.data?.[0]?.id;
@@ -233,6 +238,12 @@ export function HowItWorks() {
             <span className="faint">{model("lead")}</span>
           </li>
           <li>
+            <Avatar role="direction" size={34} />
+            <strong>Rumbo</strong>
+            <span className="muted">{w.rumboDo}</span>
+            <span className="faint">{model("direction")}</span>
+          </li>
+          <li>
             <span className="how-pair">
               <Avatar role="product_head" size={28} />
               <Avatar role="architect" size={28} />
@@ -265,18 +276,20 @@ export function HowItWorks() {
         <section className="how-card">
           <h2>{w.departments}</h2>
           <p className="hint">{w.departmentsHint}</p>
-          <div className="chips">
-            {DEPARTMENTS.map((d) => (
-              <span key={d} className="chip">
-                {deptName(d)}
-              </span>
-            ))}
-            {w.missingFlocks.map((d) => (
-              <span key={d} className="chip planned">
-                {d}
-              </span>
-            ))}
-          </div>
+          {AREAS.map((a) => (
+            <div key={a} className="how-area">
+              <strong>{tx(`area.${a}`)}</strong>
+              <div className="chips">
+                {(house.data ?? [])
+                  .filter((d) => d.area === a)
+                  .map((d) => (
+                    <span key={d.key} className="chip">
+                      {deptLabel(d)}
+                    </span>
+                  ))}
+              </div>
+            </div>
+          ))}
         </section>
 
         <section className="how-card">

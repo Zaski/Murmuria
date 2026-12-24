@@ -90,6 +90,12 @@ async fn main() -> ExitCode {
         timeout: Duration::from_secs(20 * 60),
         procs: procs.clone(),
     };
+    let director = murmuria_core::direction::ClaudeDirector {
+        exe: claude.clone(),
+        scratch: data.join("scratch"),
+        timeout: Duration::from_secs(15 * 60),
+        procs: procs.clone(),
+    };
     let worker = pipeline::ClaudeWorker {
         exe: claude,
         procs: procs.clone(),
@@ -111,10 +117,16 @@ async fn main() -> ExitCode {
             }
         });
     }
-    let state = api::AppState::new(db::Sqlite { pool }, Arc::new(lead)).with_pipeline(
-        pipeline::Pipeline::new(Arc::new(worker), procs.clone(), data.join("worktrees")),
-    );
+    let state = api::AppState::new(db::Sqlite { pool }, Arc::new(lead))
+        .with_pipeline(pipeline::Pipeline::new(
+            Arc::new(worker),
+            procs.clone(),
+            data.join("worktrees"),
+        ))
+        .with_director(Arc::new(director));
     pipeline::spawn(state.clone());
+    // Requests Project direction had not planned yet when Murmuria stopped.
+    murmuria_core::direction::resume(&state).await;
     // Answers that were pending when Murmuria stopped.
     for project in state
         .store

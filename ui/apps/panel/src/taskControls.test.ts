@@ -19,7 +19,7 @@ const base: Task = {
   branch: "",
   plan: "",
   brief: "",
-  domain: "",
+  department: "",
   created_by: "lead",
   paused_until: null,
   pause_reason: "",

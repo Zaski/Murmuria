@@ -96,6 +96,39 @@ pub const KNOWN: &[Known] = &[
         valid: effort,
     },
     Known {
+        // Rumbo, the head of Project direction: classifies each request and convenes the departments.
+        key: "direction.model",
+        default: || json!("fable"),
+        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+    },
+    Known {
+        key: "direction.effort",
+        default: || json!("high"),
+        valid: effort,
+    },
+    Known {
+        // The department heads Rumbo asks in council.
+        key: "head.model",
+        default: || json!("fable"),
+        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+    },
+    Known {
+        key: "head.effort",
+        default: || json!("high"),
+        valid: effort,
+    },
+    Known {
+        // The specialists Rumbo consults while he plans.
+        key: "specialist.model",
+        default: || json!("sonnet"),
+        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+    },
+    Known {
+        key: "specialist.effort",
+        default: || json!("auto"),
+        valid: effort,
+    },
+    Known {
         // The architect plans every task that is not small before a builder starts it.
         key: "architect.enabled",
         default: || json!(true),
@@ -113,12 +146,7 @@ pub const KNOWN: &[Known] = &[
     },
     Known {
         // The product head checks every task that is not small, and every product task, against the owner's
-        // request and the project's feature list before the architect plans it.
-        key: "product_head.enabled",
-        default: || json!(true),
-        valid: Value::is_boolean,
-    },
-    Known {
+        // request and the project's feature list before the architect plans it, while Product is on.
         key: "product_head.model",
         default: || json!("sonnet"),
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
@@ -165,12 +193,8 @@ pub const KNOWN: &[Known] = &[
         valid: effort,
     },
     Known {
-        // The final reviewer looks at the whole change once more before it is committed (tasks that are not small).
-        key: "final_reviewer.enabled",
-        default: || json!(true),
-        valid: Value::is_boolean,
-    },
-    Known {
+        // The final reviewer looks at the whole change once more before it is committed (tasks that are not
+        // small), while Quality is on.
         key: "final_reviewer.model",
         default: || json!("sonnet"),
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
@@ -181,12 +205,8 @@ pub const KNOWN: &[Known] = &[
         valid: effort,
     },
     Known {
-        // The coach keeps short lessons from finished tasks, which the next agents of the project read.
-        key: "coach.enabled",
-        default: || json!(true),
-        valid: Value::is_boolean,
-    },
-    Known {
+        // The coach keeps short lessons from finished tasks, which the next agents of the project read, while
+        // Continuous improvement is on.
         key: "coach.model",
         default: || json!("sonnet"),
         valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
