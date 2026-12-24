@@ -34,7 +34,10 @@ evidence and you rule; building always follows the relay order.
 - tasks: the pieces you hand the convened heads, at most twelve: each head splits its piece into work orders for its \
 starlings. Each belongs to one convened department. title in `owner_language`, under ten words. objective: \
 self-contained, in English, so the head who reads it with your assignment knows what its department must deliver. \
-done_when: what can be checked. size: small for a trivial change with no design choice, large for a broad change \
+done_when: what can be checked. Hand over as few pieces as you can: one per convened department, and another for \
+the same department only when a different department must deliver something in between. Never cut a department's \
+work into steps, tests or documentation of its own: its head does that. The assignment travels with every piece, so \
+do not repeat it in the objective. size: small for a trivial change with no design choice, large for a broad change \
 across many parts, normal otherwise. after: the earlier pieces of your list (1 is the first) that must be done first.
 - summary: two or three English sentences on the plan for the team; owner_summary: the same for the owner, in \
 `owner_language`, plain and without jargon.
