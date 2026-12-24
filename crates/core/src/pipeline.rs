@@ -1711,6 +1711,12 @@ impl PipelineStore for Sqlite {
 // ------------------------------------------------------------------------------------------------- Git
 
 pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    Ok(git_exact(dir, args).await?.trim_end().to_owned())
+}
+
+/// [`git`] with its output as Git wrote it: a patch may end with blank context lines, and without them it does not
+/// apply.
+async fn git_exact(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut line = args.join(" ");
     if line.len() > 160 {
         line = format!("{}…", line.chars().take(160).collect::<String>());
@@ -1734,7 +1740,7 @@ pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
         step.say(format!("failed with {}", out.status));
     }
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         Err(format!(
             "git {}: {}",
@@ -1972,7 +1978,7 @@ async fn shared_changes(wt: &Path, rel: &str) -> Result<String, String> {
         return Ok(String::new());
     }
     git(&copy, &["add", "-A"]).await?;
-    git(&copy, &["diff", "--cached"]).await
+    git_exact(&copy, &["diff", "--cached"]).await
 }
 
 /// Apply the builder's change to a linked repository and commit it there with the task's message. The real one
@@ -1997,7 +2003,7 @@ async fn deliver_shared(
         meta.join("murmuria-change.patch"),
         meta.join("murmuria-msg"),
     );
-    std::fs::write(&patch_file, format!("{change}\n")).map_err(|e| e.to_string())?;
+    std::fs::write(&patch_file, change).map_err(|e| e.to_string())?;
     std::fs::write(&msg_file, msg).map_err(|e| e.to_string())?;
     let (pf, mf) = (
         patch_file.to_string_lossy().to_string(),

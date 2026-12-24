@@ -2014,6 +2014,33 @@ pub(crate) async fn with_notes_for(
 }
 
 #[tokio::test]
+async fn a_linked_repositorys_change_followed_by_blank_lines_still_applies() {
+    let worker = Scripted::new(
+        Box::new(|_, i| {
+            std::fs::write(i.cwd.join("tip.txt"), "15%").unwrap();
+            std::fs::write(i.cwd.join("notes").join("a.md"), "two\n\n\n\nend\n").unwrap();
+            Ok(built("Hecho", "Add the tip and its note"))
+        }),
+        Box::new(|_, _| unreachable!()),
+    );
+    let (st, repo, p, t, dir) = with_notes_for("pipe-notes-blank", worker).await;
+    let notes = repo.join("notes");
+    std::fs::write(notes.join("a.md"), "one\n\n\n\nend\n").unwrap();
+    sh(
+        &notes,
+        &["commit", "-q", "-a", "-m", "Room under the title"],
+    );
+    let done = settle(&st, t).await;
+    assert_eq!(done.state, "done");
+    assert!(said(&st, p, "shared_left|").await.is_empty());
+    assert_eq!(
+        lf(std::fs::read_to_string(notes.join("a.md")).unwrap()),
+        "two\n\n\n\nend\n"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn a_linked_repository_the_builder_changes_gets_the_change_as_a_commit() {
     let (st, repo, p, t, dir) = with_notes("pipe-notes").await;
     let done = settle(&st, t).await;
