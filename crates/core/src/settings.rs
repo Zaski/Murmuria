@@ -4,6 +4,8 @@
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::providers::{self, Needs};
+
 /// A setting Murmuria knows: its key, its product default, and what a valid value looks like.
 pub struct Known {
     pub key: &'static str,
@@ -88,7 +90,7 @@ pub const KNOWN: &[Known] = &[
     Known {
         key: "lead.model",
         default: || json!("sonnet"),
-        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+        valid: |v| providers::valid_for(v, Needs::Tools),
     },
     Known {
         key: "lead.effort",
@@ -137,7 +139,7 @@ pub const KNOWN: &[Known] = &[
     Known {
         key: "architect.model",
         default: || json!("sonnet"),
-        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+        valid: |v| providers::valid_for(v, Needs::Tools),
     },
     Known {
         key: "architect.effort",
@@ -149,7 +151,7 @@ pub const KNOWN: &[Known] = &[
         // request and the project's feature list before the architect plans it, while Product is on.
         key: "product_head.model",
         default: || json!("sonnet"),
-        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+        valid: |v| providers::valid_for(v, Needs::Tools),
     },
     Known {
         key: "product_head.effort",
@@ -163,9 +165,10 @@ pub const KNOWN: &[Known] = &[
         valid: Value::is_boolean,
     },
     Known {
+        // The briefer and the coach work from their prompt alone, so any provider's model will do.
         key: "briefer.model",
         default: || json!("sonnet"),
-        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+        valid: |v| providers::valid_for(v, Needs::Text),
     },
     Known {
         key: "briefer.effort",
@@ -175,7 +178,7 @@ pub const KNOWN: &[Known] = &[
     Known {
         key: "builder.model",
         default: || json!("sonnet"),
-        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+        valid: |v| providers::valid_for(v, Needs::Tools),
     },
     Known {
         key: "builder.effort",
@@ -185,7 +188,7 @@ pub const KNOWN: &[Known] = &[
     Known {
         key: "reviewer.model",
         default: || json!("sonnet"),
-        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+        valid: |v| providers::valid_for(v, Needs::Tools),
     },
     Known {
         key: "reviewer.effort",
@@ -197,7 +200,7 @@ pub const KNOWN: &[Known] = &[
         // small), while Quality is on.
         key: "final_reviewer.model",
         default: || json!("sonnet"),
-        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+        valid: |v| providers::valid_for(v, Needs::Tools),
     },
     Known {
         key: "final_reviewer.effort",
@@ -209,7 +212,7 @@ pub const KNOWN: &[Known] = &[
         // Continuous improvement is on.
         key: "coach.model",
         default: || json!("sonnet"),
-        valid: |v| v.as_str().is_some_and(|s| !s.trim().is_empty()),
+        valid: |v| providers::valid_for(v, Needs::Text),
     },
     Known {
         key: "coach.effort",
@@ -311,6 +314,31 @@ mod tests {
         assert_eq!(effort_flag(&json!("auto")), "");
         assert_eq!(effort_flag(&json!("max")), "max");
         assert_eq!(effort_flag(&json!(3)), "");
+    }
+
+    #[test]
+    fn model_settings_take_refs_from_the_registry() {
+        let builder = known("builder.model").expect("known key");
+        for ok in ["sonnet", "claude-opus-4-1", "ollama:qwen3.8:27b"] {
+            assert!((builder.valid)(&json!(ok)), "{ok}");
+        }
+        for bad in ["ollama:unknown", "qwen3.8:27b", "openai:gpt-5", "", " "] {
+            assert!(!(builder.valid)(&json!(bad)), "{bad}");
+        }
+        let coach = known("coach.model").expect("known key");
+        assert!((coach.valid)(&json!("openai:gpt-5")));
+        assert!((coach.valid)(&json!(
+            "ollama:huihui_ai/qwen3.8-abliterated:27b"
+        )));
+        assert!((known("briefer.model").unwrap().valid)(&json!(
+            "gemini:gemini-2.5-flash"
+        )));
+        assert!(!(known("lead.model").unwrap().valid)(&json!("xai:grok-4")));
+        // A stored value the registry refuses falls back to the default.
+        let global = vec![("builder.model".to_owned(), json!("openai:gpt-5"))];
+        let all = effective(&global, &[]);
+        let e = get(&all, "builder.model");
+        assert_eq!((&e.value, e.source), (&json!("sonnet"), Source::Default));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Message } from "./api";
 import { collapse, tone } from "./Chat";
-import { waitingDecision } from "./notices";
+import { noticeText, waitingDecision } from "./notices";
 
 const msg = (id: number, author: "user" | "lead", kind: Message["kind"], body: string): Message => ({
   id,
@@ -43,6 +43,22 @@ describe("chat", () => {
     expect(waitingDecision("task_waiting|1|Precios|4")).toBe(4);
     expect(waitingDecision("task_waiting|1|Precios")).toBeNull();
     expect(waitingDecision("task_waiting|1|Precios|x")).toBeNull();
+  });
+});
+
+describe("a lead waiting for its model", () => {
+  it("is an info notice in plain words, with no codes or ids, in both languages", async () => {
+    const { txIn } = await import("./i18n");
+    for (const state of ["downloading", "down", "busy", "unreachable", "something_new"]) {
+      const body = `lead_model_wait|huihui_ai/qwen3.8-abliterated:27b|${state}`;
+      expect(tone(msg(1, "lead", "notice", body))).toBe("info");
+      const text = noticeText({ body });
+      expect(text).not.toMatch(/\||lead_model_wait|qwen|[a-z]+_[a-z]+|\{|\}/);
+      expect(text.length).toBeGreaterThan(20);
+      const key = `notice.lead_model_wait.${state === "something_new" ? "other" : state}`;
+      expect(txIn("es", key)).not.toBe(txIn("en", key));
+      expect(txIn("es", key)).not.toBe(key);
+    }
   });
 });
 

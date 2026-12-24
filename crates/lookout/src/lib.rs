@@ -552,6 +552,9 @@ mod tests {
             "keys/id_ed25519",
             "x/cookies.txt",
             "credentials-prod.json",
+            // Where Murmuria keeps provider keys in its data folder.
+            "provider-secrets.json",
+            "backup/provider-secrets.json",
         ] {
             assert_eq!(
                 scan_blob(p, b"hello").first().map(|f| f.rule),

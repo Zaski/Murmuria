@@ -849,6 +849,41 @@
     .team-table select { min-width: 0; }
   }
 
+  /* ---- Providers and models: one whole-row toggle per provider, its models under it --------------------------- */
+  .settings > .prov-card { grid-column: 1 / -1; container-type: inline-size; }
+  .prov-list { list-style: none; padding: 0; margin: 0.4rem 0 0; display: grid; }
+  .prov-item { border-top: 1px solid var(--border); }
+  .prov-item:first-child { border-top: none; }
+  .prov-row {
+    width: 100%; justify-content: flex-start; gap: 0.6rem; padding: 0.6rem 0.3rem; min-height: 44px;
+    background: transparent; border-color: transparent; box-shadow: none; border-radius: var(--r-sm); text-align: left;
+  }
+  .prov-row:active:not(:disabled) { scale: 1; }
+  .prov-row > .icon-svg { color: var(--text-3); flex: none; }
+  .prov-name { flex: 1; display: flex; gap: 0.6rem; align-items: baseline; flex-wrap: wrap; min-width: 0; white-space: normal; }
+  .prov-name .faint { font-size: 0.82rem; font-weight: 450; }
+  .prov-detail { display: grid; gap: 0.5rem; padding: 0 0.3rem 0.8rem 2rem; }
+  .prov-models { list-style: none; padding: 0; margin: 0; display: grid; }
+  .prov-model {
+    display: grid; grid-template-columns: minmax(10rem, 1fr) auto auto; gap: 0.4rem 0.8rem; align-items: center;
+    padding: 0.5rem 0; border-top: 1px solid var(--border);
+  }
+  .prov-model:first-child { border-top: none; }
+  .prov-model-name { display: grid; min-width: 0; }
+  .prov-model-name code { font-size: 0.76rem; overflow-wrap: anywhere; }
+  .prov-traits { display: flex; gap: 0.3rem; flex-wrap: wrap; justify-content: flex-end; }
+  .prov-model-state { justify-self: end; }
+  .prov-key { display: grid; gap: 0.35rem; padding-top: 0.4rem; }
+  .prov-key .row { flex-wrap: wrap; }
+  .prov-key input { flex: 1; min-width: min(100%, 16rem); }
+  /* Narrow: a model's name, then its traits, then its state, one under the other. */
+  @container (max-width: 640px) {
+    .prov-detail { padding-left: 0.3rem; }
+    .prov-model { grid-template-columns: minmax(0, 1fr); }
+    .prov-traits { justify-content: flex-start; }
+    .prov-model-state { justify-self: start; }
+  }
+
   /* ---- Avatars (placeholders until the art) ------------------------------------------------------------------ */
   .avatar {
     display: inline-grid; place-items: center; flex: none; border-radius: 50%; font-weight: 700; line-height: 1;

@@ -524,6 +524,55 @@ export type Term = {
   updated_at: number;
 };
 
+export type ModelCost =
+  | { kind: "free" }
+  | { kind: "plan" }
+  | { kind: "metered"; input_usd_per_mtok: number; output_usd_per_mtok: number };
+
+export type ModelState = "ready" | "loaded" | "downloading" | "missing" | "offered" | "not_offered" | "unknown";
+
+/** A model of the registry, with its traits and whether it can take work now. */
+export type ModelHealth = {
+  provider: string;
+  id: string;
+  /** What a role's `<role>.model` setting holds to use it. */
+  ref: string;
+  label: string;
+  location: "local" | "remote";
+  restricted: boolean;
+  /** 1 (least capable) to 5. */
+  tier: number;
+  cost: ModelCost;
+  /** Runs through the CLI with tools; the others only take roles without tools. */
+  tools: boolean;
+  state: ModelState;
+};
+
+export type ProviderState =
+  | "ready"
+  | "missing"
+  | "limited"
+  | "down"
+  | "too_old"
+  | "not_connected"
+  | "refused"
+  | "unreachable";
+
+export type ProviderHealth = {
+  id: string;
+  name: string;
+  kind: "claude_cli" | "ollama" | "openai_compatible";
+  location: "local" | "remote";
+  needs_key: boolean;
+  has_key: boolean;
+  /** The first characters of the stored key; the key itself never reaches the panel. */
+  key_hint: string | null;
+  state: ProviderState;
+  version: string | null;
+  limit_until: number | null;
+  models: ModelHealth[];
+};
+
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(path, {
     method,
@@ -630,4 +679,10 @@ export const api = {
     call<Term>("POST", `/api/projects/${project}/glossary`, t),
   patchTerm: (id: number, p: { term?: string; meaning?: string }) => call<Term>("PATCH", `/api/glossary/${id}`, p),
   deleteTerm: (id: number) => call<void>("DELETE", `/api/glossary/${id}`),
+  /** Every provider and model with its health; `refresh` asks each provider again instead of a kept answer. */
+  providers: (refresh = false) =>
+    call<ProviderHealth[]>("GET", refresh ? "/api/providers?refresh=true" : "/api/providers"),
+  /** Keep a provider's key in the data folder. 400 `invalid` for an empty key or a provider that takes none. */
+  putProviderKey: (id: string, key: string) => call<void>("PUT", `/api/providers/${id}/key`, { key }),
+  deleteProviderKey: (id: string) => call<void>("DELETE", `/api/providers/${id}/key`),
 };

@@ -47,8 +47,8 @@ const ES = {
   models: "Modelos",
   modelsHint: "Cada papel trabaja con un modelo y un esfuerzo; los cambias en Ajustes.",
   modelsCloud: "Claude: Fable, Opus, Sonnet y Haiku",
-  modelsLocal: "Modelos locales en tu PC (llama.cpp, Ollama, LM Studio)",
-  modelsOther: "Otros proveedores (OpenAI, Gemini, Grok, OpenRouter…)",
+  modelsLocal: "Modelos locales en tu PC con Ollama: gratis, privados y sin conexión. Corren con las mismas herramientas, de uno en uno",
+  modelsOther: "Otros proveedores (OpenAI, Gemini, Grok, OpenRouter) con tu clave, para los papeles que no usan herramientas",
   boards: "Los tableros",
   boardsHint: "El equipo se comunica por los tableros, no pasándose todo de mano en mano.",
   board: [
@@ -105,8 +105,8 @@ const EN: Words = {
   models: "Models",
   modelsHint: "Each role works with a model and an effort; change them in Settings.",
   modelsCloud: "Claude: Fable, Opus, Sonnet and Haiku",
-  modelsLocal: "Local models on your PC (llama.cpp, Ollama, LM Studio)",
-  modelsOther: "Other providers (OpenAI, Gemini, Grok, OpenRouter…)",
+  modelsLocal: "Local models on your PC with Ollama: free, private and offline. They run with the same tools, one at a time",
+  modelsOther: "Other providers (OpenAI, Gemini, Grok, OpenRouter) with your key, for the roles that use no tools",
   boards: "The boards",
   boardsHint: "The team talks through the boards instead of handing everything down the line.",
   board: [
@@ -313,10 +313,10 @@ export function HowItWorks() {
               <Icon name="sparkle" size={16} /> {w.modelsCloud}
             </li>
             <li>
-              <Icon name="layers" size={16} /> {w.modelsLocal} <Planned w={w} />
+              <Icon name="layers" size={16} /> {w.modelsLocal}
             </li>
             <li>
-              <Icon name="open" size={16} /> {w.modelsOther} <Planned w={w} />
+              <Icon name="open" size={16} /> {w.modelsOther}
             </li>
           </ul>
         </section>

@@ -154,3 +154,51 @@ describe("the controls' words", () => {
     for (const l of ["es", "en"] as const) expect(txIn(l, "backlog.reopen")).not.toBe("backlog.reopen");
   });
 });
+
+describe("the providers' words", () => {
+  const states = ["ready", "missing", "limited", "down", "too_old", "not_connected", "refused", "unreachable"];
+  const models = ["ready", "loaded", "downloading", "missing", "offered", "not_offered", "unknown"];
+  const waits = ["downloading", "down", "busy", "unreachable", "other"];
+  const keys = [
+    "prov.title",
+    "prov.hint",
+    "prov.loadError",
+    "prov.checkNow",
+    "prov.checking",
+    "prov.version",
+    "prov.state.limitedUntil",
+    ...["claude_cli", "ollama", "openai_compatible"].map((k) => `prov.kind.${k}`),
+    ...states.map((s) => `prov.state.${s}`),
+    ...states.filter((s) => s !== "ready").map((s) => `prov.stateHint.${s}`),
+    ...models.map((s) => `prov.model.${s}`),
+    "prov.location.local",
+    "prov.location.remote",
+    "prov.restricted",
+    "prov.unrestricted",
+    "prov.tools",
+    "prov.textOnly",
+    ...[1, 2, 3, 4, 5].map((n) => `prov.tier.${n}`),
+    "prov.cost.free",
+    "prov.cost.plan",
+    "prov.cost.metered",
+    ...["saved", "none", "placeholder", "save", "remove", "error", "where"].map((k) => `prov.key.${k}`),
+    "prov.group.local",
+    "prov.group.current",
+    "team.modelsHint",
+    ...waits.map((s) => `status.modelWait.${s}`),
+    ...waits.map((s) => `notice.lead_model_wait.${s}`),
+  ];
+  it("exist in Spanish and in English, without separators or shouting", () => {
+    for (const k of keys) {
+      for (const l of ["es", "en"] as const) {
+        const text = txIn(l, k);
+        expect(text, `${l} ${k}`).not.toBe(k);
+        expect(text, `${l} ${k}`).not.toContain("·");
+        expect(text.match(/\b[A-ZÁÉÍÓÚÑ]{2,}\b/g) ?? [], `${l} ${k}`).toEqual([]);
+      }
+      if (!["prov.version", "prov.group.local"].includes(k) && !k.startsWith("prov.tier.")) {
+        expect(txIn("es", k), k).not.toBe(txIn("en", k));
+      }
+    }
+  });
+});

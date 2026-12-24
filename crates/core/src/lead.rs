@@ -2,7 +2,7 @@
 //! unanswered messages and answers with a reply and, when the owner asks for work, one request (`crate::requests`):
 //! numbered English points, each quoting the owner's exact words. She also learns the owner's own words (the
 //! glossary), keeps ideas for later and takes the owner's choices to Decisions. She never plans work or files tasks:
-//! Project direction reads her requests. She runs through the Claude Code CLI with read-only tools, so she can look at
+//! Project direction reads her requests. She runs through the Claude Code CLI (on Claude or a local model) with read-only tools, so she can look at
 //! the project but never change it.
 
 use std::future::Future;
@@ -274,11 +274,12 @@ pub struct ClaudeLead {
     pub scratch: PathBuf,
     pub timeout: Duration,
     pub procs: crate::claude::Procs,
+    /// The providers and models the lead runs on.
+    pub models: std::sync::Arc<crate::runner::Models>,
 }
 
 impl ClaudeLead {
     async fn run(&self, input: &LeadInput, session: Option<&str>) -> Result<LeadOutput, LeadError> {
-        let exe = self.exe.as_ref().ok_or(LeadError::NotInstalled)?;
         let cwd = input
             .folder
             .as_deref()
@@ -295,24 +296,29 @@ impl ClaudeLead {
         .map(String::from)
         .into();
         let keys: Vec<String> = input.departments.iter().map(|(k, _)| k.clone()).collect();
-        args.extend(["--json-schema".into(), schema(&keys).to_string()]);
         if let Some(s) = session {
             args.extend(["--resume".into(), s.to_owned()]);
         }
-        let reply = crate::claude::run(crate::claude::Call {
-            exe,
-            cwd: &cwd,
-            model: &input.model,
-            effort: &input.effort,
-            args,
-            message: prompt(input),
-            timeout: self.timeout,
-            trace: false,
-            idle_timeout: None,
-            track: Some((&self.procs, -input.project_id)),
-            what: format!("lead of project {}", input.project_id),
-            env: vec![],
-        })
+        let reply = crate::runner::run_agent(
+            &self.models,
+            crate::runner::AgentCall {
+                exe: self.exe.as_deref(),
+                cwd: &cwd,
+                model: &input.model,
+                effort: &input.effort,
+                schema: Some(schema(&keys)),
+                args,
+                message: prompt(input),
+                timeout: self.timeout,
+                trace: false,
+                idle_timeout: None,
+                track: Some((&self.procs, -input.project_id)),
+                what: format!("lead of project {}", input.project_id),
+                env: vec![],
+                log: Some(crate::runner::lead_log(input.project_id)),
+                text_only: false,
+            },
+        )
         .await?;
         Ok(reply_to_output(reply))
     }
@@ -323,9 +329,8 @@ impl ClaudeLead {
         &self,
         input: &crate::drafts::WriteInput,
     ) -> Result<crate::drafts::WriteOut, LeadError> {
-        let exe = self.exe.as_ref().ok_or(LeadError::NotInstalled)?;
         let _ = std::fs::create_dir_all(&self.scratch);
-        let mut args: Vec<String> = [
+        let args: Vec<String> = [
             "--tools",
             "Read,Glob,Grep",
             "--allowedTools",
@@ -333,21 +338,26 @@ impl ClaudeLead {
         ]
         .map(String::from)
         .into();
-        args.extend(["--json-schema".into(), crate::drafts::schema().to_string()]);
-        let env = crate::claude::run(crate::claude::Call {
-            exe,
-            cwd: &self.scratch,
-            model: &input.model,
-            effort: &input.effort,
-            args,
-            message: crate::drafts::prompt(input),
-            timeout: crate::drafts::WRITE_TIMEOUT,
-            trace: false,
-            idle_timeout: None,
-            track: Some((&self.procs, crate::drafts::writer_key(input.project_id))),
-            what: format!("lead of project {}, writing drafts", input.project_id),
-            env: vec![],
-        })
+        let env = crate::runner::run_agent(
+            &self.models,
+            crate::runner::AgentCall {
+                exe: self.exe.as_deref(),
+                cwd: &self.scratch,
+                model: &input.model,
+                effort: &input.effort,
+                schema: Some(crate::drafts::schema()),
+                args,
+                message: crate::drafts::prompt(input),
+                timeout: crate::drafts::WRITE_TIMEOUT,
+                trace: false,
+                idle_timeout: None,
+                track: Some((&self.procs, crate::drafts::writer_key(input.project_id))),
+                what: format!("lead of project {}, writing drafts", input.project_id),
+                env: vec![],
+                log: Some(crate::runner::lead_log(input.project_id)),
+                text_only: true,
+            },
+        )
         .await?;
         Ok(crate::drafts::WriteOut {
             drafts: crate::drafts::parse(&env.structured),

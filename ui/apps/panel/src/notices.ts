@@ -2,6 +2,7 @@ import type { Message } from "./api";
 import { capText, parseCap } from "./caps";
 import { at, fmt, t, tx } from "./i18n";
 import { roleName } from "./people";
+import { leadModelWaitText } from "./registry";
 
 /**
  * The chat's notices, as the core stores them (`<kind>|<field>|…`), turned into one short line in the owner's
@@ -33,6 +34,8 @@ const until = (s: string | undefined) => (/^\d+$/.test(s ?? "") && Number(s) > 0
 export function noticeText(m: Pick<Message, "body">): string {
   const { code, rest } = split(m.body);
   switch (code) {
+    case "lead_model_wait":
+      return leadModelWaitText(m.body);
     case "task_done": {
       const [, title, branch] = rest;
       return fmt(branch ? "notice.task_done" : "notice.task_done_here", { title: title ?? "" });

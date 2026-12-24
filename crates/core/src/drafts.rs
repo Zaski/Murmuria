@@ -738,6 +738,7 @@ fn error_text(e: &CallError) -> String {
         CallError::LostSession => "lost session".into(),
         CallError::Stalled(t) => format!("stalled: {t}"),
         CallError::Failed(t) => t.clone(),
+        CallError::Unavailable(t) => format!("model not available yet: {t}"),
     }
 }
 

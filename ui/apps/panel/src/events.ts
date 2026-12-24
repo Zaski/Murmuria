@@ -102,6 +102,9 @@ export function connect(client: QueryClient): () => void {
         case "glossary":
           client.invalidateQueries({ queryKey: ["glossary", p] });
           break;
+        case "providers":
+          client.invalidateQueries({ queryKey: ["providers"] });
+          break;
       }
     };
     socket.onclose = () => {

@@ -23,6 +23,7 @@ import {
 import { CardControls } from "./CardControls";
 import { Details } from "./Decisions";
 import { Prose } from "./prose";
+import { modelWaitText } from "./registry";
 import { actionError, dependentsOf, taskControls } from "./taskControls";
 import { useCostMarks } from "./costMarks";
 import { showCost } from "./usageView";
@@ -270,6 +271,7 @@ export function TaskCard(props: {
   const limitUntil = task.pause_reason.startsWith("limit|") ? Number(task.pause_reason.split("|")[1]) : null;
   const dept = props.departments?.find((d) => d.key === task.department);
   const hue = dept ? deptHue(dept) : null;
+  const modelWait = task.pause_reason.startsWith("model|") ? modelWaitText(task.pause_reason) : null;
   const unreviewed = task.state === "done" && runs.some((r) => r.note === "skipped");
   const roles = new Map<string, { n: number; model: string; effort: string }>();
   for (const r of runs.filter((r) => r.note !== "skipped"))
@@ -359,7 +361,8 @@ export function TaskCard(props: {
       </summary>
       {hold && <p className="hint cap-hold">{capText(hold)}</p>}
       {limitUntil !== null && paused && <p className="hint">{fmt("status.limitHeld", { provider: "Claude", when: at(limitUntil) })}</p>}
-      {!hold && limitUntil === null && paused && <p className="hint">{t("task.cli")}</p>}
+      {modelWait !== null && paused && <p className="hint">{modelWait}</p>}
+      {!hold && limitUntil === null && modelWait === null && paused && <p className="hint">{t("task.cli")}</p>}
       {task.state === "blocked" && !waiting && task.outcome && (
         <p className="why">
           <strong>{t("task.why")}:</strong> {task.outcome}

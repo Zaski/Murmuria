@@ -6,6 +6,8 @@ import { Avatar } from "./Avatar";
 import { chosenLang, t, tx } from "./i18n";
 import { Icon } from "./icons";
 import type { Role } from "./people";
+import { modelOptions } from "./registry";
+import { Providers } from "./Providers";
 import { applyTheme, storedTheme, THEMES } from "./theme";
 
 export function GlobalSettings() {
@@ -42,6 +44,7 @@ export function GlobalSettings() {
             <h3>{t("theme.label")}</h3>
             <ThemeSetting />
           </section>
+          <Providers />
         </div>
         <SettingsPanel />
       </div>
@@ -75,7 +78,6 @@ const TEAM: { role: Role; key: string; switchable: boolean; department?: string 
   { role: "final_reviewer", key: "final_reviewer", switchable: false, department: "quality" },
   { role: "coach", key: "coach", switchable: false, department: "improvement" },
 ];
-const MODELS = ["fable", "opus", "sonnet", "haiku"];
 const EFFORTS = ["auto", "low", "medium", "high", "xhigh", "max"];
 
 function ThemeSetting() {
@@ -114,10 +116,13 @@ function TeamTable({ byKey, project, save }: { byKey: Map<string, Setting>; proj
   });
   const deptOff = (key?: string) =>
     key !== undefined && departments.data?.departments.find((d) => d.key === key)?.active === false;
+  // The registry, for the model choices; until it loads, Claude's models.
+  const providers = useQuery({ queryKey: ["providers"], queryFn: () => api.providers() });
   return (
     <section className="card team-wrap">
       <h3>{t("settings.team")}</h3>
       <p className="hint">{t("team.hint")}</p>
+      <p className="hint">{t("team.modelsHint")}</p>
       <table className="team-table">
         <thead>
           <tr>
@@ -176,10 +181,14 @@ function TeamTable({ byKey, project, save }: { byKey: Map<string, Setting>; proj
                       aria-label={`${t("team.model")}: ${tx(`role.${role}`)}`}
                       className={project !== undefined && model.source === "project" ? "own" : ""}
                     >
-                      {[...new Set([...MODELS, String(model.value)])].map((m) => (
-                        <option key={m} value={m}>
-                          {MODELS.includes(m) ? tx(`model.${m}`) : m}
-                        </option>
+                      {modelOptions(providers.data ?? [], key, String(model.value)).map((g) => (
+                        <optgroup key={g.label} label={g.label}>
+                          {g.options.map((o) => (
+                            <option key={o.value} value={o.value}>
+                              {o.label}
+                            </option>
+                          ))}
+                        </optgroup>
                       ))}
                     </select>
                   )}

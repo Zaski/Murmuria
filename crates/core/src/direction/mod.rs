@@ -102,18 +102,19 @@ pub struct ClaudeDirector {
     pub scratch: PathBuf,
     pub timeout: Duration,
     pub procs: Procs,
+    /// The providers and models Rumbo, the heads and the specialists run on.
+    pub models: Arc<crate::runner::Models>,
 }
 
 impl Director for ClaudeDirector {
     fn call(&self, call: DirectorCall) -> DirectorFuture<'_> {
         Box::pin(async move {
-            let exe = self.exe.as_ref().ok_or(CallError::NotInstalled)?;
             let cwd = call
                 .cwd
                 .filter(|p| p.is_dir())
                 .unwrap_or_else(|| self.scratch.clone());
             let _ = std::fs::create_dir_all(&cwd);
-            let mut args: Vec<String> = [
+            let args: Vec<String> = [
                 "--tools",
                 "Read,Glob,Grep",
                 "--allowedTools",
@@ -121,21 +122,26 @@ impl Director for ClaudeDirector {
             ]
             .map(String::from)
             .into();
-            args.extend(["--json-schema".into(), call.schema.to_string()]);
-            let r = claude::run(claude::Call {
-                exe,
-                cwd: &cwd,
-                model: &call.model,
-                effort: &call.effort,
-                args,
-                message: call.message,
-                timeout: self.timeout,
-                trace: false,
-                idle_timeout: None,
-                track: Some((&self.procs, call.key)),
-                what: call.what,
-                env: vec![],
-            })
+            let r = crate::runner::run_agent(
+                &self.models,
+                crate::runner::AgentCall {
+                    exe: self.exe.as_deref(),
+                    cwd: &cwd,
+                    model: &call.model,
+                    effort: &call.effort,
+                    schema: Some(call.schema),
+                    args,
+                    message: call.message,
+                    timeout: self.timeout,
+                    trace: false,
+                    idle_timeout: None,
+                    track: Some((&self.procs, call.key)),
+                    what: call.what,
+                    env: vec![],
+                    log: None,
+                    text_only: false,
+                },
+            )
             .await?;
             Ok(DirectorReply {
                 structured: r.structured,
@@ -408,6 +414,7 @@ impl<S: Store> Ctx<S> {
                     CallError::Limit(t) => format!("limit: {t}"),
                     CallError::LostSession => "session lost".to_owned(),
                     CallError::Failed(t) | CallError::Stalled(t) => t.clone(),
+                    CallError::Unavailable(t) => format!("model not available yet: {t}"),
                 };
                 run.note = format!("{note}: {why}").chars().take(300).collect();
                 match e {
@@ -420,6 +427,8 @@ impl<S: Store> Ctx<S> {
                             (limit.until - now).max(0) as u64 + 15_000,
                         )))
                     }
+                    // A local model still loading or downloading: try again in a while, without counting it.
+                    CallError::Unavailable(_) => Err(Stop::Limit(Duration::from_secs(120))),
                     _ => Err(Stop::Failed(why)),
                 }
             }

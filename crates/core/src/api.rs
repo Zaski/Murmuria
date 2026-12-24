@@ -81,6 +81,8 @@ pub struct AppState<S> {
     pub writing: Arc<Mutex<HashSet<i64>>>,
     /// How long the writer waits for drafts raised close together, so they go in one call.
     pub gather: Duration,
+    /// The providers and models, their keys and their health.
+    pub models: Arc<crate::runner::Models>,
 }
 
 impl<S> AppState<S> {
@@ -96,6 +98,7 @@ impl<S> AppState<S> {
             directing: Arc::default(),
             writing: Arc::default(),
             gather: crate::drafts::GATHER,
+            models: Arc::new(crate::runner::Models::detached()),
         }
     }
 
@@ -111,6 +114,12 @@ impl<S> AppState<S> {
 
     pub fn with_director(mut self, director: Arc<dyn Director>) -> Self {
         self.director = Some(director);
+        self
+    }
+
+    /// The same, with these providers and models (the core's own, shared with the lead and the workers).
+    pub fn with_models(mut self, models: Arc<crate::runner::Models>) -> Self {
+        self.models = models;
         self
     }
 
@@ -282,6 +291,11 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
             "/api/settings",
             get(get_settings::<S>).put(put_setting::<S>),
         )
+        .route("/api/providers", get(list_providers::<S>))
+        .route(
+            "/api/providers/{id}/key",
+            axum::routing::put(put_provider_key::<S>).delete(delete_provider_key::<S>),
+        )
         .route("/api/caps", post(add_cap::<S>))
         .route("/api/usage-events", post(usage_event::<S>))
         .layer(axum::middleware::from_fn(local_only))
@@ -416,6 +430,87 @@ async fn usage_now<S: Store>(State(st): State<AppState<S>>) -> Result<Json<Value
         "working": working,
         "leads": leads,
     })))
+}
+
+#[derive(Deserialize)]
+struct ProvidersQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
+/// Every provider and model with its traits and health; `refresh=true` asks each provider again.
+async fn list_providers<S: Store>(
+    State(st): State<AppState<S>>,
+    Query(q): Query<ProvidersQuery>,
+) -> Json<Vec<crate::health::ProviderHealth>> {
+    Json(crate::health::health(&st.models, &st.limits, q.refresh).await)
+}
+
+#[derive(Deserialize)]
+struct ProviderKey {
+    key: String,
+}
+
+/// A provider that takes a key, or the failure to answer with.
+fn keyed_provider(id: &str) -> Result<&'static crate::providers::ProviderInfo, Failure> {
+    let p = crate::providers::provider(id).ok_or_else(not_found)?;
+    if p.needs_key {
+        Ok(p)
+    } else {
+        Err(fail(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "This provider takes no key",
+            Some("key"),
+        ))
+    }
+}
+
+/// Keep a provider's key in the data folder. The key is never sent back.
+async fn put_provider_key<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<String>,
+    Json(k): Json<ProviderKey>,
+) -> Result<StatusCode, Failure> {
+    let p = keyed_provider(&id)?;
+    if k.key.trim().is_empty() {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "The key is empty",
+            Some("key"),
+        ));
+    }
+    st.models.keys.set(p.id, &k.key).map_err(|e| {
+        crate::steps::note(format!("key for {} not kept: {}", p.id, e.kind()));
+        fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "The key could not be kept",
+            None,
+        )
+    })?;
+    st.models.forget_health(p.id);
+    st.emit("providers", 0, json!({"provider": p.id}));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_provider_key<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, Failure> {
+    let p = keyed_provider(&id)?;
+    st.models.keys.remove(p.id).map_err(|_| {
+        fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "The key could not be removed",
+            None,
+        )
+    })?;
+    st.models.forget_health(p.id);
+    st.emit("providers", 0, json!({"provider": p.id}));
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The board's graph: which task waits for which, and every agent call made for each task.
@@ -853,6 +948,9 @@ pub fn spawn_lead<S: Store>(st: AppState<S>, project: i64) {
     });
 }
 
+/// How long the lead waits for a model that is not ready before it tries again.
+const LEAD_MODEL_WAIT: Duration = Duration::from_secs(2 * 60);
+
 /// How long until a provider's limit lifts, with a little margin.
 fn until_lift(limit: &crate::usage::ProviderLimit) -> Duration {
     Duration::from_millis((limit.until - now_ms()).max(0) as u64 + 15_000)
@@ -941,7 +1039,7 @@ pub fn lead_brain(all: &[settings::Effective]) -> (String, String) {
     let effort = all
         .iter()
         .find(|e| e.key == "lead.effort")
-        .map(|e| settings::effort_flag(&e.value))
+        .map(|e| crate::providers::effort_for(&model, &settings::effort_flag(&e.value)))
         .unwrap_or_default();
     (model, effort)
 }
@@ -1115,14 +1213,15 @@ async fn lead_turn<S: Store>(
             .await
             .unwrap_or_default(),
     };
-    let (launched_model, launched_effort) = (model, effort);
+    let (provider, launched_model) = crate::providers::run_identity(&model);
+    let launched_effort = effort;
     let started = now_ms();
     match st.lead.answer(input).await {
         Ok(out) => {
             let run = Run {
                 project_id: project,
                 role: "lead".into(),
-                provider: "claude".into(),
+                provider,
                 // What the lead was launched with, as every run of the pipeline is recorded.
                 model: launched_model,
                 effort: launched_effort,
@@ -1186,6 +1285,28 @@ async fn lead_turn<S: Store>(
             }
             Ok(())
         }
+        // The lead's model cannot take the turn yet (a local model downloading, Ollama down): no call was made, so
+        // no run. Said once, then tried again in a while.
+        Err(LeadError::Unavailable(state)) => {
+            let body = format!(
+                "lead_model_wait|{}|{state}",
+                launched_model.replace('|', "/")
+            );
+            let said = st
+                .store
+                .messages(project)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .rev()
+                .find(|m| m.author == "lead")
+                .is_some_and(|m| m.body == body);
+            if !said {
+                let _ = st.store.add_message(project, "lead", "notice", &body).await;
+                st.emit("messages", project, json!({}));
+            }
+            Err(Some(LEAD_MODEL_WAIT))
+        }
         Err(e) => {
             let (code, wait) = match &e {
                 LeadError::NotInstalled => ("lead_not_installed".to_owned(), None),
@@ -1198,13 +1319,15 @@ async fn lead_turn<S: Store>(
                     )
                 }
                 LeadError::LostSession => ("lead_failed|session".to_owned(), None),
-                LeadError::Failed(t) | LeadError::Stalled(t) => (format!("lead_failed|{t}"), None),
+                LeadError::Failed(t) | LeadError::Stalled(t) | LeadError::Unavailable(t) => {
+                    (format!("lead_failed|{t}"), None)
+                }
             };
             let _ = st.store.add_message(project, "lead", "notice", &code).await;
             st.record_run(Run {
                 project_id: project,
                 role: "lead".into(),
-                provider: "claude".into(),
+                provider,
                 model: launched_model,
                 effort: launched_effort,
                 duration_ms: (now_ms() - started).max(0),
@@ -3118,6 +3241,155 @@ mod tests {
         let (_, u) = call(&app, "GET", "/api/usage", None).await;
         assert!(u["providers"][0]["limit"]["until"].as_i64().unwrap() > now_ms());
         assert_eq!(u["providers"][0]["limit"]["known"], true);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_lead_whose_local_model_is_not_ready_says_so_once_and_records_no_run() {
+        let (db, dir) = store("api-lead-model-wait").await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lead = Failing {
+            calls: calls.clone(),
+            error: crate::lead::LeadError::Unavailable("downloading".into()),
+        };
+        let app = router(AppState::new(db.clone(), Arc::new(lead)));
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha"})),
+        )
+        .await;
+        let id = p["id"].as_i64().unwrap();
+        db.set_setting(Some(id), "lead.model", Some(&json!("ollama:qwen3.8:27b")))
+            .await
+            .unwrap();
+        for (text, seen) in [("Hola", 2), ("¿Sigues?", 3)] {
+            call(
+                &app,
+                "POST",
+                &format!("/api/projects/{id}/messages"),
+                Some(json!({"text": text})),
+            )
+            .await;
+            settle(&app, &p["id"], seen).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let m = db.messages(id).await.unwrap();
+        let notices: Vec<&str> = m
+            .iter()
+            .filter(|m| m.author == "lead")
+            .map(|m| m.body.as_str())
+            .collect();
+        assert_eq!(notices, ["lead_model_wait|qwen3.8:27b|downloading"]);
+        let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM runs WHERE project_id = ?")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, 0, "no call was made");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn provider_keys_are_kept_but_never_sent_back() {
+        let (db, dir) = store("api-providers").await;
+        let (base, _) = crate::openai::testing::serve(200, json!({}), vec!["gpt-5"]).await;
+        let models = Arc::new(crate::runner::Models::for_tests(
+            &crate::ollama::testing::closed_port().await,
+            HashMap::from([("openai".to_owned(), base)]),
+            &dir,
+        ));
+        let state = AppState::new(db, Arc::new(Silent)).with_models(models.clone());
+        let mut events = state.events.subscribe();
+        let app = router(state);
+        let openai = |list: &Value| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == "openai")
+                .cloned()
+                .unwrap()
+        };
+        let (s, list) = call(&app, "GET", "/api/providers", None).await;
+        assert_eq!(s, StatusCode::OK);
+        let ids: Vec<&str> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            ["claude", "ollama", "openai", "gemini", "xai", "openrouter"]
+        );
+        let o = openai(&list);
+        assert_eq!(
+            (&o["state"], &o["has_key"]),
+            (&json!("not_connected"), &json!(false))
+        );
+        let local = &list[1]["models"];
+        assert_eq!(local[0]["ref"], "ollama:qwen3.8:27b");
+        assert_eq!(
+            (&local[1]["restricted"], &local[1]["cost"]["kind"]),
+            (&json!(false), &json!("free"))
+        );
+
+        let key = ["sk-", "proj-", &"Rt5".repeat(12)].concat();
+        let uri = "/api/providers/openai/key";
+        let (s, body) = call(&app, "PUT", uri, Some(json!({"key": key}))).await;
+        assert_eq!((s, &body), (StatusCode::NO_CONTENT, &Value::Null));
+        assert_eq!(events.recv().await.unwrap()["kind"], "providers");
+        assert_eq!(models.keys.get("openai").as_deref(), Some(key.as_str()));
+        let (_, list) = call(&app, "GET", "/api/providers", None).await;
+        let o = openai(&list);
+        assert_eq!(
+            (&o["state"], &o["has_key"]),
+            (&json!("ready"), &json!(true))
+        );
+        assert_eq!(o["key_hint"], "sk-…");
+        assert!(!list.to_string().contains(&key), "the key never comes back");
+        let (_, refreshed) = call(&app, "GET", "/api/providers?refresh=true", None).await;
+        assert!(!refreshed.to_string().contains(&key));
+
+        for (method, body, want) in [
+            ("PUT", json!({"key": "  "}), StatusCode::BAD_REQUEST),
+            ("PUT", json!({"key": "x"}), StatusCode::NOT_FOUND),
+        ] {
+            let target = if want == StatusCode::NOT_FOUND {
+                "/api/providers/nobody/key"
+            } else {
+                uri
+            };
+            assert_eq!(call(&app, method, target, Some(body)).await.0, want);
+        }
+        let (s, e) = call(
+            &app,
+            "PUT",
+            "/api/providers/claude/key",
+            Some(json!({"key": "x"})),
+        )
+        .await;
+        assert_eq!(
+            (s, &e["code"]),
+            (StatusCode::BAD_REQUEST, &json!("invalid"))
+        );
+        assert_eq!(
+            call(&app, "DELETE", "/api/providers/ollama/key", None)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let (s, _) = call(&app, "DELETE", uri, None).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let (_, list) = call(&app, "GET", "/api/providers", None).await;
+        let o = openai(&list);
+        assert_eq!(
+            (&o["state"], &o["has_key"], &o["key_hint"]),
+            (&json!("not_connected"), &json!(false), &Value::Null)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

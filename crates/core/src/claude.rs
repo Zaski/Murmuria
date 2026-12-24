@@ -20,7 +20,77 @@ pub enum CallError {
     LostSession,
     /// The call ran past its time, or gave no output for too long, and was stopped.
     Stalled(String),
+    /// The model cannot take the call yet (a local model still downloading, Ollama down, a provider busy): no call
+    /// was made, and the same call can be tried again later. The text is a short state code.
+    Unavailable(String),
     Failed(String),
+}
+
+impl CallError {
+    /// A short text for a run's note or a log line.
+    pub fn text(&self) -> String {
+        match self {
+            CallError::Limit(t) => format!("limit: {t}"),
+            CallError::NotInstalled => "the Claude CLI is not installed".to_owned(),
+            CallError::LostSession => "lost session".to_owned(),
+            CallError::Unavailable(t) => format!("model not available yet: {t}"),
+            CallError::Failed(t) | CallError::Stalled(t) => t.clone(),
+        }
+    }
+}
+
+/// Above this size an agent log is set aside as `<name>.old.log` (one old copy kept) and a new one starts.
+pub const LOG_LIMIT: u64 = 20 * 1024 * 1024;
+
+/// An agent's log: every line its process prints, as it prints it, under one header per call. It never holds the
+/// prompt.
+#[derive(Clone)]
+pub struct Log(Arc<Mutex<std::fs::File>>);
+
+impl Log {
+    /// Open `path` for appending, after setting a file over `limit` aside, and write `== <title> at <time> ==`.
+    pub fn open(path: &Path, title: &str, limit: u64) -> Option<Log> {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        rotate(path, limit);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()?;
+        let log = Log(Arc::new(Mutex::new(file)));
+        let at = jiff::Timestamp::now()
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%Y-%m-%d %H:%M:%S");
+        log.write(format!("== {title} at {at} ==\n").as_bytes());
+        Some(log)
+    }
+
+    pub fn write(&self, bytes: &[u8]) {
+        use std::io::Write;
+        if let Ok(mut f) = self.0.lock() {
+            let _ = f.write_all(bytes);
+        }
+    }
+}
+
+/// The title of a call's log header: `builder for task 7 (claude sonnet, high effort)`.
+pub fn log_title(what: &str, provider: &str, model: &str, effort: &str) -> String {
+    if effort.is_empty() {
+        format!("{what} ({provider} {model})")
+    } else {
+        format!("{what} ({provider} {model}, {effort} effort)")
+    }
+}
+
+/// Set a log over `limit` aside as `<name>.old.log`, replacing the previous old copy.
+pub fn rotate(path: &Path, limit: u64) {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > limit) {
+        let old = path.with_extension("old.log");
+        let _ = std::fs::remove_file(&old);
+        let _ = std::fs::rename(path, &old);
+    }
 }
 
 /// One tool call an agent made, from the CLI's streamed output.
@@ -278,21 +348,34 @@ enum ReadError {
     Io(String),
 }
 
-/// Read a stream to its end, line by line; with `idle`, give up when no line comes for that long.
+/// Read a stream to its end, line by line; with `idle`, give up when no line comes for that long. Each line also
+/// goes to `log` as it comes, after `prefix`.
 async fn read_lines<R: tokio::io::AsyncRead + Unpin>(
     reader: R,
     idle: Option<Duration>,
+    log: Option<(&Log, &str)>,
 ) -> Result<String, ReadError> {
     use tokio::io::AsyncBufReadExt;
     let mut reader = tokio::io::BufReader::new(reader);
     let mut all = Vec::new();
     loop {
+        let start = all.len();
         let next = match idle {
             Some(d) => tokio::time::timeout(d, reader.read_until(b'\n', &mut all))
                 .await
                 .map_err(|_| ReadError::Idle(d))?,
             None => reader.read_until(b'\n', &mut all).await,
         };
+        if let Some((log, prefix)) = log
+            && all.len() > start
+        {
+            let mut line = prefix.as_bytes().to_vec();
+            line.extend_from_slice(&all[start..]);
+            if !line.ends_with(b"\n") {
+                line.push(b'\n');
+            }
+            log.write(&line);
+        }
         match next {
             Ok(0) => return Ok(String::from_utf8_lossy(&all).into_owned()),
             Ok(_) => {}
@@ -349,30 +432,83 @@ pub struct Call<'a> {
     pub what: String,
     /// Environment variables for the process, on top of the core's own.
     pub env: Vec<(String, String)>,
+    /// Where the process's output goes, line by line, as it comes.
+    pub log: Option<Log>,
+}
+
+/// The arguments and the extra environment a call's process is started with.
+pub fn command_parts(call: &Call<'_>) -> (Vec<String>, Vec<(String, String)>) {
+    let format = if call.trace { "stream-json" } else { "json" };
+    let mut args: Vec<String> = [
+        "-p",
+        "--output-format",
+        format,
+        "--model",
+        call.model,
+        "--settings",
+        SETTINGS,
+        "--strict-mcp-config",
+    ]
+    .map(String::from)
+    .into();
+    args.extend(call.args.iter().cloned());
+    args.extend([
+        "--append-system-prompt".into(),
+        call.message.system().to_owned(),
+    ]);
+    if call.trace {
+        args.push("--verbose".into());
+    }
+    if !call.effort.is_empty() {
+        args.extend(["--effort".into(), call.effort.to_owned()]);
+    }
+    (args, call.env.clone())
+}
+
+/// A file removed when the call that read it ends.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A batch file (an npm install's `claude.cmd`) cannot be given an argument with line breaks, so for one the system
+/// prompt goes in a file the CLI reads (`--append-system-prompt-file`), removed when the call ends.
+fn system_in_file(exe: &Path, args: &mut [String]) -> Result<Option<TempFile>, CallError> {
+    let batch = exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    let Some(i) = args.iter().position(|a| a == "--append-system-prompt") else {
+        return Ok(None);
+    };
+    if !batch || i + 1 >= args.len() {
+        return Ok(None);
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("murmuria-system-{}-{n}.txt", std::process::id()));
+    std::fs::write(&path, &args[i + 1])
+        .map_err(|e| CallError::Failed(format!("cannot write the system prompt file: {e}")))?;
+    args[i] = "--append-system-prompt-file".into();
+    args[i + 1] = path.to_string_lossy().into_owned();
+    Ok(Some(TempFile(path)))
 }
 
 /// Run a call and read its result.
 pub async fn run(call: Call<'_>) -> Result<Reply, CallError> {
     let mut cmd = tokio::process::Command::new(call.exe);
-    let format = if call.trace { "stream-json" } else { "json" };
-    cmd.arg("-p")
-        .args(["--output-format", format, "--model", call.model])
-        .args(["--settings", SETTINGS])
-        .arg("--strict-mcp-config")
-        .args(&call.args)
-        .args(["--append-system-prompt", call.message.system()])
+    let (mut args, env) = command_parts(&call);
+    let _system_file = system_in_file(call.exe, &mut args)?;
+    cmd.args(&args)
         .current_dir(call.cwd)
-        .envs(call.env.iter().map(|(k, v)| (k, v)))
+        .envs(env)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    if call.trace {
-        cmd.arg("--verbose");
-    }
-    if !call.effort.is_empty() {
-        cmd.args(["--effort", call.effort]);
-    }
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // no console window
     #[cfg(unix)]
@@ -405,16 +541,20 @@ pub async fn run(call: Call<'_>) -> Result<Reply, CallError> {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let idle = if call.trace { call.idle_timeout } else { None };
+    let log = call.log.clone();
+    let err_log = call.log.clone();
     // Stdout and stderr are read at once, so a full stderr pipe never holds the call up.
     let read = async {
         let err = tokio::spawn(async move {
             match stderr {
-                Some(e) => read_lines(e, None).await.unwrap_or_default(),
+                Some(e) => read_lines(e, None, err_log.as_ref().map(|l| (l, "[stderr] ")))
+                    .await
+                    .unwrap_or_default(),
                 None => String::new(),
             }
         });
         let out = match stdout {
-            Some(o) => read_lines(o, idle).await?,
+            Some(o) => read_lines(o, idle, log.as_ref().map(|l| (l, ""))).await?,
             None => String::new(),
         };
         let status = child
@@ -429,7 +569,13 @@ pub async fn run(call: Call<'_>) -> Result<Reply, CallError> {
     {
         p.remove(&key);
     }
+    let note = |text: &str| {
+        if let Some(l) = &call.log {
+            l.write(format!("-- {text}\n").as_bytes());
+        }
+    };
     let stalled = |why: String| {
+        note(&why);
         step.say(format!("{why}: stopping it and what it started"));
         if let Some(pid) = pid {
             kill_tree(pid);
@@ -438,6 +584,7 @@ pub async fn run(call: Call<'_>) -> Result<Reply, CallError> {
     };
     let (stdout, stderr) = match out {
         Ok(Ok((o, e, status))) => {
+            note(&format!("exited with {status}"));
             step.say(format!("exited with {status}"));
             (o, e)
         }
@@ -491,22 +638,26 @@ pub fn kill_tree(pid: u32) {
     });
 }
 
-/// Stop every tracked call.
-/// Stop one tracked agent and everything below it; false when none runs under that key.
+/// Stop one tracked agent and everything below it; false when none runs under that key. Its entry goes at once. An
+/// entry with pid 0 is a call still waiting to start (for the local model, or on an HTTP answer): removing it is
+/// what stops it, and there is no process to kill.
 pub fn kill_one(procs: &Procs, key: i64) -> bool {
-    let pid = procs.lock().ok().and_then(|p| p.get(&key).copied());
-    if let Some(pid) = pid {
+    let pid = procs.lock().ok().and_then(|mut p| p.remove(&key));
+    if let Some(pid) = pid
+        && pid != 0
+    {
         kill_tree(pid);
     }
     pid.is_some()
 }
 
+/// Stop every tracked call, waiting ones included; how many there were.
 pub fn kill_all(procs: &Procs) -> usize {
     let pids: Vec<u32> = procs
         .lock()
-        .map(|p| p.values().copied().collect())
+        .map(|mut p| p.drain().map(|(_, pid)| pid).collect())
         .unwrap_or_default();
-    for pid in &pids {
+    for pid in pids.iter().filter(|p| **p != 0) {
         kill_tree(*pid);
     }
     pids.len()
@@ -601,7 +752,7 @@ mod tests {
         let (mut w, r) = tokio::io::duplex(64);
         use tokio::io::AsyncWriteExt;
         w.write_all(b"one\n").await.unwrap();
-        let quiet = read_lines(r, Some(Duration::from_millis(100))).await;
+        let quiet = read_lines(r, Some(Duration::from_millis(100)), None).await;
         assert_eq!(quiet, Err(ReadError::Idle(Duration::from_millis(100))));
         drop(w);
         let (mut w, r) = tokio::io::duplex(64);
@@ -611,9 +762,125 @@ mod tests {
                 w.write_all(l).await.unwrap();
             }
         });
-        let whole = read_lines(r, Some(Duration::from_millis(500))).await;
+        let whole = read_lines(r, Some(Duration::from_millis(500)), None).await;
         writer.await.unwrap();
         assert_eq!(whole, Ok("a\nb\n".into()));
+    }
+
+    #[tokio::test]
+    async fn the_log_gets_a_header_and_every_line_as_it_comes() {
+        let dir = crate::db::tests::temp_dir("agent-log");
+        let path = dir.join("t7.log");
+        let title = log_title("builder for task 7", "claude", "sonnet", "high");
+        let log = Log::open(&path, &title, LOG_LIMIT).unwrap();
+        let (mut w, r) = tokio::io::duplex(64);
+        use tokio::io::AsyncWriteExt;
+        w.write_all(b"first\nsecond").await.unwrap();
+        drop(w);
+        let read = read_lines(r, None, Some((&log, "[stderr] ")))
+            .await
+            .unwrap();
+        assert_eq!(read, "first\nsecond");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines[0].starts_with("== builder for task 7 (claude sonnet, high effort) at ")
+                && lines[0].ends_with(" =="),
+            "{}",
+            lines[0]
+        );
+        assert_eq!(&lines[1..], ["[stderr] first", "[stderr] second"]);
+        assert_eq!(
+            log_title("coach for task 7", "ollama", "qwen3.8:27b", ""),
+            "coach for task 7 (ollama qwen3.8:27b)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_log_is_set_aside_with_one_old_copy() {
+        let dir = crate::db::tests::temp_dir("agent-log-rotate");
+        let path = dir.join("lead-p1.log");
+        std::fs::write(&path, "x".repeat(64)).unwrap();
+        std::fs::write(dir.join("lead-p1.old.log"), "older").unwrap();
+        let log = Log::open(&path, "lead of project 1 (claude sonnet)", 32).unwrap();
+        log.write(b"new\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("lead-p1.old.log")).unwrap(),
+            "x".repeat(64),
+            "the full log became the old copy, the older one is gone"
+        );
+        let fresh = std::fs::read_to_string(&path).unwrap();
+        assert!(fresh.starts_with("== lead of project 1") && fresh.ends_with("new\n"));
+        // Under the limit, nothing moves.
+        drop(log);
+        Log::open(&path, "again", 1024).unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("== again at ")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_command_has_the_model_the_effort_and_the_extra_environment() {
+        let call = Call {
+            exe: Path::new("claude"),
+            cwd: Path::new("."),
+            model: "qwen3.8:27b",
+            effort: "",
+            args: vec!["--tools".into(), "Read".into()],
+            message: crate::envelope::Envelope::new("You build.")
+                .data("task", "secret prompt")
+                .seal(),
+            timeout: Duration::from_secs(1),
+            trace: true,
+            idle_timeout: None,
+            track: None,
+            what: "x".into(),
+            env: vec![("ANTHROPIC_AUTH_TOKEN".into(), "ollama".into())],
+            log: None,
+        };
+        let (args, env) = command_parts(&call);
+        assert_eq!(
+            &args[..5],
+            [
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--model",
+                "qwen3.8:27b"
+            ]
+        );
+        assert!(args.contains(&"--verbose".to_owned()) && !args.contains(&"--effort".to_owned()));
+        assert!(
+            !args.iter().any(|a| a.contains("secret prompt")),
+            "the prompt goes on stdin"
+        );
+        assert_eq!(
+            env,
+            vec![("ANTHROPIC_AUTH_TOKEN".to_owned(), "ollama".to_owned())]
+        );
+        let (args, _) = command_parts(&Call {
+            effort: "high",
+            trace: false,
+            ..call
+        });
+        assert!(args.ends_with(&["--effort".to_owned(), "high".to_owned()]));
+        assert!(args.contains(&"json".to_owned()));
+    }
+
+    #[test]
+    fn stopping_a_call_that_waits_removes_it_and_kills_nothing() {
+        let procs = Procs::default();
+        procs.lock().unwrap().insert(7, 0);
+        assert!(kill_one(&procs, 7));
+        assert!(procs.lock().unwrap().is_empty());
+        assert!(!kill_one(&procs, 7), "nothing runs under that key any more");
+        procs.lock().unwrap().extend([(-1, 0), (8, 0)]);
+        assert_eq!(kill_all(&procs), 2);
+        assert!(procs.lock().unwrap().is_empty());
     }
 
     #[test]

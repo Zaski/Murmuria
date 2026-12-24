@@ -831,6 +831,8 @@ pub struct ClaudeWorker {
     pub idle_timeout: Duration,
     /// Where builds are shared between the worktrees of a project (one subfolder per project).
     pub target_root: PathBuf,
+    /// The providers and models every call runs on.
+    pub models: Arc<crate::runner::Models>,
 }
 
 impl ClaudeWorker {
@@ -849,6 +851,8 @@ impl ClaudeWorker {
     /// A call that may only read the project (Read, Glob, Grep: no edits, no commands) and must answer with
     /// `schema`: the product head, the architect, the briefer, the final reviewer and the coach.
     /// One call of a read-only role; `role` is its name for the log, and the sealed message carries its system prompt.
+    /// `text_only` lets a provider without tools take it (the briefer and the coach work from their prompt alone).
+    #[allow(clippy::too_many_arguments)]
     async fn read_only_call(
         &self,
         role: &str,
@@ -857,9 +861,9 @@ impl ClaudeWorker {
         brain: (&str, &str),
         message: Sealed,
         task: i64,
+        text_only: bool,
     ) -> Result<Reply, CallError> {
         let (model, effort) = brain;
-        let exe = self.exe.as_ref().ok_or(CallError::NotInstalled)?;
         let mut deny: Vec<&str> = NEVER.to_vec();
         deny.extend(INSTALLERS);
         deny.extend(["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"]);
@@ -870,24 +874,28 @@ impl ClaudeWorker {
             "Read,Glob,Grep".into(),
             "--disallowedTools".into(),
             deny.join(","),
-            "--json-schema".into(),
-            schema.to_string(),
         ];
-        claude::run(claude::Call {
-            exe,
-            cwd,
-            model,
-            effort,
-            args,
-            message,
-            what: format!("{role} for task {task}"),
-            timeout: self.review_timeout,
-            trace: true,
-            idle_timeout: Some(self.idle_timeout),
-            track: Some((&self.procs, task)),
-            // Read-only: it never builds, so no shared target folder.
-            env: vec![],
-        })
+        crate::runner::run_agent(
+            &self.models,
+            crate::runner::AgentCall {
+                exe: self.exe.as_deref(),
+                cwd,
+                model,
+                effort,
+                schema: Some(schema),
+                args,
+                message,
+                what: format!("{role} for task {task}"),
+                timeout: self.review_timeout,
+                trace: true,
+                idle_timeout: Some(self.idle_timeout),
+                track: Some((&self.procs, task)),
+                // Read-only: it never builds, so no shared target folder.
+                env: vec![],
+                log: Some(crate::runner::task_log(task)),
+                text_only,
+            },
+        )
         .await
     }
 }
@@ -903,6 +911,7 @@ impl Worker for ClaudeWorker {
                     (&i.model, &i.effort),
                     product_prompt(&i),
                     i.task.id,
+                    false,
                 )
                 .await?;
             let s = |k: &str| {
@@ -947,6 +956,7 @@ impl Worker for ClaudeWorker {
                     (&i.model, &i.effort),
                     brief_prompt(&i),
                     i.task.id,
+                    true,
                 )
                 .await?;
             Ok(BriefOut {
@@ -974,6 +984,7 @@ impl Worker for ClaudeWorker {
                     (&i.model, &i.effort),
                     final_review_prompt(&i),
                     i.task.id,
+                    false,
                 )
                 .await?;
             Ok(parse_review(env))
@@ -990,6 +1001,7 @@ impl Worker for ClaudeWorker {
                     (&i.model, &i.effort),
                     remember_prompt(&i),
                     i.task.id,
+                    true,
                 )
                 .await?;
             Ok(RememberOut {
@@ -1019,6 +1031,7 @@ impl Worker for ClaudeWorker {
                     (&i.model, &i.effort),
                     plan_prompt(&i),
                     i.task.id,
+                    false,
                 )
                 .await?;
             let s = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().trim().to_owned();
@@ -1062,7 +1075,6 @@ impl Worker for ClaudeWorker {
 
     fn build(&self, i: BuildInput) -> WorkFuture<'_, BuildOut> {
         Box::pin(async move {
-            let exe = self.exe.as_ref().ok_or(CallError::NotInstalled)?;
             let mut deny: Vec<&str> = NEVER.to_vec();
             if i.installs != "allowed" {
                 deny.extend(INSTALLERS);
@@ -1074,23 +1086,27 @@ impl Worker for ClaudeWorker {
                 "Read,Glob,Grep,Edit,Write,MultiEdit,NotebookEdit,TodoWrite,Bash".into(),
                 "--disallowedTools".into(),
                 deny.join(","),
-                "--json-schema".into(),
-                build_schema().to_string(),
             ];
-            let env = claude::run(claude::Call {
-                exe,
-                cwd: &i.cwd,
-                model: &i.model,
-                effort: &i.effort,
-                args,
-                message: build_prompt(&i),
-                what: format!("builder for task {}", i.task.id),
-                timeout: self.build_timeout,
-                trace: true,
-                idle_timeout: Some(self.idle_timeout),
-                track: Some((&self.procs, i.task.id)),
-                env: self.env(i.task.project_id),
-            })
+            let env = crate::runner::run_agent(
+                &self.models,
+                crate::runner::AgentCall {
+                    exe: self.exe.as_deref(),
+                    cwd: &i.cwd,
+                    model: &i.model,
+                    effort: &i.effort,
+                    schema: Some(build_schema()),
+                    args,
+                    message: build_prompt(&i),
+                    what: format!("builder for task {}", i.task.id),
+                    timeout: self.build_timeout,
+                    trace: true,
+                    idle_timeout: Some(self.idle_timeout),
+                    track: Some((&self.procs, i.task.id)),
+                    env: self.env(i.task.project_id),
+                    log: Some(crate::runner::task_log(i.task.id)),
+                    text_only: false,
+                },
+            )
             .await?;
             let s = |k: &str| {
                 env.structured[k]
@@ -1129,7 +1145,6 @@ impl Worker for ClaudeWorker {
 
     fn review(&self, i: ReviewInput) -> WorkFuture<'_, ReviewOut> {
         Box::pin(async move {
-            let exe = self.exe.as_ref().ok_or(CallError::NotInstalled)?;
             let mut deny: Vec<&str> = NEVER.to_vec();
             deny.extend(INSTALLERS);
             deny.extend(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
@@ -1140,23 +1155,27 @@ impl Worker for ClaudeWorker {
                 "Read,Glob,Grep,Bash".into(),
                 "--disallowedTools".into(),
                 deny.join(","),
-                "--json-schema".into(),
-                review_schema().to_string(),
             ];
-            let env = claude::run(claude::Call {
-                exe,
-                cwd: &i.cwd,
-                model: &i.model,
-                effort: &i.effort,
-                args,
-                message: review_prompt(&i),
-                what: format!("reviewer for task {}", i.task.id),
-                timeout: self.review_timeout,
-                trace: true,
-                idle_timeout: Some(self.idle_timeout),
-                track: Some((&self.procs, i.task.id)),
-                env: self.env(i.task.project_id),
-            })
+            let env = crate::runner::run_agent(
+                &self.models,
+                crate::runner::AgentCall {
+                    exe: self.exe.as_deref(),
+                    cwd: &i.cwd,
+                    model: &i.model,
+                    effort: &i.effort,
+                    schema: Some(review_schema()),
+                    args,
+                    message: review_prompt(&i),
+                    what: format!("reviewer for task {}", i.task.id),
+                    timeout: self.review_timeout,
+                    trace: true,
+                    idle_timeout: Some(self.idle_timeout),
+                    track: Some((&self.procs, i.task.id)),
+                    env: self.env(i.task.project_id),
+                    log: Some(crate::runner::task_log(i.task.id)),
+                    text_only: false,
+                },
+            )
             .await?;
             Ok(parse_review(env))
         })
@@ -2440,9 +2459,15 @@ enum Stop {
     Waiting(&'static str, Box<Question>),
     Blocked(String),
     Pause(&'static str),
+    /// The role's model cannot take the call yet (a local model still downloading, Ollama down, a provider busy):
+    /// the model id and the state code. The task waits and tries again.
+    ModelWait(String, String),
     Stopped,
     Withdrawn,
 }
+
+/// How long a task waits for a model that is not ready before it is tried again.
+const MODEL_WAIT: i64 = 5 * 60_000;
 
 /// A notice about the whole project, posted only if the project's last notice of `kind` has another fingerprint.
 /// Kept in the database, so a restart does not post it again.
@@ -2559,13 +2584,14 @@ struct Launch {
 }
 
 impl Launch {
+    /// `model` is the role's model ref; the effort is what its provider takes of `effort`.
     fn new(project: i64, task: i64, role: &'static str, model: &str, effort: &str) -> Self {
         Self {
             project,
             task,
             role,
             model: model.to_owned(),
-            effort: effort.to_owned(),
+            effort: crate::providers::effort_for(model, effort),
             started: now_ms(),
         }
     }
@@ -2588,16 +2614,17 @@ async fn record<S: crate::api::Store>(
     end: Ending,
 ) {
     let now = now_ms();
+    let (provider, model) = if l.model.is_empty() {
+        ("claude".to_owned(), env.model.clone())
+    } else {
+        crate::providers::run_identity(&l.model)
+    };
     let run = Run {
         project_id: l.project,
         task_id: Some(l.task),
         role: l.role.into(),
-        provider: "claude-code".into(),
-        model: if l.model.is_empty() {
-            env.model.clone()
-        } else {
-            l.model.clone()
-        },
+        provider,
+        model,
         effort: l.effort.clone(),
         tokens_in: env.tokens_in,
         tokens_out: env.tokens_out,
@@ -2620,13 +2647,7 @@ async fn record<S: crate::api::Store>(
 
 /// The note of a run that ended in an error other than a stall, short enough for the task's history.
 fn error_note(e: &CallError) -> String {
-    let text = match e {
-        CallError::Limit(t) => format!("limit: {t}"),
-        CallError::NotInstalled => "the Claude CLI is not installed".to_owned(),
-        CallError::LostSession => "lost session".to_owned(),
-        CallError::Failed(t) | CallError::Stalled(t) => t.clone(),
-    };
-    text.trim().chars().take(300).collect()
+    e.text().trim().chars().take(300).collect()
 }
 
 /// What a run of a judged role (architect, builder, reviewer, final reviewer) gave, for [`judge`].
@@ -2923,6 +2944,27 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
             )
             .await;
         }
+        Err(Stop::ModelWait(model, state)) => {
+            // The same wait twice in a row is one entry in the task's history.
+            let reason = format!("model|{}|{state}", model.replace('|', "/"));
+            let last = st.store.task_events(id).await.unwrap_or_default().pop();
+            if !last.is_some_and(|e| e.kind == "model_wait" && e.note == reason) {
+                let _ = st.store.add_task_event(id, "model_wait", &reason).await;
+            }
+            crate::steps::note(format!("task {id}: waits for {model} ({state})"));
+            patch(
+                st,
+                id,
+                TaskPatch {
+                    state: Some("todo".into()),
+                    stage: Some("queued".into()),
+                    paused_until: Some(Some(now_ms() + MODEL_WAIT)),
+                    pause_reason: Some(reason),
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
         Err(Stop::Limit(limit)) => {
             let body = format!("limit|{}|{}", limit.until, limit.text);
             let paused = pause(
@@ -3032,8 +3074,9 @@ async fn coach<S: crate::api::Store>(
             effort: launch.effort.clone(),
         })
         .await;
+    // A model not ready yet made no call: nothing to record, and the lessons wait for another task.
     if let Err(e) = &out
-        && !matches!(e, CallError::NotInstalled)
+        && !matches!(e, CallError::NotInstalled | CallError::Unavailable(_))
     {
         let end = Ending {
             note: error_note(e),
@@ -4059,7 +4102,7 @@ async fn failure<S: crate::api::Store>(
             stalled = Some(found);
         }
         // No call was started: there is no run to record.
-        CallError::NotInstalled => {}
+        CallError::NotInstalled | CallError::Unavailable(_) => {}
         // A failed, killed or refused call, or one cut by a limit, is a run too, with what it was launched with.
         other => {
             let end = Ending {
@@ -4086,6 +4129,10 @@ async fn failure<S: crate::api::Store>(
         }
         CallError::NotInstalled => Stop::Pause("not_installed"),
         CallError::LostSession => Stop::Pause("lost_session"),
+        CallError::Unavailable(state) => {
+            let (_, model) = crate::providers::run_identity(&l.model);
+            Stop::ModelWait(model, state)
+        }
         CallError::Failed(why) | CallError::Stalled(why) => Stop::Blocked(why),
     })
 }
@@ -4127,6 +4174,7 @@ mod tests {
             review_timeout: Duration::from_secs(1),
             idle_timeout: Duration::from_secs(1),
             target_root: root.clone(),
+            models: Arc::new(crate::runner::Models::detached()),
         };
         let dir = |project| {
             let env = worker.env(project);
@@ -6911,7 +6959,7 @@ mod tests {
             .add_run(Run {
                 project_id: project,
                 role: "builder".into(),
-                provider: "claude-code".into(),
+                provider: "claude".into(),
                 model: "test".into(),
                 cost_usd: usd,
                 ok: true,
@@ -8518,5 +8566,110 @@ mod tests {
             st.store.pool.close().await;
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    // ---- local models ----
+
+    /// Run the scheduler until the task is out of the pipeline for now.
+    async fn until_idle(st: &AppState<Sqlite>, t: i64) -> Task {
+        for _ in 0..200 {
+            tick(st).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let task = st.store.task(t).await.unwrap().unwrap();
+            if !st.pipeline.running.lock().unwrap().contains_key(&t) && task.state != "working" {
+                return task;
+            }
+        }
+        panic!("the task kept working");
+    }
+
+    #[tokio::test]
+    async fn a_model_still_downloading_pauses_the_task_once_and_it_runs_when_ready() {
+        let worker = Scripted::new(
+            Box::new(|n, i| {
+                if n < 2 {
+                    Err(CallError::Unavailable("downloading".into()))
+                } else {
+                    writes_tip(n, i)
+                }
+            }),
+            Box::new(|_, _| unreachable!()),
+        );
+        let (st, _repo, p, t, dir) = setup("model-wait", worker, "small").await;
+        st.store
+            .set_setting(Some(p), "builder.model", Some(&json!("ollama:qwen3.8:27b")))
+            .await
+            .unwrap();
+        st.store
+            .set_setting(Some(p), "builder.effort", Some(&json!("high")))
+            .await
+            .unwrap();
+        let before = now_ms();
+        let waiting = until_idle(&st, t).await;
+        assert_eq!(
+            (waiting.state.as_str(), waiting.stage.as_str()),
+            ("todo", "queued")
+        );
+        assert_eq!(waiting.pause_reason, "model|qwen3.8:27b|downloading");
+        let until = waiting.paused_until.unwrap();
+        assert!(until >= before + MODEL_WAIT && until <= now_ms() + MODEL_WAIT);
+        // Not claimed again while it waits.
+        tick(&st).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(st.store.task(t).await.unwrap().unwrap().state, "todo");
+        assert!(
+            st.store.task_runs(p).await.unwrap().is_empty(),
+            "no call, no run"
+        );
+        // The wait is over and the model is still downloading: one history entry for both waits.
+        let lift = || TaskPatch {
+            paused_until: Some(Some(now_ms() - 1)),
+            ..Default::default()
+        };
+        st.store.patch_task(t, lift()).await.unwrap();
+        let again = until_idle(&st, t).await;
+        assert_eq!(again.pause_reason, "model|qwen3.8:27b|downloading");
+        let waits: Vec<_> = events(&st, t)
+            .await
+            .into_iter()
+            .filter(|(k, _)| k == "model_wait")
+            .collect();
+        assert_eq!(
+            waits,
+            [(
+                "model_wait".to_owned(),
+                "model|qwen3.8:27b|downloading".to_owned()
+            )]
+        );
+        // Ready now: the task is claimed again and built on the local model, free and with no effort.
+        st.store.patch_task(t, lift()).await.unwrap();
+        let done = settle(&st, t).await;
+        assert_eq!(done.state, "done");
+        let runs = st.store.task_runs(p).await.unwrap();
+        let b = runs.iter().find(|r| r.role == "builder").unwrap();
+        assert_eq!(
+            (
+                b.provider.as_str(),
+                b.model.as_str(),
+                b.effort.as_str(),
+                b.cost_usd
+            ),
+            ("ollama", "qwen3.8:27b", "", 0.0)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn claude_runs_are_recorded_under_claude() {
+        let worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+        let (st, _repo, p, t, dir) = setup("provider-claude", worker, "small").await;
+        settle(&st, t).await;
+        let runs = st.store.task_runs(p).await.unwrap();
+        let b = runs.iter().find(|r| r.role == "builder").unwrap();
+        assert_eq!(
+            (b.provider.as_str(), b.model.as_str()),
+            ("claude", "sonnet")
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

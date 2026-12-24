@@ -85,17 +85,21 @@ async fn main() -> ExitCode {
         );
     }
     let procs = murmuria_core::claude::Procs::default();
+    // One set of providers and models: the lead and the pipeline share its single local-model slot.
+    let models = Arc::new(murmuria_core::runner::Models::new(&data, claude.clone()));
     let lead = ClaudeLead {
         exe: claude.clone(),
         scratch: data.join("scratch"),
         timeout: Duration::from_secs(20 * 60),
         procs: procs.clone(),
+        models: models.clone(),
     };
     let director = murmuria_core::direction::ClaudeDirector {
         exe: claude.clone(),
         scratch: data.join("scratch"),
         timeout: Duration::from_secs(15 * 60),
         procs: procs.clone(),
+        models: models.clone(),
     };
     let worker = pipeline::ClaudeWorker {
         exe: claude,
@@ -104,6 +108,7 @@ async fn main() -> ExitCode {
         review_timeout: Duration::from_secs(20 * 60),
         idle_timeout: pipeline::IDLE_TIMEOUT,
         target_root: data.join("target"),
+        models: models.clone(),
     };
     // A copy of the database a day, checked every hour, so a bad day never costs more than a day.
     {
@@ -124,7 +129,8 @@ async fn main() -> ExitCode {
             procs.clone(),
             data.join("worktrees"),
         ))
-        .with_director(Arc::new(director));
+        .with_director(Arc::new(director))
+        .with_models(models);
     pipeline::spawn(state.clone());
     // Requests Project direction had not planned yet when Murmuria stopped.
     murmuria_core::direction::resume(&state).await;
