@@ -23,6 +23,7 @@ import {
 } from "./people";
 import { CardControls } from "./CardControls";
 import { Details } from "./Decisions";
+import { Objective } from "./Objective";
 import { Prose } from "./prose";
 import { modelWaitText } from "./registry";
 import { actionError, dependentsOf, taskControls } from "./taskControls";
@@ -456,7 +457,7 @@ export function TaskCard(props: {
           </ul>
         </div>
       )}
-      {task.state !== "done" && task.objective && <p className="pre">{task.objective}</p>}
+      {task.state !== "done" && task.objective && <Objective text={task.objective} />}
       {task.state !== "done" && task.done_when && (
         <p>
           <strong>{t("task.doneWhen")}:</strong> {task.done_when}
