@@ -137,11 +137,16 @@ impl Offered {
 
 /// The models a head may choose from: every registry model that works with tools (Claude's and the local ones), plus
 /// the configured starling model when it is a full Claude id the registry does not list (remote, restricted, the most
-/// capable tier).
-pub fn offered_models(starling_model: &str) -> Vec<Offered> {
+/// capable tier). `outside_plan` are the models the owner's plan does not include (`models.outside_plan`): they are
+/// never offered, so no order lands on one, not even the most capable model an order falls back to. The configured
+/// starling model is the owner's explicit choice and stays.
+pub fn offered_models(starling_model: &str, outside_plan: &[String]) -> Vec<Offered> {
     let mut out: Vec<Offered> = providers::MODELS
         .iter()
         .filter(|m| m.tools)
+        .filter(|m| {
+            m.model_ref == starling_model.trim() || !outside_plan.iter().any(|x| x == m.model_ref)
+        })
         .map(|m| Offered {
             model_ref: m.model_ref.to_owned(),
             label: m.label.to_owned(),
@@ -631,6 +636,11 @@ mod tests {
     use super::*;
     use crate::departments::Source;
 
+    /// The default of `models.outside_plan`.
+    fn outside() -> Vec<String> {
+        vec!["fable".into()]
+    }
+
     fn dept() -> DepartmentView {
         let sp = |key: &str, name: &str, kind: &str| SpecialtyView {
             key: key.into(),
@@ -687,7 +697,7 @@ mod tests {
     fn run(orders: Vec<OrderAnswer>, starling: &str) -> Result<Vec<Order>, Vec<String>> {
         let d = dept();
         let s = songs();
-        let m = offered_models(starling);
+        let m = offered_models(starling, &outside());
         let ctx = FitContext {
             department: &d,
             songs: &s,
@@ -767,7 +777,7 @@ mod tests {
     fn a_department_without_starling_specialties_uses_its_own_key() {
         let mut d = dept();
         d.specialties.retain(|s| s.kind == "song");
-        let (s, m) = (songs(), offered_models("sonnet"));
+        let (s, m) = (songs(), offered_models("sonnet", &outside()));
         let ctx = FitContext {
             department: &d,
             songs: &s,
@@ -835,7 +845,7 @@ mod tests {
     #[test]
     fn a_full_claude_id_is_offered_as_remote_and_restricted() {
         let id = "claude-opus-5-5";
-        let m = offered_models(id);
+        let m = offered_models(id, &outside());
         let full = m.iter().find(|o| o.model_ref == id).expect("offered");
         assert_eq!(
             (full.location, full.restricted, full.tier),
@@ -849,10 +859,17 @@ mod tests {
         // Not configured, it is not on offer, and the order gets the most capable remote model instead.
         let mut a = order("x");
         a.model = id.into();
-        assert_eq!(one(a).model, "fable");
+        assert_eq!(one(a).model, "opus");
+        // A model outside the owner's plan is offered only when the owner set it for the starlings.
+        let offers = |starling: &str| {
+            offered_models(starling, &outside())
+                .iter()
+                .any(|o| o.model_ref == "fable")
+        };
+        assert!(!offers("sonnet") && offers("fable"));
         // Text-only models of other providers are never offered: they cannot work in a worktree.
         assert!(
-            !offered_models("sonnet")
+            !offered_models("sonnet", &outside())
                 .iter()
                 .any(|o| o.model_ref.starts_with("openai:"))
         );
@@ -921,7 +938,7 @@ mod tests {
             });
         }
         let s = songs_of(&[d.clone()]);
-        let m = offered_models("sonnet");
+        let m = offered_models("sonnet", &outside());
         let ctx = FitContext {
             department: &d,
             songs: &s,
@@ -1005,7 +1022,7 @@ mod tests {
     #[test]
     fn the_code_made_order_covers_the_piece_without_what_direction_told_its_head() {
         let d = dept();
-        let (s, m) = (songs(), offered_models("sonnet"));
+        let (s, m) = (songs(), offered_models("sonnet", &outside()));
         let ctx = FitContext {
             department: &d,
             songs: &s,

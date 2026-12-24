@@ -292,6 +292,15 @@ pub const KNOWN: &[Known] = &[
         valid: effort,
     },
     Known {
+        // Models the owner's plan does not include (they ask for paid extra usage): heads are never offered them.
+        key: "models.outside_plan",
+        default: || json!(["fable"]),
+        valid: |v| {
+            v.as_array()
+                .is_some_and(|a| a.iter().all(|m| providers::valid_for(m, Needs::Text)))
+        },
+    },
+    Known {
         // The licences a new dependency may have before a task is integrated; any other, or none, stops it.
         key: "vigia.licences",
         default: || json!(PERMISSIVE_LICENCES),

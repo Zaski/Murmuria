@@ -155,7 +155,15 @@ async fn head_stage<S: Store>(
     let text = |k: &str, d: &str| setting(eff, k).as_str().unwrap_or(d).to_owned();
     let starling_model = text("starling.model", "sonnet");
     let starling_effort = text("starling.effort", "auto");
-    let models = fit::offered_models(&starling_model);
+    let outside_plan: Vec<String> = setting(eff, "models.outside_plan")
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let models = fit::offered_models(&starling_model, &outside_plan);
     let songs = fit::songs_of(&all);
     let specialties = fit::starling_specialties(&dept);
     let language = st.store.piece_language(piece.id).await.ok().flatten();

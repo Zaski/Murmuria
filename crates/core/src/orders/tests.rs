@@ -960,7 +960,7 @@ async fn a_head_cannot_hand_out_what_the_code_will_not_run() {
         order["formation"]["enum"],
         serde_json::json!(fit::RUNNABLE_FORMATIONS)
     );
-    let models = fit::offered_models("sonnet");
+    let models = fit::offered_models("sonnet", &["fable".into()]);
     let refs: Vec<String> = models.iter().map(|m| m.model_ref.clone()).collect();
     let schema = super::prompt::head_schema(
         &["architecture".into()],
