@@ -1170,7 +1170,11 @@ impl PipelineStore for Sqlite {
                                    AND NOT (o.state = 'cancelled'
                                             OR (o.state = 'done' AND o.integration NOT IN ('pending', 'failed'))))
                  AND t.id NOT IN (SELECT value FROM json_each(?4))
-               ORDER BY t.id LIMIT 1)
+               -- What is closest to the base branch goes first: a finished piece to integrate, then the work orders of
+               -- the pieces already started, and only then a new piece, so no head plans on a base about to change.
+               ORDER BY CASE WHEN t.integration IN ('pending', 'failed') THEN 0
+                             WHEN t.parent_id IS NOT NULL THEN 1 ELSE 2 END,
+                        coalesce(t.parent_id, t.id), t.id LIMIT 1)
              RETURNING *",
         )
         .bind(project)
@@ -1787,6 +1791,27 @@ pub fn branch_name(task: &Task) -> String {
     }
 }
 
+/// A branch with no commits of its own that fell behind the base branch moves to its tip, so work never starts from
+/// an old base. Uncommitted changes go with it, or, when they are in the way, nothing moves. Returns the new base.
+async fn catch_up(wt: &Path, branch: &str, base: &str) -> Option<String> {
+    let base = format!("refs/heads/{base}");
+    // Halfway through a rebase the worktree is on no branch: that is Integration's to undo.
+    if git(wt, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .await
+        .ok()?
+        != branch
+    {
+        return None;
+    }
+    let count = |range: String| async move { git(wt, &["rev-list", "--count", &range]).await.ok() };
+    if count(format!("{base}..HEAD")).await? != "0" || count(format!("HEAD..{base}")).await? == "0"
+    {
+        return None;
+    }
+    git(wt, &["merge", "--ff-only", &base]).await.ok()?;
+    git(wt, &["rev-parse", "HEAD"]).await.ok()
+}
+
 /// The task's worktree on its branch, made or reused, with the project's linked paths. A new branch starts from
 /// the base branch (`integration.base`) when it exists, otherwise from HEAD; the commit it started from comes back
 /// (None when the branch already existed).
@@ -1843,6 +1868,9 @@ pub(crate) async fn worktree(
             git(folder, &["worktree", "add", "-b", &branch, &p, &from]).await?;
             started = Some(from);
         }
+    }
+    if started.is_none() {
+        started = catch_up(&path, &branch, base).await;
     }
     for rel in links.iter().filter_map(|r| clean_link(r)) {
         let (src, dst) = (folder.join(rel), path.join(rel));

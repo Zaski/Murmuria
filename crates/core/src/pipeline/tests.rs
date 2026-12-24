@@ -5052,3 +5052,51 @@ async fn cancelling_one_order_leaves_the_piece_its_branch_and_its_finished_work(
     assert_eq!(sh(&repo, &["branch", "--list", "kept/*"]), "");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn a_started_piece_is_worked_and_integrated_before_a_new_piece_is_planned() {
+    let (st, _repo, p, t, dir) = setup("claim-order", writes_per_task(), "small").await;
+    let next = add_task(&st, p, "Otra pieza", vec![]).await;
+    let order = write_order(&st, p, t).await;
+    assert!(order > next, "the order was filed after the new piece");
+    let claim = || async {
+        let got = st.store.claim_task(p, now_ms(), None, &[]).await.unwrap();
+        got.map(|t| t.id)
+    };
+    assert_eq!(claim().await, Some(order));
+    st.store.set_task_state(order, "done").await.unwrap();
+    // Its last order is done: the piece itself comes back to be integrated, still before the new one.
+    st.store.finish_piece(t, Some("[]")).await.unwrap().unwrap();
+    assert_eq!(claim().await, Some(t));
+    st.store.set_task_state(t, "done").await.unwrap();
+    assert_eq!(claim().await, Some(next));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn an_empty_branch_catches_up_with_main_and_one_with_work_stays() {
+    let (st, repo, p, t, dir) = setup("catch-up", writes_per_task(), "small").await;
+    let task = st.store.task(t).await.unwrap().unwrap();
+    let root = &st.pipeline.worktrees;
+    let (wt, _, _) = worktree(&repo, root, p, &task, &[], "main").await.unwrap();
+    std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+    sh(&repo, &["add", "-A"]);
+    sh(&repo, &["commit", "-q", "-m", "Move main"]);
+    let main = sh(&repo, &["rev-parse", "main"]);
+    let (_, _, started) = worktree(&repo, root, p, &task, &[], "main").await.unwrap();
+    assert_eq!(started.as_deref(), Some(main.as_str()));
+    assert_eq!(sh(&wt, &["rev-parse", "HEAD"]), main);
+    // With a commit of its own it is left alone: Integration rebases it.
+    std::fs::write(wt.join("mine.txt"), "mine\n").unwrap();
+    sh(&wt, &["add", "-A"]);
+    sh(&wt, &["commit", "-q", "-m", "Own work"]);
+    let own = sh(&wt, &["rev-parse", "HEAD"]);
+    sh(
+        &repo,
+        &["commit", "-q", "--allow-empty", "-m", "Move main again"],
+    );
+    let (_, _, started) = worktree(&repo, root, p, &task, &[], "main").await.unwrap();
+    assert_eq!(started, None);
+    assert_eq!(sh(&wt, &["rev-parse", "HEAD"]), own);
+    let _ = std::fs::remove_dir_all(dir);
+}
