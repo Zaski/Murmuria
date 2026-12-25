@@ -2045,6 +2045,40 @@ async fn a_linked_repositorys_change_followed_by_blank_lines_still_applies() {
 }
 
 #[tokio::test]
+async fn a_change_that_is_only_in_a_linked_repository_is_done_too() {
+    let worker = Scripted::new(
+        Box::new(|_, i| {
+            std::fs::write(i.cwd.join("notes").join("a.md"), "two\n").unwrap();
+            Ok(built(
+                "He puesto al día la nota a.md. El proyecto no cambia: la tarea solo pedía la nota.",
+                "Update the note",
+            ))
+        }),
+        Box::new(|_, _| unreachable!()),
+    );
+    let (st, repo, p, t, dir) = with_notes_for("pipe-notes-only", worker).await;
+    let base = sh(&repo, &["rev-parse", "HEAD"]);
+    let done = settle(&st, t).await;
+    assert_eq!(done.state, "done", "{}", done.outcome);
+    let notes = repo.join("notes");
+    assert_eq!(
+        lf(std::fs::read_to_string(notes.join("a.md")).unwrap()),
+        "two\n"
+    );
+    assert_eq!(
+        sh(&notes, &["log", "-1", "--format=%s"]).trim(),
+        "Update the note"
+    );
+    assert_eq!(
+        sh(&repo, &["rev-parse", "HEAD"]),
+        base,
+        "nothing of its own"
+    );
+    assert!(said(&st, p, "shared_left|").await.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn a_linked_repository_the_builder_changes_gets_the_change_as_a_commit() {
     let (st, repo, p, t, dir) = with_notes("pipe-notes").await;
     let done = settle(&st, t).await;

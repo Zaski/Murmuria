@@ -3852,8 +3852,13 @@ async fn leave_shared<S: crate::api::Store>(
     }
 }
 
+/// Commit everything in the worktree. Nothing to commit is no failure: the whole change may be in a linked repository,
+/// which gets its own commit.
 pub(crate) async fn git_commit(wt: &Path, msg: &str) -> Result<(), String> {
     git(wt, &["add", "-A"]).await?;
+    if git(wt, &["diff", "--cached", "--quiet"]).await.is_ok() {
+        return Ok(());
+    }
     let file = wt.join(".git-murmuria-msg");
     std::fs::write(&file, msg).map_err(|e| e.to_string())?;
     let f = file.to_string_lossy().to_string();
