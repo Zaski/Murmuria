@@ -3363,7 +3363,7 @@ async fn a_limit_mid_build_pauses_the_task_with_its_history_and_blocks_nothing()
         ("todo", "queued")
     );
     assert_eq!(task.pause_reason, format!("limit|{until}"));
-    assert_eq!(task.paused_until, Some(until + 15_000));
+    assert_eq!(task.paused_until, Some(until + crate::usage::LIFT_MARGIN));
     // Which limit and when it lifts stay in the task's history, also once the pause is gone.
     assert_eq!(
         events(&st, task.id).await,

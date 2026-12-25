@@ -2911,7 +2911,7 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
             let paused = pause(
                 st,
                 id,
-                Some(limit.until + 15_000),
+                Some(limit.until + usage::LIFT_MARGIN),
                 &format!("limit|{}", limit.until),
                 "limit",
                 &body,

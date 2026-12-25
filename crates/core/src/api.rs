@@ -963,7 +963,7 @@ const LEAD_MODEL_WAIT: Duration = Duration::from_secs(2 * 60);
 
 /// How long until a provider's limit lifts, with a little margin.
 fn until_lift(limit: &crate::usage::ProviderLimit) -> Duration {
-    Duration::from_millis((limit.until - now_ms()).max(0) as u64 + 15_000)
+    Duration::from_millis((limit.until + crate::usage::LIFT_MARGIN - now_ms()).max(0) as u64)
 }
 
 /// Tell the project the provider's limit stops the lead, once per limit.

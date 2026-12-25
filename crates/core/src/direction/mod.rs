@@ -245,7 +245,7 @@ async fn gate<S: Store>(st: &AppState<S>, project: i64) -> Option<Gate> {
     let now = now_ms();
     if let Some(l) = crate::usage::active(&st.limits, "claude", now) {
         return Some(Gate::Limit(Duration::from_millis(
-            (l.until - now).max(0) as u64 + 15_000,
+            (l.until + crate::usage::LIFT_MARGIN - now).max(0) as u64,
         )));
     }
     if !running(st, project).await {
@@ -424,7 +424,7 @@ impl<S: Store> Ctx<S> {
                         let (limit, _) = crate::usage::hit(&self.st.limits, "claude", &t, now);
                         self.st.emit("usage", self.project, json!({}));
                         Err(Stop::Limit(Duration::from_millis(
-                            (limit.until - now).max(0) as u64 + 15_000,
+                            (limit.until + crate::usage::LIFT_MARGIN - now).max(0) as u64,
                         )))
                     }
                     // A local model still loading or downloading: try again in a while, without counting it.

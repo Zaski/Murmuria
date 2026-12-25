@@ -214,13 +214,17 @@ pub fn hit(limits: &Limits, provider: &str, text: &str, now: i64) -> (ProviderLi
     }
 }
 
+/// What passes after a limit's own time before anything counts on it being gone. The queue and what the limit cut short
+/// share it, so the task that was cut is there to be claimed when the queue opens and no other one takes its place.
+pub const LIFT_MARGIN: i64 = 15_000;
+
 /// The provider's limit in force now, if any.
 pub fn active(limits: &Limits, provider: &str, now: i64) -> Option<ProviderLimit> {
     limits
         .lock()
         .ok()?
         .get(provider)
-        .filter(|l| l.until > now)
+        .filter(|l| l.until + LIFT_MARGIN > now)
         .cloned()
 }
 
@@ -583,9 +587,10 @@ mod tests {
         assert!(!again, "the same limit is not news twice");
         assert!(active(&limits, "claude", NOW + 1000).is_some());
         assert!(
-            active(&limits, "claude", first.until).is_none(),
-            "it lifts at its time"
+            active(&limits, "claude", first.until).is_some(),
+            "the queue opens no sooner than the tasks the limit cut"
         );
+        assert!(active(&limits, "claude", first.until + LIFT_MARGIN).is_none());
         let (guess, news) = hit(&limits, "other", "rate limit", NOW);
         assert!(news && !guess.known);
         assert_eq!(guess.until, NOW + 10 * 60_000);
