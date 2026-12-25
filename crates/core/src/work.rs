@@ -1155,7 +1155,7 @@ async fn reopen(
     }
     // A work order run again is worked again: a verdict given at its round cap is spent (a change parked for the
     // owner stays, and goes back into the worktree first), and every starling of its formation starts over on the
-    // model it has now.
+    // model it has now. A change that only Vigía stopped is kept: Vigía looks at it again before anyone works on it.
     sqlx::query(
         "UPDATE work_orders SET verdict = '', verdict_note = '', phase = '', start_sha = '' WHERE task_id = ?",
     )
@@ -1166,10 +1166,14 @@ async fn reopen(
         "UPDATE order_members SET state = 'waiting', rounds = 0, turns = 0, summary = '', checks = '',
            commit_message = '', delivery = '', rebuttal = '', handoff = '', shared = '{}', patch = '', note = '',
            updated_at = ?2
-         WHERE task_id = ?1",
+         WHERE task_id = ?1 AND NOT (?3 AND kind = 'solo' AND state = 'done'
+           AND EXISTS (SELECT 1 FROM findings f WHERE f.task_id = ?1 AND f.state = 'open' AND f.source = 'lookout')
+           AND NOT EXISTS (SELECT 1 FROM findings f
+             WHERE f.task_id = ?1 AND f.state = 'open' AND f.source <> 'lookout'))",
     )
     .bind(id)
     .bind(now)
+    .bind(!from_round_zero && finding.is_none())
     .execute(&mut *tx)
     .await?;
     if from_round_zero {

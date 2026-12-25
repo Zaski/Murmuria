@@ -4004,6 +4004,27 @@ async fn vigia_look<S: crate::api::Store>(
     Ok(Ok(found))
 }
 
+/// Finished work that only Vigía stopped: it looks again, for free, before a starling is sent to fix it. What it
+/// objected to may be allowed now (a licence, a veto the owner lifted); then its findings are closed.
+async fn vigia_again<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    cx: &OrderCtx,
+) -> Result<(), Stop> {
+    let task = cx.task.id;
+    let open = st.store.open_findings(task).await.unwrap_or_default();
+    if !cx.git || open.is_empty() || open.iter().any(|f| f.source != "lookout") {
+        return Ok(());
+    }
+    if vigia_look(st, cx)
+        .await?
+        .is_ok_and(|found| found.is_empty())
+    {
+        crate::steps::note(format!("task {task}: Vigía finds nothing wrong any more"));
+        let _ = st.store.close_findings(task, "fixed").await;
+    }
+    Ok(())
+}
+
 /// Whether Vigía would find a possible secret in the order's change: the head's ruling at the cap is then drop.
 /// A check that cannot run says no; the commit still needs Vigía's pass.
 pub(crate) async fn staged_secret<S: crate::api::Store>(
@@ -4383,6 +4404,9 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
         Some(w) => Some(w.clone()),
         None => built_before(st, cx, seat.slot).await,
     };
+    if done_already.is_some() {
+        vigia_again(st, cx).await?;
+    }
     loop {
         let findings: Vec<String> = st
             .store

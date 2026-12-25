@@ -2939,6 +2939,53 @@ async fn vigia_at_the_round_limit_blocks_the_order_and_commits_nothing() {
 }
 
 #[tokio::test]
+async fn a_change_vigia_stopped_goes_on_as_it_is_once_the_owner_allows_it() {
+    let builds = Arc::new(AtomicUsize::new(0));
+    let count = builds.clone();
+    let mut worker = Scripted::new(
+        Box::new(move |n, i| {
+            count.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(i.cwd.join("vendor.bin"), "blob\n").unwrap();
+            writes_tip(n, i)
+        }),
+        Box::new(|_, _| approve()),
+    );
+    with_rounds(&mut worker, 1);
+    let (st, repo, p, t, dir) = setup("vigia-allowed", worker, "small").await;
+    let veto = json!([{"kind": "path", "value": "vendor.bin", "note": "no binaries"}]);
+    let vetoes = "vigia.vetoes";
+    st.store
+        .set_setting(Some(p), vetoes, Some(&veto))
+        .await
+        .unwrap();
+    settle(&st, t).await;
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "blocked", "{order:?}");
+    let before = builds.load(Ordering::SeqCst);
+    // Still vetoed: a starling is sent to fix it, and the order ends blocked again.
+    st.store.retry_task(order.id, false).await.unwrap();
+    settle(&st, t).await;
+    let again = first_order(&st, t).await;
+    assert_eq!(again.state, "blocked", "{again:?}");
+    let after = builds.load(Ordering::SeqCst);
+    assert!(after > before, "the starling had another go");
+    // Allowed: the same change is committed and nobody builds anything.
+    st.store
+        .set_setting(Some(p), vetoes, Some(&json!([])))
+        .await
+        .unwrap();
+    st.store.retry_task(order.id, false).await.unwrap();
+    let done = settle(&st, t).await;
+    assert_eq!(done.state, "done", "{}", done.outcome);
+    assert_eq!(builds.load(Ordering::SeqCst), after, "nothing built again");
+    let files = sh(&repo, &["show", "--name-only", "--format=", &done.branch]);
+    assert!(files.lines().any(|l| l.trim() == "vendor.bin"), "{files}");
+    let found = stored_findings(&st, order.id).await;
+    assert!(!format!("{found:?}").contains("\"open\""), "{found:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn a_range_vigia_stops_at_integration_never_moves_main_nor_pushes() {
     // The staged change is clean; the commit message's signature is only in the range integration looks at.
     let Integ {
