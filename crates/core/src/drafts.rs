@@ -39,6 +39,22 @@ pub struct DecisionDraft {
     #[serde(default)]
     pub text: String,
     pub decision: NewDecision,
+    /// A head's ruling on a work order at its round cap: its options accept or drop the order.
+    #[serde(default)]
+    pub ruling: bool,
+}
+
+impl DecisionDraft {
+    /// What the draft's options do, in their order: empty for an ordinary question.
+    pub fn effects(&self) -> &'static [&'static str] {
+        if self.ruling {
+            crate::work::RULING_EFFECTS
+        } else if self.decision.asked_by == crate::work::KEPT_ASKER {
+            crate::work::KEPT_EFFECTS
+        } else {
+            &[]
+        }
+    }
 }
 
 /// A starling's report as it wrote it.
@@ -405,6 +421,20 @@ pub struct Fitted {
 /// question answered in words and the version keeps it so); safe HTML. Who asks, the kind, the group and the
 /// weight stay the draft's. None sends the draft to the retry.
 pub fn fit_decision(draft: &NewDecision, w: &Written) -> Option<Fitted> {
+    let effects: &[&str] = if draft.asked_by == crate::work::KEPT_ASKER {
+        crate::work::KEPT_EFFECTS
+    } else {
+        &[]
+    };
+    fit_decision_with(draft, w, effects)
+}
+
+/// [`fit_decision`] for a draft whose options do `effects`, in their order.
+pub fn fit_decision_with(
+    draft: &NewDecision,
+    w: &Written,
+    effects: &[&'static str],
+) -> Option<Fitted> {
     let t = |s: &str| s.trim().to_owned();
     let (title, summary, why, improves) = (t(&w.title), t(&w.summary), t(&w.why), t(&w.improves));
     if [&title, &summary, &why, &improves]
@@ -435,11 +465,6 @@ pub fn fit_decision(draft: &NewDecision, w: &Written) -> Option<Fitted> {
     }
     // What an option does (the integrator's keep or discard) belongs to the draft's option, found by its number,
     // never by its label: the lead may word and order them as it likes, but each must say which it is.
-    let effects: &[&str] = if draft.asked_by == crate::work::KEPT_ASKER {
-        crate::work::KEPT_EFFECTS
-    } else {
-        &[]
-    };
     if !effects.is_empty() {
         let mut seen: Vec<i64> = options.iter().map(|o| o.of).collect();
         seen.sort_unstable();
@@ -487,6 +512,7 @@ pub fn fit_decision(draft: &NewDecision, w: &Written) -> Option<Fitted> {
             asked_by: draft.asked_by.clone(),
             decided: None,
             backlog_id: None,
+            ruling_task: draft.ruling_task,
         },
         why,
         improves,
@@ -967,7 +993,7 @@ async fn publish_written<S: Store>(st: &AppState<S>, project: i64, d: &Draft, w:
             let Ok(q) = serde_json::from_str::<DecisionDraft>(&d.draft) else {
                 return false;
             };
-            let Some(fitted) = fit_decision(&q.decision, w) else {
+            let Some(fitted) = fit_decision_with(&q.decision, w, q.effects()) else {
                 return false;
             };
             match st.store.publish_decision(d.id, Some(&fitted)).await {
@@ -1844,6 +1870,7 @@ mod tests {
                             title: "Rounding".into(),
                             ..Default::default()
                         },
+                        ruling: false,
                     }),
                     report: None,
                 },

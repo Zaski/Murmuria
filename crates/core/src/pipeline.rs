@@ -16,7 +16,9 @@
 //! and branch, `task/<id>-<slug>`, which its orders share, so the owner's working copy is never touched; Murmuria
 //! commits there after each order's review and then integrates the piece (record 0002; `crate::integrate`). A
 //! starling edits and runs checks but cannot commit, push, rebase or merge; the secrets lookout scans what would be
-//! committed; then a reviewer reads the change, for at most the order's rounds (record 0003).
+//! committed; then a reviewer reads the change, for at most the order's rounds (record 0003). The brakes of
+//! [`crate::formation`] hold the reviews to the order's bar and to proven findings, keep settled points closed, move
+//! the starling up a model tier after a failed round, and at the round cap have the order's head rule on it.
 //! A queued task waits while a finished but unintegrated branch touches the same paths, and a task that depends on
 //! another starts only once that one is integrated.
 
@@ -33,6 +35,13 @@ use crate::claude::{self, CallError, Procs, Reply};
 use crate::db::{Project, Sqlite, now_ms};
 use crate::detect;
 use crate::envelope::{Envelope, Sealed};
+use crate::formation::brakes::{self, NewFinding, ReviewFinding, Settled};
+use crate::formation::prompt::{
+    ArbitrateInput, ArbitrateOut, DebateInput, DebateOut, ExamineInput, ExamineOut, RuleInput,
+    RuleOut, Verdict,
+};
+use crate::formation::{MemberPatch, OrderCtx, Seat, ruling};
+use crate::orders::fit::clip;
 use crate::orders::prompt::{HeadInput, StarlingInput};
 use crate::orders::{HeadOut, ReportOut};
 use crate::usage;
@@ -40,7 +49,7 @@ use crate::work::{NewDecision, Run, Task, insert_decision};
 
 pub const MAX_ROUNDS: i64 = 3;
 const MAX_PARALLEL: usize = 2;
-const MAX_DIFF: usize = 80_000;
+pub(crate) const MAX_DIFF: usize = 80_000;
 
 // ------------------------------------------------------------------------------------------------- the workers
 
@@ -140,6 +149,8 @@ pub struct BuildOut {
     pub question: Option<crate::work::NewDecision>,
     pub checks: String,
     pub commit_message: String,
+    /// A relay leg's handoff to the next: what is done and what is left.
+    pub handoff: String,
     pub reply: Reply,
 }
 
@@ -178,6 +189,12 @@ pub struct ReviewInput {
     pub round: i64,
     /// The most rounds the work order may take.
     pub rounds: i64,
+    /// What the order is judged against: its done_when as it was written, whatever the task says now.
+    pub bar: String,
+    /// The owner's rules.
+    pub rules: Vec<String>,
+    /// What is decided or fixed already and must not be raised again.
+    pub settled: Vec<String>,
     /// Why the previous attempt is being retried, when it is.
     pub retry: Option<detect::Retry>,
 }
@@ -185,10 +202,31 @@ pub struct ReviewInput {
 #[derive(Debug, Clone, Default)]
 pub struct ReviewOut {
     pub approve: bool,
-    /// (severity, text)
-    pub findings: Vec<(String, String)>,
+    pub findings: Vec<ReviewFinding>,
     pub summary: String,
     pub reply: Reply,
+}
+
+/// A finding still open on a task, as the starling, the head and the backlog read it.
+#[derive(Debug, Clone, Default, PartialEq, sqlx::FromRow)]
+pub struct OpenFinding {
+    pub severity: String,
+    pub text: String,
+    /// Where it is proven, in short («tip.cr:12»); empty without proof.
+    pub proof: String,
+    /// reviewer, final_reviewer or lookout; empty for older findings and the owner's comments.
+    pub source: String,
+}
+
+impl OpenFinding {
+    /// «[major] text (proof: tip.cr:12)».
+    pub fn line(&self) -> String {
+        if self.proof.is_empty() {
+            format!("[{}] {}", self.severity, self.text)
+        } else {
+            format!("[{}] {} (proof: {})", self.severity, self.text, self.proof)
+        }
+    }
 }
 
 /// What the integrator is given when a task's rebase onto the base branch stops on conflicts. It stands in the
@@ -196,6 +234,8 @@ pub struct ReviewOut {
 #[derive(Debug, Clone, Default)]
 pub struct ResolveInput {
     pub task: Task,
+    /// What Git was doing when it stopped: the rebase onto the base branch, or merging one part of a work order.
+    pub during: String,
     /// The files Git could not merge, relative to the worktree.
     pub conflicts: Vec<String>,
     /// What the base branch changed since the task started, one line per commit.
@@ -237,6 +277,23 @@ pub trait Worker: Send + Sync + 'static {
     fn resolve(&self, _input: ResolveInput) -> WorkFuture<'_, ResolveOut> {
         Box::pin(async { Err(CallError::NotInstalled) })
     }
+    /// The head's verdict on a work order at its round cap. Read-only, on `head.model` and `head.effort`.
+    fn rule(&self, _input: RuleInput) -> WorkFuture<'_, RuleOut> {
+        Box::pin(async { Err(CallError::NotInstalled) })
+    }
+    /// A chorus member examines another member's attempt: with the reviewer's tools (no edits) in the attempt's
+    /// worktree for a change order, read-only for a report.
+    fn examine(&self, _input: ExamineInput) -> WorkFuture<'_, ExamineOut> {
+        Box::pin(async { Err(CallError::NotInstalled) })
+    }
+    /// One debate turn of one side: its blind proposal, or its rebuttal. Read-only, in the piece's worktree.
+    fn debate(&self, _input: DebateInput) -> WorkFuture<'_, DebateOut> {
+        Box::pin(async { Err(CallError::NotInstalled) })
+    }
+    /// The head rules a debate. Read-only, on `head.model` and `head.effort`.
+    fn arbitrate(&self, _input: ArbitrateInput) -> WorkFuture<'_, ArbitrateOut> {
+        Box::pin(async { Err(CallError::NotInstalled) })
+    }
 }
 
 /// A worker for when there is none: every call says the CLI is missing.
@@ -264,17 +321,29 @@ impl Worker for NoWorker {
 }
 
 pub const REVIEWER: &str = "You are a reviewer in Murmuria. You get a work order and the change a starling made for \
-it. Check that the change does what the objective asks, meets done_when, works (you may run the project's checks), \
-and has no bugs, secrets or personal data. You cannot change files. Approve when it is right; otherwise list \
-findings, each one concrete and fixable, marked blocking, major or minor. Minor findings alone do not stop an \
-approval.";
+it. Judge it against the order's bar, what was agreed when the order was written, and the owner's rules: check that \
+the change does what the objective asks, meets the bar, works (you may run the project's checks), and has no bugs, \
+secrets or personal data. You cannot change files. Approve when it is right; otherwise list findings, each one \
+concrete and fixable, marked blocking, major or minor.
+- basis: bar (the bar is not met), rule (an owner's rule is broken), defect (a bug, a regression, a secret, personal \
+data) or new (something the bar does not ask for). Something new is minor at most, however you mark it.
+- A blocking or major finding needs proof: location (where is `path:line`, evidence the text there), command (where \
+is the command you ran, evidence the output that shows the problem) or quote (evidence a passage of at least a few \
+words, where the file it is in, or change). A serious finding without proof that holds counts as minor. Minor \
+findings use proof kind none.
+Only proven serious findings stop the order; minor findings alone never stop an approval.";
 
 pub const FINAL_REVIEWER: &str = "You are the final reviewer in Murmuria. The reviewer has approved a change; you \
 take one last look before it is committed. You get the work order and the whole change, and you read the project's \
 files (you cannot change anything or run commands). Approve unless something would make the owner reject it: the \
-objective or done_when not met, a bug, a regression, a secret, personal data, or work outside the order. Otherwise \
-list findings, each one concrete and fixable, marked blocking, major or minor. Minor findings alone do not stop an \
-approval.
+objective or the bar (what was agreed when the order was written) not met, an owner's rule broken, a bug, a \
+regression, a secret, personal data, or work outside the order. Otherwise list findings, each one concrete and \
+fixable, marked blocking, major or minor.
+- basis: bar, rule, defect or new (something the bar does not ask for, which is minor at most).
+- A blocking or major finding needs proof: location (where is `path:line`, evidence the text there) or quote \
+(evidence a passage of at least a few words, where the file it is in, or change). A serious finding without proof \
+that holds counts as minor. Minor findings use proof kind none.
+Only proven serious findings stop the order; minor findings alone never stop an approval.
 When the change touches what a person sees or reads (screens, messages, notices, questions, errors), also judge it \
 as a demanding product designer would, and mark a failure major:
 - The essential is visible at a glance; long explanations sit behind a disclosure or a tooltip, never in the way.
@@ -287,14 +356,14 @@ pointer.
 - No filler: no uppercase labels, decorative separators, low-value timestamps or counts.";
 
 pub const INTEGRATOR: &str = "You are the integrator in Murmuria, a studio where a team of AI agents (starlings) builds \
-what the user asks. A task has passed review and Murmuria is moving its commit onto the project's base branch, but the \
-base branch changed the same places since the task started, so Git stopped with conflicts. You are inside the task's \
-worktree, in the middle of that rebase.
-- Resolve every file in `conflicts`: keep what the task set out to do and what the base branch changed since, and merge \
-them with judgement. Never just take one side, unless the other side's change is truly obsolete.
+what the user asks. Murmuria is putting work together, a rebase or a merge (`during` says which): a task's commit onto \
+the project's base branch, or one part of a work order into the others' parts. Both sides changed the same places, so \
+Git stopped with conflicts. You are inside the worktree, in the middle of it.
+- Resolve every file in `conflicts`: keep what each side set out to do, and merge them with judgement. Never just take \
+one side, unless the other side's change is truly obsolete.
 - Edit the files directly. Leave no conflict markers: no line that starts with seven less-than signs, seven equals \
 signs or seven greater-than signs.
-- Run no git command: Murmuria stages the files and continues the rebase itself, and then runs the project's checks.
+- Run no git command: Murmuria stages the files and goes on itself, and then the change is checked.
 - Stay inside the current folder. Never write secrets, tokens, personal paths or private data into files. Rust builds go \
 to the shared folder in CARGO_TARGET_DIR: leave that variable as it is.
 - resolved is true only when every listed file is resolved. When you cannot resolve one without a choice only the owner \
@@ -309,27 +378,44 @@ to this project; nothing that only matters to this order, nothing already in the
 list is fine when there is nothing worth keeping. Never put secrets, personal paths or private data in a lesson. \
 Write in the language of the order.";
 
-fn build_schema() -> Value {
+/// A building starling's answer; a relay leg that is not the last also writes its `handoff`.
+fn build_schema(handoff: bool) -> Value {
     let text = json!({"type": "string"});
-    json!({"type": "object", "additionalProperties": false,
+    let mut s = json!({"type": "object", "additionalProperties": false,
         "required": ["summary", "needs_user", "checks", "commit_message", "backlog"],
         "properties": {"summary": text, "needs_user": text, "question": crate::work::ask_schema(),
             "checks": text, "commit_message": text,
             "backlog": {"type": "array", "items": {"type": "object", "additionalProperties": false,
                 "required": ["kind", "title", "details"],
                 "properties": {"kind": {"type": "string", "enum": ["idea", "improvement", "bug", "feature"]},
-                    "title": text, "details": text}}}}})
+                    "title": text, "details": text}}}}});
+    if handoff {
+        crate::orders::prompt::with_handoff(&mut s);
+    }
+    s
+}
+
+/// One finding as a reviewer (or a chorus examiner) writes it: its severity, text, basis and proof.
+pub(crate) fn finding_schema() -> Value {
+    let text = json!({"type": "string"});
+    json!({"type": "object", "additionalProperties": false,
+        "required": ["severity", "text", "basis", "proof"],
+        "properties": {
+            "severity": {"type": "string", "enum": ["blocking", "major", "minor"]},
+            "text": text,
+            "basis": {"type": "string", "enum": ["bar", "rule", "defect", "new"]},
+            "proof": {"type": "object", "additionalProperties": false,
+                "required": ["kind", "where", "evidence"],
+                "properties": {"kind": {"type": "string", "enum": ["location", "command", "quote", "none"]},
+                    "where": text, "evidence": text}}}})
 }
 
 fn review_schema() -> Value {
-    let text = json!({"type": "string"});
     json!({"type": "object", "additionalProperties": false, "required": ["verdict", "findings", "summary"],
     "properties": {
         "verdict": {"type": "string", "enum": ["approve", "changes"]},
-        "summary": text,
-        "findings": {"type": "array", "items": {"type": "object", "additionalProperties": false,
-            "required": ["severity", "text"],
-            "properties": {"severity": {"type": "string", "enum": ["blocking", "major", "minor"]}, "text": text}}}
+        "summary": {"type": "string"},
+        "findings": {"type": "array", "items": finding_schema()}
     }})
 }
 
@@ -425,7 +511,7 @@ fn project_task(e: Envelope, project: &str, t: &Task) -> Envelope {
 }
 
 /// Why the previous attempt is retried, as the last block: a retry never sends the same message again.
-fn with_retry(e: Envelope, retry: &Option<detect::Retry>) -> Envelope {
+pub(crate) fn with_retry(e: Envelope, retry: &Option<detect::Retry>) -> Envelope {
     match retry {
         Some(r) => e
             .say(r.open)
@@ -462,12 +548,20 @@ pub fn remember_prompt(i: &RememberInput) -> Sealed {
 pub fn resolve_prompt(i: &ResolveInput) -> Sealed {
     let e = Envelope::new(INTEGRATOR)
         .say(SAY_REVIEWED_TASK)
+        .say("`during` says what Git was doing when it stopped.")
         .say("`conflicts` lists the files Git could not merge, one per line.")
         .say(
-            "`main_changes`, when present, is what the base branch changed since the task started, and \
-             `task_change`, when present, is what the task changed.",
+            "`main_changes`, when present, is what the other side changed (the base branch since the task \
+             started, or the parts already merged), and `task_change`, when present, is what the side coming in \
+             changed.",
         );
+    let during = if i.during.trim().is_empty() {
+        "the rebase of the task onto the base branch"
+    } else {
+        i.during.as_str()
+    };
     let e = task_blocks(e, &i.task)
+        .data("during", during)
         .data("conflicts", i.conflicts.join("\n"))
         .data_opt("main_changes", i.main_log.as_str())
         .data_opt("task_change", i.task_stat.as_str());
@@ -478,24 +572,40 @@ pub fn resolve_prompt(i: &ResolveInput) -> Sealed {
     .seal()
 }
 
-/// The blocks both reviews read: the order, what the starling said and ran, the round and the change.
+const SAY_REVIEWED_ORDER: &str = "The work order is in `task` (its number and title), `objective` and `bar`, what \
+it must meet as agreed when it was written.";
+const SAY_SETTLED: &str = "Each `settled` is decided or fixed already: never raise it again; a finding that repeats one is dropped.";
+
+/// The blocks both reviews read: the order and its bar (never a done_when changed since), what the starling said and
+/// ran, the round, the change, what is settled and the owner's rules.
 fn review_blocks(e: Envelope, i: &ReviewInput) -> Envelope {
     let rounds = if i.rounds < 1 {
         MAX_ROUNDS
     } else {
         i.rounds.min(MAX_ROUNDS)
     };
-    task_blocks(e, &i.task)
+    let bar = if i.bar.trim().is_empty() {
+        i.task.done_when.as_str()
+    } else {
+        i.bar.as_str()
+    };
+    let e = e
+        .say_if(!i.settled.is_empty(), SAY_SETTLED)
+        .data("task", format!("#{}: {}", i.task.id, i.task.title))
+        .data("objective", i.task.objective.as_str())
+        .data("bar", bar)
         .data("builder_summary", i.build.summary.as_str())
         .data("builder_checks", i.build.checks.as_str())
         .data("round", format!("{} of {rounds}", i.round))
         .say_if(i.diff.is_empty(), SAY_NO_DIFF)
         .data_opt("change", i.diff.as_str())
+        .items("settled", i.settled.iter().map(String::as_str));
+    crate::orders::prompt::keep_to(e, &i.rules, &[])
 }
 
 pub fn review_prompt(i: &ReviewInput) -> Sealed {
     let e = Envelope::new(REVIEWER)
-        .say(SAY_REVIEWED_TASK)
+        .say(SAY_REVIEWED_ORDER)
         .say(SAY_BUILT)
         .say("`round` is this review's round, out of the most there can be.")
         .say("`change`, when present, is the change to review.");
@@ -504,7 +614,7 @@ pub fn review_prompt(i: &ReviewInput) -> Sealed {
 
 pub fn final_review_prompt(i: &ReviewInput) -> Sealed {
     let e = Envelope::new(FINAL_REVIEWER)
-        .say(SAY_REVIEWED_TASK)
+        .say(SAY_REVIEWED_ORDER)
         .say(SAY_BUILT)
         .say(
             "The reviewer approved this change in the review round in `round`. This is the final review before the \
@@ -514,22 +624,36 @@ pub fn final_review_prompt(i: &ReviewInput) -> Sealed {
     with_retry(review_blocks(e, i), &i.retry).seal()
 }
 
-/// A verdict as the reviewer's schema gives it.
-fn parse_review(env: Reply) -> ReviewOut {
-    let findings = env.structured["findings"]
-        .as_array()
+/// Findings as [`finding_schema`] gives them. A proof of kind none, or without a place, is no proof.
+pub(crate) fn findings_of(list: &Value) -> Vec<ReviewFinding> {
+    let text = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().trim().to_owned();
+    let proof = |p: &Value| -> Option<brakes::Proof> {
+        let kind = serde_json::from_value(p["kind"].clone()).ok()?;
+        let at = text(p, "where");
+        (!at.is_empty()).then(|| brakes::Proof {
+            kind,
+            at,
+            evidence: text(p, "evidence"),
+        })
+    };
+    list.as_array()
         .map(|a| {
             a.iter()
-                .map(|f| {
-                    (
-                        f["severity"].as_str().unwrap_or("major").to_owned(),
-                        f["text"].as_str().unwrap_or_default().to_owned(),
-                    )
+                .map(|f| ReviewFinding {
+                    severity: f["severity"].as_str().unwrap_or("major").to_owned(),
+                    text: text(f, "text"),
+                    basis: text(f, "basis"),
+                    proof: proof(&f["proof"]),
                 })
-                .filter(|(_, t)| !t.trim().is_empty())
+                .filter(|f| !f.text.is_empty())
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// A verdict as the reviewer's schema gives it.
+fn parse_review(env: Reply) -> ReviewOut {
+    let findings = findings_of(&env.structured["findings"]);
     ReviewOut {
         approve: env.structured["verdict"] == "approve",
         findings,
@@ -587,6 +711,27 @@ impl ClaudeWorker {
         text_only: bool,
         timeout: Duration,
     ) -> Result<Reply, CallError> {
+        let seat = (task, crate::runner::task_log(task));
+        self.read_only_seat(
+            role, schema, cwd, brain, message, task, seat, text_only, timeout,
+        )
+        .await
+    }
+
+    /// [`Self::read_only_call`] tracked under `key` and logged to `log`: one starling of a formation.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_only_seat(
+        &self,
+        role: &str,
+        schema: Value,
+        cwd: &Path,
+        brain: (&str, &str),
+        message: Sealed,
+        task: i64,
+        (key, log): (i64, String),
+        text_only: bool,
+        timeout: Duration,
+    ) -> Result<Reply, CallError> {
         let (model, effort) = brain;
         let mut deny: Vec<&str> = NEVER.to_vec();
         deny.extend(INSTALLERS);
@@ -613,11 +758,59 @@ impl ClaudeWorker {
                 timeout,
                 trace: true,
                 idle_timeout: Some(self.idle_timeout),
-                track: Some((&self.procs, task)),
+                track: Some((&self.procs, key)),
                 // Read-only: it never builds, so no shared target folder.
                 env: vec![],
-                log: Some(crate::runner::task_log(task)),
+                log: Some(log),
                 text_only,
+            },
+        )
+        .await
+    }
+
+    /// One call of a role that reads the project and runs its checks but changes nothing (Read, Glob, Grep, Bash): the
+    /// reviewer, and a chorus member examining a change. Tracked under `key` and logged to `log`.
+    #[allow(clippy::too_many_arguments)]
+    async fn checking_call(
+        &self,
+        role: &str,
+        schema: Value,
+        cwd: &Path,
+        (model, effort): (&str, &str),
+        message: Sealed,
+        task: &Task,
+        (key, log): (i64, String),
+    ) -> Result<Reply, CallError> {
+        let mut deny: Vec<&str> = NEVER.to_vec();
+        deny.extend(INSTALLERS);
+        deny.extend(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+        let args = vec![
+            "--tools".into(),
+            "Read,Glob,Grep,Bash".into(),
+            "--allowedTools".into(),
+            "Read,Glob,Grep,Bash".into(),
+            "--disallowedTools".into(),
+            deny.join(","),
+        ];
+        crate::runner::run_agent(
+            &self.models,
+            crate::runner::AgentCall {
+                exe: self.exe.as_deref(),
+                cwd,
+                model,
+                effort,
+                schema: Some(schema),
+                args,
+                message,
+                what: format!("{role} for task {}", task.id),
+                timeout: self.review_timeout,
+                trace: true,
+                idle_timeout: Some(self.idle_timeout),
+                track: Some((&self.procs, key)),
+                // Its checks build: into the project's shared target folder.
+                env: self.env(task.project_id),
+                log: Some(log),
+                text_only: false,
             },
         )
         .await
@@ -656,13 +849,14 @@ impl Worker for ClaudeWorker {
     fn report(&self, i: StarlingInput) -> WorkFuture<'_, ReportOut> {
         Box::pin(async move {
             let env = self
-                .read_only_call(
+                .read_only_seat(
                     "reporting starling",
-                    crate::orders::prompt::report_schema(),
+                    crate::orders::prompt::report_schema(i.hands_over()),
                     &i.cwd,
                     (&i.model, &i.effort),
                     crate::orders::prompt::starling_message(&i),
                     i.task_id,
+                    (i.proc_key(), i.log_name()),
                     false,
                     self.build_timeout,
                 )
@@ -678,6 +872,7 @@ impl Worker for ClaudeWorker {
                 needs_user: field(s, "needs_user"),
                 question: question_of(s),
                 backlog: backlog_of(s),
+                handoff: field(s, "handoff"),
                 reply: env,
             })
         })
@@ -753,16 +948,16 @@ impl Worker for ClaudeWorker {
                     cwd: &i.cwd,
                     model: &i.model,
                     effort: &i.effort,
-                    schema: Some(build_schema()),
+                    schema: Some(build_schema(i.hands_over())),
                     args,
                     message: crate::orders::prompt::starling_message(&i),
                     what: format!("starling for task {}", i.task_id),
                     timeout: self.build_timeout,
                     trace: true,
                     idle_timeout: Some(self.idle_timeout),
-                    track: Some((&self.procs, i.task_id)),
+                    track: Some((&self.procs, i.proc_key())),
                     env: self.env(i.project_id),
-                    log: Some(crate::runner::task_log(i.task_id)),
+                    log: Some(i.log_name()),
                     text_only: false,
                 },
             )
@@ -779,6 +974,7 @@ impl Worker for ClaudeWorker {
                 checks: field(s, "checks"),
                 backlog: backlog_of(s),
                 commit_message: field(s, "commit_message"),
+                handoff: field(s, "handoff"),
                 reply: env,
             })
         })
@@ -832,39 +1028,105 @@ impl Worker for ClaudeWorker {
 
     fn review(&self, i: ReviewInput) -> WorkFuture<'_, ReviewOut> {
         Box::pin(async move {
-            let mut deny: Vec<&str> = NEVER.to_vec();
-            deny.extend(INSTALLERS);
-            deny.extend(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
-            let args = vec![
-                "--tools".into(),
-                "Read,Glob,Grep,Bash".into(),
-                "--allowedTools".into(),
-                "Read,Glob,Grep,Bash".into(),
-                "--disallowedTools".into(),
-                deny.join(","),
-            ];
-            let env = crate::runner::run_agent(
-                &self.models,
-                crate::runner::AgentCall {
-                    exe: self.exe.as_deref(),
-                    cwd: &i.cwd,
-                    model: &i.model,
-                    effort: &i.effort,
-                    schema: Some(review_schema()),
-                    args,
-                    message: review_prompt(&i),
-                    what: format!("reviewer for task {}", i.task.id),
-                    timeout: self.review_timeout,
-                    trace: true,
-                    idle_timeout: Some(self.idle_timeout),
-                    track: Some((&self.procs, i.task.id)),
-                    env: self.env(i.task.project_id),
-                    log: Some(crate::runner::task_log(i.task.id)),
-                    text_only: false,
-                },
-            )
-            .await?;
+            let seat = (i.task.id, crate::runner::task_log(i.task.id));
+            let env = self
+                .checking_call(
+                    "reviewer",
+                    review_schema(),
+                    &i.cwd,
+                    (&i.model, &i.effort),
+                    review_prompt(&i),
+                    &i.task,
+                    seat,
+                )
+                .await?;
             Ok(parse_review(env))
+        })
+    }
+
+    fn examine(&self, i: ExamineInput) -> WorkFuture<'_, ExamineOut> {
+        Box::pin(async move {
+            let seat = (i.key, crate::runner::member_log(i.task.id, i.examiner));
+            let (schema, message) = (
+                crate::formation::prompt::examine_schema(),
+                crate::formation::prompt::examine_message(&i),
+            );
+            let brain = (i.model.as_str(), i.effort.as_str());
+            let env = if i.report() {
+                self.read_only_seat(
+                    "examiner",
+                    schema,
+                    &i.cwd,
+                    brain,
+                    message,
+                    i.task.id,
+                    seat,
+                    false,
+                    self.review_timeout,
+                )
+                .await?
+            } else {
+                self.checking_call("examiner", schema, &i.cwd, brain, message, &i.task, seat)
+                    .await?
+            };
+            Ok(crate::formation::prompt::parse_examine(env))
+        })
+    }
+
+    fn debate(&self, i: DebateInput) -> WorkFuture<'_, DebateOut> {
+        Box::pin(async move {
+            let seat = (i.key, crate::runner::member_log(i.task.id, i.side));
+            let env = self
+                .read_only_seat(
+                    "debater",
+                    crate::formation::prompt::debate_schema(),
+                    &i.cwd,
+                    (&i.model, &i.effort),
+                    crate::formation::prompt::debate_message(&i),
+                    i.task.id,
+                    seat,
+                    false,
+                    self.build_timeout,
+                )
+                .await?;
+            Ok(crate::formation::prompt::parse_debate(env))
+        })
+    }
+
+    fn arbitrate(&self, i: ArbitrateInput) -> WorkFuture<'_, ArbitrateOut> {
+        Box::pin(async move {
+            let env = self
+                .read_only_call(
+                    "head",
+                    crate::formation::prompt::arbitrate_schema(),
+                    &i.cwd,
+                    (&i.model, &i.effort),
+                    crate::formation::prompt::arbitrate_message(&i),
+                    i.task.id,
+                    false,
+                    self.review_timeout,
+                )
+                .await?;
+            Ok(crate::formation::prompt::parse_arbitrate(env))
+        })
+    }
+
+    fn rule(&self, i: RuleInput) -> WorkFuture<'_, RuleOut> {
+        Box::pin(async move {
+            let env = self
+                .read_only_call(
+                    "head",
+                    crate::formation::prompt::rule_schema(),
+                    &i.cwd,
+                    (&i.model, &i.effort),
+                    crate::formation::prompt::rule_message(&i),
+                    i.task.id,
+                    false,
+                    self.review_timeout,
+                )
+                .await?;
+            crate::formation::prompt::parse_rule(env)
+                .ok_or_else(|| CallError::Failed("the head's ruling had no verdict".into()))
         })
     }
 }
@@ -991,16 +1253,18 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         id: i64,
         p: TaskPatch,
     ) -> impl Future<Output = Result<Option<Task>, sqlx::Error>> + Send;
+    /// Store findings of a round with what the brakes made of them: their proof, whether a serious one was unproven,
+    /// what they rest on, where they came from and the severity first asked.
     fn add_findings(
         &self,
         task: i64,
         round: i64,
-        found: &[(String, String)],
+        found: &[NewFinding],
     ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
     fn open_findings(
         &self,
         task: i64,
-    ) -> impl Future<Output = Result<Vec<(String, String)>, sqlx::Error>> + Send;
+    ) -> impl Future<Output = Result<Vec<OpenFinding>, sqlx::Error>> + Send;
     fn close_findings(
         &self,
         task: i64,
@@ -1038,18 +1302,22 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         &self,
         project: i64,
     ) -> impl Future<Output = Result<Vec<TaskRun>, sqlx::Error>> + Send;
-    /// The answer digest of the task's latest answered run in `role` (empty when that run had none); None before the
-    /// first. A run that failed gave no answer, so it does not hide a repeat across it.
+    /// The answer digest of the task's latest answered run in `role` (empty when that run had none) and the outcome
+    /// it was judged to; None before the first. A run that failed gave no answer, so it does not hide a repeat across
+    /// it. `member` is the seat of a formation the run worked in (None for the order's own calls): each seat is judged
+    /// on its own runs.
     fn last_digest(
         &self,
         task: i64,
         role: &str,
-    ) -> impl Future<Output = Result<Option<String>, sqlx::Error>> + Send;
-    /// How many runs of the task, in any role, came to this outcome.
+        member: Option<i64>,
+    ) -> impl Future<Output = Result<Option<(String, String)>, sqlx::Error>> + Send;
+    /// How many runs of the task, in any role, came to this outcome, counted per seat as [`Self::last_digest`].
     fn count_outcome(
         &self,
         task: i64,
         outcome: &str,
+        member: Option<i64>,
     ) -> impl Future<Output = Result<i64, sqlx::Error>> + Send;
     /// Every finding of a task, whatever its state: (round, severity, text, state), oldest first.
     fn findings_history(
@@ -1116,6 +1384,10 @@ pub struct TaskRun {
     /// What the run came to (ok, refusal, partial, loop, repeated, stalled), with the reason in `note`; empty when
     /// it was not judged.
     pub outcome: String,
+    /// The model a starling was moved up from after a failed round; empty when it was not.
+    pub escalated_from: String,
+    /// The seat of the order's formation it worked in (1 is the first); None for the order's own calls.
+    pub member: Option<i64>,
 }
 
 /// Something that happened to a task outside its agent runs, such as `resumed` (after a restart).
@@ -1207,6 +1479,7 @@ impl PipelineStore for Sqlite {
             task_id: task.id,
             text: String::new(),
             decision: d,
+            ruling: false,
         };
         sqlx::query(
             "UPDATE decisions SET weight = 'normal', drafting = 1, draft = ?, kept_task = ? WHERE id = ?",
@@ -1318,7 +1591,8 @@ impl PipelineStore for Sqlite {
         note: &str,
     ) -> Result<Option<Task>, sqlx::Error> {
         let now = now_ms();
-        let mut tx = self.pool.begin().await?;
+        // Immediate: it reads, then writes, and a seat of the same order may write in between.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         // Only a task still at work: if the owner moved it meanwhile (paused, cancelled, done), their state stands.
         let stage: Option<String> =
             sqlx::query_scalar("SELECT stage FROM tasks WHERE id = ? AND state = 'working'")
@@ -1431,31 +1705,46 @@ impl PipelineStore for Sqlite {
         &self,
         task: i64,
         round: i64,
-        found: &[(String, String)],
+        found: &[NewFinding],
     ) -> Result<(), sqlx::Error> {
         let now = now_ms();
         let mut tx = self.pool.begin().await?;
-        for (sev, text) in found {
-            let sev = if ["blocking", "major", "minor"].contains(&sev.as_str()) {
-                sev.as_str()
+        for f in found {
+            let sev = if ["blocking", "major", "minor"].contains(&f.severity.as_str()) {
+                f.severity.as_str()
             } else {
                 "major"
             };
-            sqlx::query("INSERT INTO findings(task_id, round, severity, text, created_at) VALUES (?, ?, ?, ?, ?)")
-                .bind(task)
-                .bind(round)
-                .bind(sev)
-                .bind(text)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
+            let proof = f
+                .proof
+                .as_ref()
+                .and_then(|p| serde_json::to_string(p).ok())
+                .unwrap_or_default();
+            sqlx::query(
+                "INSERT INTO findings(task_id, round, severity, text, created_at, proof, unproven, basis, source, asked)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(task)
+            .bind(round)
+            .bind(sev)
+            .bind(&f.text)
+            .bind(now)
+            .bind(proof)
+            .bind(f.unproven)
+            .bind(f.basis.as_str())
+            .bind(f.source)
+            .bind(&f.asked)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await
     }
 
-    async fn open_findings(&self, task: i64) -> Result<Vec<(String, String)>, sqlx::Error> {
+    async fn open_findings(&self, task: i64) -> Result<Vec<OpenFinding>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT severity, text FROM findings WHERE task_id = ? AND state = 'open' ORDER BY id",
+            "SELECT severity, text, source,
+               CASE WHEN proof = '' THEN '' ELSE coalesce(json_extract(proof, '$.where'), '') END AS proof
+             FROM findings WHERE task_id = ? AND state = 'open' ORDER BY id",
         )
         .bind(task)
         .fetch_all(&self.pool)
@@ -1553,7 +1842,7 @@ impl PipelineStore for Sqlite {
     async fn task_runs(&self, project: i64) -> Result<Vec<TaskRun>, sqlx::Error> {
         sqlx::query_as(
             "SELECT task_id, role, provider, model, effort, ok, cost_usd, tokens_in, tokens_out, tokens_cache,
-               duration_ms, started_at, note, outcome FROM runs
+               duration_ms, started_at, note, outcome, escalated_from, member FROM runs
              WHERE project_id = ? AND task_id IS NOT NULL ORDER BY id",
         )
         .bind(project)
@@ -1561,22 +1850,37 @@ impl PipelineStore for Sqlite {
         .await
     }
 
-    async fn last_digest(&self, task: i64, role: &str) -> Result<Option<String>, sqlx::Error> {
-        sqlx::query_scalar(
-            "SELECT digest FROM runs WHERE task_id = ? AND role = ? AND ok = 1 ORDER BY id DESC LIMIT 1",
+    async fn last_digest(
+        &self,
+        task: i64,
+        role: &str,
+        member: Option<i64>,
+    ) -> Result<Option<(String, String)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT digest, outcome FROM runs WHERE task_id = ? AND role = ? AND member IS ? AND ok = 1
+             ORDER BY id DESC LIMIT 1",
         )
         .bind(task)
         .bind(role)
+        .bind(member)
         .fetch_optional(&self.pool)
         .await
     }
 
-    async fn count_outcome(&self, task: i64, outcome: &str) -> Result<i64, sqlx::Error> {
-        sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE task_id = ? AND outcome = ?")
-            .bind(task)
-            .bind(outcome)
-            .fetch_one(&self.pool)
-            .await
+    async fn count_outcome(
+        &self,
+        task: i64,
+        outcome: &str,
+        member: Option<i64>,
+    ) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM runs WHERE task_id = ? AND outcome = ? AND member IS ?",
+        )
+        .bind(task)
+        .bind(outcome)
+        .bind(member)
+        .fetch_one(&self.pool)
+        .await
     }
 
     async fn findings_history(
@@ -1673,6 +1977,7 @@ impl PipelineStore for Sqlite {
             task_id: task.id,
             text: q.text.clone(),
             decision: d,
+            ruling: false,
         };
         sqlx::query(
             "UPDATE decisions SET weight = 'blocking', drafting = 1, draft = ? WHERE id = ?",
@@ -1720,7 +2025,7 @@ pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 
 /// [`git`] with its output as Git wrote it: a patch may end with blank context lines, and without them it does not
 /// apply.
-async fn git_exact(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) async fn git_exact(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut line = args.join(" ");
     if line.len() > 160 {
         line = format!("{}…", line.chars().take(160).collect::<String>());
@@ -1764,16 +2069,7 @@ pub async fn is_repo(folder: &Path) -> bool {
 pub fn branch_name(task: &Task) -> String {
     let mut slug = String::new();
     for c in task.title.to_lowercase().chars() {
-        let c = match c {
-            'á' | 'à' | 'ä' | 'â' => 'a',
-            'é' | 'è' | 'ë' | 'ê' => 'e',
-            'í' | 'ì' | 'ï' | 'î' => 'i',
-            'ó' | 'ò' | 'ö' | 'ô' => 'o',
-            'ú' | 'ù' | 'ü' | 'û' => 'u',
-            'ñ' => 'n',
-            'ç' => 'c',
-            c => c,
-        };
+        let c = crate::formation::brakes::fold(c);
         if c.is_ascii_alphanumeric() {
             slug.push(c);
         } else if !slug.ends_with('-') && !slug.is_empty() {
@@ -1872,15 +2168,21 @@ pub(crate) async fn worktree(
     if started.is_none() {
         started = catch_up(&path, &branch, base).await;
     }
+    copy_links(folder, &path, links).await;
+    Ok((path, branch, started))
+}
+
+/// Copy the project's linked paths into a worktree at `path`: read-only copies, and writable ones of the linked
+/// repositories. A writable copy a starling already changed is kept, so a resumed task never loses that work.
+pub(crate) async fn copy_links(folder: &Path, path: &Path, links: &[String]) {
     for rel in links.iter().filter_map(|r| clean_link(r)) {
         let (src, dst) = (folder.join(rel), path.join(rel));
         if !src.exists() {
             continue;
         }
         let repo = is_shared_repo(folder, rel);
-        // A writable copy the builder already changed is kept, so a resumed task never loses that work.
         if repo
-            && !shared_changes(&path, rel)
+            && !shared_changes(path, rel)
                 .await
                 .unwrap_or_default()
                 .is_empty()
@@ -1894,7 +2196,6 @@ pub(crate) async fn worktree(
         }
         let _ = copy_tree(&src, &dst, !repo);
     }
-    Ok((path, branch, started))
 }
 
 /// Remove a task's worktree and its local `task/` branch (`-D`, because the owner asked to delete the task; the
@@ -2000,7 +2301,7 @@ pub(crate) fn shared_repos<'a>(folder: &Path, links: &'a [String]) -> Vec<&'a st
 
 /// What the builder changed in a linked repository's copy, as a patch against the copy's own HEAD; empty when
 /// nothing changed. It stages the copy, so the lookout can scan it too.
-async fn shared_changes(wt: &Path, rel: &str) -> Result<String, String> {
+pub(crate) async fn shared_changes(wt: &Path, rel: &str) -> Result<String, String> {
     let copy = wt.join(rel);
     if !copy.join(".git").exists() {
         return Ok(String::new());
@@ -2012,7 +2313,7 @@ async fn shared_changes(wt: &Path, rel: &str) -> Result<String, String> {
 /// Apply the builder's change to a linked repository and commit it there with the task's message. The real one
 /// is only touched when the patch applies cleanly and nothing of the owner's is staged in it; otherwise it is left
 /// as it was and the error says why.
-async fn deliver_shared(
+pub(crate) async fn deliver_shared(
     folder: &Path,
     wt: &Path,
     rel: &str,
@@ -2051,7 +2352,7 @@ async fn deliver_shared(
 
 /// After a linked repository's change reached the real one, the worktree's copy is taken from it again, so the
 /// piece's next order neither applies that change twice nor loses it.
-fn refresh_shared(folder: &Path, wt: &Path, rel: &str) {
+pub(crate) fn refresh_shared(folder: &Path, wt: &Path, rel: &str) {
     let (src, dst) = (folder.join(rel), wt.join(rel));
     clear_copy(&dst);
     if let Some(parent) = dst.parent() {
@@ -2120,13 +2421,24 @@ fn copy_tree(src: &Path, dst: &Path, read_only: bool) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Stage everything and return the change against the owner's HEAD, cut to a size a reviewer can read.
-async fn staged_diff(wt: &Path, folder: &Path) -> Result<String, String> {
+/// Stage everything and give the commit the worktree's change is measured from: where it parts from the owner's HEAD.
+async fn change_base(wt: &Path, folder: &Path) -> Result<String, String> {
     git(wt, &["add", "-A"]).await?;
     let head = git(folder, &["rev-parse", "HEAD"]).await?;
-    let base = git(wt, &["merge-base", "HEAD", &head])
+    Ok(git(wt, &["merge-base", "HEAD", &head])
         .await
-        .unwrap_or(head);
+        .unwrap_or(head))
+}
+
+/// The worktree's change in short: its files and their sizes.
+pub(crate) async fn staged_stat(wt: &Path, folder: &Path) -> Result<String, String> {
+    let base = change_base(wt, folder).await?;
+    git(wt, &["diff", "--cached", "--stat", &base]).await
+}
+
+/// Stage everything and return the change against the owner's HEAD, cut to a size a reviewer can read.
+pub(crate) async fn staged_diff(wt: &Path, folder: &Path) -> Result<String, String> {
+    let base = change_base(wt, folder).await?;
     let mut diff = git(wt, &["diff", "--cached", &base]).await?;
     if diff.len() > MAX_DIFF {
         let cut = (0..=MAX_DIFF)
@@ -2192,6 +2504,35 @@ impl Pipeline {
     pub fn count(&self) -> usize {
         self.running.lock().map(|r| r.len()).unwrap_or(MAX_PARALLEL)
     }
+
+    /// One more process for a task already running (a second starling of its formation), under `key`, when the
+    /// limit on processes at once allows it. It counts as running until the seat is dropped, so the scheduler starts
+    /// nothing in its place meanwhile.
+    pub(crate) fn reserve(&self, key: i64, project: i64) -> Option<Reserved> {
+        let mut r = self.running.lock().ok()?;
+        if r.len() >= MAX_PARALLEL || r.contains_key(&key) {
+            return None;
+        }
+        r.insert(key, project);
+        Some(Reserved {
+            running: self.running.clone(),
+            key,
+        })
+    }
+}
+
+/// A process seat taken with [`Pipeline::reserve`]; dropping it gives the seat back.
+pub(crate) struct Reserved {
+    running: Arc<Mutex<HashMap<i64, i64>>>,
+    key: i64,
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        if let Ok(mut r) = self.running.lock() {
+            r.remove(&self.key);
+        }
+    }
 }
 
 /// Start the scheduler: it looks for work every few seconds and whenever something changes.
@@ -2200,6 +2541,7 @@ pub fn spawn<S: crate::api::Store>(st: crate::api::AppState<S>) {
         for id in st.store.requeue_working().await.unwrap_or_default() {
             crate::steps::note(format!("task {id} resumed after restart"));
         }
+        crate::formation::sweep(&st).await;
         loop {
             tick(&st).await;
             tokio::select! {
@@ -2328,6 +2670,23 @@ pub(crate) enum Stop {
     Withdrawn,
     /// A piece's head wrote its work orders: the piece waits for them.
     Ordered,
+    /// The order spent its rounds with serious findings still open: why, in English. Its head rules on it
+    /// (`formation::ruling::at_cap`); it never leaves `work`.
+    AtCap(String),
+    /// At the round cap the head ruled and the owner decides (manual mode): the decision that blocks the order.
+    Ruled(i64),
+    /// The order was dropped at the round cap: why, in English. The task ends cancelled.
+    Dropped(String),
+}
+
+impl Stop {
+    /// For a caller nobody rules on (a head, the integrator): the round cap blocks.
+    pub(crate) fn uncapped(self) -> Self {
+        match self {
+            Self::AtCap(why) => Self::Blocked(why),
+            other => other,
+        }
+    }
 }
 
 /// How long a task waits for a model that is not ready before it is tried again.
@@ -2445,6 +2804,13 @@ pub(crate) struct Launch {
     pub(crate) model: String,
     pub(crate) effort: String,
     pub(crate) started: i64,
+    /// The model the order's starling had before it went up a tier for this call; empty when it did not.
+    pub(crate) escalated_from: String,
+    /// The seat of the order's formation the call works in; None for the order's own calls. A seat's retries spend
+    /// its own rounds, and its runs are judged on their own.
+    pub(crate) member: Option<i64>,
+    /// The key its process is tracked under ([`claude::member_key`] for a seat).
+    pub(crate) key: i64,
 }
 
 impl Launch {
@@ -2463,6 +2829,25 @@ impl Launch {
             model: model.to_owned(),
             effort: crate::providers::effort_for(model, effort),
             started: now_ms(),
+            escalated_from: String::new(),
+            member: None,
+            key: task,
+        }
+    }
+
+    /// A call of one starling of an order's formation, in seat `slot`.
+    pub(crate) fn member(
+        project: i64,
+        task: i64,
+        slot: i64,
+        role: &'static str,
+        model: &str,
+        effort: &str,
+    ) -> Self {
+        Self {
+            member: Some(slot),
+            key: claude::member_key(task, slot),
+            ..Self::new(project, task, role, model, effort)
         }
     }
 }
@@ -2511,6 +2896,8 @@ pub(crate) async fn record<S: crate::api::Store>(
         request_id: None,
         outcome: end.outcome,
         digest: end.digest,
+        escalated_from: l.escalated_from.clone(),
+        member: l.member,
     };
     st.record_run(run).await;
 }
@@ -2531,6 +2918,15 @@ pub(crate) struct Answer<'a> {
     pub(crate) asked: bool,
 }
 
+/// Whether a run's answer is compared with its seat's previous one to tell a repeat. An examiner or a debate side is
+/// asked the same pair or turn again only when its previous answer was lost to a stop (that run was ok) or was
+/// flagged for how it ran (a loop, a stall), not for what it said: the same answer then is a steady one, not a stuck
+/// run. After any other flag, and in every other role, the same answer again is a repeat.
+fn compares_with(role: &str, previous_outcome: &str) -> bool {
+    !(matches!(role, "examiner" | "debater")
+        && matches!(previous_outcome, "ok" | "loop" | "stalled"))
+}
+
 /// Classify a finished run, say in the core's log when it is flagged, and record it with its outcome; [`reroute`]
 /// decides what a flagged run leads to.
 pub(crate) async fn judge<S: crate::api::Store>(
@@ -2541,7 +2937,14 @@ pub(crate) async fn judge<S: crate::api::Store>(
 ) -> detect::Finding {
     let (task, role) = (l.task, l.role);
     let digest = detect::digest(&a.gist);
-    let previous = st.store.last_digest(task, role).await.ok().flatten();
+    let previous = st
+        .store
+        .last_digest(task, role, l.member)
+        .await
+        .ok()
+        .flatten()
+        .filter(|(_, outcome)| compares_with(role, outcome))
+        .map(|(digest, _)| digest);
     let evidence = detect::Evidence {
         summary: a.summary,
         result: &env.result,
@@ -2578,21 +2981,23 @@ fn flag(task: i64, role: &str, f: &detect::Finding) {
 
 /// Where a judged run goes: on (None), or again with the note it returns (a retry spends one of the task's
 /// `limit` rounds). The run is already recorded, so the task's count of its outcome includes it. A second failure
-/// of the same kind in the task, a repeated answer or a retry past the round limit blocks the task.
+/// of the same kind in the task or a repeated answer blocks the task; a retry past the round limit is the round cap
+/// ([`Stop::AtCap`]), where the order's head rules. A seat of a formation (`l.member`) is counted and spends rounds on
+/// its own: its retries never take the review's rounds, nor another seat's.
 pub(crate) async fn reroute<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
-    task: i64,
-    role: &str,
+    l: &Launch,
     round: &mut i64,
     limit: i64,
     f: &detect::Finding,
 ) -> Result<Option<detect::Retry>, Stop> {
+    let (task, role) = (l.task, l.role);
     if f.outcome == detect::Outcome::Ok {
         return Ok(None);
     }
     let seen = st
         .store
-        .count_outcome(task, f.outcome.as_str())
+        .count_outcome(task, f.outcome.as_str(), l.member)
         .await
         .unwrap_or(1);
     let earlier = usize::try_from(seen - 1).unwrap_or(0);
@@ -2602,23 +3007,37 @@ pub(crate) async fn reroute<S: crate::api::Store>(
         Some(detect::Route::Retry(note)) => {
             *round += 1;
             if *round >= limit {
-                return Err(Stop::Blocked(detect::out_of_rounds(role, f, limit)));
+                return Err(Stop::AtCap(detect::out_of_rounds(role, f, limit)));
             }
             crate::steps::note(format!(
-                "task {task}: {} run retried after a {} ({} of {limit} rounds spent)",
+                "task {task}: {} run{} retried after a {} ({} of {limit} rounds spent)",
                 role.replace('_', " "),
+                l.member
+                    .map(|s| format!(" of seat {s}"))
+                    .unwrap_or_default(),
                 f.outcome.as_str(),
                 *round
             ));
-            patch(
-                st,
-                task,
-                TaskPatch {
-                    review_round: Some(*round),
-                    ..Default::default()
-                },
-            )
-            .await;
+            match l.member {
+                Some(slot) => {
+                    let spent = crate::formation::MemberPatch {
+                        rounds: Some(*round),
+                        ..Default::default()
+                    };
+                    if let Err(e) = st.store.patch_member(task, slot, spent).await {
+                        crate::steps::note(format!(
+                            "task {task}: seat {slot} rounds not stored: {e}"
+                        ));
+                    }
+                }
+                None => {
+                    let spent = TaskPatch {
+                        review_round: Some(*round),
+                        ..Default::default()
+                    };
+                    patch(st, task, spent).await;
+                }
+            }
             Ok(Some(note))
         }
     }
@@ -2627,16 +3046,15 @@ pub(crate) async fn reroute<S: crate::api::Store>(
 /// What a review answered, as one text: the verdict and the findings. Empty for a review that lets the change
 /// through (only minor findings, if any): passing the same change again after a fix is no repeat.
 fn review_gist(r: &ReviewOut) -> String {
-    if r.approve && r.findings.iter().all(|(s, _)| s == "minor") {
+    if r.approve && r.findings.iter().all(|f| f.severity == "minor") {
         return String::new();
     }
     let mut gist = if r.approve { "approve" } else { "reject" }.to_owned();
-    // A rejection with no findings sends its summary back as the finding.
     if r.findings.is_empty() {
         gist.push_str(&format!("\n{}", r.summary));
     }
-    for (severity, text) in &r.findings {
-        gist.push_str(&format!("\n[{severity}] {text}"));
+    for f in &r.findings {
+        gist.push_str(&format!("\n[{}] {}", f.severity, f.text));
     }
     gist
 }
@@ -2685,12 +3103,12 @@ pub(crate) async fn active_lessons<S: crate::api::Store>(
 }
 
 /// A work order the pipeline finished: what the starling said, the branch it was committed on and where it worked.
-struct Done {
-    summary: String,
-    branch: String,
-    cwd: PathBuf,
+pub(crate) struct Done {
+    pub(crate) summary: String,
+    pub(crate) branch: String,
+    pub(crate) cwd: PathBuf,
     /// Its commit on the base branch, when Integration moved it there.
-    integrated: Option<crate::integrate::Integrated>,
+    pub(crate) integrated: Option<crate::integrate::Integrated>,
 }
 
 pub(crate) async fn patch<S: crate::api::Store>(
@@ -2857,7 +3275,37 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
                 }
             }
         }
-        Err(Stop::Blocked(why)) => {
+        // The head ruled at the round cap and the owner decides: the decision is stored and blocks the order; the
+        // owner sees it once the lead has written it.
+        Err(Stop::Ruled(decision)) => {
+            crate::steps::note(format!(
+                "task {id}: at the round cap, ruling {decision} waits for the owner"
+            ));
+            for kind in ["tasks", "projects"] {
+                st.emit(kind, p.id, json!({}));
+            }
+            crate::drafts::spawn_writer(st.clone(), p.id);
+        }
+        // Dropped at the round cap: the order ends cancelled with the reason, and its piece goes on without it.
+        Err(Stop::Dropped(why)) => {
+            let ended = patch(
+                st,
+                id,
+                TaskPatch {
+                    state: Some("cancelled".into()),
+                    stage: Some("dropped".into()),
+                    outcome: Some(why.clone()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let _ = st.store.add_task_event(id, "dropped", &why).await;
+            if let Some(piece) = ended.and_then(|t| t.parent_id) {
+                crate::orders::after_order(st, piece).await;
+            }
+        }
+        // Only `work` rules at the cap; anywhere else it blocks.
+        Err(Stop::Blocked(why) | Stop::AtCap(why)) => {
             patch(
                 st,
                 id,
@@ -3207,7 +3655,7 @@ async fn place<S: crate::api::Store>(
 }
 
 /// What a starling proposes waits in the backlog for the lead or the owner (record 0007).
-async fn propose<S: crate::api::Store>(
+pub(crate) async fn propose<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     project: i64,
     backlog: &[(String, String, String)],
@@ -3336,8 +3784,6 @@ async fn work<S: crate::api::Store>(
     };
     // The order's own brakes: at most its rounds of fixes, never more than the house's.
     let limit = order.rounds.clamp(1, MAX_ROUNDS);
-    let model = |k: &str| setting(&eff, k).as_str().unwrap_or("sonnet").to_owned();
-    let effort = |k: &str| crate::settings::effort_flag(&setting(&eff, k));
     let department = if task.department.trim().is_empty() {
         crate::orders::DEFAULT_DEPARTMENT.to_owned()
     } else {
@@ -3367,22 +3813,330 @@ async fn work<S: crate::api::Store>(
         effort: crate::settings::effort_flag(&json!(order.effort)),
         ..Default::default()
     };
+    let cx = OrderCtx {
+        p: p.clone(),
+        task: task.clone(),
+        piece,
+        order: order.clone(),
+        offered: crate::orders::fit::offered_for(&eff),
+        manual: setting(&eff, "project.mode").as_str() == Some("manual"),
+        eff,
+        folder,
+        cwd,
+        branch,
+        git,
+        links,
+        limit,
+        rules: base.rules.clone(),
+        lessons: base.lessons.clone(),
+    };
+    // Every starling of the order has its seat from the start; a seat already taken keeps what it has.
+    crate::formation::seat_all(st, &cx).await;
+    let worked = match Verdict::parse(&order.verdict) {
+        // The owner's choice on the head's ruling of a debate (manual mode): the ruling is built, or the order dropped.
+        Some(verdict) if order.phase == "arbitrating" => {
+            crate::formation::debate::owner_ruled(st, &cx, verdict, &order.verdict_note, base).await
+        }
+        // The owner's verdict at the round cap (manual mode): applied, and nothing more is worked.
+        Some(verdict) => return ruling::apply_verdict(st, &cx, verdict, &order.verdict_note).await,
+        None => {
+            // A change kept out of the worktree while the owner decided comes back before anything works on it.
+            if git && order.delivers == "change" {
+                ruling::unpark(st, &cx).await?;
+            }
+            if order.phase == "ruling" {
+                // It stopped while its head was ruling: the head rules again.
+                Err(Stop::AtCap(
+                    "The order was at its round cap when it stopped.".into(),
+                ))
+            } else {
+                crate::formation::run(st, &cx, base).await
+            }
+        }
+    };
+    // Brake 6: at the round cap the head rules instead of the order stopping blocked.
+    match worked {
+        Err(Stop::AtCap(why)) => ruling::at_cap(st, &cx, why).await,
+        other => other,
+    }
+}
+
+/// What a review of the order must not reopen; nothing, with a line in the log, when the database cannot say.
+pub(crate) async fn settled_for<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    task: i64,
+) -> Vec<Settled> {
+    st.store.settled_for(task).await.unwrap_or_else(|e| {
+        crate::steps::note(format!("task {task}: settled points not read: {e}"));
+        Vec::new()
+    })
+}
+
+/// A review's findings through the brakes (proof, the bar, what is settled), with what was dropped in the order's
+/// history.
+async fn sift_review<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    cx: &OrderCtx,
+    review: &ReviewOut,
+    settled: &[Settled],
+    diff: &str,
+    source: &'static str,
+) -> brakes::Sifted {
+    let cwd = cx.cwd.clone();
+    let read = move |path: &str| std::fs::read_to_string(cwd.join(path)).ok();
+    let sifted = brakes::sift(
+        &review.findings,
+        &brakes::SiftContext {
+            settled,
+            sources: brakes::ProofSources {
+                read: &read,
+                diff,
+                delivery: "",
+                // The reviewer may run the project's checks; the final reviewer cannot run anything.
+                commands: source == "reviewer",
+            },
+            source,
+        },
+    );
+    let task = cx.task.id;
+    if !sifted.dropped.is_empty() {
+        let note = format!(
+            "{} findings repeated settled points: {}",
+            sifted.dropped.len(),
+            sifted.dropped.join("; ")
+        );
+        crate::steps::note(format!("task {task}: {note}"));
+        let _ = st
+            .store
+            .add_task_event(task, "settled_dropped", &clip(&note, 600))
+            .await;
+    }
+    if sifted.demoted > 0 {
+        crate::steps::note(format!(
+            "task {task}: {} serious findings counted as minor (no proof, or more than the bar)",
+            sifted.demoted
+        ));
+    }
+    sifted
+}
+
+/// Stage everything in the worktree and its linked repositories' copies, and give the change a reviewer reads with
+/// the possible secrets the lookout finds in it (each a blocking finding with its place).
+pub(crate) async fn scan_change(
+    task: i64,
+    cwd: &Path,
+    folder: &Path,
+    links: &[String],
+) -> Result<(String, Vec<NewFinding>), Stop> {
+    let mut diff = staged_diff(cwd, folder).await.map_err(Stop::Blocked)?;
+    // The linked repositories the starling changed are reviewed and scanned with the order.
+    let mut scanned = vec![(String::new(), cwd.to_path_buf())];
+    for rel in shared_repos(folder, links) {
+        let change = shared_changes(cwd, rel).await.map_err(Stop::Blocked)?;
+        if change.is_empty() {
+            continue;
+        }
+        let room = MAX_DIFF.saturating_sub(diff.len()).max(4_000);
+        let cut = (0..=room.min(change.len()))
+            .rev()
+            .find(|i| change.is_char_boundary(*i))
+            .unwrap_or(0);
+        diff.push_str(&format!(
+            "\n\n# Also changed in {rel}/, a repository of its own, applied to it after the review:\n{}",
+            &change[..cut]
+        ));
+        scanned.push((format!("{rel}/"), cwd.join(rel)));
+    }
+    // The lookout runs git and reads files: off the threads that serve the API.
+    let scan = crate::steps::step(format!("lookout for task {task}"));
+    let leaks = tokio::task::spawn_blocking(move || {
+        let mut all = Vec::new();
+        for (prefix, at) in scanned {
+            for mut f in murmuria_lookout::scan_staged(&at)? {
+                f.path = format!("{prefix}{}", f.path);
+                all.push(f);
+            }
+        }
+        Ok::<_, murmuria_lookout::GitError>(all)
+    })
+    .await
+    .map_err(|e| Stop::Blocked(e.to_string()))?
+    .map_err(|e| Stop::Blocked(e.to_string()))?;
+    drop(scan);
+    let found = leaks
+        .iter()
+        .map(|f| {
+            let at = if f.line > 0 {
+                format!(":{}", f.line)
+            } else {
+                String::new()
+            };
+            NewFinding::leak(
+                format!(
+                    "Possible secret or local data in {}{at}: {} ({}). Remove it; never commit it.",
+                    f.path,
+                    f.rule.label(murmuria_lookout::Lang::En),
+                    f.masked
+                ),
+                &f.path,
+                f.line,
+            )
+        })
+        .collect();
+    Ok((diff, found))
+}
+
+/// Commit the order's change on the piece's branch with `msg`. What the starling changed in the linked repositories
+/// goes to the real ones now; a change that no longer applies is left for the owner as a page in Documentation, never
+/// half-applied.
+pub(crate) async fn commit_change<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    cx: &OrderCtx,
+    msg: &str,
+) -> Result<(), Stop> {
+    git_commit(&cx.cwd, msg).await.map_err(Stop::Blocked)?;
+    for rel in shared_repos(&cx.folder, &cx.links) {
+        let change = shared_changes(&cx.cwd, rel).await.unwrap_or_default();
+        if change.is_empty() {
+            continue;
+        }
+        match deliver_shared(&cx.folder, &cx.cwd, rel, &change, msg).await {
+            // The piece's next order starts from the real repository, which now holds this change.
+            Ok(()) => refresh_shared(&cx.folder, &cx.cwd, rel),
+            Err(why) => leave_shared(st, cx.p.id, &cx.task, rel, &change, &why).await,
+        }
+    }
+    Ok(())
+}
+
+/// One review (the reviewer's or the final reviewer's) with its retries: a flagged run is asked again in the same
+/// review round, spending one of the order's rounds.
+async fn review_once<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    cx: &OrderCtx,
+    role: &'static str,
+    input: ReviewInput,
+    round: &mut i64,
+) -> Result<ReviewOut, Stop> {
+    let (model, effort) = (format!("{role}.model"), format!("{role}.effort"));
+    let model = setting(&cx.eff, &model)
+        .as_str()
+        .unwrap_or("sonnet")
+        .to_owned();
+    let effort = crate::settings::effort_flag(&setting(&cx.eff, &effort));
+    let mut retry = None;
+    loop {
+        let launch = Launch::new(cx.p.id, cx.task.id, role, &model, &effort);
+        let input = ReviewInput {
+            model: launch.model.clone(),
+            effort: launch.effort.clone(),
+            retry: retry.take(),
+            ..input.clone()
+        };
+        let worker = &st.pipeline.worker;
+        let review = if role == "final_reviewer" {
+            worker.final_review(input).await
+        } else {
+            worker.review(input).await
+        };
+        let (review, found) = match review {
+            Ok(r) => {
+                let answer = Answer {
+                    summary: &r.summary,
+                    gist: review_gist(&r),
+                    diff: None,
+                    asked: false,
+                };
+                let found = judge(st, &launch, &r.reply, answer).await;
+                (r, found)
+            }
+            Err(e) => {
+                retry = Some(failure(st, &launch, Some(&mut *round), cx.limit, e).await?);
+                continue;
+            }
+        };
+        if let Some(stop) = halt(st, cx.p.id, cx.task.id).await {
+            return Err(stop);
+        }
+        match reroute(st, &launch, round, cx.limit, &found).await? {
+            Some(note) => retry = Some(note),
+            None => return Ok(review),
+        }
+    }
+}
+
+/// What a review left: on to the next step, or another round of fixes. Only proven serious findings take a round;
+/// the rest are stored and left for later. At the last round they are the round cap.
+async fn after_review<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    cx: &OrderCtx,
+    seat: &mut Seat,
+    sifted: brakes::Sifted,
+    round: i64,
+    last: &str,
+) -> Result<bool, Stop> {
+    let task = cx.task.id;
+    let stored = round.clamp(1, cx.limit);
+    if !sifted.kept.is_empty() {
+        let _ = st.store.add_findings(task, stored, &sifted.kept).await;
+    }
+    if !sifted.blocks() {
+        if !sifted.kept.is_empty() {
+            let _ = st.store.close_findings(task, "deferred").await;
+        }
+        return Ok(false);
+    }
+    if round >= cx.limit {
+        return Err(Stop::AtCap(format!(
+            "Not approved at round {round} of {}: {last}",
+            cx.limit
+        )));
+    }
+    seat.escalate(st, cx, "the review found proven serious problems")
+        .await;
+    Ok(true)
+}
+
+/// A change order: build, the lookout, the reviewer and the final reviewer, then the commit. Review rounds, lookout
+/// rounds and retries of flagged runs share the order's rounds (brake 1); after a failed round the starling moves
+/// up a model tier (brake 4); the reviews judge against the order's bar, only proven serious findings take a round,
+/// and what is settled is not reopened (brakes 2, 3 and 5). At the last round it is [`Stop::AtCap`].
+///
+/// `whole` is the work a formation's starlings already left in the worktree (the legs of a relay, the merged parts),
+/// as one answer: the first build is skipped unless findings are open, and the commit keeps its message and summary
+/// whatever the fixes say. `seat` is the starling that fixes.
+pub(crate) async fn change_loop<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    cx: &OrderCtx,
+    seat: &mut Seat,
+    base: StarlingInput,
+    whole: Option<BuildOut>,
+) -> Result<Done, Stop> {
+    let (p, task, limit) = (&cx.p, &cx.task, cx.limit);
+    let effort = base.effort.clone();
     // Rounds spent so far: review rounds, lookout rounds and retries of flagged runs share the limit.
     let mut round = task.review_round;
-    if order.delivers == "report" {
-        return report(st, p, &task, base, &mut round, limit).await;
-    }
     // Why the starling's last attempt is retried: the last block of its next message, never the same message twice.
     let mut retry: Option<detect::Retry> = None;
+    let mut done_already = whole.clone();
     loop {
         let findings: Vec<String> = st
             .store
             .open_findings(task.id)
             .await
             .unwrap_or_default()
-            .into_iter()
-            .map(|(s, t)| format!("[{s}] {t}"))
+            .iter()
+            .map(OpenFinding::line)
             .collect();
+        // The formation's work goes straight to the checks, unless a review it had before a stop left findings.
+        if let Some(built) = done_already.take().filter(|_| findings.is_empty()) {
+            if let Some(done) =
+                review_and_commit(st, cx, seat, &mut round, built, whole.as_ref()).await?
+            {
+                return Ok(done);
+            }
+            continue;
+        }
         patch(
             st,
             task.id,
@@ -3395,7 +4149,8 @@ async fn work<S: crate::api::Store>(
         .await;
         // Asked each round: the first starling run after the restart ends it, so a retry does not repeat it.
         let resumed = st.store.resumed_since_build(task.id).await.unwrap_or(false);
-        let launch = Launch::new(p.id, task.id, "starling", &base.model, &base.effort);
+        let mut launch = Launch::new(p.id, task.id, "starling", &seat.model, &effort);
+        launch.escalated_from = seat.escalated_from();
         let built = st
             .pipeline
             .worker
@@ -3411,8 +4166,8 @@ async fn work<S: crate::api::Store>(
         let (built, found) = match built {
             Ok(b) => {
                 // The change so far, to judge the run by; the checks below read it again.
-                let change = if git {
-                    staged_diff(&cwd, &folder).await.ok()
+                let change = if cx.git {
+                    staged_diff(&cx.cwd, &cx.folder).await.ok()
                 } else {
                     None
                 };
@@ -3427,6 +4182,7 @@ async fn work<S: crate::api::Store>(
             }
             Err(e) => {
                 retry = Some(failure(st, &launch, Some(&mut round), limit, e).await?);
+                seat.escalate(st, cx, "its call failed").await;
                 continue;
             }
         };
@@ -3434,8 +4190,10 @@ async fn work<S: crate::api::Store>(
             return Err(stop);
         }
         // A flagged run goes again once with its reason, before any check or review, or blocks the task.
-        if let Some(note) = reroute(st, task.id, "starling", &mut round, limit, &found).await? {
+        if let Some(note) = reroute(st, &launch, &mut round, limit, &found).await? {
             retry = Some(note);
+            let why = format!("its run was flagged as {}", found.outcome.as_str());
+            seat.escalate(st, cx, &why).await;
             continue;
         }
         propose(st, p.id, &built.backlog).await;
@@ -3445,311 +4203,184 @@ async fn work<S: crate::api::Store>(
                 Box::new(Question::new(&built.needs_user, built.question)),
             ));
         }
+        // What the starling said, for the head's ruling and its commit should the order reach its cap. A formation's
+        // seats keep what each of them did; their fixes are the order's.
+        if whole.is_none() {
+            let said = MemberPatch {
+                summary: Some(built.summary.clone()),
+                checks: Some(built.checks.clone()),
+                commit_message: Some(built.commit_message.clone()),
+                ..Default::default()
+            };
+            let _ = st.store.patch_member(task.id, seat.slot, said).await;
+        }
         let _ = st.store.close_findings(task.id, "fixed").await;
-        // Deterministic checks first: they cost nothing.
-        let diff = if git {
-            patch(st, task.id, stage("checking")).await;
-            let mut diff = staged_diff(&cwd, &folder).await.map_err(Stop::Blocked)?;
-            // The linked repositories the starling changed are reviewed and scanned with the order.
-            let mut scanned = vec![(String::new(), cwd.clone())];
-            for rel in shared_repos(&folder, &links) {
-                let change = shared_changes(&cwd, rel).await.map_err(Stop::Blocked)?;
-                if change.is_empty() {
-                    continue;
-                }
-                let room = MAX_DIFF.saturating_sub(diff.len()).max(4_000);
-                let cut = (0..=room.min(change.len()))
-                    .rev()
-                    .find(|i| change.is_char_boundary(*i))
-                    .unwrap_or(0);
-                diff.push_str(&format!(
-                    "\n\n# Also changed in {rel}/, a repository of its own, applied to it after the review:\n{}",
-                    &change[..cut]
-                ));
-                scanned.push((format!("{rel}/"), cwd.join(rel)));
-            }
-            // The lookout runs git and reads files: off the threads that serve the API.
-            let scan = crate::steps::step(format!("lookout for task {}", task.id));
-            let leaks = tokio::task::spawn_blocking(move || {
-                let mut all = Vec::new();
-                for (prefix, at) in scanned {
-                    for mut f in murmuria_lookout::scan_staged(&at)? {
-                        f.path = format!("{prefix}{}", f.path);
-                        all.push(f);
-                    }
-                }
-                Ok::<_, murmuria_lookout::GitError>(all)
-            })
-            .await
-            .map_err(|e| Stop::Blocked(e.to_string()))?
-            .map_err(|e| Stop::Blocked(e.to_string()))?;
-            drop(scan);
-            if !leaks.is_empty() {
-                let found: Vec<(String, String)> = leaks
-                    .iter()
-                    .map(|f| {
-                        (
-                            "blocking".to_owned(),
-                            format!(
-                                "Possible secret or local data in {}{}: {} ({}). Remove it; never commit it.",
-                                f.path,
-                                if f.line > 0 { format!(":{}", f.line) } else { String::new() },
-                                f.rule.label(murmuria_lookout::Lang::En),
-                                f.masked
-                            ),
-                        )
-                    })
-                    .collect();
-                round += 1;
-                if round > limit {
-                    return Err(Stop::Blocked(format!(
-                        "The secrets lookout still finds possible leaks after {limit} rounds."
-                    )));
-                }
-                let _ = st.store.add_findings(task.id, round, &found).await;
-                patch(
-                    st,
-                    task.id,
-                    TaskPatch {
-                        review_round: Some(round),
-                        ..Default::default()
-                    },
-                )
+        if let Some(done) =
+            review_and_commit(st, cx, seat, &mut round, built, whole.as_ref()).await?
+        {
+            return Ok(done);
+        }
+    }
+}
+
+/// After a build: the lookout, the reviewer and the final reviewer, then the commit. None when it takes another
+/// round of fixes. `whole` is a formation's work as one answer: its message and summary are the commit's.
+async fn review_and_commit<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    cx: &OrderCtx,
+    seat: &mut Seat,
+    round: &mut i64,
+    built: BuildOut,
+    whole: Option<&BuildOut>,
+) -> Result<Option<Done>, Stop> {
+    let (p, task, limit) = (&cx.p, &cx.task, cx.limit);
+    // What the commit says: the formation's whole work, with the last fixes after it.
+    let summary = match whole {
+        Some(w) if w.summary != built.summary && !built.summary.trim().is_empty() => {
+            format!("{}\n\nFixes: {}", w.summary.trim(), built.summary.trim())
+        }
+        Some(w) => w.summary.clone(),
+        None => built.summary.clone(),
+    };
+    let message = whole
+        .map(|w| w.commit_message.clone())
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| built.commit_message.clone());
+    // Deterministic checks first: they cost nothing.
+    let diff = if cx.git {
+        patch(st, task.id, stage("checking")).await;
+        let (diff, leaks) = scan_change(task.id, &cx.cwd, &cx.folder, &cx.links).await?;
+        if !leaks.is_empty() {
+            *round += 1;
+            let _ = st
+                .store
+                .add_findings(task.id, (*round).min(limit), &leaks)
                 .await;
-                continue;
+            if *round > limit {
+                return Err(Stop::AtCap(format!(
+                    "The secrets lookout still finds possible leaks after {limit} rounds."
+                )));
             }
-            if diff.trim().is_empty() {
-                return Ok(Done {
-                    summary: format!("{}\n\n(no changes to commit)", built.summary),
-                    branch: String::new(),
-                    cwd,
-                    integrated: None,
-                });
-            }
-            diff
-        } else {
-            String::new()
-        };
-        if task.size != "small" {
-            round += 1;
             patch(
                 st,
                 task.id,
                 TaskPatch {
-                    stage: Some("reviewing".into()),
-                    review_round: Some(round.min(limit)),
+                    review_round: Some(*round),
                     ..Default::default()
                 },
             )
             .await;
-            // A retried review keeps its round number; the retry still spends one of the rounds.
-            let review_round = round;
-            let mut retry = None;
-            let review = loop {
-                let launch = Launch::new(
-                    p.id,
-                    task.id,
-                    "reviewer",
-                    &model("reviewer.model"),
-                    &effort("reviewer.effort"),
-                );
-                let review = st
-                    .pipeline
-                    .worker
-                    .review(ReviewInput {
-                        task: task.clone(),
-                        diff: diff.clone(),
-                        build: built.clone(),
-                        cwd: cwd.clone(),
-                        model: launch.model.clone(),
-                        effort: launch.effort.clone(),
-                        round: review_round,
-                        rounds: limit,
-                        retry: retry.take(),
-                    })
-                    .await;
-                let (review, found) = match review {
-                    Ok(r) => {
-                        let answer = Answer {
-                            summary: &r.summary,
-                            gist: review_gist(&r),
-                            diff: None,
-                            asked: false,
-                        };
-                        let found = judge(st, &launch, &r.reply, answer).await;
-                        (r, found)
-                    }
-                    Err(e) => {
-                        let note = failure(st, &launch, Some(&mut round), limit, e).await?;
-                        retry = Some(note);
-                        continue;
-                    }
-                };
-                if let Some(stop) = halt(st, p.id, task.id).await {
-                    return Err(stop);
-                }
-                match reroute(st, task.id, "reviewer", &mut round, limit, &found).await? {
-                    Some(note) => retry = Some(note),
-                    None => break review,
-                }
-            };
-            let stopping: Vec<(String, String)> = review
-                .findings
-                .iter()
-                .filter(|(s, _)| s != "minor")
-                .cloned()
-                .collect();
-            if !review.approve || !stopping.is_empty() {
-                if round >= limit {
-                    let _ = st
-                        .store
-                        .add_findings(task.id, round, &review.findings)
-                        .await;
-                    return Err(Stop::Blocked(format!(
-                        "Not approved after {limit} review rounds. Last review: {}",
-                        review.summary
-                    )));
-                }
-                let found = if review.findings.is_empty() {
-                    vec![("major".to_owned(), review.summary.clone())]
-                } else {
-                    review.findings.clone()
-                };
-                let _ = st.store.add_findings(task.id, round, &found).await;
-                continue;
-            }
-            let minors: Vec<(String, String)> = review.findings.clone();
-            if !minors.is_empty() {
-                let _ = st.store.add_findings(task.id, round, &minors).await;
-                let _ = st.store.close_findings(task.id, "deferred").await;
-            }
-            // The final reviewer takes one last look before the commit; switched off, the order closes unreviewed.
-            if department_on(st, p.id, "quality").await {
-                patch(st, task.id, stage("final_review")).await;
-                let mut retry = None;
-                let last = loop {
-                    let launch = Launch::new(
-                        p.id,
-                        task.id,
-                        "final_reviewer",
-                        &model("final_reviewer.model"),
-                        &effort("final_reviewer.effort"),
-                    );
-                    let last = st
-                        .pipeline
-                        .worker
-                        .final_review(ReviewInput {
-                            task: task.clone(),
-                            diff: diff.clone(),
-                            build: built.clone(),
-                            cwd: cwd.clone(),
-                            model: launch.model.clone(),
-                            effort: launch.effort.clone(),
-                            round: review_round,
-                            rounds: limit,
-                            retry: retry.take(),
-                        })
-                        .await;
-                    let (last, found) = match last {
-                        Ok(r) => {
-                            let answer = Answer {
-                                summary: &r.summary,
-                                gist: review_gist(&r),
-                                diff: None,
-                                asked: false,
-                            };
-                            let found = judge(st, &launch, &r.reply, answer).await;
-                            (r, found)
-                        }
-                        Err(e) => {
-                            let note = failure(st, &launch, Some(&mut round), limit, e).await?;
-                            retry = Some(note);
-                            continue;
-                        }
-                    };
-                    if let Some(stop) = halt(st, p.id, task.id).await {
-                        return Err(stop);
-                    }
-                    match reroute(st, task.id, "final_reviewer", &mut round, limit, &found).await? {
-                        Some(note) => retry = Some(note),
-                        None => break last,
-                    }
-                };
-                let stopping = last.findings.iter().any(|(s, _)| s != "minor");
-                if !last.approve || stopping {
-                    if round >= limit {
-                        let _ = st.store.add_findings(task.id, round, &last.findings).await;
-                        return Err(Stop::Blocked(format!(
-                            "Not approved by the final review after {limit} rounds. Last review: {}",
-                            last.summary
-                        )));
-                    }
-                    let found = if last.findings.is_empty() {
-                        vec![("major".to_owned(), last.summary.clone())]
-                    } else {
-                        last.findings.clone()
-                    };
-                    let _ = st.store.add_findings(task.id, round, &found).await;
-                    continue;
-                }
-                if !last.findings.is_empty() {
-                    let _ = st.store.add_findings(task.id, round, &last.findings).await;
-                    let _ = st.store.close_findings(task.id, "deferred").await;
-                }
-            } else {
-                skipped(st, p.id, task.id, "final_reviewer").await;
-            }
+            seat.escalate(st, cx, "the secrets lookout found possible leaks")
+                .await;
+            return Ok(None);
         }
-        if !git {
-            return Ok(Done {
-                summary: built.summary,
+        if diff.trim().is_empty() {
+            return Ok(Some(Done {
+                summary: format!("{summary}\n\n(no changes to commit)"),
                 branch: String::new(),
-                cwd,
+                cwd: cx.cwd.clone(),
                 integrated: None,
-            });
+            }));
         }
-        patch(st, task.id, stage("committing")).await;
-        let msg = if built.commit_message.trim().is_empty() {
-            format!("Task {}", task.id)
-        } else {
-            built.commit_message.clone()
+        diff
+    } else {
+        String::new()
+    };
+    if task.size != "small" {
+        *round += 1;
+        patch(
+            st,
+            task.id,
+            TaskPatch {
+                stage: Some("reviewing".into()),
+                review_round: Some((*round).min(limit)),
+                ..Default::default()
+            },
+        )
+        .await;
+        // Brakes 3 and 5: the reviews read what is settled and judge against the order's bar, never a done_when
+        // changed since.
+        let settled = settled_for(st, task.id).await;
+        // A retried review keeps its round number; the retry still spends one of the rounds.
+        let input = ReviewInput {
+            task: task.clone(),
+            diff: diff.clone(),
+            build: BuildOut {
+                summary: summary.clone(),
+                ..built.clone()
+            },
+            cwd: cx.cwd.clone(),
+            round: *round,
+            rounds: limit,
+            bar: cx.bar().to_owned(),
+            rules: cx.rules.clone(),
+            settled: settled.iter().map(Settled::line).collect(),
+            ..Default::default()
         };
-        git_commit(&cwd, &msg).await.map_err(Stop::Blocked)?;
-        // What the starling changed in the linked repositories goes to the real ones now; a change that no longer
-        // applies is left for the owner as a page in Documentation, never half-applied.
-        for rel in shared_repos(&folder, &links) {
-            let change = shared_changes(&cwd, rel).await.unwrap_or_default();
-            if change.is_empty() {
-                continue;
-            }
-            match deliver_shared(&folder, &cwd, rel, &change, &msg).await {
-                // The piece's next order starts from the real repository, which now holds this change.
-                Ok(()) => refresh_shared(&folder, &cwd, rel),
-                Err(why) => leave_shared(st, p.id, &task, rel, &change, &why).await,
-            }
+        let review = review_once(st, cx, "reviewer", input.clone(), round).await?;
+        let sifted = sift_review(st, cx, &review, &settled, &diff, "reviewer").await;
+        if after_review(st, cx, seat, sifted, *round, &review.summary).await? {
+            return Ok(None);
         }
-        return Ok(Done {
-            summary: built.summary,
-            branch,
-            cwd,
-            integrated: None,
-        });
+        // The final reviewer takes one last look before the commit; switched off, the order closes unreviewed.
+        if department_on(st, p.id, "quality").await {
+            patch(st, task.id, stage("final_review")).await;
+            let settled = settled_for(st, task.id).await;
+            let input = ReviewInput {
+                settled: settled.iter().map(Settled::line).collect(),
+                ..input
+            };
+            let last = review_once(st, cx, "final_reviewer", input, round).await?;
+            let sifted = sift_review(st, cx, &last, &settled, &diff, "final_reviewer").await;
+            let why = format!("the final review: {}", last.summary);
+            if after_review(st, cx, seat, sifted, *round, &why).await? {
+                return Ok(None);
+            }
+        } else {
+            skipped(st, p.id, task.id, "final_reviewer").await;
+        }
     }
+    if !cx.git {
+        return Ok(Some(Done {
+            summary,
+            branch: String::new(),
+            cwd: cx.cwd.clone(),
+            integrated: None,
+        }));
+    }
+    patch(st, task.id, stage("committing")).await;
+    let msg = if message.trim().is_empty() {
+        format!("Task {}", task.id)
+    } else {
+        message
+    };
+    commit_change(st, cx, &msg).await?;
+    Ok(Some(Done {
+        summary,
+        branch: cx.branch.clone(),
+        cwd: cx.cwd.clone(),
+        integrated: None,
+    }))
 }
 
 /// A report order: a read-only starling writes the delivery the later orders of its piece read. Nothing is
-/// committed or reviewed.
-async fn report<S: crate::api::Store>(
+/// committed or reviewed. A retried call runs a model tier up (brake 4); a report that delivers nothing, or runs out
+/// of rounds, is [`Stop::AtCap`].
+pub(crate) async fn report<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
-    p: &Project,
-    task: &Task,
+    cx: &OrderCtx,
+    seat: &mut Seat,
     mut input: StarlingInput,
-    round: &mut i64,
-    limit: i64,
 ) -> Result<Done, Stop> {
+    let (p, task, limit) = (&cx.p, &cx.task, cx.limit);
+    let mut round = task.review_round;
+    let effort = input.effort.clone();
     patch(st, task.id, stage("reporting")).await;
     let out = loop {
-        let launch = Launch::new(p.id, task.id, "starling", &input.model, &input.effort);
+        let mut launch = Launch::new(p.id, task.id, "starling", &seat.model, &effort);
+        launch.escalated_from = seat.escalated_from();
+        input.model = launch.model.clone();
+        input.effort = launch.effort.clone();
         let out = st.pipeline.worker.report(input.clone()).await;
         let (out, found) = match out {
             Ok(o) => {
@@ -3763,15 +4394,20 @@ async fn report<S: crate::api::Store>(
                 (o, found)
             }
             Err(e) => {
-                input.retry = Some(failure(st, &launch, Some(&mut *round), limit, e).await?);
+                input.retry = Some(failure(st, &launch, Some(&mut round), limit, e).await?);
+                seat.escalate(st, cx, "its call failed").await;
                 continue;
             }
         };
         if let Some(stop) = halt(st, p.id, task.id).await {
             return Err(stop);
         }
-        match reroute(st, task.id, "starling", round, limit, &found).await? {
-            Some(note) => input.retry = Some(note),
+        match reroute(st, &launch, &mut round, limit, &found).await? {
+            Some(note) => {
+                input.retry = Some(note);
+                let why = format!("its run was flagged as {}", found.outcome.as_str());
+                seat.escalate(st, cx, &why).await;
+            }
             None => break out,
         }
     };
@@ -3787,15 +4423,21 @@ async fn report<S: crate::api::Store>(
     } else {
         out.delivery.trim()
     };
+    let said = MemberPatch {
+        summary: Some(out.summary.trim().to_owned()),
+        delivery: Some(delivery.to_owned()),
+        ..Default::default()
+    };
+    let _ = st.store.patch_member(task.id, seat.slot, said).await;
     if delivery.is_empty() {
-        return Err(Stop::Blocked("The report order delivered nothing.".into()));
+        return Err(Stop::AtCap("The report order delivered nothing.".into()));
     }
     st.store
         .set_delivery(task.id, delivery)
         .await
         .map_err(|e| Stop::Blocked(format!("The report could not be stored: {e}")))?;
     let summary = if out.summary.trim().is_empty() {
-        crate::orders::fit::clip(delivery, 300)
+        clip(delivery, 300)
     } else {
         out.summary.trim().to_owned()
     };
@@ -3808,7 +4450,7 @@ async fn report<S: crate::api::Store>(
 }
 
 /// A change to a linked repository that could not be applied: a page in Documentation with the patch, and a notice.
-async fn leave_shared<S: crate::api::Store>(
+pub(crate) async fn leave_shared<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     project: i64,
     task: &Task,
@@ -3898,9 +4540,9 @@ pub(crate) async fn failure<S: crate::api::Store>(
             };
             record(st, l, &nothing, false, end).await;
             // Nothing of the stalled attempt may live on into the next one.
-            claude::kill_one(&st.pipeline.procs, task);
+            claude::kill_one(&st.pipeline.procs, l.key);
             if let Ok(mut procs) = st.pipeline.procs.lock() {
-                procs.remove(&task);
+                procs.remove(&l.key);
             }
             stalled = Some(found);
         }
@@ -3919,7 +4561,7 @@ pub(crate) async fn failure<S: crate::api::Store>(
         return Err(stop);
     }
     if let (Some(found), Some(round)) = (&stalled, round) {
-        return match reroute(st, task, role, round, limit, found).await? {
+        return match reroute(st, l, round, limit, found).await? {
             Some(note) => Ok(note),
             None => Err(Stop::Blocked(found.reason.clone())),
         };

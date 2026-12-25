@@ -651,6 +651,24 @@ pub fn kill_one(procs: &Procs, key: i64) -> bool {
     pid.is_some()
 }
 
+/// The most starlings an order's formation has, and so the member keys [`kill_task`] stops.
+pub const MEMBER_SLOTS: i64 = 4;
+
+/// The process key of one starling's call in a work order's formation: below every task id, writer key
+/// (`crate::drafts::writer_key`) and direction key (`crate::direction::direction_key`).
+pub fn member_key(task: i64, slot: i64) -> i64 {
+    -(1i64 << 41) - task * 8 - slot.clamp(0, 7)
+}
+
+/// Stop a task's call and the call of every starling of its formation; false when none ran.
+pub fn kill_task(procs: &Procs, task: i64) -> bool {
+    let mut any = kill_one(procs, task);
+    for slot in 1..=MEMBER_SLOTS {
+        any |= kill_one(procs, member_key(task, slot));
+    }
+    any
+}
+
 /// Stop every tracked call, waiting ones included; how many there were.
 pub fn kill_all(procs: &Procs) -> usize {
     let pids: Vec<u32> = procs
@@ -881,6 +899,33 @@ mod tests {
         procs.lock().unwrap().extend([(-1, 0), (8, 0)]);
         assert_eq!(kill_all(&procs), 2);
         assert!(procs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn member_keys_are_their_own_and_stopping_a_task_stops_its_members() {
+        let mut seen = std::collections::HashSet::new();
+        for task in [1, 2, 9, 1_000, 1 << 30] {
+            for slot in 1..=MEMBER_SLOTS {
+                let key = member_key(task, slot);
+                assert!(seen.insert(key), "one key per task and slot");
+                assert!(key < 0, "never a task id");
+                assert_ne!(key, crate::drafts::writer_key(task));
+                assert!(key < crate::direction::direction_key(task, 63));
+            }
+        }
+        let procs = Procs::default();
+        procs.lock().unwrap().extend([
+            (7, 0),
+            (member_key(7, 1), 0),
+            (member_key(7, 4), 0),
+            (8, 0),
+            (member_key(8, 1), 0),
+        ]);
+        assert!(kill_task(&procs, 7));
+        let mut left: Vec<i64> = procs.lock().unwrap().keys().copied().collect();
+        left.sort_unstable();
+        assert_eq!(left, [member_key(8, 1), 8]);
+        assert!(!kill_task(&procs, 7), "nothing of task 7 runs any more");
     }
 
     #[test]

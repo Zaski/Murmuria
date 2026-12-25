@@ -133,6 +133,11 @@ pub fn task_log(task: i64) -> String {
     format!("t{task}.log")
 }
 
+/// The log of one starling of a work order's formation, next to its order's.
+pub fn member_log(task: i64, slot: i64) -> String {
+    format!("t{task}-m{slot}.log")
+}
+
 pub fn lead_log(project: i64) -> String {
     format!("lead-p{project}.log")
 }

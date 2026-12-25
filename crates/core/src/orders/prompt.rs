@@ -7,11 +7,13 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use super::fit::{
-    DELIVERS, MAX_FILES, MAX_ORDERS, MAX_SETTLED, MAX_SONGS, RUNNABLE_FORMATIONS, SIZES,
+    DELIVERS, MAX_FILES, MAX_ORDERS, MAX_SETTLED, MAX_SONGS, MAX_STARLINGS, RUNNABLE_FORMATIONS,
+    SIZES,
 };
 use super::store::{HeadBoard, WorkOrderView};
 use crate::detect;
 use crate::envelope::{Envelope, Sealed};
+use crate::formation::MemberKind;
 use crate::pipeline::{MAX_ROUNDS, SAY_KEEP, SAY_NOT_GIT, SAY_RESUMED_FILES, SAY_RESUMED_GIT};
 use crate::work::Task;
 
@@ -20,13 +22,15 @@ pub const HEAD_ORDERS: &str = "You are the head of a department in Murmuria, a s
 request; you never do the work yourself. You read the project's files (you cannot change anything or run commands), \
 then split your assignment into small work orders, each with one owner, and answer with:
 - summary: your plan for the piece in a few sentences, for the project's direction and the user.
-- orders: one per piece of work, in the order they run. For each, pick the specialty, how many starlings, the model, \
-the effort, the songs, local or remote, and whether it needs an unrestricted model. Start from `starling_default`, \
-which builds well from a clear order; go above it only when the order itself is hard or risky, and say so in why. An \
-order that follows a design already written rarely is. Local models are slow, so give them small, well-cut orders. \
-Every turn of a starling reads again all its session has seen, so one long session costs far more than several short \
-ones: cut each order to one behaviour or contract in a few files, that one short session finishes and leaves the \
-project working. size is large only when the order cannot be divided. what: what to do, concrete enough to \
+- orders: one per piece of work, in the order they run. For each, pick the specialty, the formation and how many \
+starlings, the model, the effort, the songs, local or remote, and whether it needs an unrestricted model. models: one \
+model per starling, the first the order's model; empty gives every starling the order's model. Start from \
+`starling_default`, which builds well from a clear order; go above it only when the order itself is hard or risky, \
+and say so in why. An order that follows a design already written rarely is. Local models are slow, so give them \
+small, well-cut orders. Every turn of a starling reads again all its session has seen, so one long session costs far \
+more than several short ones: cut each order to one behaviour or contract in a few files, that one short session \
+finishes and leaves the project working. size is large only when the order cannot be divided. what: what to do, \
+concrete enough to \
 follow without guessing. done_when: how anyone can check it is finished. files: only paths inside the project. why: \
 only when it changes how the work is done or explains a choice above `starling_default`, else empty. A starling reads only its own order, never the user's words \
 or your assignment, so put in the order everything it needs. delivers: report when the delivery is a text that other \
@@ -76,6 +80,52 @@ already say and the options you dropped.
 for asking below say; otherwise empty.
 - backlog: optional ideas and follow-ups for the project.
 Never put secrets, personal paths or private data in your answer.";
+
+/// When a head uses each formation and what it writes for it, one line each; a head reads only those that run.
+const FORMATION_GUIDE: &[(&str, &str)] = &[
+    ("solo", "- solo: one starling, for simple or cheap work."),
+    (
+        "parallel",
+        "- parallel: for big work split into parts. One `parts` entry per starling (2 to 4), each with its title, \
+         what and files, and parts that do not touch the same files; they run at the same time and are reviewed as \
+         one.",
+    ),
+    (
+        "chorus",
+        "- chorus: for critical work. 2 to 4 starlings do the same order on their own, ideally each on a different \
+         model in `models`; they examine each other's attempts and the best one is kept.",
+    ),
+    (
+        "debate",
+        "- debate: for an open choice between two approaches. Write the two `positions`; two starlings argue them, \
+         then you rule, and your ruling is built.",
+    ),
+    (
+        "relay",
+        "- relay: for work that builds step by step. 2 to 4 legs run one after another, each continuing the last; \
+         `legs` may say what each leg does.",
+    ),
+];
+
+/// The part of a formation one starling has: which seat, and the texts of that seat only.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MemberBrief {
+    /// 1 is the first.
+    pub slot: i64,
+    /// How many starlings the order has.
+    pub of: i64,
+    pub kind: MemberKind,
+    /// A part's title.
+    pub title: String,
+    /// A part's what to do, a debate side's position or a leg's text.
+    pub brief: String,
+    /// A part's files.
+    pub files: Vec<String>,
+    /// What the previous leg handed over.
+    pub handoff: String,
+    /// A report relay's delivery so far.
+    pub draft: String,
+}
 
 /// Everything a head reads for one piece.
 #[derive(Debug, Clone, Default)]
@@ -133,11 +183,45 @@ pub struct StarlingInput {
     pub findings: Vec<String>,
     pub git: bool,
     pub resumed: bool,
+    /// Its seat in a formation of several starlings; None when it works the order alone.
+    pub member: Option<MemberBrief>,
     pub deps_note: Option<String>,
     pub retry: Option<detect::Retry>,
     pub cwd: PathBuf,
     pub model: String,
     pub effort: String,
+    /// The key its process is tracked under; 0 is the order's own (`task_id`).
+    pub key: i64,
+    /// What the head ruled after the order's debate, for the starling that builds it; empty otherwise.
+    pub ruling: String,
+}
+
+impl StarlingInput {
+    /// The key its process is tracked under, so pause, cancel and panic stop it.
+    pub fn proc_key(&self) -> i64 {
+        if self.key == 0 {
+            self.task_id
+        } else {
+            self.key
+        }
+    }
+
+    /// Its log: the order's, or its own seat's in a formation of several starlings.
+    pub fn log_name(&self) -> String {
+        match &self.member {
+            Some(m) if m.kind != MemberKind::Solo => {
+                crate::runner::member_log(self.task_id, m.slot)
+            }
+            _ => crate::runner::task_log(self.task_id),
+        }
+    }
+
+    /// Whether its answer hands over to the next leg of a relay.
+    pub fn hands_over(&self) -> bool {
+        self.member
+            .as_ref()
+            .is_some_and(|m| m.kind == MemberKind::Leg && m.slot < m.of)
+    }
 }
 
 /// Why the previous attempt is retried, as the last block.
@@ -188,6 +272,15 @@ pub fn head_message(i: &HeadInput) -> Sealed {
              starling.",
         )
         .say("`preferences`, when present, holds the owner's tool preferences.")
+        .say(
+            "Each order's formation is how its starlings work; parts, positions and legs stay empty for the \
+             formations that do not use them:",
+        );
+    let e = FORMATION_GUIDE
+        .iter()
+        .filter(|(f, _)| RUNNABLE_FORMATIONS.contains(f))
+        .fold(e, |e, (_, line)| e.say(line));
+    let e = e
         .say(if i.manual {
             "Working mode: manual."
         } else {
@@ -202,7 +295,10 @@ pub fn head_message(i: &HeadInput) -> Sealed {
         .data("owner_language", i.owner_language.as_str())
         .data("assignment", assignment(&i.piece))
         .data_opt("owners_words", i.piece.request.as_str())
-        .items("board_delivery", i.board.delivery.iter().map(String::as_str))
+        .items(
+            "board_delivery",
+            i.board.delivery.iter().map(String::as_str),
+        )
         .items("board_open", i.board.open.iter().map(String::as_str))
         .items("specialty", i.specialties.iter().map(String::as_str))
         .items("song", i.songs.iter().map(String::as_str))
@@ -238,6 +334,36 @@ pub fn head_schema(specialties: &[String], songs: &[String], models: &[String]) 
     } else {
         json!({"type": "array", "maxItems": MAX_SONGS, "items": {"type": "string", "enum": songs}})
     };
+    let files = json!({"type": "array", "maxItems": MAX_FILES, "items": text});
+    let part = json!({"type": "object", "additionalProperties": false, "required": ["title", "what", "files"],
+        "properties": {"title": text, "what": text, "files": files}});
+    let mut properties = json!({
+        "title": text,
+        "specialty": one_of(specialties),
+        "starlings": {"type": "integer", "minimum": 1, "maximum": MAX_STARLINGS},
+        "formation": {"type": "string", "enum": RUNNABLE_FORMATIONS},
+        "rounds": {"type": "integer", "minimum": 1, "maximum": MAX_ROUNDS},
+        "model": one_of(models),
+        "effort": {"type": "string", "enum": crate::settings::EFFORTS},
+        "location": {"type": "string", "enum": ["local", "remote"]},
+        "unrestricted": {"type": "boolean"},
+        "songs": songs,
+        "what": text, "done_when": text, "why": text,
+        "files": files,
+        "delivers": {"type": "string", "enum": DELIVERS},
+        "size": {"type": "string", "enum": SIZES},
+        "after": {"type": "array", "items": {"type": "integer", "minimum": 1}}
+    });
+    // What each formation needs, apart: one json! of everything is past the macro's recursion limit.
+    let crew = json!({
+        "parts": {"type": "array", "maxItems": MAX_STARLINGS, "items": part},
+        "models": {"type": "array", "maxItems": MAX_STARLINGS, "items": one_of(models)},
+        "positions": {"type": "array", "maxItems": 2, "items": text},
+        "legs": {"type": "array", "maxItems": MAX_STARLINGS, "items": text}
+    });
+    if let (Some(all), Value::Object(crew)) = (properties.as_object_mut(), crew) {
+        all.extend(crew);
+    }
     json!({"type": "object", "additionalProperties": false,
     "required": ["summary", "settled", "needs_user", "orders"],
     "properties": {
@@ -246,24 +372,9 @@ pub fn head_schema(specialties: &[String], songs: &[String], models: &[String]) 
         "orders": {"type": "array", "minItems": 1, "maxItems": MAX_ORDERS, "items": {
             "type": "object", "additionalProperties": false,
             "required": ["title", "specialty", "starlings", "formation", "rounds", "model", "effort", "location",
-                "unrestricted", "songs", "what", "done_when", "files", "why", "delivers", "size", "after"],
-            "properties": {
-                "title": text,
-                "specialty": one_of(specialties),
-                "starlings": {"type": "integer", "minimum": 1, "maximum": 1},
-                "formation": {"type": "string", "enum": RUNNABLE_FORMATIONS},
-                "rounds": {"type": "integer", "minimum": 1, "maximum": MAX_ROUNDS},
-                "model": one_of(models),
-                "effort": {"type": "string", "enum": crate::settings::EFFORTS},
-                "location": {"type": "string", "enum": ["local", "remote"]},
-                "unrestricted": {"type": "boolean"},
-                "songs": songs,
-                "what": text, "done_when": text, "why": text,
-                "files": {"type": "array", "maxItems": MAX_FILES, "items": text},
-                "delivers": {"type": "string", "enum": DELIVERS},
-                "size": {"type": "string", "enum": SIZES},
-                "after": {"type": "array", "items": {"type": "integer", "minimum": 1}}
-            }
+                "unrestricted", "songs", "what", "done_when", "files", "why", "delivers", "size", "after", "parts",
+                "models", "positions", "legs"],
+            "properties": properties
         }}
     }})
 }
@@ -278,6 +389,13 @@ pub const STARLING_BLOCKS: &[&str] = &[
     "song",
     "formation",
     "rounds",
+    "part",
+    "part_file",
+    "position",
+    "leg",
+    "handoff",
+    "draft",
+    "ruling",
     "input",
     "owner_rule",
     "lesson",
@@ -306,6 +424,70 @@ pub const HEAD_BLOCKS: &[&str] = &[
     "unusable",
     "retry_reason",
 ];
+
+/// «parallel, 3 starlings; you are part 2 of 3».
+fn formation_line(o: &WorkOrderView, member: Option<&MemberBrief>) -> String {
+    let mut line = format!(
+        "{}, {} starling{}",
+        o.formation,
+        o.starlings,
+        if o.starlings == 1 { "" } else { "s" }
+    );
+    if let Some(m) = member.filter(|m| m.kind != MemberKind::Solo) {
+        line.push_str(&format!(
+            "; you are {} {} of {}",
+            m.kind.as_str(),
+            m.slot,
+            m.of
+        ));
+    }
+    line
+}
+
+/// What a starling of a formation reads of its own seat, and nothing of the others'.
+fn seat(e: Envelope, member: Option<&MemberBrief>, report: bool) -> Envelope {
+    let Some(m) = member else {
+        return e;
+    };
+    match m.kind {
+        MemberKind::Solo => e,
+        MemberKind::Part => e
+            .say("`part` is your share of the order, and each `part_file` a path of it.")
+            .say(
+                "Do only your `part`; other starlings do the other parts at the same time in folders of their \
+                 own.",
+            )
+            .data("part", format!("{}\n\n{}", m.title.trim(), m.brief.trim()))
+            .items("part_file", m.files.iter().map(String::as_str)),
+        MemberKind::Candidate => e.say(
+            "Several starlings do this same order on their own; each attempt is examined by the others.",
+        ),
+        MemberKind::Position => e
+            .say(
+                "`position` is the approach you take; another starling takes the other one, and the head rules \
+                 between them.",
+            )
+            .data("position", m.brief.as_str()),
+        MemberKind::Leg => e
+            .say("The order runs in legs, one after another, each continuing the last.")
+            .say_if(!m.brief.trim().is_empty(), "`leg` is what your leg does.")
+            .data_opt("leg", m.brief.as_str())
+            .say_if(
+                !m.handoff.trim().is_empty(),
+                "Continue from `handoff`, what the previous leg did and left.",
+            )
+            .data_opt("handoff", m.handoff.as_str())
+            .say_if(
+                m.slot < m.of,
+                "End with your own handoff in the answer's handoff: what is done and what is left.",
+            )
+            .say_if(
+                report && !m.draft.trim().is_empty(),
+                "`draft` is the delivery so far; return it whole, continued and improved.",
+            )
+            .data_opt("draft", if report { m.draft.as_str() } else { "" }),
+    }
+}
 
 pub fn starling_message(i: &StarlingInput) -> Sealed {
     let o = &i.order;
@@ -351,19 +533,18 @@ pub fn starling_message(i: &StarlingInput) -> Sealed {
         .items("file", o.files.iter().map(String::as_str))
         .data_opt("why", o.why.as_str())
         .items("song", i.songs.iter().map(String::as_str))
-        .data(
-            "formation",
-            format!(
-                "{}, {} starling{}",
-                o.formation,
-                o.starlings,
-                if o.starlings == 1 { "" } else { "s" }
-            ),
-        )
+        .data("formation", formation_line(o, i.member.as_ref()))
         .data(
             "rounds",
             format!("at most {}", o.rounds.clamp(1, MAX_ROUNDS)),
+        );
+    let e = seat(e, i.member.as_ref(), report)
+        .say_if(
+            !i.ruling.trim().is_empty(),
+            "Two starlings argued two approaches to this order and the head ruled between them: build what \
+             `ruling` decided.",
         )
+        .data_opt("ruling", i.ruling.as_str())
         .items(
             "input",
             i.inputs
@@ -385,13 +566,26 @@ pub fn starling_message(i: &StarlingInput) -> Sealed {
     with_retry(e, &i.retry).seal()
 }
 
-pub fn report_schema() -> Value {
+/// A reporting starling's answer; a relay leg that is not the last also writes its `handoff`.
+pub fn report_schema(handoff: bool) -> Value {
     let text = json!({"type": "string"});
-    json!({"type": "object", "additionalProperties": false,
+    let mut s = json!({"type": "object", "additionalProperties": false,
         "required": ["summary", "delivery", "needs_user", "backlog"],
         "properties": {"summary": text, "delivery": text, "needs_user": text, "question": crate::work::ask_schema(),
             "backlog": {"type": "array", "items": {"type": "object", "additionalProperties": false,
                 "required": ["kind", "title", "details"],
                 "properties": {"kind": {"type": "string", "enum": ["idea", "improvement", "bug", "feature"]},
-                    "title": text, "details": text}}}}})
+                    "title": text, "details": text}}}}});
+    if handoff {
+        with_handoff(&mut s);
+    }
+    s
+}
+
+/// A required `handoff` in a starling's answer: what its leg did and what it leaves to the next.
+pub(crate) fn with_handoff(schema: &mut Value) {
+    schema["properties"]["handoff"] = json!({"type": "string"});
+    if let Some(required) = schema["required"].as_array_mut() {
+        required.push(json!("handoff"));
+    }
 }

@@ -4,6 +4,7 @@ use crate::db::tests::store;
 use crate::db::{NewProject, ProjectStore};
 use crate::departments::DepartmentStore;
 use crate::envelope::{masked, open};
+use crate::formation::FormationStore;
 use crate::lead::{Lead, LeadFuture, LeadInput};
 use crate::orders::fit::{HeadAnswer, OrderAnswer};
 use crate::orders::prompt::{HeadInput, StarlingInput, starling_message};
@@ -171,6 +172,11 @@ type ReviewFn = Box<dyn Fn(usize, &ReviewInput) -> Result<ReviewOut, CallError> 
 type RememberFn =
     Box<dyn Fn(usize, &RememberInput) -> Result<RememberOut, CallError> + Send + Sync>;
 type ResolveFn = Box<dyn Fn(usize, &ResolveInput) -> Result<ResolveOut, CallError> + Send + Sync>;
+type RuleFn = Box<dyn Fn(usize, &RuleInput) -> Result<RuleOut, CallError> + Send + Sync>;
+type ExamineFn = Box<dyn Fn(usize, &ExamineInput) -> Result<ExamineOut, CallError> + Send + Sync>;
+type DebateFn = Box<dyn Fn(usize, &DebateInput) -> Result<DebateOut, CallError> + Send + Sync>;
+type ArbitrateFn =
+    Box<dyn Fn(usize, &ArbitrateInput) -> Result<ArbitrateOut, CallError> + Send + Sync>;
 
 /// A worker that follows a script; `slow` makes each build take a moment, to stop it midway. The head writes one
 /// change order that mirrors its piece, the final reviewer approves and the coach keeps nothing unless a test says
@@ -184,6 +190,18 @@ pub(crate) struct Scripted {
     pub(crate) remember: RememberFn,
     pub(crate) resolve: ResolveFn,
     pub(crate) resolves: AtomicUsize,
+    /// The head's ruling at the round cap: drop, unless a test says otherwise.
+    pub(crate) rule: RuleFn,
+    pub(crate) rulings: AtomicUsize,
+    /// A chorus member's examination of another's attempt: no faults, unless a test says otherwise.
+    pub(crate) examine: ExamineFn,
+    pub(crate) examines: AtomicUsize,
+    /// A debate side's turn: an argument that names its side and turn.
+    pub(crate) debate: DebateFn,
+    pub(crate) debates: AtomicUsize,
+    /// The head's ruling on a debate: for side 1, with a dissent.
+    pub(crate) arbitrate: ArbitrateFn,
+    pub(crate) arbitrations: AtomicUsize,
     pub(crate) heads: AtomicUsize,
     pub(crate) reports: AtomicUsize,
     pub(crate) builds: AtomicUsize,
@@ -215,6 +233,25 @@ impl Scripted {
             remember: Box::new(|_, _| Ok(RememberOut::default())),
             resolve: Box::new(|_, _| Err(CallError::NotInstalled)),
             resolves: AtomicUsize::new(0),
+            rule: Box::new(|_, _| Ok(ruled(Verdict::Drop))),
+            rulings: AtomicUsize::new(0),
+            examine: Box::new(|_, _| {
+                Ok(ExamineOut {
+                    summary: "Nothing wrong".into(),
+                    ..Default::default()
+                })
+            }),
+            examines: AtomicUsize::new(0),
+            debate: Box::new(|_, i| {
+                Ok(DebateOut {
+                    argument: format!("side {} {:?}", i.side, i.turn),
+                    summary: format!("Side {}", i.side),
+                    ..Default::default()
+                })
+            }),
+            debates: AtomicUsize::new(0),
+            arbitrate: Box::new(|_, _| Ok(sided(1))),
+            arbitrations: AtomicUsize::new(0),
             heads: AtomicUsize::new(0),
             reports: AtomicUsize::new(0),
             builds: AtomicUsize::new(0),
@@ -260,6 +297,94 @@ impl Worker for Scripted {
         let n = self.resolves.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move { (self.resolve)(n, &i) })
     }
+    fn rule(&self, i: RuleInput) -> WorkFuture<'_, RuleOut> {
+        let n = self.rulings.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { (self.rule)(n, &i) })
+    }
+    fn examine(&self, i: ExamineInput) -> WorkFuture<'_, ExamineOut> {
+        let n = self.examines.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { (self.examine)(n, &i) })
+    }
+    fn debate(&self, i: DebateInput) -> WorkFuture<'_, DebateOut> {
+        let n = self.debates.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { (self.debate)(n, &i) })
+    }
+    fn arbitrate(&self, i: ArbitrateInput) -> WorkFuture<'_, ArbitrateOut> {
+        let n = self.arbitrations.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { (self.arbitrate)(n, &i) })
+    }
+}
+
+/// The head's ruling on a debate for this side (0 for a mix), with a dissent and the record for the owner.
+pub(crate) fn sided(side: i64) -> ArbitrateOut {
+    ArbitrateOut {
+        ruling: format!("Build side {side}'s approach"),
+        dissent: "The other side was simpler".into(),
+        sided_with: side,
+        summary: format!("Side {side} wins"),
+        title: "¿Qué enfoque seguir?".into(),
+        question: "Dos enfoques para la calculadora.".into(),
+        context: "Bit pregunta: hubo dos enfoques.".into(),
+        recommendation: "Es el más claro.".into(),
+        why: "Había dos caminos.".into(),
+        improves: "La calculadora avanza.".into(),
+        reply: Reply {
+            model: "test".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// A head's ruling at the round cap with this verdict, worded for the owner.
+pub(crate) fn ruled(verdict: Verdict) -> RuleOut {
+    RuleOut {
+        verdict,
+        reason: format!("the head chose {}", verdict.as_str()),
+        title: "¿Aceptar el encargo como está?".into(),
+        summary: "El encargo agotó sus rondas con fallos abiertos.".into(),
+        context: "Bit pregunta: el encargo agotó sus rondas.".into(),
+        recommendation: "Es lo que más aporta ahora.".into(),
+        why: "Se acabaron las rondas.".into(),
+        improves: "La calculadora avanza.".into(),
+        reply: Reply {
+            model: "test".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// A review that asks for changes with one finding of this severity, proven at a place or not.
+pub(crate) fn rejects(
+    severity: &str,
+    text: &str,
+    proof: Option<brakes::Proof>,
+) -> Result<ReviewOut, CallError> {
+    Ok(ReviewOut {
+        approve: false,
+        findings: vec![ReviewFinding {
+            proof,
+            ..proven_finding(severity, text)
+        }],
+        summary: format!("changes: {text}"),
+        reply: Reply::default(),
+    })
+}
+
+/// A finding against the bar, proven at the first line of the tip calculator.
+pub(crate) fn proven_finding(severity: &str, text: &str) -> ReviewFinding {
+    ReviewFinding {
+        severity: severity.into(),
+        text: text.into(),
+        basis: "bar".into(),
+        proof: at_tip(),
+    }
+}
+
+/// A proof at the first line of the tip calculator every `writes_tip` build leaves.
+pub(crate) fn at_tip() -> Option<brakes::Proof> {
+    Some(brakes::Proof::location("tip.cr:1", "puts"))
 }
 
 /// A head's answer of one solo change order that asks for the whole piece, with the findings it was given (the
@@ -527,10 +652,12 @@ pub(crate) async fn write_order(st: &AppState<Sqlite>, p: i64, piece: i64) -> i6
         formation: "solo".into(),
         rounds: MAX_ROUNDS,
         model: "sonnet".into(),
+        models: vec!["sonnet".into()],
         effort: "auto".into(),
         location: "remote".into(),
         what: crate::orders::fit::own_objective(&t).into(),
         done_when: t.done_when.clone(),
+        bar: t.done_when.clone(),
         delivers: "change".into(),
         size: t.size.clone(),
         ..Default::default()
@@ -824,6 +951,25 @@ fn every_role(
         retry: retry.clone(),
         resumed: true,
         deps_note: Some(text(15)),
+        ruling: text(28),
+        ..Default::default()
+    };
+    let debate = crate::formation::prompt::DebateInput {
+        task: t.clone(),
+        order: order.clone(),
+        what: text(1),
+        bar: text(2),
+        inputs: vec![(text(17), text(0), text(23))],
+        rules: rules.clone(),
+        lessons: lessons.clone(),
+        preferences: text(11),
+        position: text(29),
+        side: 2,
+        turn: crate::formation::prompt::Turn::Rebuttal {
+            own: text(30),
+            other: text(31),
+        },
+        retry: retry.clone(),
         ..Default::default()
     };
     vec![
@@ -855,7 +1001,7 @@ fn every_role(
             starling_message(&StarlingInput {
                 order: crate::orders::store::WorkOrderView {
                     delivers: "report".into(),
-                    ..order
+                    ..order.clone()
                 },
                 ..starling
             }),
@@ -866,11 +1012,50 @@ fn every_role(
             "integrator",
             resolve_prompt(&ResolveInput {
                 task: t.clone(),
+                during: text(21),
                 conflicts: vec![text(17), text(18)],
                 main_log: text(19),
                 task_stat: text(20),
                 rules: rules.clone(),
                 lessons: lessons.clone(),
+                retry: retry.clone(),
+                ..Default::default()
+            }),
+        ),
+        (
+            "examiner",
+            crate::formation::prompt::examine_message(&ExamineInput {
+                task: t.clone(),
+                order: order.clone(),
+                bar: text(2),
+                rules: rules.clone(),
+                settled: vec![text(32)],
+                examiner: 1,
+                candidate: 2,
+                of: 3,
+                summary: text(8),
+                checks: text(9),
+                diff: text(7),
+                retry: retry.clone(),
+                ..Default::default()
+            }),
+        ),
+        ("debater", crate::formation::prompt::debate_message(&debate)),
+        (
+            "arbiter",
+            crate::formation::prompt::arbitrate_message(&ArbitrateInput {
+                task: t.clone(),
+                order: order.clone(),
+                what: text(1),
+                bar: text(2),
+                rules: rules.clone(),
+                lessons: lessons.clone(),
+                settled: vec![text(32)],
+                positions: [text(29), text(33)],
+                proposals: [text(30), text(31)],
+                rebuttals: [text(34), text(35)],
+                owner_language: text(24),
+                head: text(18),
                 retry: retry.clone(),
                 ..Default::default()
             }),
@@ -916,7 +1101,14 @@ fn nothing_an_agent_reads_can_pass_for_an_instruction() {
         let o = open(s.text()).unwrap();
         assert!(
             o.blocks.iter().all(|(l, v)| v.contains(&joined)
-                || ["round", "rounds", "formation", "history_finding"].contains(&l.as_str())),
+                || [
+                    "round",
+                    "rounds",
+                    "formation",
+                    "history_finding",
+                    "candidate"
+                ]
+                .contains(&l.as_str())),
             "the {role}'s blocks: {:?}",
             o.labels()
         );
@@ -941,6 +1133,12 @@ fn a_lesson_that_calls_itself_a_rule_is_still_a_lesson() {
         if role.ends_with("reviewer") {
             // Reviewers judge the change against the task alone.
             assert!(o.all("lesson").is_empty() && o.all("owner_rule").is_empty());
+            continue;
+        }
+        if role == "examiner" {
+            // An examiner judges an attempt against the order and the owner's rules, like a reviewer with rules.
+            assert!(o.all("lesson").is_empty());
+            assert_eq!(o.all("owner_rule"), vec![rules[0].as_str()]);
             continue;
         }
         assert_eq!(o.all("lesson"), vec![forged.as_str()], "{role}");
@@ -1013,7 +1211,7 @@ async fn a_task_is_built_reviewed_twice_and_committed_on_its_own_branch() {
             Ok(ReviewOut {
                 approve: n == 1,
                 findings: if n == 0 {
-                    vec![("major".into(), "round to cents".into())]
+                    vec![proven_finding("major", "round to cents")]
                 } else {
                     vec![]
                 },
@@ -1184,7 +1382,7 @@ async fn a_normal_run_is_ok_and_every_judged_role_is_recorded() {
             Ok(ReviewOut {
                 approve: n == 1,
                 findings: if n == 0 {
-                    vec![("major".into(), "round to cents".into())]
+                    vec![proven_finding("major", "round to cents")]
                 } else {
                     vec![]
                 },
@@ -1229,7 +1427,7 @@ async fn a_builder_that_repeats_its_answer_blocks_the_task_at_once() {
             Ok(ReviewOut {
                 approve: n > 0,
                 findings: if n == 0 {
-                    vec![("major".into(), "round to cents".into())]
+                    vec![proven_finding("major", "round to cents")]
                 } else {
                     vec![]
                 },
@@ -1375,7 +1573,7 @@ async fn a_second_refusal_blocks_the_task_with_its_reason() {
 }
 
 #[tokio::test]
-async fn retries_spend_the_rounds_and_a_third_failure_of_another_kind_blocks() {
+async fn retries_spend_the_rounds_and_a_third_failure_of_another_kind_goes_to_the_head() {
     let prompts = Prompts::default();
     let seen = prompts.clone();
     let worker = Scripted::new(
@@ -1403,12 +1601,16 @@ async fn retries_spend_the_rounds_and_a_third_failure_of_another_kind_blocks() {
         Box::new(|_, _| Ok(ReviewOut::default())),
     );
     let (st, _repo, p, t, dir) = setup("pipe-out-of-rounds", worker, "small").await;
-    let done = settle(&st, t).await;
-    assert_eq!(done.state, "blocked");
+    settle(&st, t).await;
+    // Out of rounds is the round cap: the head rules (it drops it here).
+    let done = first_order(&st, t).await;
+    assert_eq!(done.state, "cancelled");
+    let cap = st.store.task_events(done.id).await.unwrap();
+    let cap = cap.iter().find(|e| e.kind == "at_cap").expect("the cap");
     assert!(
-        done.outcome.contains(detect::BLOCK_NO_ROUNDS) && done.outcome.contains("loop"),
+        cap.note.contains(detect::BLOCK_NO_ROUNDS) && cap.note.contains("loop"),
         "{}",
-        done.outcome
+        cap.note
     );
     assert_eq!(runs_of(&st, p, "starling").await.len(), MAX_ROUNDS as usize);
     let prompts = sent(&prompts);
@@ -1617,10 +1819,21 @@ fn a_question_becomes_a_decision_the_owner_can_read_at_a_glance() {
     );
     for schema in [
         crate::orders::prompt::head_schema(&[], &[], &[]),
-        build_schema(),
-        crate::orders::prompt::report_schema(),
+        build_schema(false),
+        crate::orders::prompt::report_schema(false),
     ] {
         assert_eq!(schema["properties"]["question"], crate::work::ask_schema());
+    }
+    // A relay leg that hands over must write its handoff; the others never see the field.
+    for (schema, handoff) in [
+        (build_schema(false), false),
+        (build_schema(true), true),
+        (crate::orders::prompt::report_schema(false), false),
+        (crate::orders::prompt::report_schema(true), true),
+    ] {
+        let required = schema["required"].as_array().unwrap();
+        assert_eq!(required.contains(&json!("handoff")), handoff);
+        assert_eq!(schema["properties"].get("handoff").is_some(), handoff);
     }
     use crate::orders::prompt::{HEAD_ORDERS, REPORTING_STARLING, STARLING};
     assert!(
@@ -1780,17 +1993,42 @@ async fn a_final_reviewer_that_never_approves_stops_at_the_round_limit() {
         }),
         Box::new(|_, _| approve()),
     );
+    // A new proven point each round, so none repeats a fixed one.
+    const POINTS: [&str; 3] = [
+        "The greeting is missing",
+        "The footer overlaps the menu",
+        "Colours fail the contrast check",
+    ];
     worker.final_review = Box::new(|n, _| {
         Ok(ReviewOut {
             approve: false,
+            findings: vec![ReviewFinding {
+                proof: Some(brakes::Proof::location("a.txt:1", "")),
+                ..proven_finding("major", POINTS[n.min(2)])
+            }],
             summary: format!("still wrong in round {n}"),
             ..Default::default()
         })
     });
     let (st, _, p, t, dir) = setup("pipe-final-limit", worker, "normal").await;
-    let done = settle(&st, t).await;
-    assert_eq!(done.state, "blocked");
-    assert!(done.outcome.contains("final review") && done.outcome.contains("still wrong"));
+    settle(&st, t).await;
+    // At the round limit the head rules (it drops it here): nothing stops blocked.
+    let done = first_order(&st, t).await;
+    assert_eq!(done.state, "cancelled");
+    let cap: Vec<String> = st
+        .store
+        .task_events(done.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "at_cap")
+        .map(|e| e.note)
+        .collect();
+    assert_eq!(cap.len(), 1);
+    assert!(
+        cap[0].contains("final review") && cap[0].contains("still wrong"),
+        "{cap:?}"
+    );
     assert_eq!(
         runs_of(&st, p, "final_reviewer").await.len(),
         MAX_ROUNDS as usize
@@ -3351,7 +3589,27 @@ async fn paused_by_tick(st: &AppState<Sqlite>, t: i64) -> Task {
             return task;
         }
     }
-    panic!("the work order was not paused");
+    let task = st.store.task(o).await.unwrap().unwrap();
+    let running: Vec<i64> = st
+        .pipeline
+        .running
+        .lock()
+        .unwrap()
+        .keys()
+        .copied()
+        .collect();
+    let members = st.store.members(o).await.unwrap_or_default();
+    panic!(
+        "the work order was not paused: {} / {} ({}; {}), running {running:?}, members {:?}",
+        task.state,
+        task.stage,
+        task.pause_reason,
+        task.outcome,
+        members
+            .iter()
+            .map(|m| (m.slot, m.state.as_str(), m.turns))
+            .collect::<Vec<_>>()
+    );
 }
 
 /// The limit is over: forgotten (as after a restart) and the task's pause is due.
@@ -3810,7 +4068,7 @@ async fn a_successful_run_of_every_role_keeps_its_launch_model_not_the_agents() 
             Ok(ReviewOut {
                 approve: n == 1,
                 findings: if n == 0 {
-                    vec![("major".into(), "round to cents".into())]
+                    vec![proven_finding("major", "round to cents")]
                 } else {
                     vec![]
                 },
@@ -4165,30 +4423,43 @@ async fn the_task_list_gives_each_work_order_its_fields_and_the_owner_moves_a_pi
     assert_eq!(
         keys,
         [
+            "bar",
             "batch",
             "code",
             "delivers",
             "delivery",
+            "dissent",
             "effort",
             "files",
             "formation",
             "head",
+            "kept_slot",
+            "legs",
             "location",
             "model",
+            "models",
             "note",
+            "parts",
+            "phase",
             "piece_id",
             "position",
+            "positions",
             "rounds",
+            "ruling",
             "songs",
             "specialty",
             "starlings",
+            "start_sha",
             "task_id",
             "unrestricted",
+            "verdict",
+            "verdict_note",
             "why"
         ]
     );
     assert_eq!(order["order"]["code"], json!(format!("W-{t}.1")));
     assert!(order["order"]["songs"].is_array() && order["order"]["files"].is_array());
+    assert!(order["order"]["parts"].is_array() && order["order"]["models"].is_array());
     assert!(
         order.get("brief").is_none() && piece.get("brief").is_none(),
         "the brief is gone"
@@ -5132,5 +5403,1931 @@ async fn an_empty_branch_catches_up_with_main_and_one_with_work_stays() {
     let (_, _, started) = worktree(&repo, root, p, &task, &[], "main").await.unwrap();
     assert_eq!(started, None);
     assert_eq!(sh(&wt, &["rev-parse", "HEAD"]), own);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---- the brakes of a work order ----
+
+/// A stored finding of a task: (severity, unproven, asked, source, state).
+async fn stored_findings(
+    st: &AppState<Sqlite>,
+    t: i64,
+) -> Vec<(String, bool, String, String, String)> {
+    sqlx::query_as("SELECT severity, unproven, asked, source, state FROM findings WHERE task_id = ? ORDER BY id")
+        .bind(t)
+        .fetch_all(&st.store.pool)
+        .await
+        .unwrap()
+}
+
+/// The kinds of a task's history.
+async fn event_kinds(st: &AppState<Sqlite>, t: i64) -> Vec<String> {
+    st.store
+        .task_events(t)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect()
+}
+
+/// How many builds, reviews and rulings an order's runs show: (starling, reviewer, head).
+async fn calls(st: &AppState<Sqlite>, order: i64) -> (i64, i64, i64) {
+    let n = |role: &'static str| {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runs WHERE task_id = ? AND role = ?")
+            .bind(order)
+            .bind(role)
+            .fetch_one(&st.store.pool)
+    };
+    (
+        n("starling").await.unwrap(),
+        n("reviewer").await.unwrap(),
+        n("head").await.unwrap(),
+    )
+}
+
+/// A head that writes its one order with this many rounds.
+fn with_rounds(worker: &mut Scripted, rounds: i64) {
+    worker.head = Box::new(move |n, i| {
+        let mut h = mirrored(n, i);
+        h.answer.orders[0].rounds = rounds;
+        Ok(h)
+    });
+}
+
+#[tokio::test]
+async fn an_unproven_major_finding_is_stored_minor_and_never_stops_the_order() {
+    let worker = Scripted::new(
+        Box::new(writes_tip),
+        Box::new(|_, _| rejects("major", "The total is not rounded to cents", None)),
+    );
+    let (st, repo, _, t, dir) = setup("brake-unproven", worker, "normal").await;
+    let piece = settle(&st, t).await;
+    assert_eq!(piece.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(calls(&st, order.id).await, (1, 1, 0), "no round of fixes");
+    assert_eq!(
+        stored_findings(&st, order.id).await,
+        vec![(
+            "minor".into(),
+            true,
+            "major".into(),
+            "reviewer".into(),
+            "deferred".into()
+        )]
+    );
+    assert!(sh(&repo, &["log", "--all", "--format=%s"]).contains("Add the tip calculator"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_proven_major_finding_takes_a_round_of_fixes_with_its_proof() {
+    let seen: Prompts = Prompts::default();
+    let said = seen.clone();
+    let worker = Scripted::new(
+        Box::new(move |n, i| {
+            said.lock().unwrap().extend(i.findings.iter().cloned());
+            writes_tip(n, i)
+        }),
+        Box::new(|n, _| {
+            if n == 0 {
+                rejects("major", "The total is not rounded to cents", at_tip())
+            } else {
+                approve()
+            }
+        }),
+    );
+    let (st, _, _, t, dir) = setup("brake-proven", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(calls(&st, order.id).await, (2, 2, 0));
+    assert_eq!(
+        stored_findings(&st, order.id).await,
+        vec![(
+            "major".into(),
+            false,
+            String::new(),
+            "reviewer".into(),
+            "fixed".into()
+        )]
+    );
+    assert_eq!(
+        sent(&seen),
+        ["[major] The total is not rounded to cents (proof: tip.cr:1)"]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_finding_that_repeats_a_settled_point_is_dropped_and_logged() {
+    let settled: Prompts = Prompts::default();
+    let seen = settled.clone();
+    let mut worker = Scripted::new(
+        Box::new(writes_tip),
+        Box::new(move |n, i| {
+            seen.lock().unwrap().push(i.settled.join("\n"));
+            match n {
+                0 => rejects("major", "The total is not rounded to cents", at_tip()),
+                // The same point again, in other words: it was fixed, so it is not reopened.
+                _ => rejects(
+                    "blocking",
+                    "the TOTAL isn't rounded to cents (tip.cr)",
+                    at_tip(),
+                ),
+            }
+        }),
+    );
+    worker.head = Box::new(|n, i| {
+        let mut h = mirrored(n, i);
+        h.answer.settled = vec!["Use the standard library".into()];
+        Ok(h)
+    });
+    let (st, _, _, t, dir) = setup("brake-settled", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(calls(&st, order.id).await, (2, 2, 0), "no third build");
+    let settled = sent(&settled);
+    assert!(
+        settled[0].contains("decided by the head: Use the standard library"),
+        "{settled:?}"
+    );
+    assert!(
+        settled[1].contains("fixed: The total is not rounded to cents"),
+        "{settled:?}"
+    );
+    let reviewer = review_prompt(&ReviewInput {
+        settled: vec!["fixed: The total is not rounded to cents".into()],
+        ..Default::default()
+    });
+    let p = open(reviewer.text()).unwrap();
+    assert_eq!(
+        p.all("settled"),
+        ["fixed: The total is not rounded to cents"]
+    );
+    assert!(p.instructions.contains("never raise it again"));
+    assert_eq!(
+        stored_findings(&st, order.id).await.len(),
+        1,
+        "the repeat is not stored"
+    );
+    let dropped: Vec<String> = st
+        .store
+        .task_events(order.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "settled_dropped")
+        .map(|e| e.note)
+        .collect();
+    assert_eq!(dropped.len(), 1);
+    assert!(
+        dropped[0].starts_with("1 findings repeated settled points"),
+        "{dropped:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_reviewer_judges_against_the_bar_agreed_when_the_order_was_written() {
+    let bars: Prompts = Prompts::default();
+    let seen = bars.clone();
+    let worker = Scripted::new(
+        Box::new(writes_tip),
+        Box::new(move |_, i| {
+            let p = open(review_prompt(i).text()).unwrap();
+            seen.lock()
+                .unwrap()
+                .push(p.block("bar").unwrap_or_default().to_owned());
+            // Something the bar never asked for: minor, however the reviewer marks it.
+            Ok(ReviewOut {
+                approve: false,
+                findings: vec![ReviewFinding {
+                    basis: "new".into(),
+                    ..proven_finding("blocking", "It should also print the tip in euros")
+                }],
+                ..Default::default()
+            })
+        }),
+    );
+    let (st, _, p, t, dir) = setup("brake-bar", worker, "normal").await;
+    let order = write_order(&st, p, t).await;
+    sqlx::query("UPDATE tasks SET done_when = 'Prints the tip in euros too' WHERE id = ?")
+        .bind(order)
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(settle(&st, order).await.state, "done");
+    assert_eq!(sent(&bars), ["Imprime propina y total"]);
+    assert_eq!(calls(&st, order).await, (1, 1, 0));
+    assert_eq!(
+        stored_findings(&st, order).await,
+        vec![(
+            "minor".into(),
+            false,
+            "blocking".into(),
+            "reviewer".into(),
+            "deferred".into()
+        )]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn after_a_rejection_the_starling_moves_up_a_tier_and_stays_at_the_top() {
+    let mut worker = Scripted::new(
+        Box::new(writes_tip),
+        Box::new(|n, _| match n {
+            0 => rejects("major", "The total is not rounded to cents", at_tip()),
+            1 => rejects("major", "The greeting is printed twice", at_tip()),
+            _ => approve(),
+        }),
+    );
+    worker.head = Box::new(|n, i| {
+        let mut h = mirrored(n, i);
+        h.answer.orders[0].model = "sonnet".into();
+        Ok(h)
+    });
+    let (st, _, p, t, dir) = setup("brake-tier", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    let runs: Vec<(String, String)> = starling_runs(&st, p)
+        .await
+        .into_iter()
+        .map(|r| (r.model, r.escalated_from))
+        .collect();
+    let id = |m: &str| crate::providers::run_identity(m).1;
+    assert_eq!(
+        runs,
+        [
+            (id("sonnet"), String::new()),
+            (id("opus"), "sonnet".into()),
+            // Fable is outside the plan: opus is the top, and it stays there.
+            (id("opus"), String::new()),
+        ]
+    );
+    let note = st.store.work_order(order.id).await.unwrap().unwrap().note;
+    assert!(note.contains("escalated from sonnet → opus"), "{note}");
+    let top = "no more capable remote model of the same kind on offer: stays on opus";
+    assert_eq!(note.matches(top).count(), 1, "{note}");
+    assert!(
+        event_kinds(&st, order.id)
+            .await
+            .contains(&"escalated".to_owned())
+    );
+    let members = st.store.members(order.id).await.unwrap();
+    assert_eq!(
+        (members[0].first_model.as_str(), members[0].model.as_str()),
+        ("sonnet", "opus")
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A worker whose reviewer always finds the same proven problem, for an order of one round, with the head's verdict.
+fn never_approved(verdict: Verdict) -> Scripted {
+    let mut worker = Scripted::new(
+        Box::new(writes_tip),
+        Box::new(|_, _| rejects("major", "The total is not rounded to cents", at_tip())),
+    );
+    with_rounds(&mut worker, 1);
+    worker.rule = Box::new(move |_, i| {
+        assert_eq!(i.bar, "Imprime propina y total");
+        assert!(i.why.contains("round 1 of 1"), "{}", i.why);
+        assert_eq!(
+            i.findings,
+            ["[major] The total is not rounded to cents (proof: tip.cr:1)"]
+        );
+        assert!(i.change.contains("tip.cr"), "{}", i.change);
+        Ok(ruled(verdict))
+    });
+    worker
+}
+
+/// The ruling decision of an order, once it can be read: in manual mode it is a draft until its writer publishes it.
+async fn ruling_of(st: &AppState<Sqlite>, p: i64, order: i64) -> crate::work::Decision {
+    let id: i64 = sqlx::query_scalar("SELECT id FROM decisions WHERE ruling_task = ?")
+        .bind(order)
+        .fetch_one(&st.store.pool)
+        .await
+        .unwrap();
+    for _ in 0..500 {
+        if let Some(d) = st.store.decision(id).await.unwrap() {
+            assert_eq!(d.project_id, p);
+            return d;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the ruling decision {id} could never be read");
+}
+
+#[tokio::test]
+async fn at_the_cap_in_autopilot_the_head_rules_and_nothing_waits() {
+    let (st, repo, p, t, dir) =
+        setup("brake-cap-auto", never_approved(Verdict::Accept), "normal").await;
+    let piece = settle(&st, t).await;
+    assert_eq!(piece.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "done");
+    assert!(
+        order
+            .outcome
+            .contains("Accepted at the round cap: the head chose accept"),
+        "{}",
+        order.outcome
+    );
+    assert!(
+        !event_kinds(&st, order.id)
+            .await
+            .contains(&"blocked".to_owned())
+    );
+    assert_eq!(calls(&st, order.id).await, (1, 1, 1));
+    // The change is committed as it is, and the open finding waits in the backlog.
+    assert!(sh(&repo, &["log", "--all", "--format=%s"]).contains("Add the tip calculator"));
+    let backlog = st.store.backlog(p).await.unwrap();
+    let bug = backlog
+        .iter()
+        .find(|b| b.title == "The total is not rounded to cents")
+        .expect("a backlog entry");
+    assert_eq!(
+        (bug.kind.as_str(), bug.author.as_str(), bug.state.as_str()),
+        ("bug", "head", "proposed")
+    );
+    assert!(bug.details.contains("Proof: tip.cr:1"), "{}", bug.details);
+    assert_eq!(stored_findings(&st, order.id).await[0].4, "deferred");
+    // Recorded as decided on the head's behalf.
+    let d = ruling_of(&st, p, order.id).await;
+    assert_eq!(
+        (
+            d.state.as_str(),
+            d.decided_by.as_deref(),
+            d.asked_by.as_str(),
+            d.kind.as_str()
+        ),
+        ("decided", Some("murmuria"), "head", "process")
+    );
+    let chosen = d.options.iter().find(|o| Some(o.id) == d.chosen).unwrap();
+    assert_eq!(chosen.effect, "accept_order");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn at_the_cap_in_manual_mode_the_owner_rules_on_a_parked_change() {
+    let (st, repo, p, t, dir) = setup(
+        "brake-cap-manual",
+        never_approved(Verdict::Accept),
+        "normal",
+    )
+    .await;
+    st.store
+        .set_setting(Some(p), "project.mode", Some(&json!("manual")))
+        .await
+        .unwrap();
+    let waiting = settle(&st, t).await;
+    let order = first_order(&st, t).await;
+    assert_eq!(waiting.id, order.id);
+    assert_eq!(order.state, "blocked");
+    let d = ruling_of(&st, p, order.id).await;
+    assert_eq!(order.blocked_by_decision, Some(d.id));
+    let d = published(&st, d.id).await;
+    assert!(
+        d.decided_by.is_none() && d.chosen.is_none(),
+        "it waits for the owner"
+    );
+    let effects: Vec<&str> = d.options.iter().map(|o| o.effect.as_str()).collect();
+    assert_eq!(effects, ["accept_order", "drop_order"]);
+    assert!(d.options[0].recommended);
+    // The change is kept with the order, and the piece's worktree is clean for its other orders.
+    let wt = st
+        .pipeline
+        .worktrees
+        .join(format!("p{p}"))
+        .join(format!("t{t}"));
+    assert_eq!(sh(&wt, &["status", "--porcelain"]), "");
+    let (parked, _) = st.store.parked(order.id).await.unwrap();
+    assert!(parked.contains("tip.cr"), "{parked}");
+
+    let chosen = st
+        .store
+        .choose(d.id, d.options[0].id, "owner")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ruling::owner_chose(&st, &chosen).await);
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = st.store.task(order.id).await.unwrap().unwrap();
+    assert_eq!(order.state, "done");
+    assert_eq!(
+        calls(&st, order.id).await,
+        (1, 1, 1),
+        "the verdict is applied, nothing is worked again"
+    );
+    assert!(sh(&repo, &["log", "--all", "--format=%s"]).contains("Add the tip calculator"));
+    assert!(st.store.parked(order.id).await.unwrap().0.is_empty());
+    assert!(
+        st.store
+            .backlog(p)
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.author == "head")
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn at_the_cap_the_order_blocks_only_when_the_head_cannot_rule_twice() {
+    let mut worker = never_approved(Verdict::Accept);
+    worker.rule = Box::new(|_, _| Err(CallError::Failed("the head's call broke".into())));
+    let (st, _, _, t, dir) = setup("brake-cap-fails", worker, "normal").await;
+    let blocked = settle(&st, t).await;
+    let order = first_order(&st, t).await;
+    assert_eq!((blocked.id, order.state.as_str()), (order.id, "blocked"));
+    assert!(
+        order.outcome.contains("the head could not rule, twice"),
+        "{}",
+        order.outcome
+    );
+    assert_eq!(calls(&st, order.id).await, (1, 1, 2));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_possible_secret_left_at_the_cap_is_never_accepted() {
+    let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+    let mut worker = Scripted::new(
+        Box::new(move |n, i| {
+            std::fs::write(i.cwd.join("config.txt"), format!("token = \"{token}\"\n")).unwrap();
+            Ok(built(
+                &format!("Kept the token, round {n}"),
+                "Add the config",
+            ))
+        }),
+        Box::new(|_, _| panic!("small orders skip the reviewer")),
+    );
+    with_rounds(&mut worker, 1);
+    worker.rule = Box::new(|_, i| {
+        assert!(i.secret);
+        Ok(ruled(Verdict::Accept))
+    });
+    let (st, repo, p, t, dir) = setup("brake-cap-secret", worker, "small").await;
+    settle(&st, t).await;
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "cancelled");
+    assert_eq!(order.outcome, "a possible secret is still in the change");
+    assert!(!sh(&repo, &["log", "--all", "--format=%s"]).contains("Add the config"));
+    let wo = st.store.work_order(order.id).await.unwrap().unwrap();
+    assert_eq!(wo.verdict, "drop");
+    let dropped: String =
+        sqlx::query_scalar("SELECT dropped_patch FROM work_orders WHERE task_id = ?")
+            .bind(order.id)
+            .fetch_one(&st.store.pool)
+            .await
+            .unwrap();
+    assert!(dropped.is_empty(), "a secret is never kept");
+    let d = ruling_of(&st, p, order.id).await;
+    let chosen = d.options.iter().find(|o| Some(o.id) == d.chosen).unwrap();
+    assert_eq!(chosen.effect, "drop_order");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ------------------------------------------------------------------------------------------- relay and parallel
+
+/// A head that writes its one order shaped by `shape`.
+fn one_order(worker: &mut Scripted, shape: fn(&mut OrderAnswer)) {
+    worker.head = Box::new(move |n, i| {
+        let mut h = mirrored(n, i);
+        shape(&mut h.answer.orders[0]);
+        Ok(h)
+    });
+}
+
+/// Three legs; the second has no text of its own.
+fn relay_of(o: &mut OrderAnswer) {
+    o.formation = "relay".into();
+    o.starlings = 3;
+    o.legs = vec!["Write the parser".into(), String::new(), "Polish it".into()];
+}
+
+fn relay_report(o: &mut OrderAnswer) {
+    relay_of(o);
+    o.delivers = "report".into();
+}
+
+/// Three parts, each with a file of its own.
+fn three_parts(o: &mut OrderAnswer) {
+    o.formation = "parallel".into();
+    o.parts = ["a", "b", "c"]
+        .iter()
+        .map(|n| crate::orders::fit::PartAnswer {
+            title: format!("Part {n}"),
+            what: format!("Write {n}.txt"),
+            files: vec![format!("{n}.txt")],
+        })
+        .collect();
+}
+
+fn three_parts_report(o: &mut OrderAnswer) {
+    three_parts(o);
+    o.delivers = "report".into();
+}
+
+/// Two parts that both change the README's one line.
+fn clashing_parts(o: &mut OrderAnswer) {
+    o.formation = "parallel".into();
+    o.parts = ["one", "two"]
+        .iter()
+        .map(|n| crate::orders::fit::PartAnswer {
+            title: (*n).into(),
+            what: format!("Say {n} in the README"),
+            files: vec!["README.md".into()],
+        })
+        .collect();
+}
+
+/// A part's build: it writes its first file with its title and says which.
+fn writes_part(_: usize, i: &StarlingInput) -> Result<BuildOut, CallError> {
+    let m = i.member.clone().expect("a part's seat");
+    let file = &m.files[0];
+    std::fs::write(i.cwd.join(file), format!("Alpha {}\n", m.title)).unwrap();
+    Ok(built(&format!("Wrote {file}"), &format!("Add {file}")))
+}
+
+/// The seat of each starling run of an order, in order.
+async fn seat_runs(st: &AppState<Sqlite>, order: i64) -> Vec<Option<i64>> {
+    sqlx::query_scalar(
+        "SELECT member FROM runs WHERE task_id = ? AND role = 'starling' ORDER BY id",
+    )
+    .bind(order)
+    .fetch_all(&st.store.pool)
+    .await
+    .unwrap()
+}
+
+/// The piece's branch, the one its orders commit on.
+async fn piece_branch(st: &AppState<Sqlite>, piece: i64) -> String {
+    st.store.task(piece).await.unwrap().unwrap().branch
+}
+
+/// No folder or patch file of a part of `order` is left, on disk or in Git's list of worktrees, and no branch but
+/// the base and the piece's.
+async fn no_part_left(st: &AppState<Sqlite>, repo: &Path, p: i64, piece: i64, order: i64) {
+    for slot in 1..=crate::claude::MEMBER_SLOTS {
+        let dir = crate::formation::git::member_dir(&st.pipeline.worktrees, p, order, slot);
+        assert!(!dir.exists(), "{} is left", dir.display());
+        assert!(
+            !dir.with_extension("patch").exists(),
+            "a part's patch file is left"
+        );
+    }
+    let listed = sh(repo, &["worktree", "list", "--porcelain"]);
+    assert!(
+        !listed.contains(&format!("t{order}-m")),
+        "a part's worktree is still listed: {listed}"
+    );
+    let mut branches: Vec<String> = sh(repo, &["branch", "--list", "--format=%(refname:short)"])
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    branches.sort();
+    let mut expected = vec!["main".to_owned(), piece_branch(st, piece).await];
+    expected.sort();
+    assert_eq!(branches, expected);
+}
+
+/// Wait until the order has left the pipeline, its parts' places in the scheduler with it.
+async fn idle(st: &AppState<Sqlite>, order: i64) {
+    for _ in 0..600 {
+        let busy = {
+            let r = st.pipeline.running.lock().unwrap();
+            r.contains_key(&order)
+                || (1..=crate::claude::MEMBER_SLOTS)
+                    .any(|s| r.contains_key(&crate::claude::member_key(order, s)))
+        };
+        if !busy {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the order {order} never stopped");
+}
+
+/// What each leg or part was given: its seat, whether it resumed, where it worked and its `formation` block.
+type Seats = Arc<Mutex<Vec<(crate::orders::prompt::MemberBrief, bool, PathBuf, String)>>>;
+
+fn keep_seat(seen: &Seats, i: &StarlingInput) {
+    let formation = open(starling_message(i).text())
+        .unwrap()
+        .block("formation")
+        .unwrap_or_default()
+        .to_owned();
+    seen.lock().unwrap().push((
+        i.member.clone().expect("a seat"),
+        i.resumed,
+        i.cwd.clone(),
+        formation,
+    ));
+}
+
+#[tokio::test]
+async fn a_relay_runs_its_legs_in_turn_each_from_the_last_handoff_and_commits_once() {
+    let seen = Seats::default();
+    let log = seen.clone();
+    let diffs: Prompts = Prompts::default();
+    let reviewed = diffs.clone();
+    let mut worker = Scripted::new(
+        Box::new(move |_, i| {
+            keep_seat(&log, i);
+            let slot = i.member.as_ref().unwrap().slot;
+            std::fs::write(i.cwd.join(format!("leg{slot}.txt")), "done\n").unwrap();
+            let mut b = built(&format!("Leg {slot} done"), &format!("Leg {slot} message"));
+            b.handoff = format!("after leg {slot}");
+            Ok(b)
+        }),
+        Box::new(move |_, i| {
+            reviewed.lock().unwrap().push(i.diff.clone());
+            approve()
+        }),
+    );
+    one_order(&mut worker, relay_of);
+    let (st, repo, p, t, dir) = setup("relay-change", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "done", "{}", order.outcome);
+    let legs = seen.lock().unwrap().clone();
+    let slots: Vec<i64> = legs.iter().map(|l| l.0.slot).collect();
+    assert_eq!(slots, [1, 2, 3], "one after another");
+    let handoffs: Vec<&str> = legs.iter().map(|l| l.0.handoff.as_str()).collect();
+    assert_eq!(handoffs, ["", "after leg 1", "after leg 2"]);
+    let texts: Vec<&str> = legs.iter().map(|l| l.0.brief.as_str()).collect();
+    assert_eq!(texts, ["Write the parser", "", "Polish it"]);
+    let wt = st
+        .pipeline
+        .worktrees
+        .join(format!("p{p}"))
+        .join(format!("t{t}"));
+    assert!(
+        legs.iter().all(|l| l.2 == wt),
+        "every leg works in the piece's worktree"
+    );
+    assert_eq!(legs[1].3, "relay, 3 starlings; you are leg 2 of 3");
+    // Each leg is a run of its own; one review and one commit for the whole change.
+    assert_eq!(seat_runs(&st, order.id).await, [Some(1), Some(2), Some(3)]);
+    assert_eq!(calls(&st, order.id).await, (3, 1, 0));
+    let diff = sent(&diffs).concat();
+    assert!(
+        ["leg1.txt", "leg2.txt", "leg3.txt"]
+            .iter()
+            .all(|f| diff.contains(f))
+    );
+    let branch = piece_branch(&st, t).await;
+    assert_eq!(
+        sh(&repo, &["rev-list", "--count", &format!("main..{branch}")]),
+        "1"
+    );
+    assert_eq!(
+        sh(&repo, &["log", "-1", "--format=%s", &branch]),
+        "Leg 3 message"
+    );
+    let files = sh(&repo, &["show", "--name-only", "--format=", &branch]);
+    assert!(
+        ["leg1.txt", "leg2.txt", "leg3.txt"]
+            .iter()
+            .all(|f| files.contains(f))
+    );
+    assert!(
+        order.outcome.contains("Leg 1: Leg 1 done"),
+        "{}",
+        order.outcome
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_report_relay_passes_its_draft_on_and_delivers_the_last_one() {
+    let seen = Seats::default();
+    let log = seen.clone();
+    let mut worker = Scripted::new(
+        Box::new(|_, _| panic!("a report builds nothing")),
+        Box::new(|_, _| panic!("a report is not reviewed")),
+    );
+    worker.report = Box::new(move |_, i| {
+        keep_seat(&log, i);
+        let m = i.member.clone().unwrap();
+        Ok(ReportOut {
+            summary: format!("Leg {}", m.slot),
+            delivery: format!("{}[{}]", m.draft, m.slot),
+            handoff: format!("h{}", m.slot),
+            ..Default::default()
+        })
+    });
+    one_order(&mut worker, relay_report);
+    let (st, _, _, t, dir) = setup("relay-report", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    let legs = seen.lock().unwrap().clone();
+    let drafts: Vec<&str> = legs.iter().map(|l| l.0.draft.as_str()).collect();
+    assert_eq!(drafts, ["", "[1]", "[1][2]"]);
+    let handoffs: Vec<&str> = legs.iter().map(|l| l.0.handoff.as_str()).collect();
+    assert_eq!(handoffs, ["", "h1", "h2"]);
+    let wo = st.store.work_order(order.id).await.unwrap().unwrap();
+    assert_eq!(wo.delivery, "[1][2][3]");
+    assert_eq!(seat_runs(&st, order.id).await, [Some(1), Some(2), Some(3)]);
+    assert_eq!(calls(&st, order.id).await, (3, 0, 0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_relay_cut_short_resumes_at_the_leg_it_was_on_and_never_redoes_a_finished_one() {
+    let seen = Seats::default();
+    let log = seen.clone();
+    let secs = reset_in(2);
+    let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker = {
+        let cut = cut.clone();
+        let mut w = Scripted::new(
+            Box::new(move |_, i| {
+                keep_seat(&log, i);
+                let slot = i.member.as_ref().unwrap().slot;
+                if slot == 2 && !cut.swap(true, Ordering::SeqCst) {
+                    return Err(CallError::Limit(limit_text(secs)));
+                }
+                std::fs::write(i.cwd.join(format!("leg{slot}.txt")), "done\n").unwrap();
+                let mut b = built(&format!("Leg {slot} done"), "Add the legs");
+                b.handoff = format!("after leg {slot}");
+                Ok(b)
+            }),
+            Box::new(|_, _| panic!("small orders skip the reviewer")),
+        );
+        one_order(&mut w, relay_of);
+        w
+    };
+    let (st, _, _, t, dir) = setup("relay-resume", worker, "small").await;
+    let o = paused_by_tick(&st, t).await.id;
+    let members = st.store.members(o).await.unwrap();
+    let states: Vec<&str> = members.iter().map(|m| m.state.as_str()).collect();
+    assert_eq!(states, ["done", "working", "waiting"]);
+    lift(&st, o).await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let legs = seen.lock().unwrap().clone();
+    let calls_made: Vec<(i64, bool)> = legs.iter().map(|l| (l.0.slot, l.1)).collect();
+    assert_eq!(
+        calls_made,
+        [(1, false), (2, false), (2, true), (3, false)],
+        "leg 1 is never redone, and leg 2 is told it resumes"
+    );
+    assert_eq!(legs[2].0.handoff, "after leg 1");
+    assert_eq!(
+        seat_runs(&st, o).await,
+        [Some(1), Some(2), Some(2), Some(3)]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn parallel_parts_work_apart_and_land_in_one_reviewed_commit() {
+    let seen = Seats::default();
+    let log = seen.clone();
+    let diffs: Prompts = Prompts::default();
+    let reviewed = diffs.clone();
+    let mut worker = Scripted::new(
+        Box::new(move |n, i| {
+            keep_seat(&log, i);
+            writes_part(n, i)
+        }),
+        Box::new(move |_, i| {
+            reviewed.lock().unwrap().push(i.diff.clone());
+            approve()
+        }),
+    );
+    one_order(&mut worker, three_parts);
+    let (st, repo, p, t, dir) = setup("parallel-change", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "done", "{}", order.outcome);
+    let mut parts = seen.lock().unwrap().clone();
+    parts.sort_by_key(|s| s.0.slot);
+    assert_eq!(parts.len(), 3);
+    for (k, part) in parts.iter().enumerate() {
+        let slot = k as i64 + 1;
+        let name = ["a", "b", "c"][k];
+        assert_eq!(part.0.slot, slot);
+        assert_eq!(part.0.files, [format!("{name}.txt")]);
+        assert_eq!(part.0.brief, format!("Write {name}.txt"));
+        assert_eq!(
+            part.2,
+            crate::formation::git::member_dir(&st.pipeline.worktrees, p, order.id, slot),
+            "each part works in a folder of its own"
+        );
+        assert_eq!(
+            part.3,
+            format!("parallel, 3 starlings; you are part {slot} of 3")
+        );
+    }
+    let mut runs = seat_runs(&st, order.id).await;
+    runs.sort();
+    assert_eq!(runs, [Some(1), Some(2), Some(3)]);
+    // One review covers every part, and one commit holds them.
+    assert_eq!(calls(&st, order.id).await, (3, 1, 0));
+    let diff = sent(&diffs).concat();
+    assert!(
+        ["a.txt", "b.txt", "c.txt"].iter().all(|f| diff.contains(f)),
+        "{diff}"
+    );
+    let branch = piece_branch(&st, t).await;
+    assert_eq!(
+        sh(&repo, &["rev-list", "--count", &format!("main..{branch}")]),
+        "1"
+    );
+    let files = sh(&repo, &["show", "--name-only", "--format=", &branch]);
+    assert!(
+        ["a.txt", "b.txt", "c.txt"]
+            .iter()
+            .all(|f| files.contains(f)),
+        "{files}"
+    );
+    assert_eq!(
+        sh(&repo, &["log", "-1", "--format=%B", &branch]),
+        "Add a.txt\n\n- Add b.txt\n- Add c.txt"
+    );
+    let members = st.store.members(order.id).await.unwrap();
+    assert!(
+        members
+            .iter()
+            .all(|m| m.state == crate::formation::MemberState::Merged)
+    );
+    no_part_left(&st, &repo, p, t, order.id).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_parallel_conflict_goes_to_the_integrator_before_the_next_part() {
+    let asked = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+    let log = asked.clone();
+    let mut worker = Scripted::new(Box::new(writes_part), Box::new(|_, _| approve()));
+    worker.resolve = Box::new(move |_, i| {
+        log.lock()
+            .unwrap()
+            .push((i.during.clone(), i.conflicts.clone()));
+        std::fs::write(i.cwd.join("README.md"), "Alpha one and two\n").unwrap();
+        Ok(ResolveOut {
+            resolved: true,
+            summary: "Kept both".into(),
+            ..Default::default()
+        })
+    });
+    one_order(&mut worker, clashing_parts);
+    let (st, repo, p, t, dir) = setup("parallel-conflict", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "done", "{}", order.outcome);
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0, "merging part 2 «two» into the work order");
+    assert_eq!(asked[0].1, ["README.md"]);
+    let branch = piece_branch(&st, t).await;
+    assert_eq!(
+        sh(&repo, &["show", &format!("{branch}:README.md")]),
+        "Alpha one and two"
+    );
+    no_part_left(&st, &repo, p, t, order.id).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_part_the_integrator_cannot_merge_is_left_out_for_the_heads_ruling() {
+    let mut worker = Scripted::new(Box::new(writes_part), Box::new(|_, _| approve()));
+    worker.resolve = Box::new(|_, _| {
+        Ok(ResolveOut {
+            resolved: false,
+            summary: "Both lines cannot stand".into(),
+            ..Default::default()
+        })
+    });
+    worker.rule = Box::new(|_, i| {
+        assert!(
+            i.why.contains("part 2 «two» could not be merged"),
+            "{}",
+            i.why
+        );
+        Ok(ruled(Verdict::Accept))
+    });
+    one_order(&mut worker, clashing_parts);
+    let (st, repo, p, t, dir) = setup("parallel-unmerged", worker, "normal").await;
+    settle(&st, t).await;
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "done", "{}", order.outcome);
+    let branch = piece_branch(&st, t).await;
+    assert_eq!(
+        sh(&repo, &["show", &format!("{branch}:README.md")]),
+        "Alpha one",
+        "only the first part is in the commit"
+    );
+    let members = st.store.members(order.id).await.unwrap();
+    assert_eq!(members[1].state, crate::formation::MemberState::Failed);
+    assert!(members[1].patch.contains("Alpha two"), "its change is kept");
+    no_part_left(&st, &repo, p, t, order.id).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_failed_part_leaves_no_worktree_and_goes_to_the_heads_ruling() {
+    let mut worker = Scripted::new(
+        Box::new(|n, i| {
+            if i.member.as_ref().is_some_and(|m| m.slot == 2) {
+                return Err(CallError::Failed("the part's call broke".into()));
+            }
+            writes_part(n, i)
+        }),
+        Box::new(|_, _| approve()),
+    );
+    one_order(&mut worker, three_parts);
+    let (st, repo, p, t, dir) = setup("parallel-failed", worker, "normal").await;
+    settle(&st, t).await;
+    let order = first_order(&st, t).await;
+    // The head dropped it: nothing of it stays in the piece's worktree.
+    assert_eq!(order.state, "cancelled", "{}", order.outcome);
+    let wt = st
+        .pipeline
+        .worktrees
+        .join(format!("p{p}"))
+        .join(format!("t{t}"));
+    assert_eq!(sh(&wt, &["status", "--porcelain"]), "");
+    let members = st.store.members(order.id).await.unwrap();
+    let states: Vec<&str> = members.iter().map(|m| m.state.as_str()).collect();
+    assert_eq!(states, ["merged", "failed", "merged"]);
+    // It failed only once its own rounds were spent, one call per round.
+    assert!(
+        members[1].note.contains(detect::BLOCK_NO_ROUNDS),
+        "{}",
+        members[1].note
+    );
+    let wo = st.store.work_order(order.id).await.unwrap().unwrap();
+    let limit = wo.rounds.clamp(1, MAX_ROUNDS);
+    let calls = seat_runs(&st, order.id)
+        .await
+        .into_iter()
+        .filter(|s| *s == Some(2))
+        .count();
+    assert_eq!(calls as i64, limit);
+    no_part_left(&st, &repo, p, t, order.id).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_part_whose_call_breaks_once_is_called_again_and_the_order_goes_on() {
+    let broke = Arc::new(AtomicUsize::new(0));
+    let retried = Arc::new(Mutex::new(None));
+    let mut worker = {
+        let (broke, retried) = (broke.clone(), retried.clone());
+        Scripted::new(
+            Box::new(move |n, i| {
+                if i.member.as_ref().is_some_and(|m| m.slot == 2) {
+                    if broke.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Err(CallError::Failed("the part's call broke".into()));
+                    }
+                    *retried.lock().unwrap() = i.retry.clone();
+                }
+                writes_part(n, i)
+            }),
+            Box::new(|_, _| approve()),
+        )
+    };
+    worker.rule = Box::new(|_, _| panic!("nothing reaches the round cap"));
+    one_order(&mut worker, three_parts);
+    let (st, repo, p, t, dir) = setup("parallel-broke-once", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "done", "{}", order.outcome);
+    assert_eq!(
+        broke.load(Ordering::SeqCst),
+        2,
+        "part 2 is called again once"
+    );
+    let retry = retried.lock().unwrap().clone().expect("told why");
+    assert_eq!(retry.open, "Previous attempt failed");
+    assert!(retry.reason.contains("the part's call broke"), "{retry:?}");
+    let members = st.store.members(order.id).await.unwrap();
+    let states: Vec<&str> = members.iter().map(|m| m.state.as_str()).collect();
+    assert_eq!(states, ["merged", "merged", "merged"]);
+    assert_eq!(members[1].rounds, 1, "the retry spent the seat's own round");
+    let branch = piece_branch(&st, t).await;
+    let files = sh(&repo, &["ls-tree", "--name-only", &branch]);
+    for f in ["a.txt", "b.txt", "c.txt"] {
+        assert!(files.lines().any(|l| l == f), "{f} is committed: {files}");
+    }
+    no_part_left(&st, &repo, p, t, order.id).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_parallel_order_cancelled_midway_leaves_no_worktree() {
+    let mut worker = Scripted::new(Box::new(writes_part), Box::new(|_, _| approve()));
+    worker.slow = true;
+    one_order(&mut worker, three_parts);
+    let (st, repo, p, t, dir) = setup("parallel-cancel", worker, "normal").await;
+    let o = start_order(&st, t).await;
+    let first = crate::formation::git::member_dir(&st.pipeline.worktrees, p, o, 1);
+    for _ in 0..300 {
+        if first.join(".git").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(first.join(".git").exists(), "the first part is at work");
+    let cancel = TaskPatch {
+        state: Some("cancelled".into()),
+        ..Default::default()
+    };
+    st.store.patch_task(o, cancel).await.unwrap();
+    idle(&st, o).await;
+    no_part_left(&st, &repo, p, t, o).await;
+    assert_eq!(st.store.task(o).await.unwrap().unwrap().state, "cancelled");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_parallel_report_joins_the_parts_deliveries_in_part_order() {
+    let mut worker = Scripted::new(
+        Box::new(|_, _| panic!("a report builds nothing")),
+        Box::new(|_, _| panic!("a report is not reviewed")),
+    );
+    worker.report = Box::new(|_, i| {
+        let m = i.member.clone().unwrap();
+        Ok(ReportOut {
+            summary: format!("Read {}", m.files[0]),
+            delivery: format!("Notes on {}", m.title),
+            ..Default::default()
+        })
+    });
+    one_order(&mut worker, three_parts_report);
+    let (st, repo, p, t, dir) = setup("parallel-report", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    let wo = st.store.work_order(order.id).await.unwrap().unwrap();
+    assert_eq!(
+        wo.delivery,
+        "## Part a\n\nNotes on Part a\n\n## Part b\n\nNotes on Part b\n\n## Part c\n\nNotes on Part c"
+    );
+    let mut runs = seat_runs(&st, order.id).await;
+    runs.sort();
+    assert_eq!(runs, [Some(1), Some(2), Some(3)]);
+    assert_eq!(calls(&st, order.id).await, (3, 0, 0));
+    no_part_left(&st, &repo, p, t, order.id).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ------------------------------------------------------------------------------------------- chorus and debate
+
+/// Three candidates on the order's model; fit gives each one a distinct model.
+fn chorus_of(o: &mut OrderAnswer) {
+    o.formation = "chorus".into();
+    o.starlings = 3;
+    o.model = "sonnet".into();
+}
+
+fn chorus_of_two(o: &mut OrderAnswer) {
+    chorus_of(o);
+    o.starlings = 2;
+}
+
+fn chorus_report(o: &mut OrderAnswer) {
+    chorus_of_two(o);
+    o.delivers = "report".into();
+}
+
+/// A chorus of two whose candidates get one round each.
+fn chorus_one_round(o: &mut OrderAnswer) {
+    chorus_of_two(o);
+    o.rounds = 1;
+}
+
+/// The two approaches a debate argues.
+const POSITIONS: [&str; 2] = ["Use a lookup table", "Compute it each time"];
+
+fn debate_of(o: &mut OrderAnswer) {
+    o.formation = "debate".into();
+    o.starlings = 2;
+    o.model = "sonnet".into();
+    o.positions = POSITIONS.iter().map(|p| (*p).to_owned()).collect();
+}
+
+fn debate_report(o: &mut OrderAnswer) {
+    debate_of(o);
+    o.delivers = "report".into();
+}
+
+/// A candidate's build: its own tip calculator, which prints its seat, and a commit message that names it.
+fn writes_attempt(_: usize, i: &StarlingInput) -> Result<BuildOut, CallError> {
+    let slot = i.member.as_ref().expect("a candidate's seat").slot;
+    std::fs::write(i.cwd.join("tip.cr"), format!("puts {slot}\n")).unwrap();
+    Ok(built(
+        &format!("Attempt {slot}"),
+        &format!("Add attempt {slot}"),
+    ))
+}
+
+/// A fault against the bar, proven at the tip calculator's first line or not proven at all.
+fn fault(severity: &str, text: &str, proven: bool) -> ReviewFinding {
+    ReviewFinding {
+        proof: if proven { at_tip() } else { None },
+        ..proven_finding(severity, text)
+    }
+}
+
+/// The member and model of each run of this role of an order, by member.
+async fn member_runs(st: &AppState<Sqlite>, order: i64, role: &str) -> Vec<(Option<i64>, String)> {
+    sqlx::query_as(
+        "SELECT member, model FROM runs WHERE task_id = ? AND role = ? ORDER BY member, id",
+    )
+    .bind(order)
+    .bind(role)
+    .fetch_all(&st.store.pool)
+    .await
+    .unwrap()
+}
+
+/// Every examination a chorus made: (examiner, candidate, where, model).
+type Exams = Arc<Mutex<Vec<(i64, i64, PathBuf, String)>>>;
+
+#[tokio::test]
+async fn a_chorus_keeps_the_attempt_with_the_fewest_proven_faults_and_commits_it_once() {
+    let builds: Prompts = Prompts::default();
+    let exams = Exams::default();
+    let (b, e) = (builds.clone(), exams.clone());
+    let diffs: Prompts = Prompts::default();
+    let reviewed = diffs.clone();
+    let mut worker = Scripted::new(
+        Box::new(move |n, i| {
+            b.lock().unwrap().push(format!(
+                "{}|{}",
+                i.member.as_ref().unwrap().slot,
+                i.cwd.display()
+            ));
+            writes_attempt(n, i)
+        }),
+        Box::new(move |_, i| {
+            reviewed.lock().unwrap().push(i.diff.clone());
+            approve()
+        }),
+    );
+    worker.examine = Box::new(move |_, i| {
+        assert!(
+            i.cwd.join("tip.cr").exists(),
+            "the attempt is where it is examined"
+        );
+        e.lock()
+            .unwrap()
+            .push((i.examiner, i.candidate, i.cwd.clone(), i.model.clone()));
+        // Candidate 2 gets the most faults, none of them proven; 1 and 3 one proven fault each.
+        let faults = match (i.examiner, i.candidate) {
+            (_, 2) => vec![fault("blocking", "The greeting is missing", false)],
+            (2, 1) => vec![fault("major", "The tip is printed twice", true)],
+            (1, 3) => vec![fault("major", "The total is not rounded", true)],
+            _ => Vec::new(),
+        };
+        Ok(ExamineOut {
+            faults,
+            summary: format!("Examined candidate {}", i.candidate),
+            ..Default::default()
+        })
+    });
+    worker.rule = Box::new(|_, _| panic!("nothing reaches the round cap"));
+    one_order(&mut worker, chorus_of);
+    let (st, repo, p, t, dir) = setup("chorus-change", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "done", "{}", order.outcome);
+    let member_dir =
+        |slot: i64| crate::formation::git::member_dir(&st.pipeline.worktrees, p, order.id, slot);
+
+    // Three runs of their own, each on a distinct model, each in a worktree of its own.
+    let members = st.store.members(order.id).await.unwrap();
+    let firsts: std::collections::BTreeSet<&str> =
+        members.iter().map(|m| m.first_model.as_str()).collect();
+    assert_eq!(firsts.len(), 3, "{members:?}");
+    let id = |m: &str| crate::providers::run_identity(m).1;
+    let runs = member_runs(&st, order.id, "starling").await;
+    let expected: Vec<(Option<i64>, String)> = members
+        .iter()
+        .map(|m| (Some(m.slot), id(&m.first_model)))
+        .collect();
+    assert_eq!(runs, expected);
+    let mut built_in = sent(&builds);
+    built_in.sort();
+    let wanted: Vec<String> = (1..=3)
+        .map(|s| format!("{s}|{}", member_dir(s).display()))
+        .collect();
+    assert_eq!(built_in, wanted);
+
+    // Every member examined every other attempt once, on its own model, where the attempt was made.
+    let mut seen = exams.lock().unwrap().clone();
+    seen.sort_by_key(|x| (x.0, x.1));
+    let pairs: Vec<(i64, i64)> = seen.iter().map(|x| (x.0, x.1)).collect();
+    assert_eq!(pairs, [(1, 2), (1, 3), (2, 1), (2, 3), (3, 1), (3, 2)]);
+    for (_, candidate, at, _) in &seen {
+        assert_eq!(at, &member_dir(*candidate));
+    }
+    let examiners = member_runs(&st, order.id, "examiner").await;
+    let on_own_model: Vec<(Option<i64>, String)> = members
+        .iter()
+        .flat_map(|m| [(Some(m.slot), id(&m.model)), (Some(m.slot), id(&m.model))])
+        .collect();
+    assert_eq!(
+        examiners, on_own_model,
+        "two examinations a member, on its model"
+    );
+
+    // The unproven faults never count: candidate 2 is kept, the others discarded with their faults said.
+    let states: Vec<&str> = members.iter().map(|m| m.state.as_str()).collect();
+    assert_eq!(states, ["discarded", "kept", "discarded"]);
+    let faults: Vec<i64> = members.iter().map(|m| m.faults).collect();
+    assert_eq!(faults, [1, 0, 1]);
+    assert!(
+        members[0].note.contains("The tip is printed twice"),
+        "{}",
+        members[0].note
+    );
+    assert!(
+        members[2].note.contains("The total is not rounded"),
+        "{}",
+        members[2].note
+    );
+    assert!(
+        members[0].patch.contains("puts 1"),
+        "a discarded change is kept in its seat"
+    );
+    let wo = st.store.work_order(order.id).await.unwrap().unwrap();
+    assert_eq!(wo.kept_slot, Some(2));
+    let kept: Vec<String> = st
+        .store
+        .task_events(order.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "chorus_kept")
+        .map(|e| e.note)
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].contains("candidate 2 kept"), "{kept:?}");
+
+    // Only the kept change is reviewed and committed, once.
+    assert_eq!(calls(&st, order.id).await, (3, 1, 0));
+    let diff = sent(&diffs).concat();
+    assert!(
+        diff.contains("puts 2") && !diff.contains("puts 1"),
+        "{diff}"
+    );
+    let branch = piece_branch(&st, t).await;
+    assert_eq!(
+        sh(&repo, &["rev-list", "--count", &format!("main..{branch}")]),
+        "1"
+    );
+    assert_eq!(sh(&repo, &["show", &format!("{branch}:tip.cr")]), "puts 2");
+    assert_eq!(
+        sh(&repo, &["log", "-1", "--format=%s", &branch]),
+        "Add attempt 2"
+    );
+    no_part_left(&st, &repo, p, t, order.id).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_chorus_tie_goes_to_the_cheaper_attempt() {
+    let mut worker = Scripted::new(
+        Box::new(|n, i| {
+            let mut b = writes_attempt(n, i)?;
+            b.reply.cost_usd = if i.member.as_ref().unwrap().slot == 1 {
+                0.9
+            } else {
+                0.2
+            };
+            Ok(b)
+        }),
+        Box::new(|_, _| approve()),
+    );
+    one_order(&mut worker, chorus_of_two);
+    let (st, repo, p, t, dir) = setup("chorus-tie", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    let wo = st.store.work_order(order.id).await.unwrap().unwrap();
+    assert_eq!(wo.kept_slot, Some(2));
+    let branch = piece_branch(&st, t).await;
+    assert_eq!(sh(&repo, &["show", &format!("{branch}:tip.cr")]), "puts 2");
+    no_part_left(&st, &repo, p, t, order.id).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_chorus_report_keeps_the_delivery_with_the_fewest_proven_faults() {
+    let mut worker = Scripted::new(
+        Box::new(|_, _| panic!("a report builds nothing")),
+        Box::new(|_, _| panic!("a report is not reviewed")),
+    );
+    worker.report = Box::new(|_, i| {
+        let slot = i.member.as_ref().unwrap().slot;
+        Ok(ReportOut {
+            summary: format!("Report {slot}"),
+            delivery: format!("Report {slot}: the tip is fifteen percent of the bill"),
+            ..Default::default()
+        })
+    });
+    worker.examine = Box::new(|_, i| {
+        assert!(i.report() && i.diff.is_empty());
+        let faults = if i.candidate == 1 {
+            vec![ReviewFinding {
+                proof: Some(brakes::Proof {
+                    kind: brakes::ProofKind::Quote,
+                    at: "delivery".into(),
+                    evidence: "the tip is fifteen percent".into(),
+                }),
+                ..proven_finding("major", "The tip is eighteen percent")
+            }]
+        } else {
+            Vec::new()
+        };
+        Ok(ExamineOut {
+            faults,
+            ..Default::default()
+        })
+    });
+    one_order(&mut worker, chorus_report);
+    let (st, repo, p, t, dir) = setup("chorus-report", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    let wo = st.store.work_order(order.id).await.unwrap().unwrap();
+    assert_eq!(
+        wo.delivery,
+        "Report 2: the tip is fifteen percent of the bill"
+    );
+    assert_eq!(wo.kept_slot, Some(2));
+    let members = st.store.members(order.id).await.unwrap();
+    assert_eq!(members[0].faults, 1);
+    assert!(
+        members[0].note.contains("The tip is eighteen percent"),
+        "{}",
+        members[0].note
+    );
+    assert_eq!(calls(&st, order.id).await, (2, 0, 0));
+    assert_eq!(member_runs(&st, order.id, "examiner").await.len(), 2);
+    no_part_left(&st, &repo, p, t, order.id).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_chorus_whose_every_candidate_fails_goes_to_the_heads_ruling() {
+    let mut worker = Scripted::new(
+        Box::new(|_, _| Err(CallError::Failed("the candidate's call broke".into()))),
+        Box::new(|_, _| approve()),
+    );
+    worker.examine = Box::new(|_, _| panic!("no attempt to examine"));
+    worker.rule = Box::new(|_, i| {
+        assert!(
+            i.why.contains("Every candidate of the chorus failed"),
+            "{}",
+            i.why
+        );
+        Ok(ruled(Verdict::Drop))
+    });
+    one_order(&mut worker, chorus_one_round);
+    let (st, repo, p, t, dir) = setup("chorus-failed", worker, "normal").await;
+    settle(&st, t).await;
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "cancelled", "{}", order.outcome);
+    let members = st.store.members(order.id).await.unwrap();
+    let states: Vec<&str> = members.iter().map(|m| m.state.as_str()).collect();
+    assert_eq!(states, ["failed", "failed"]);
+    assert_eq!(calls(&st, order.id).await, (2, 0, 1));
+    no_part_left(&st, &repo, p, t, order.id).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_chorus_cut_short_while_examining_never_builds_or_examines_a_pair_again() {
+    let secs = reset_in(2);
+    let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let exams = Exams::default();
+    let worker = |cut: Arc<std::sync::atomic::AtomicBool>, exams: Exams| {
+        let mut w = Scripted::new(Box::new(writes_attempt), Box::new(|_, _| approve()));
+        w.examine = Box::new(move |_, i| {
+            assert!(
+                i.cwd.join("tip.cr").exists(),
+                "an attempt's worktree is made again from its change"
+            );
+            if !cut.swap(true, Ordering::SeqCst) {
+                return Err(CallError::Limit(limit_text(secs)));
+            }
+            exams
+                .lock()
+                .unwrap()
+                .push((i.examiner, i.candidate, i.cwd.clone(), i.model.clone()));
+            Ok(ExamineOut::default())
+        });
+        one_order(&mut w, chorus_of_two);
+        w
+    };
+    let (st, repo, p, t, dir) = setup(
+        "chorus-resume",
+        worker(cut.clone(), Exams::default()),
+        "normal",
+    )
+    .await;
+    let o = paused_by_tick(&st, t).await.id;
+    assert_eq!(
+        st.store.work_order(o).await.unwrap().unwrap().phase,
+        "examining"
+    );
+    assert_eq!(calls(&st, o).await.0, 2);
+    // The pair cut short is not stored; the other one is when its answer came back before the stop.
+    let before: Vec<(i64, i64)> = st.store.exams_done(o).await.unwrap();
+    assert!(before.len() < 2, "{before:?}");
+
+    // The core restarts over the same database: the attempts stand, and only pairs not examined yet are.
+    st.store.pool.close().await;
+    let st = restarted(&dir, worker(cut, exams.clone())).await;
+    lift(&st, o).await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    assert_eq!(calls(&st, o).await.0, 2, "no attempt is built again");
+    let mut after: Vec<(i64, i64)> = exams.lock().unwrap().iter().map(|x| (x.1, x.0)).collect();
+    after.sort();
+    assert!(
+        after.iter().all(|pair| !before.contains(pair)),
+        "{before:?} {after:?}"
+    );
+    let mut done: Vec<(i64, i64)> = st.store.exams_done(o).await.unwrap();
+    done.sort();
+    assert_eq!(done, [(1, 2), (2, 1)], "each pair once");
+    let mut each = [before, after].concat();
+    each.sort();
+    assert_eq!(each, done, "every pair examined once in all");
+    no_part_left(&st, &repo, p, t, o).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_chorus_stopped_after_its_pick_but_still_examining_merges_the_kept_attempt() {
+    use crate::formation::MemberState;
+    let secs = reset_in(2);
+    let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker = |cut: Arc<std::sync::atomic::AtomicBool>, restarted: bool| {
+        let mut w = Scripted::new(Box::new(writes_attempt), Box::new(|_, _| approve()));
+        w.examine = Box::new(move |_, _| {
+            assert!(!restarted, "a chorus that picked never examines again");
+            if !cut.swap(true, Ordering::SeqCst) {
+                return Err(CallError::Limit(limit_text(secs)));
+            }
+            Ok(ExamineOut::default())
+        });
+        w.rule = Box::new(|_, _| panic!("a picked attempt never goes to the round cap"));
+        one_order(&mut w, chorus_of_two);
+        w
+    };
+    let (st, repo, p, t, dir) = setup("chorus-picked", worker(cut.clone(), false), "normal").await;
+    let o = paused_by_tick(&st, t).await.id;
+    assert_eq!(
+        st.store.work_order(o).await.unwrap().unwrap().phase,
+        "examining"
+    );
+
+    // The pick was stored and the loser's worktree went, but the phase never moved on.
+    let seat = |state| MemberPatch {
+        state: Some(state),
+        ..Default::default()
+    };
+    st.store
+        .patch_member(o, 1, seat(MemberState::Discarded))
+        .await
+        .unwrap();
+    st.store
+        .patch_member(o, 2, seat(MemberState::Kept))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE work_orders SET kept_slot = 2 WHERE task_id = ?")
+        .bind(o)
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+    crate::formation::git::remove_member(&repo, &st.pipeline.worktrees, p, o, 1).await;
+
+    st.store.pool.close().await;
+    let st = restarted(&dir, worker(cut, true)).await;
+    lift(&st, o).await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = st.store.task(o).await.unwrap().unwrap();
+    assert_eq!(order.state, "done", "{}", order.outcome);
+    assert_eq!(calls(&st, o).await, (2, 1, 0), "no attempt is built again");
+    let states: Vec<MemberState> = st
+        .store
+        .members(o)
+        .await
+        .unwrap()
+        .iter()
+        .map(|m| m.state)
+        .collect();
+    assert_eq!(states, [MemberState::Discarded, MemberState::Kept]);
+    let branch = piece_branch(&st, t).await;
+    assert_eq!(sh(&repo, &["show", &format!("{branch}:tip.cr")]), "puts 2");
+    no_part_left(&st, &repo, p, t, o).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_examiner_or_a_debate_side_is_compared_for_a_repeat_unless_its_last_answer_was_lost_or_ran_wrong()
+ {
+    use super::compares_with;
+    for role in ["examiner", "debater"] {
+        for outcome in ["ok", "loop", "stalled"] {
+            assert!(!compares_with(role, outcome), "{role} after {outcome}");
+        }
+        for outcome in ["refusal", "partial", "repeated"] {
+            assert!(compares_with(role, outcome), "{role} after {outcome}");
+        }
+    }
+    for role in ["starling", "reviewer", "final_reviewer", "head"] {
+        for outcome in ["ok", "loop", "stalled", "refusal"] {
+            assert!(compares_with(role, outcome), "{role} after {outcome}");
+        }
+    }
+}
+
+/// What each debate turn was given: (side, turn, position, its message's own and other proposal blocks).
+type Turns = Arc<
+    Mutex<
+        Vec<(
+            i64,
+            crate::formation::prompt::Turn,
+            String,
+            Option<String>,
+            Option<String>,
+        )>,
+    >,
+>;
+
+/// A side's turn that says which it is, and keeps what it was given.
+fn argues(seen: &Turns, i: &DebateInput) -> Result<DebateOut, CallError> {
+    use crate::formation::prompt::{Turn, debate_message};
+    let p = open(debate_message(i).text()).unwrap();
+    seen.lock().unwrap().push((
+        i.side,
+        i.turn.clone(),
+        i.position.clone(),
+        p.block("own_proposal").map(str::to_owned),
+        p.block("other_proposal").map(str::to_owned),
+    ));
+    let argument = match i.turn {
+        Turn::Proposal => format!("Proposal of side {}", i.side),
+        Turn::Rebuttal { .. } => format!("Rebuttal of side {}", i.side),
+    };
+    Ok(DebateOut {
+        summary: argument.clone(),
+        argument,
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn a_debate_takes_two_turns_a_side_and_the_side_the_head_rules_for_builds_the_ruling() {
+    use crate::formation::prompt::Turn;
+    let turns = Turns::default();
+    let seen = turns.clone();
+    let rulings: Prompts = Prompts::default();
+    let given = rulings.clone();
+    let mut worker = Scripted::new(
+        Box::new(move |n, i| {
+            let p = open(starling_message(i).text()).unwrap();
+            given
+                .lock()
+                .unwrap()
+                .push(p.block("ruling").unwrap_or_default().to_owned());
+            writes_tip(n, i)
+        }),
+        Box::new(|_, _| approve()),
+    );
+    worker.debate = Box::new(move |_, i| argues(&seen, i));
+    worker.arbitrate = Box::new(|_, i| {
+        assert_eq!(i.positions, POSITIONS.map(str::to_owned));
+        assert_eq!(i.proposals, ["Proposal of side 1", "Proposal of side 2"]);
+        assert_eq!(i.rebuttals, ["Rebuttal of side 1", "Rebuttal of side 2"]);
+        assert!(!i.manual);
+        Ok(sided(2))
+    });
+    worker.rule = Box::new(|_, _| panic!("nothing reaches the round cap"));
+    one_order(&mut worker, debate_of);
+    let (st, repo, p, t, dir) = setup("debate-change", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "done", "{}", order.outcome);
+
+    // Two turns a side, never a third: the first blind, the second with the other side's proposal.
+    let mut taken = turns.lock().unwrap().clone();
+    taken.sort_by_key(|x| (x.0, matches!(x.1, Turn::Rebuttal { .. })));
+    assert_eq!(taken.len(), 4);
+    for (k, (side, turn, position, own, other)) in taken.iter().enumerate() {
+        let side_index = *side as usize - 1;
+        assert_eq!(*side, k as i64 / 2 + 1);
+        assert_eq!(position, POSITIONS[side_index]);
+        let other_side = 2 - side_index;
+        if k % 2 == 0 {
+            assert_eq!(*turn, Turn::Proposal);
+            assert_eq!((own, other), (&None, &None), "the first turn is blind");
+        } else {
+            let mine = format!("Proposal of side {side}");
+            let theirs = format!("Proposal of side {other_side}");
+            assert_eq!(
+                *turn,
+                Turn::Rebuttal {
+                    own: mine.clone(),
+                    other: theirs.clone()
+                }
+            );
+            assert_eq!(
+                (own.as_deref(), other.as_deref()),
+                (Some(mine.as_str()), Some(theirs.as_str()))
+            );
+        }
+    }
+    let members = st.store.members(order.id).await.unwrap();
+    let rounds: Vec<i64> = members.iter().map(|m| m.turns).collect();
+    assert_eq!(rounds, [2, 2]);
+    assert_eq!(members[1].rebuttal, "Rebuttal of side 2");
+    let debaters: Vec<Option<i64>> = member_runs(&st, order.id, "debater")
+        .await
+        .into_iter()
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(debaters, [Some(1), Some(1), Some(2), Some(2)]);
+
+    // The ruling and the dissent are stored and recorded as a decision Murmuria took.
+    let wo = st.store.work_order(order.id).await.unwrap().unwrap();
+    assert_eq!(
+        (wo.ruling.as_str(), wo.dissent.as_str(), wo.kept_slot),
+        (
+            "Build side 2's approach",
+            "The other side was simpler",
+            Some(2)
+        )
+    );
+    let d = ruling_of(&st, p, order.id).await;
+    assert_eq!(
+        (
+            d.state.as_str(),
+            d.decided_by.as_deref(),
+            d.asked_by.as_str()
+        ),
+        ("decided", Some("murmuria"), "head")
+    );
+    assert_eq!(d.title, "¿Qué enfoque seguir?");
+    let chosen = d.options.iter().find(|o| Some(o.id) == d.chosen).unwrap();
+    assert_eq!(chosen.effect, "accept_order");
+    assert!(
+        event_kinds(&st, order.id)
+            .await
+            .contains(&"debate_ruled".to_owned())
+    );
+
+    // Side 2 builds the ruling once, on its seat's model, through the solo flow: reviewed and committed.
+    assert_eq!(sent(&rulings), ["Build side 2's approach"]);
+    let id = |m: &str| crate::providers::run_identity(m).1;
+    assert_eq!(
+        member_runs(&st, order.id, "starling").await,
+        [(None, id(&members[1].model))]
+    );
+    assert_eq!(calls(&st, order.id).await, (1, 1, 1));
+    assert!(sh(&repo, &["log", "--all", "--format=%s"]).contains("Add the tip calculator"));
+    no_part_left(&st, &repo, p, t, order.id).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_debate_side_whose_call_breaks_is_called_again_and_still_takes_two_turns() {
+    let turns = Turns::default();
+    let seen = turns.clone();
+    let broke = Arc::new(AtomicUsize::new(0));
+    let b = broke.clone();
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    worker.debate = Box::new(move |_, i| {
+        if i.side == 2 && b.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(CallError::Failed("the side's call broke".into()));
+        }
+        argues(&seen, i)
+    });
+    one_order(&mut worker, debate_of);
+    let (st, _, _, t, dir) = setup("debate-retry", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(
+        broke.load(Ordering::SeqCst),
+        3,
+        "side 2 is called again once"
+    );
+    assert_eq!(member_runs(&st, order.id, "debater").await.len(), 5);
+    let members = st.store.members(order.id).await.unwrap();
+    let rounds: Vec<i64> = members.iter().map(|m| m.turns).collect();
+    assert_eq!(rounds, [2, 2], "never a third turn");
+    assert_eq!(turns.lock().unwrap().len(), 4);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_debate_side_that_argues_the_same_again_after_a_flagged_turn_is_not_taken_for_a_repeat() {
+    let turns = Turns::default();
+    let seen = turns.clone();
+    let calls_of_side_1 = Arc::new(AtomicUsize::new(0));
+    let n = calls_of_side_1.clone();
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    worker.debate = Box::new(move |_, i| {
+        let mut out = argues(&seen, i)?;
+        // Side 1's first proposal loops on its tools; called again, it argues the very same.
+        if i.side == 1 && n.fetch_add(1, Ordering::SeqCst) == 0 {
+            let read = claude::ToolCall {
+                name: "Read".into(),
+                input: json!({"file_path": "tip.cr"}),
+            };
+            out.reply.tools = vec![read.clone(), read.clone(), read];
+        }
+        Ok(out)
+    });
+    one_order(&mut worker, debate_of);
+    let (st, _, _, t, dir) = setup("debate-steady", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "done", "{}", order.outcome);
+    let outcomes: Vec<String> = sqlx::query_scalar(
+        "SELECT outcome FROM runs WHERE task_id = ? AND role = 'debater' ORDER BY id",
+    )
+    .bind(order.id)
+    .fetch_all(&st.store.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        outcomes.iter().filter(|o| *o == "loop").count(),
+        1,
+        "{outcomes:?}"
+    );
+    assert!(!outcomes.iter().any(|o| o == "repeated"), "{outcomes:?}");
+    let members = st.store.members(order.id).await.unwrap();
+    assert_eq!(members[0].delivery, "Proposal of side 1");
+    assert_eq!(members.iter().map(|m| m.turns).collect::<Vec<_>>(), [2, 2]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_debate_report_delivers_the_ruling_and_its_dissent() {
+    let mut worker = Scripted::new(
+        Box::new(|_, _| panic!("a debate's report builds nothing")),
+        Box::new(|_, _| panic!("a report is not reviewed")),
+    );
+    worker.report = Box::new(|_, _| panic!("the ruling is the delivery"));
+    one_order(&mut worker, debate_report);
+    let (st, _, _, t, dir) = setup("debate-report", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    let wo = st.store.work_order(order.id).await.unwrap().unwrap();
+    assert_eq!(
+        wo.delivery,
+        "Ruling\n\nBuild side 1's approach\n\nDissent\n\nThe other side was simpler"
+    );
+    assert_eq!(calls(&st, order.id).await, (0, 0, 1));
+    assert_eq!(member_runs(&st, order.id, "debater").await.len(), 4);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn in_manual_mode_a_debate_waits_for_the_owner_and_builds_the_ruling_they_accept() {
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    worker.arbitrate = Box::new(|_, i| {
+        assert!(i.manual);
+        Ok(sided(1))
+    });
+    one_order(&mut worker, debate_of);
+    let (st, repo, p, t, dir) = setup("debate-manual", worker, "normal").await;
+    st.store
+        .set_setting(Some(p), "project.mode", Some(&json!("manual")))
+        .await
+        .unwrap();
+    let waiting = settle(&st, t).await;
+    let order = first_order(&st, t).await;
+    assert_eq!((waiting.id, order.state.as_str()), (order.id, "blocked"));
+    let d = ruling_of(&st, p, order.id).await;
+    assert_eq!(order.blocked_by_decision, Some(d.id));
+    let d = published(&st, d.id).await;
+    assert!(
+        d.decided_by.is_none() && d.chosen.is_none(),
+        "it waits for the owner"
+    );
+    let effects: Vec<&str> = d.options.iter().map(|o| o.effect.as_str()).collect();
+    assert_eq!(effects, ["accept_order", "drop_order"]);
+    assert!(d.options[0].recommended);
+    assert_eq!(
+        calls(&st, order.id).await,
+        (0, 0, 1),
+        "nothing is built yet"
+    );
+
+    let chosen = st
+        .store
+        .choose(d.id, d.options[0].id, "owner")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ruling::owner_chose(&st, &chosen).await);
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = st.store.task(order.id).await.unwrap().unwrap();
+    assert_eq!(order.state, "done", "{}", order.outcome);
+    assert_eq!(
+        calls(&st, order.id).await,
+        (1, 1, 1),
+        "the debate is not argued or ruled again"
+    );
+    assert_eq!(member_runs(&st, order.id, "debater").await.len(), 4);
+    assert_eq!(
+        seat_runs(&st, order.id).await,
+        [None],
+        "built through the solo flow"
+    );
+    assert!(sh(&repo, &["log", "--all", "--format=%s"]).contains("Add the tip calculator"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn in_manual_mode_a_debate_the_owner_drops_builds_nothing() {
+    let mut worker = Scripted::new(
+        Box::new(|_, _| panic!("a dropped debate builds nothing")),
+        Box::new(|_, _| approve()),
+    );
+    one_order(&mut worker, debate_of);
+    let (st, _, p, t, dir) = setup("debate-manual-drop", worker, "normal").await;
+    st.store
+        .set_setting(Some(p), "project.mode", Some(&json!("manual")))
+        .await
+        .unwrap();
+    settle(&st, t).await;
+    let order = first_order(&st, t).await;
+    let d = published(&st, ruling_of(&st, p, order.id).await.id).await;
+    let chosen = st
+        .store
+        .choose(d.id, d.options[1].id, "owner")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ruling::owner_chose(&st, &chosen).await);
+    settle(&st, t).await;
+    let order = st.store.task(order.id).await.unwrap().unwrap();
+    assert_eq!(order.state, "cancelled", "{}", order.outcome);
+    assert_eq!(calls(&st, order.id).await, (0, 0, 1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_debate_cut_short_resumes_after_a_restart_at_the_turn_it_was_on() {
+    use crate::formation::prompt::Turn;
+    let secs = reset_in(2);
+    let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker = |cut: Arc<std::sync::atomic::AtomicBool>, turns: Turns| {
+        let mut w = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+        w.debate = Box::new(move |_, i| {
+            let rebuttal = matches!(i.turn, Turn::Rebuttal { .. });
+            if i.side == 2 && rebuttal && !cut.swap(true, Ordering::SeqCst) {
+                return Err(CallError::Limit(limit_text(secs)));
+            }
+            argues(&turns, i)
+        });
+        one_order(&mut w, debate_of);
+        w
+    };
+    let before = Turns::default();
+    let (st, repo, p, t, dir) = setup(
+        "debate-resume",
+        worker(cut.clone(), before.clone()),
+        "normal",
+    )
+    .await;
+    let o = paused_by_tick(&st, t).await.id;
+    let members = st.store.members(o).await.unwrap();
+    assert_eq!(
+        members[1].turns, 1,
+        "side 2 has its proposal and no rebuttal"
+    );
+    let proposals = before
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|x| x.1 == Turn::Proposal)
+        .count();
+    assert_eq!(proposals, 2);
+
+    // The core restarts: no proposal is written again, side 2 rebuts once, and the head rules once.
+    st.store.pool.close().await;
+    let after = Turns::default();
+    let st = restarted(&dir, worker(cut, after.clone())).await;
+    lift(&st, o).await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let again = after.lock().unwrap().clone();
+    assert!(again.iter().all(|x| x.1 != Turn::Proposal), "{again:?}");
+    assert_eq!(again.iter().filter(|x| x.0 == 2).count(), 1, "{again:?}");
+    let members = st.store.members(o).await.unwrap();
+    let rounds: Vec<i64> = members.iter().map(|m| m.turns).collect();
+    assert_eq!(rounds, [2, 2]);
+    assert_eq!(members[1].delivery, "Proposal of side 2");
+    assert_eq!(calls(&st, o).await, (1, 1, 1));
+    no_part_left(&st, &repo, p, t, o).await;
     let _ = std::fs::remove_dir_all(dir);
 }

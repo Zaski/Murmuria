@@ -22,6 +22,8 @@ describe("i18n", () => {
       "stage.ordered",
       "stage.reporting",
       "stage.final_review",
+      "stage.ruling",
+      "stage.dropped",
       "task.headPlan",
       "task.unreviewed",
       "lessons.title",

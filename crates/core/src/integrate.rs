@@ -396,7 +396,8 @@ pub async fn committed_summary<S: Store>(st: &AppState<S>, task: &Task) -> Strin
         .unwrap_or_else(|| task.title.clone())
 }
 
-async fn unmerged(cwd: &Path) -> Vec<String> {
+/// The files Git could not merge in `cwd`.
+pub(crate) async fn unmerged(cwd: &Path) -> Vec<String> {
     git(cwd, &["diff", "--name-only", "--diff-filter=U", "-z"])
         .await
         .unwrap_or_default()
@@ -779,11 +780,9 @@ async fn rebase<S: Store>(
             ),
         )
         .await;
-        let launch = Launch::new(p.id, task.id, "integrator", &cfg.model, &cfg.effort);
-        let input = ResolveInput {
-            task: task.clone(),
-            conflicts: files.clone(),
-            main_log: git(
+        let sides = Sides {
+            during: "the rebase of the task onto the base branch".into(),
+            theirs: git(
                 cwd,
                 &[
                     "log",
@@ -794,63 +793,25 @@ async fn rebase<S: Store>(
             )
             .await
             .unwrap_or_default(),
-            task_stat: git(cwd, &["show", "--stat", "--format=%s", "REBASE_HEAD"])
+            ours: git(cwd, &["show", "--stat", "--format=%s", "REBASE_HEAD"])
                 .await
                 .unwrap_or_default(),
-            rules: crate::work::owner_rules(&st.store, p.id).await,
-            lessons: st
-                .store
-                .lessons(
-                    p.id,
-                    Some(department(task)),
-                    true,
-                    pipeline::LESSONS_IN_PROMPT,
-                )
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .rev()
-                .map(|l| l.text)
-                .collect(),
-            cwd: cwd.to_path_buf(),
-            model: launch.model.clone(),
-            effort: launch.effort.clone(),
-            retry: retry.take(),
         };
-        match st.pipeline.worker.resolve(input).await {
-            Ok(out) => {
-                let note: String = out.summary.chars().take(300).collect();
-                pipeline::record(
-                    st,
-                    &launch,
-                    &out.reply,
-                    out.resolved,
-                    Ending {
-                        note,
-                        ..Default::default()
-                    },
-                )
-                .await;
-                if let Some(stop) = pipeline::halt(st, p.id, task.id).await {
-                    return Err(stop);
-                }
-                let marked = files_with_markers(cwd, &files);
-                if !out.resolved || !marked.is_empty() {
-                    let reason = if out.resolved {
-                        format!("conflict markers are still in {}", marked.join(", "))
-                    } else {
-                        format!(
-                            "the integrator could not resolve it: {}",
-                            first_lines(&out.summary, 3)
-                        )
-                    };
-                    retry = Some(detect::Retry {
-                        open: RETRY_UNRESOLVED,
-                        reason: reason.clone(),
-                    });
-                    failed = Some(reason);
-                    continue;
-                }
+        match resolve_once(
+            st,
+            p,
+            task,
+            cwd,
+            &cfg.model,
+            &cfg.effort,
+            &files,
+            sides,
+            &mut retry,
+        )
+        .await?
+        {
+            Some(reason) => failed = Some(reason),
+            None => {
                 let mut add = vec!["add", "-A", "--"];
                 add.extend(files.iter().map(String::as_str));
                 git(cwd, &add).await.map_err(conflict)?;
@@ -858,33 +819,113 @@ async fn rebase<S: Store>(
                     .await
                     .err();
             }
-            Err(CallError::Failed(why)) => {
-                let end = Ending {
-                    note: why.chars().take(300).collect(),
-                    ..Default::default()
-                };
-                pipeline::record(st, &launch, &crate::claude::Reply::default(), false, end).await;
-                if let Some(stop) = pipeline::halt(st, p.id, task.id).await {
-                    return Err(stop);
-                }
-                retry = Some(detect::Retry {
-                    open: RETRY_UNRESOLVED,
-                    reason: why.clone(),
-                });
-                failed = Some(why);
-            }
-            // A limit, a stall, a missing CLI: the usual ways a call stops a task.
-            Err(e) => {
-                return Err(
-                    pipeline::failure(st, &launch, None, pipeline::MAX_ROUNDS, e)
-                        .await
-                        .err()
-                        .unwrap_or_else(|| conflict("the integrator failed")),
-                );
-            }
         }
     }
     Ok(())
+}
+
+/// What the integrator is told of the two sides of a conflict.
+pub(crate) struct Sides {
+    /// What Git was doing: the rebase onto the base branch, or merging one part of a work order.
+    pub(crate) during: String,
+    /// What the other side changed, in short.
+    pub(crate) theirs: String,
+    /// What the side coming in changed, in short.
+    pub(crate) ours: String,
+}
+
+/// One call of the integrator on the files Git could not merge in `cwd`, with its run recorded. None when it
+/// resolved every file and left no marker; otherwise why not, with `retry` set for the next attempt. A limit, a stall
+/// or a missing CLI stop the task the usual way, and so does a stop that came meanwhile.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_once<S: Store>(
+    st: &AppState<S>,
+    p: &Project,
+    task: &Task,
+    cwd: &Path,
+    model: &str,
+    effort: &str,
+    files: &[String],
+    sides: Sides,
+    retry: &mut Option<detect::Retry>,
+) -> Result<Option<String>, Stop> {
+    let launch = Launch::new(p.id, task.id, "integrator", model, effort);
+    let input = ResolveInput {
+        task: task.clone(),
+        during: sides.during,
+        conflicts: files.to_vec(),
+        main_log: sides.theirs,
+        task_stat: sides.ours,
+        rules: crate::work::owner_rules(&st.store, p.id).await,
+        lessons: st
+            .store
+            .lessons(
+                p.id,
+                Some(department(task)),
+                true,
+                pipeline::LESSONS_IN_PROMPT,
+            )
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .rev()
+            .map(|l| l.text)
+            .collect(),
+        cwd: cwd.to_path_buf(),
+        model: launch.model.clone(),
+        effort: launch.effort.clone(),
+        retry: retry.take(),
+    };
+    let reason = match st.pipeline.worker.resolve(input).await {
+        Ok(out) => {
+            let note: String = out.summary.chars().take(300).collect();
+            let end = Ending {
+                note,
+                ..Default::default()
+            };
+            pipeline::record(st, &launch, &out.reply, out.resolved, end).await;
+            if let Some(stop) = pipeline::halt(st, p.id, task.id).await {
+                return Err(stop);
+            }
+            let marked = files_with_markers(cwd, files);
+            if out.resolved && marked.is_empty() {
+                return Ok(None);
+            }
+            if out.resolved {
+                format!("conflict markers are still in {}", marked.join(", "))
+            } else {
+                format!(
+                    "the integrator could not resolve it: {}",
+                    first_lines(&out.summary, 3)
+                )
+            }
+        }
+        Err(CallError::Failed(why)) => {
+            let end = Ending {
+                note: why.chars().take(300).collect(),
+                ..Default::default()
+            };
+            pipeline::record(st, &launch, &crate::claude::Reply::default(), false, end).await;
+            if let Some(stop) = pipeline::halt(st, p.id, task.id).await {
+                return Err(stop);
+            }
+            why
+        }
+        // A limit, a stall, a missing CLI: the usual ways a call stops a task.
+        Err(e) => {
+            return Err(
+                pipeline::failure(st, &launch, None, pipeline::MAX_ROUNDS, e)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| conflict("the integrator failed")),
+            );
+        }
+    };
+    *retry = Some(detect::Retry {
+        open: RETRY_UNRESOLVED,
+        reason: reason.clone(),
+    });
+    Ok(Some(reason))
 }
 
 /// The files that still hold the markers of a conflict.

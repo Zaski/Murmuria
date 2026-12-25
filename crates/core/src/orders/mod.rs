@@ -1,8 +1,9 @@
 //! Department heads and their work orders. Each piece Project direction files is one head's part of a request:
 //! when the pipeline picks a piece up, the head of its department reads its assignment, its department board and its
 //! own department's lessons, and writes work orders. The code checks every field ([`fit`]) and stores each order as
-//! a task of its own (its parent is the piece) plus its order fields ([`store`]). A starling then works each order,
-//! reading only that order ([`prompt`]); when the last one is finished, the piece is done.
+//! a task of its own (its parent is the piece) plus its order fields ([`store`]). Each order runs in a formation
+//! (solo, parallel, chorus, debate or relay) of one to four starlings, and each starling reads only that order and
+//! its own seat in it ([`prompt`]); when the last order is finished, the piece is done.
 //!
 //! A head organises; it never does the work. It runs read-only in the piece's worktree, on `head.model` and
 //! `head.effort`.
@@ -48,12 +49,14 @@ pub struct ReportOut {
     pub question: Option<NewDecision>,
     /// Ideas and follow-ups for the backlog: (kind, title, details).
     pub backlog: Vec<(String, String, String)>,
+    /// A relay leg's handoff to the next: what is done and what is left.
+    pub handoff: String,
     pub reply: Reply,
 }
 
 /// The owner's language for an order's title: the request's, else the panel's when it is Spanish or English, else
 /// English.
-fn owner_language(request: Option<String>, eff: &[Effective]) -> String {
+pub(crate) fn owner_language(request: Option<String>, eff: &[Effective]) -> String {
     if let Some(l) = request.filter(|l| !l.trim().is_empty()) {
         return l.trim().to_owned();
     }
@@ -101,15 +104,21 @@ async fn ask_head<S: Store>(
                 (o.answer, found)
             }
             Err(e) => {
-                input.retry =
-                    Some(failure(st, &launch, Some(&mut *round), pipeline::MAX_ROUNDS, e).await?);
+                // A head has no head to rule on it: out of rounds, its piece blocks.
+                let note = failure(st, &launch, Some(&mut *round), pipeline::MAX_ROUNDS, e)
+                    .await
+                    .map_err(Stop::uncapped)?;
+                input.retry = Some(note);
                 continue;
             }
         };
         if let Some(stop) = halt(st, project, piece).await {
             return Err(stop);
         }
-        match reroute(st, piece, "head", round, pipeline::MAX_ROUNDS, &found).await? {
+        let next = reroute(st, &launch, round, pipeline::MAX_ROUNDS, &found)
+            .await
+            .map_err(Stop::uncapped)?;
+        match next {
             Some(note) => input.retry = Some(note),
             None => return Ok(answer),
         }
@@ -155,15 +164,7 @@ async fn head_stage<S: Store>(
     let text = |k: &str, d: &str| setting(eff, k).as_str().unwrap_or(d).to_owned();
     let starling_model = text("starling.model", "sonnet");
     let starling_effort = text("starling.effort", "auto");
-    let outside_plan: Vec<String> = setting(eff, "models.outside_plan")
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|m| m.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    let models = fit::offered_models(&starling_model, &outside_plan);
+    let models = fit::offered_for(eff);
     let songs = fit::songs_of(&all);
     let specialties = fit::starling_specialties(&dept);
     let language = st.store.piece_language(piece.id).await.ok().flatten();
@@ -178,7 +179,7 @@ async fn head_stage<S: Store>(
         .await
         .unwrap_or_default()
         .into_iter()
-        .map(|(_, t)| t)
+        .map(|f| f.text)
         .collect();
     let manual = setting(eff, "project.mode").as_str() == Some("manual");
     let mut input = prompt::HeadInput {

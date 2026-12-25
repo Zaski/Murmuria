@@ -2,22 +2,26 @@
 //! the model registry, the order the code writes when the head gives none it can use, and the piece's plan text.
 //! The head proposes; this code decides what is kept, and says what it changed in the order's note.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::departments::{DepartmentView, SpecialtyView};
-use crate::pipeline::MAX_ROUNDS;
+use crate::pipeline::{MAX_ROUNDS, setting};
 use crate::providers::{self, Cost, Location};
+use crate::settings::Effective;
 use crate::work::{NewDecision, Task};
 
 /// How the starlings of an order work together.
 pub const FORMATIONS: &[&str] = &["solo", "parallel", "chorus", "debate", "relay"];
-/// The formations the pipeline runs today; a head is offered only these, and any other becomes solo.
-pub const RUNNABLE_FORMATIONS: &[&str] = &["solo"];
+/// The formations a head is offered; any other becomes solo.
+pub const RUNNABLE_FORMATIONS: &[&str] = FORMATIONS;
 /// What an order delivers: a change to the project, or a text other orders and heads build on.
 pub const DELIVERS: &[&str] = &["change", "report"];
 pub const SIZES: &[&str] = &["small", "normal", "large"];
 pub const MAX_ORDERS: usize = 12;
 pub const MAX_STARLINGS: i64 = 4;
+/// The turns each side of a debate takes: a blind proposal, then one rebuttal. Never a third (`order_members.turns`
+/// checks it too).
+pub const DEBATE_TURNS: i64 = 2;
 pub const MAX_SONGS: usize = 5;
 pub const MAX_FILES: usize = 30;
 pub const MAX_SETTLED: usize = 10;
@@ -29,6 +33,18 @@ const WHY_CHARS: usize = 1000;
 const FILE_CHARS: usize = 300;
 const SUMMARY_CHARS: usize = 1500;
 const LINE_CHARS: usize = 300;
+const PART_CHARS: usize = 4000;
+const POSITION_CHARS: usize = 1500;
+const LEG_CHARS: usize = 1500;
+
+/// One part of a parallel order as the head wrote it.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct PartAnswer {
+    pub title: String,
+    pub what: String,
+    pub files: Vec<String>,
+}
 
 /// One order as the head wrote it.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -52,6 +68,14 @@ pub struct OrderAnswer {
     pub size: String,
     /// The positions (1 is the first) of earlier orders of the same list whose delivery this one needs.
     pub after: Vec<i64>,
+    /// Parallel: one part per starling.
+    pub parts: Vec<PartAnswer>,
+    /// One model ref per starling; the first is `model`.
+    pub models: Vec<String>,
+    /// Debate: the two approaches its starlings argue.
+    pub positions: Vec<String>,
+    /// Relay: what each leg does, optional.
+    pub legs: Vec<String>,
 }
 
 /// The head's whole answer.
@@ -93,8 +117,27 @@ pub struct Order {
     pub size: String,
     /// Positions of earlier orders of the batch.
     pub after: Vec<i64>,
+    /// Parallel: one part per starling.
+    pub parts: Vec<Part>,
+    /// One model ref per starling; the first is `model`.
+    pub models: Vec<String>,
+    /// Debate: exactly two approaches.
+    pub positions: Vec<String>,
+    /// Relay: at most one text per leg.
+    pub legs: Vec<String>,
+    /// What the order is judged against: its done_when as it was written.
+    pub bar: String,
     /// What the code changed in the head's order, one sentence each, joined by «; ».
     pub note: String,
+}
+
+/// One checked part of a parallel order.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Part {
+    pub title: String,
+    pub what: String,
+    pub files: Vec<String>,
 }
 
 /// A model a head may give an order: from the registry (those with tools), or the configured starling model.
@@ -177,6 +220,23 @@ pub fn offered_models(starling_model: &str, outside_plan: &[String]) -> Vec<Offe
     out
 }
 
+/// The models on offer under the project's settings: `starling.model` and `models.outside_plan`.
+pub fn offered_for(eff: &[Effective]) -> Vec<Offered> {
+    let starling = setting(eff, "starling.model")
+        .as_str()
+        .unwrap_or("sonnet")
+        .to_owned();
+    let outside: Vec<String> = setting(eff, "models.outside_plan")
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    offered_models(&starling, &outside)
+}
+
 /// A song a starling may carry: its ref and its name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Song {
@@ -234,7 +294,7 @@ fn one_line(s: &str) -> String {
 }
 
 /// A project path a starling may be pointed at: relative, inside the project, not empty.
-fn clean_file(f: &str) -> Option<String> {
+pub(crate) fn clean_file(f: &str) -> Option<String> {
     let f = f.trim().replace('\\', "/");
     let drive = f.chars().nth(1) == Some(':');
     let climbs = f.split('/').any(|part| part == "..");
@@ -273,6 +333,244 @@ fn pick_model<'m>(
         return Some(m);
     }
     models.iter().filter(fits).max_by_key(|m| m.tier)
+}
+
+/// The models that may stand in for `main` in another seat: offered where the order runs, and refusing the same work
+/// it does (restricted or not). The nearest tier first, then the more capable, then registry order.
+fn same_kind_models<'m>(models: &'m [Offered], main: &Offered, location: &str) -> Vec<&'m Offered> {
+    let mut out: Vec<&Offered> = models
+        .iter()
+        .filter(|m| m.location_key() == location && m.restricted == main.restricted)
+        .collect();
+    out.sort_by_key(|m| (m.tier.abs_diff(main.tier), std::cmp::Reverse(m.tier)));
+    out
+}
+
+/// Project paths, cleaned: inside the project, without repeats, at most [`MAX_FILES`].
+fn clean_files(asked: &[String], note: &mut Vec<String>) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    for f in asked {
+        match clean_file(f) {
+            Some(f) if files.len() < MAX_FILES => {
+                if !files.contains(&f) {
+                    files.push(f);
+                }
+            }
+            Some(_) => {}
+            None if f.trim().is_empty() => {}
+            None => note.push(format!(
+                "file «{}» is not a path inside the project: dropped",
+                one_line(f)
+            )),
+        }
+    }
+    if asked.len() > MAX_FILES {
+        note.push(format!("more than {MAX_FILES} files: the rest dropped"));
+    }
+    files
+}
+
+/// The parts of a parallel order: those with something to do, at most one per starling, each clipped.
+fn clean_parts(asked: &[PartAnswer], note: &mut Vec<String>) -> Vec<Part> {
+    let mut parts: Vec<Part> = Vec::new();
+    for (i, p) in asked.iter().enumerate() {
+        let what = clip(&p.what, PART_CHARS);
+        if what.is_empty() {
+            note.push(format!("part {} says nothing to do: dropped", i + 1));
+            continue;
+        }
+        if parts.len() as i64 >= MAX_STARLINGS {
+            note.push(format!("more than {MAX_STARLINGS} parts: the rest dropped"));
+            break;
+        }
+        let mut title = clip(&one_line(&p.title), TITLE_CHARS);
+        if title.is_empty() {
+            title = clip(&one_line(&what), TITLE_CHARS);
+        }
+        let files = clean_files(&p.files, note);
+        parts.push(Part { title, what, files });
+    }
+    let mut shared: Vec<&str> = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        for f in &p.files {
+            if !shared.contains(&f.as_str()) && parts[i + 1..].iter().any(|q| q.files.contains(f)) {
+                shared.push(f);
+                note.push(format!("file {f} is in more than one part"));
+            }
+        }
+    }
+    parts
+}
+
+/// The shape of an order once its formation's needs are checked.
+struct Crew {
+    formation: String,
+    starlings: i64,
+    parts: Vec<Part>,
+    positions: Vec<String>,
+    legs: Vec<String>,
+}
+
+/// How many starlings the formation takes and what each needs. A parallel order without two usable parts, or a
+/// debate without exactly two positions, becomes solo.
+fn crew(o: &OrderAnswer, formation: &str, note: &mut Vec<String>) -> Crew {
+    let solo = || Crew {
+        formation: "solo".into(),
+        starlings: 1,
+        parts: Vec::new(),
+        positions: Vec::new(),
+        legs: Vec::new(),
+    };
+    let mut c = Crew {
+        formation: formation.to_owned(),
+        ..solo()
+    };
+    match formation {
+        "parallel" => {
+            let parts = clean_parts(&o.parts, note);
+            if parts.len() < 2 {
+                note.push(format!("parallel needs 2 to {MAX_STARLINGS} parts: solo"));
+                return solo();
+            }
+            c.starlings = parts.len() as i64;
+            c.parts = parts;
+        }
+        "debate" => {
+            let positions: Vec<String> = o
+                .positions
+                .iter()
+                .map(|p| clip(p, POSITION_CHARS))
+                .filter(|p| !p.is_empty())
+                .collect();
+            if positions.len() != 2 {
+                note.push("debate needs exactly 2 positions: solo".to_owned());
+                return solo();
+            }
+            c.starlings = 2;
+            c.positions = positions;
+        }
+        "chorus" | "relay" => {
+            c.starlings = o.starlings.clamp(2, MAX_STARLINGS);
+            if formation == "relay" {
+                let mut legs: Vec<String> = o.legs.iter().map(|l| clip(l, LEG_CHARS)).collect();
+                if legs.len() as i64 > c.starlings {
+                    note.push(format!(
+                        "{} legs for {} starlings: the rest dropped",
+                        legs.len(),
+                        c.starlings
+                    ));
+                    legs.truncate(c.starlings as usize);
+                }
+                while legs.last().is_some_and(String::is_empty) {
+                    legs.pop();
+                }
+                c.legs = legs;
+            }
+        }
+        _ => {}
+    }
+    if o.starlings != 0 && o.starlings != c.starlings {
+        note.push(format!(
+            "{} starlings do not fit {formation}: {}",
+            o.starlings, c.starlings
+        ));
+    }
+    c
+}
+
+/// One model per starling, the first the order's own. A model the head lists must run where the order runs and
+/// refuse the same work the order's model does, or it is replaced. A chorus fills its other seats with distinct
+/// models of the same kind while there are any; every other formation fills them with the order's model.
+fn crew_models(
+    o: &OrderAnswer,
+    c: &Crew,
+    main: &Offered,
+    models: &[Offered],
+    location: &str,
+    note: &mut Vec<String>,
+) -> Vec<String> {
+    let kind = if o.unrestricted { " unrestricted" } else { "" };
+    let chorus = c.formation == "chorus";
+    let mut out = vec![main.model_ref.clone()];
+    if let Some(first) = o.models.first().map(|m| m.trim())
+        && !first.is_empty()
+        && first != main.model_ref
+        && first != o.model.trim()
+    {
+        note.push(format!(
+            "the first model «{}» is not the order's: {}",
+            one_line(first),
+            main.model_ref
+        ));
+    }
+    if o.models.len() as i64 > c.starlings {
+        note.push(format!(
+            "{} models for {} starling{}: the rest dropped",
+            o.models.len(),
+            c.starlings,
+            if c.starlings == 1 { "" } else { "s" }
+        ));
+    }
+    let mut short = false;
+    for seat in 1..c.starlings as usize {
+        let wanted = o
+            .models
+            .get(seat)
+            .map(|m| m.trim())
+            .filter(|m| !m.is_empty());
+        let asked = wanted.and_then(|w| {
+            let m = pick_model(models, w, location, o.unrestricted)?;
+            if m.model_ref != w {
+                note.push(format!(
+                    "model «{}» does not fit a {location}{kind} order: {}",
+                    one_line(w),
+                    m.model_ref
+                ));
+            }
+            if m.restricted != main.restricted {
+                note.push(format!(
+                    "model {} does not refuse the same work as {}: replaced",
+                    m.model_ref, main.model_ref
+                ));
+                return None;
+            }
+            if chorus && out.contains(&m.model_ref) {
+                note.push(format!(
+                    "model {} is already in the chorus: replaced",
+                    m.model_ref
+                ));
+                return None;
+            }
+            Some(m.model_ref.clone())
+        });
+        let chosen = asked.unwrap_or_else(|| {
+            if !chorus {
+                return main.model_ref.clone();
+            }
+            match same_kind_models(models, main, location)
+                .into_iter()
+                .find(|m| !out.contains(&m.model_ref))
+            {
+                Some(m) => m.model_ref.clone(),
+                None => {
+                    short = true;
+                    main.model_ref.clone()
+                }
+            }
+        });
+        out.push(chosen);
+    }
+    if short {
+        let mut distinct = out.clone();
+        distinct.sort();
+        distinct.dedup();
+        note.push(format!(
+            "only {} distinct model{} on offer",
+            distinct.len(),
+            if distinct.len() == 1 { "" } else { "s" }
+        ));
+    }
+    out
 }
 
 /// Check the head's orders. Ok with the orders kept, each with a note of what was changed; Err with the reasons when
@@ -324,26 +622,25 @@ pub fn fit(a: &HeadAnswer, ctx: &FitContext) -> Result<Vec<Order>, Vec<String>> 
                 fallback
             }
         };
-        // The formation: only what runs today.
+        // The formation: only one that runs, with the starlings and the texts it needs.
         let asked = o.formation.trim().to_ascii_lowercase();
         let formation = if RUNNABLE_FORMATIONS.contains(&asked.as_str()) {
             asked
         } else {
             if !asked.is_empty() {
-                note.push(format!("formation {asked} does not run yet: solo"));
+                note.push(format!("formation {asked} is not one that runs: solo"));
             }
             "solo".to_owned()
         };
-        let starlings = match formation.as_str() {
-            "solo" => 1,
-            "debate" => 2,
-            _ => o.starlings.clamp(2, MAX_STARLINGS),
-        };
-        if o.starlings != 0 && o.starlings != starlings {
-            note.push(format!(
-                "{} starlings do not fit {formation}: {starlings}",
-                o.starlings
-            ));
+        let crew = crew(o, &formation, &mut note);
+        for (field, given, belongs) in [
+            ("parts", !o.parts.is_empty(), "parallel"),
+            ("positions", !o.positions.is_empty(), "debate"),
+            ("legs", !o.legs.is_empty(), "relay"),
+        ] {
+            if given && formation != belongs {
+                note.push(format!("{field} only fit {belongs}: dropped"));
+            }
         }
         let rounds = if o.rounds < 1 {
             MAX_ROUNDS
@@ -401,25 +698,8 @@ pub fn fit(a: &HeadAnswer, ctx: &FitContext) -> Result<Vec<Order>, Vec<String>> 
                 }
             }
         }
-        let mut files: Vec<String> = Vec::new();
-        for f in &o.files {
-            match clean_file(f) {
-                Some(f) if files.len() < MAX_FILES => {
-                    if !files.contains(&f) {
-                        files.push(f);
-                    }
-                }
-                Some(_) => {}
-                None if f.trim().is_empty() => {}
-                None => note.push(format!(
-                    "file «{}» is not a path inside the project: dropped",
-                    one_line(f)
-                )),
-            }
-        }
-        if o.files.len() > MAX_FILES {
-            note.push(format!("more than {MAX_FILES} files: the rest dropped"));
-        }
+        let models = crew_models(o, &crew, model, ctx.models, &location, &mut note);
+        let files = clean_files(&o.files, &mut note);
         let asked = o.delivers.trim().to_ascii_lowercase();
         let delivers = if DELIVERS.contains(&asked.as_str()) {
             asked
@@ -447,12 +727,13 @@ pub fn fit(a: &HeadAnswer, ctx: &FitContext) -> Result<Vec<Order>, Vec<String>> 
             }
         }
         from.push((theirs, position));
+        let done_when = clip(&o.done_when, DONE_CHARS);
         kept.push(Order {
             position,
             title,
             specialty,
-            starlings,
-            formation,
+            starlings: crew.starlings,
+            formation: crew.formation,
             rounds,
             model: model.model_ref.clone(),
             effort,
@@ -460,12 +741,17 @@ pub fn fit(a: &HeadAnswer, ctx: &FitContext) -> Result<Vec<Order>, Vec<String>> 
             unrestricted: o.unrestricted,
             songs,
             what,
-            done_when: clip(&o.done_when, DONE_CHARS),
+            bar: done_when.clone(),
+            done_when,
             files,
             why: clip(&o.why, WHY_CHARS),
             delivers,
             size,
             after,
+            parts: crew.parts,
+            models,
+            positions: crew.positions,
+            legs: crew.legs,
             note: note.join("; "),
         });
     }
@@ -499,6 +785,8 @@ pub fn fallback_order(piece: &Task, ctx: &FitContext) -> Order {
         "auto"
     };
     let what = own_objective(piece);
+    let model = if model.is_empty() { "sonnet" } else { model }.to_owned();
+    let done_when = clip(&piece.done_when, DONE_CHARS);
     Order {
         position: 1,
         title: clip(&one_line(&piece.title), TITLE_CHARS),
@@ -506,7 +794,8 @@ pub fn fallback_order(piece: &Task, ctx: &FitContext) -> Order {
         starlings: 1,
         formation: "solo".into(),
         rounds: MAX_ROUNDS,
-        model: if model.is_empty() { "sonnet" } else { model }.to_owned(),
+        models: vec![model.clone()],
+        model,
         effort: effort.to_owned(),
         location: location.to_owned(),
         unrestricted: false,
@@ -515,7 +804,8 @@ pub fn fallback_order(piece: &Task, ctx: &FitContext) -> Order {
             if what.is_empty() { &piece.title } else { what },
             WHAT_CHARS,
         ),
-        done_when: clip(&piece.done_when, DONE_CHARS),
+        bar: done_when.clone(),
+        done_when,
         files: Vec::new(),
         why: String::new(),
         delivers: "change".into(),
@@ -525,6 +815,9 @@ pub fn fallback_order(piece: &Task, ctx: &FitContext) -> Order {
             "normal".into()
         },
         after: Vec::new(),
+        parts: Vec::new(),
+        positions: Vec::new(),
+        legs: Vec::new(),
         note: "the head gave no usable work order: Murmuria wrote one for the whole piece".into(),
     }
 }
@@ -576,8 +869,18 @@ pub fn render_plan(piece_id: i64, summary: &str, settled: &[String], orders: &[O
                     .join(" ")
             )
         };
+        let parts = if o.parts.is_empty() {
+            String::new()
+        } else {
+            format!(", parts {}", o.parts.len())
+        };
+        let models = if o.models.iter().any(|m| *m != o.model) {
+            format!(", models {}", o.models.join(" "))
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "- {} {} ({}, {}, {}/{}, {}{after}): {}\n",
+            "- {} {} ({}, {}, {}/{}, {}{parts}{models}{after}): {}\n",
             code(piece_id, o.position),
             o.specialty,
             o.delivers,
@@ -798,21 +1101,381 @@ mod tests {
     }
 
     #[test]
-    fn a_formation_that_does_not_run_yet_becomes_solo_with_one_starling() {
-        for f in ["chorus", "parallel", "debate", "relay", "swarm"] {
-            let mut a = order("x");
-            a.formation = f.into();
-            a.starlings = 3;
-            let o = one(a);
-            assert_eq!((o.formation.as_str(), o.starlings), ("solo", 1), "{f}");
-            assert!(o.note.contains(&format!("formation {f}")), "{}", o.note);
-        }
+    fn a_formation_that_does_not_run_becomes_solo_with_one_starling() {
+        assert_eq!(RUNNABLE_FORMATIONS, FORMATIONS);
+        let mut a = order("x");
+        a.formation = "swarm".into();
+        a.starlings = 3;
+        let o = one(a);
+        assert_eq!((o.formation.as_str(), o.starlings), ("solo", 1));
+        assert!(o.note.contains("formation swarm"), "{}", o.note);
+        assert_eq!(o.models, ["sonnet"]);
         let mut a = order("x");
         a.formation = "SOLO".into();
         a.starlings = 4;
         let o = one(a);
         assert_eq!((o.formation.as_str(), o.starlings), ("solo", 1));
         assert!(o.note.contains("4 starlings"));
+    }
+
+    fn formed(formation: &str, starlings: i64) -> OrderAnswer {
+        OrderAnswer {
+            formation: formation.into(),
+            starlings,
+            ..order("x")
+        }
+    }
+
+    fn part(title: &str, what: &str, files: &[&str]) -> PartAnswer {
+        PartAnswer {
+            title: title.into(),
+            what: what.into(),
+            files: files.iter().map(|f| f.to_string()).collect(),
+        }
+    }
+
+    fn positions() -> Vec<String> {
+        vec!["Use a table".into(), "Use a tree".into()]
+    }
+
+    #[test]
+    fn each_formation_clamps_its_starlings_and_notes_it() {
+        // (formation, asked, kept)
+        for (f, asked, kept) in [
+            ("solo", 3, 1),
+            ("chorus", 1, 2),
+            ("chorus", 9, 4),
+            ("chorus", 3, 3),
+            ("relay", 1, 2),
+            ("relay", 7, 4),
+            ("relay", 2, 2),
+            ("debate", 3, 2),
+            ("debate", 2, 2),
+        ] {
+            let mut a = formed(f, asked);
+            if f == "debate" {
+                a.positions = positions();
+            }
+            let o = one(a);
+            assert_eq!(
+                (o.formation.as_str(), o.starlings),
+                (f, kept),
+                "{f} {asked}"
+            );
+            assert_eq!(o.models.len() as i64, kept, "one model per starling");
+            assert_eq!(
+                o.note
+                    .contains(&format!("{asked} starlings do not fit {f}: {kept}")),
+                asked != kept,
+                "{f} {asked}: {}",
+                o.note
+            );
+        }
+        // No count given: the least the formation takes, without a note.
+        for f in ["chorus", "relay"] {
+            let o = one(formed(f, 0));
+            assert_eq!(o.starlings, 2, "{f}");
+            assert!(!o.note.contains("starlings"), "{}", o.note);
+        }
+    }
+
+    #[test]
+    fn a_parallel_order_has_one_cleaned_part_per_starling() {
+        let mut a = formed("parallel", 2);
+        a.parts = vec![
+            part("Parser", "Write the parser", &["src/parse.rs", "../out.rs"]),
+            part("", "Write the printer", &["src\\print.rs"]),
+            part("Tests", "Write the tests", &[]),
+        ];
+        let o = one(a);
+        assert_eq!((o.formation.as_str(), o.starlings), ("parallel", 3));
+        assert_eq!(o.parts.len(), 3);
+        assert_eq!(o.parts[0].files, ["src/parse.rs"]);
+        assert_eq!(o.parts[1].files, ["src/print.rs"]);
+        assert_eq!(
+            o.parts[1].title, "Write the printer",
+            "a part without a title"
+        );
+        assert!(
+            o.note
+                .contains("«../out.rs» is not a path inside the project")
+        );
+        assert!(
+            o.note.contains("2 starlings do not fit parallel: 3"),
+            "{}",
+            o.note
+        );
+        assert_eq!(o.models, ["sonnet", "sonnet", "sonnet"]);
+
+        // Past four parts the rest go; a part with nothing to do goes too.
+        let mut a = formed("parallel", 4);
+        a.parts = (1..=5)
+            .map(|i| part(&format!("P{i}"), "Do it", &[]))
+            .collect();
+        a.parts.insert(1, part("Empty", " ", &[]));
+        let o = one(a);
+        assert_eq!(o.starlings, 4);
+        assert_eq!(
+            o.parts.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(),
+            ["P1", "P2", "P3", "P4"]
+        );
+        assert!(o.note.contains("part 2 says nothing to do"), "{}", o.note);
+        assert!(o.note.contains("more than 4 parts"), "{}", o.note);
+
+        // Files shared between parts are only noted.
+        let mut a = formed("parallel", 2);
+        a.parts = vec![
+            part("A", "Do A", &["src/lib.rs", "a.rs"]),
+            part("B", "Do B", &["src/lib.rs"]),
+        ];
+        let o = one(a);
+        assert_eq!(o.parts[1].files, ["src/lib.rs"]);
+        assert_eq!(
+            o.note
+                .matches("file src/lib.rs is in more than one part")
+                .count(),
+            1
+        );
+
+        // Long texts are clipped.
+        let mut a = formed("parallel", 2);
+        a.parts = vec![
+            part(&"t".repeat(500), &"w".repeat(9000), &[]),
+            part("B", "Do B", &[]),
+        ];
+        let o = one(a);
+        assert_eq!(o.parts[0].title.chars().count(), TITLE_CHARS);
+        assert_eq!(o.parts[0].what.chars().count(), PART_CHARS);
+    }
+
+    #[test]
+    fn a_parallel_order_without_two_parts_becomes_solo() {
+        for parts in [
+            vec![],
+            vec![part("Only", "Do it all", &[])],
+            vec![part("A", "Do A", &[]), part("B", "", &[])],
+        ] {
+            let mut a = formed("parallel", 2);
+            a.parts = parts;
+            let o = one(a);
+            assert_eq!((o.formation.as_str(), o.starlings), ("solo", 1));
+            assert!(o.parts.is_empty());
+            assert_eq!(o.models, ["sonnet"]);
+            assert!(
+                o.note.contains("parallel needs 2 to 4 parts: solo"),
+                "{}",
+                o.note
+            );
+            assert!(!o.note.contains("starlings do not fit"), "{}", o.note);
+        }
+    }
+
+    #[test]
+    fn a_debate_needs_exactly_two_positions() {
+        let mut a = formed("debate", 2);
+        a.positions = vec!["p".repeat(2000), "Use a tree".into()];
+        let o = one(a);
+        assert_eq!((o.formation.as_str(), o.starlings), ("debate", 2));
+        assert_eq!(o.positions[0].chars().count(), POSITION_CHARS);
+        assert_eq!(o.positions[1], "Use a tree");
+        for positions in [
+            vec!["Use a table".to_owned()],
+            vec!["Use a table".to_owned(), "  ".to_owned()],
+            vec!["A".to_owned(), "B".to_owned(), "C".to_owned()],
+            vec![],
+        ] {
+            let mut a = formed("debate", 2);
+            a.positions = positions.clone();
+            let o = one(a);
+            assert_eq!(
+                (o.formation.as_str(), o.starlings),
+                ("solo", 1),
+                "{positions:?}"
+            );
+            assert!(o.positions.is_empty());
+            assert!(
+                o.note.contains("debate needs exactly 2 positions: solo"),
+                "{}",
+                o.note
+            );
+        }
+    }
+
+    #[test]
+    fn a_relay_keeps_at_most_one_clipped_leg_per_starling() {
+        let mut a = formed("relay", 2);
+        a.legs = vec!["l".repeat(2000), "Second".into(), "Third".into()];
+        let o = one(a);
+        assert_eq!(o.legs.len(), 2);
+        assert_eq!(o.legs[0].chars().count(), LEG_CHARS);
+        assert!(o.note.contains("3 legs for 2 starlings"), "{}", o.note);
+        // Fewer legs than starlings, or none, is fine; trailing empty ones go.
+        let mut a = formed("relay", 3);
+        a.legs = vec!["".into(), "Second".into(), " ".into()];
+        let o = one(a);
+        assert_eq!(
+            (o.starlings, o.legs.clone()),
+            (3, vec![String::new(), "Second".into()])
+        );
+        let o = one(formed("relay", 3));
+        assert!(o.legs.is_empty() && o.note.is_empty(), "{}", o.note);
+    }
+
+    #[test]
+    fn what_a_formation_does_not_use_is_dropped_with_a_note() {
+        let mut a = formed("solo", 1);
+        a.parts = vec![part("A", "Do A", &[])];
+        a.positions = positions();
+        a.legs = vec!["First".into()];
+        a.models = vec!["sonnet".into(), "opus".into()];
+        let o = one(a);
+        assert!(o.parts.is_empty() && o.positions.is_empty() && o.legs.is_empty());
+        assert_eq!(o.models, ["sonnet"]);
+        for field in [
+            "parts only fit parallel",
+            "positions only fit debate",
+            "legs only fit relay",
+        ] {
+            assert!(o.note.contains(field), "{field}: {}", o.note);
+        }
+        assert!(o.note.contains("2 models for 1 starling"), "{}", o.note);
+    }
+
+    #[test]
+    fn a_chorus_on_one_model_gets_distinct_models_of_the_same_kind() {
+        // Sonnet: the nearest tiers first, the more capable on a tie.
+        let o = one(formed("chorus", 3));
+        assert_eq!(o.models, ["sonnet", "opus", "haiku"]);
+        assert!(o.note.is_empty(), "{}", o.note);
+        // Never a model outside the plan, even for the most capable seat.
+        let mut a = formed("chorus", 4);
+        a.model = "opus".into();
+        let o = one(a);
+        assert_eq!(o.models, ["opus", "sonnet", "haiku", "opus"]);
+        assert!(!o.models.iter().any(|m| m == "fable"));
+        assert!(
+            o.note.contains("only 3 distinct models on offer"),
+            "{}",
+            o.note
+        );
+        // A local chorus stays local, and an unrestricted one unrestricted: with one such model, it repeats.
+        let mut a = formed("chorus", 3);
+        a.location = "local".into();
+        a.unrestricted = true;
+        a.model = "ollama:huihui_ai/qwen3.8-abliterated:27b".into();
+        let o = one(a);
+        assert_eq!(o.models, [o.model.as_str(); 3]);
+        assert!(
+            o.note.contains("only 1 distinct model on offer"),
+            "{}",
+            o.note
+        );
+        let mut a = formed("chorus", 2);
+        a.location = "local".into();
+        a.model = "ollama:qwen3.8:27b".into();
+        let o = one(a);
+        assert_eq!(o.models, ["ollama:qwen3.8:27b", "ollama:qwen3.8:27b"]);
+    }
+
+    #[test]
+    fn the_models_a_head_lists_are_kept_when_they_fit_and_replaced_when_not() {
+        // Two valid distinct models are kept as they are.
+        let mut a = formed("chorus", 2);
+        a.models = vec!["sonnet".into(), "haiku".into()];
+        let o = one(a);
+        assert_eq!(o.models, ["sonnet", "haiku"]);
+        assert!(o.note.is_empty(), "{}", o.note);
+        // A repeat in a chorus is replaced by a distinct one.
+        let mut a = formed("chorus", 3);
+        a.models = vec!["sonnet".into(), "sonnet".into(), "haiku".into()];
+        let o = one(a);
+        assert_eq!(o.models, ["sonnet", "opus", "haiku"]);
+        assert!(
+            o.note.contains("sonnet is already in the chorus"),
+            "{}",
+            o.note
+        );
+        // A remote model in a local order runs where the order does.
+        let mut a = formed("relay", 2);
+        a.location = "local".into();
+        a.model = "ollama:qwen3.8:27b".into();
+        a.models = vec!["ollama:qwen3.8:27b".into(), "opus".into()];
+        let o = one(a);
+        assert_eq!(o.models, ["ollama:qwen3.8:27b", "ollama:qwen3.8:27b"]);
+        assert!(
+            o.note.contains("model «opus» does not fit a local order"),
+            "{}",
+            o.note
+        );
+        // A model that refuses different work from the order's is replaced.
+        let mut a = formed("chorus", 2);
+        a.location = "local".into();
+        a.model = "ollama:qwen3.8:27b".into();
+        a.models = vec![
+            "ollama:qwen3.8:27b".into(),
+            "ollama:huihui_ai/qwen3.8-abliterated:27b".into(),
+        ];
+        let o = one(a);
+        assert_eq!(o.models, ["ollama:qwen3.8:27b", "ollama:qwen3.8:27b"]);
+        assert!(
+            o.note.contains("does not refuse the same work"),
+            "{}",
+            o.note
+        );
+        // Other formations may give each starling its own model; one not given is the order's.
+        let mut a = formed("parallel", 3);
+        a.parts = vec![
+            part("A", "a", &[]),
+            part("B", "b", &[]),
+            part("C", "c", &[]),
+        ];
+        a.models = vec!["sonnet".into(), "haiku".into()];
+        let o = one(a);
+        assert_eq!(o.models, ["sonnet", "haiku", "sonnet"]);
+        // The first is always the order's own model.
+        let mut a = formed("relay", 2);
+        a.models = vec!["haiku".into(), "opus".into()];
+        let o = one(a);
+        assert_eq!(o.models, ["sonnet", "opus"]);
+        assert!(
+            o.note
+                .contains("the first model «haiku» is not the order's"),
+            "{}",
+            o.note
+        );
+    }
+
+    #[test]
+    fn the_bar_is_the_done_when_as_written() {
+        let mut a = order("x");
+        a.done_when = format!("  {}  ", "d".repeat(3000));
+        let o = one(a);
+        assert_eq!(o.bar, o.done_when);
+        assert_eq!(o.bar.chars().count(), DONE_CHARS);
+    }
+
+    #[test]
+    fn the_offered_models_follow_the_settings() {
+        let refs = |key: &str, value: serde_json::Value| {
+            let eff = crate::settings::effective(&[(key.to_owned(), value)], &[]);
+            offered_for(&eff)
+                .into_iter()
+                .map(|o| o.model_ref)
+                .collect::<Vec<_>>()
+        };
+        let has = |list: Vec<String>, m: &str| list.iter().any(|x| x == m);
+        assert!(!has(
+            refs("models.outside_plan", serde_json::json!(["fable"])),
+            "fable"
+        ));
+        assert!(has(
+            refs("models.outside_plan", serde_json::json!([])),
+            "fable"
+        ));
+        assert!(has(
+            refs("starling.model", serde_json::json!("claude-opus-5-5")),
+            "claude-opus-5-5"
+        ));
     }
 
     #[test]
@@ -1054,6 +1717,8 @@ mod tests {
             (o.formation.as_str(), o.rounds, o.size.as_str()),
             ("solo", 3, "large")
         );
+        assert_eq!(o.models, ["ollama:qwen3.8:27b"]);
+        assert_eq!(o.bar, "it shows");
         assert!(!o.note.is_empty());
     }
 
@@ -1075,6 +1740,19 @@ mod tests {
             "- W-12.2 implementation (change, solo, sonnet/medium, remote, after W-12.1): Build"
         ));
         assert_eq!(code(3, 2), "W-3.2");
+
+        let mut split = formed("parallel", 2);
+        split.parts = vec![part("A", "a", &[]), part("B", "b", &[])];
+        let got = run(vec![split, formed("chorus", 2)], "sonnet").unwrap();
+        let text = render_plan(12, "", &[], &got);
+        assert!(
+            text.contains("(change, parallel, sonnet/medium, remote, parts 2): Do it"),
+            "{text}"
+        );
+        assert!(
+            text.contains("(change, chorus, sonnet/medium, remote, models sonnet opus): Do it"),
+            "{text}"
+        );
     }
 
     #[test]

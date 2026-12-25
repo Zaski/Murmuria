@@ -12,6 +12,7 @@ pub mod detect;
 pub mod direction;
 pub mod drafts;
 pub mod envelope;
+pub mod formation;
 pub mod health;
 pub mod instance;
 pub mod integrate;

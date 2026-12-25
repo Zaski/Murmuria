@@ -6,7 +6,7 @@ use std::future::Future;
 
 use serde::Serialize;
 
-use super::fit::{self, Order};
+use super::fit::{self, Order, Part};
 use crate::db::{Sqlite, now_ms};
 use crate::work::Task;
 
@@ -41,6 +41,31 @@ pub struct WorkOrderView {
     pub note: String,
     /// The name of the head who wrote it.
     pub head: String,
+    /// What the order is judged against: its done_when as it was written.
+    pub bar: String,
+    pub parts: Vec<Part>,
+    /// One model per starling; the first is `model`.
+    pub models: Vec<String>,
+    pub positions: Vec<String>,
+    pub legs: Vec<String>,
+    /// Where the order stands in its formation; empty before it starts.
+    pub phase: String,
+    pub start_sha: String,
+    pub ruling: String,
+    pub dissent: String,
+    pub kept_slot: Option<i64>,
+    /// accept or drop at the round cap, empty until then.
+    pub verdict: String,
+    pub verdict_note: String,
+}
+
+/// A JSON list column; one the code cannot read is empty.
+fn list<T: serde::de::DeserializeOwned>(json: &str) -> Vec<T> {
+    serde_json::from_str(json).unwrap_or_default()
+}
+
+fn to_list<T: Serialize>(items: &[T]) -> String {
+    serde_json::to_string(items).unwrap_or_else(|_| "[]".into())
 }
 
 #[derive(sqlx::FromRow)]
@@ -64,6 +89,18 @@ struct Row {
     delivery: String,
     note: String,
     head: String,
+    bar: String,
+    parts: String,
+    models: String,
+    positions: String,
+    legs: String,
+    phase: String,
+    start_sha: String,
+    ruling: String,
+    dissent: String,
+    kept_slot: Option<i64>,
+    verdict: String,
+    verdict_note: String,
 }
 
 impl From<Row> for WorkOrderView {
@@ -95,6 +132,18 @@ impl From<Row> for WorkOrderView {
             delivery: r.delivery,
             note: r.note,
             head: r.head,
+            bar: r.bar,
+            parts: list(&r.parts),
+            models: list(&r.models),
+            positions: list(&r.positions),
+            legs: list(&r.legs),
+            phase: r.phase,
+            start_sha: r.start_sha,
+            ruling: r.ruling,
+            dissent: r.dissent,
+            kept_slot: r.kept_slot,
+            verdict: r.verdict,
+            verdict_note: r.verdict_note,
         }
     }
 }
@@ -105,7 +154,9 @@ macro_rules! select_order {
         "SELECT w.task_id, w.piece_id, w.batch, w.position, w.specialty, w.starlings, w.formation,
        w.rounds, w.model, w.effort, w.location, w.unrestricted, w.songs, w.files, w.why, w.delivers, w.delivery,
        w.note, coalesce((SELECT d.head FROM departments d WHERE d.key = t.department
-                          AND (d.project_id IS NULL OR d.project_id = t.project_id) LIMIT 1), '') AS head
+                          AND (d.project_id IS NULL OR d.project_id = t.project_id) LIMIT 1), '') AS head,
+       w.bar, w.parts, w.models, w.positions, w.legs, w.phase, w.start_sha, w.ruling, w.dissent, w.kept_slot,
+       w.verdict, w.verdict_note
      FROM work_orders w JOIN tasks t ON t.id = w.task_id"
     };
 }
@@ -251,8 +302,8 @@ impl OrderStore for Sqlite {
             sqlx::query(
                 "INSERT INTO work_orders(task_id, piece_id, batch, position, specialty, starlings, formation, rounds,
                                          model, effort, location, unrestricted, songs, files, why, delivers, note,
-                                         created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                         created_at, bar, parts, models, positions, legs)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(id)
             .bind(piece.id)
@@ -272,6 +323,11 @@ impl OrderStore for Sqlite {
             .bind(&o.delivers)
             .bind(&o.note)
             .bind(now)
+            .bind(&o.bar)
+            .bind(to_list(&o.parts))
+            .bind(to_list(&o.models))
+            .bind(to_list(&o.positions))
+            .bind(to_list(&o.legs))
             .execute(&mut *tx)
             .await?;
             ids.push(id);

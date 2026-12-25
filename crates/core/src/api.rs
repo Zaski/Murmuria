@@ -47,6 +47,7 @@ pub trait Store:
     + DirectionStore
     + DraftStore
     + crate::orders::OrderStore
+    + crate::formation::FormationStore
 {
 }
 impl<
@@ -60,7 +61,8 @@ impl<
         + RequestStore
         + DirectionStore
         + DraftStore
-        + crate::orders::OrderStore,
+        + crate::orders::OrderStore
+        + crate::formation::FormationStore,
 > Store for T
 {
 }
@@ -615,11 +617,11 @@ async fn requeued<S: Store>(st: &AppState<S>, done: Reopened) -> Result<Json<Tas
     };
     // A process left over from an earlier attempt stops now (as when the state is set by hand), and so do the
     // starlings of a piece's work orders, which retrying the piece cancelled.
-    crate::claude::kill_one(&st.pipeline.procs, task.id);
+    crate::claude::kill_task(&st.pipeline.procs, task.id);
     if task.parent_id.is_none() {
         for t in st.store.tasks(task.project_id).await.unwrap_or_default() {
             if t.parent_id == Some(task.id) {
-                crate::claude::kill_one(&st.pipeline.procs, t.id);
+                crate::claude::kill_task(&st.pipeline.procs, t.id);
             }
         }
     }
@@ -1432,7 +1434,7 @@ async fn update_task<S: Store>(
         }
     };
     // If an agent is on it, it stops now; the pipeline sees the new state and leaves it as it is.
-    crate::claude::kill_one(&st.pipeline.procs, id);
+    crate::claude::kill_task(&st.pipeline.procs, id);
     match t.parent_id {
         // A piece: its open work orders follow it, and the starlings on them stop too.
         None => {
@@ -1441,7 +1443,7 @@ async fn update_task<S: Store>(
                 other => other,
             };
             for working in st.store.cascade(t.id, follow).await.map_err(database)? {
-                crate::claude::kill_one(&st.pipeline.procs, working);
+                crate::claude::kill_task(&st.pipeline.procs, working);
             }
             if t.state == "cancelled" || t.state == "done" {
                 direction::after_task(&st, t.id).await;
@@ -1499,7 +1501,7 @@ async fn delete_task<S: Store>(
         return Err(task_running());
     }
     let dependents = st.store.dependents(id).await.map_err(database)?;
-    crate::claude::kill_one(&st.pipeline.procs, id);
+    crate::claude::kill_task(&st.pipeline.procs, id);
     // The condition is checked again in the same statement that deletes, so a claim in between cannot slip through.
     let Some(gone) = st.store.delete_task(id).await.map_err(database)? else {
         return Err(match st.store.task(id).await.map_err(database)? {
@@ -1773,10 +1775,10 @@ async fn task_findings<S: Store>(
     State(st): State<AppState<S>>,
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, Failure> {
-    let rows: Vec<(String, String)> = st.store.open_findings(id).await.map_err(database)?;
+    let rows = st.store.open_findings(id).await.map_err(database)?;
     Ok(Json(json!(
         rows.into_iter()
-            .map(|(s, t)| json!({"severity": s, "text": t}))
+            .map(|f| json!({"severity": f.severity, "text": f.text, "proof": f.proof}))
             .collect::<Vec<_>>()
     )))
 }
@@ -2150,6 +2152,8 @@ async fn choose<S: Store>(
         .await
         .map_err(database)?
         .ok_or_else(not_found)?;
+    // A ruling's order takes the verdict before anything could release it with the answer as words.
+    let ruled = crate::formation::ruling::owner_chose(&st, &d).await;
     let released = st
         .store
         .release_blocked(d.id, &decided_text(&d))
@@ -2157,6 +2161,9 @@ async fn choose<S: Store>(
         .map_err(database)?;
     if d.kind == crate::work::PARITY {
         // Gathered for the recovery plan: nobody is called for each answer.
+    } else if ruled {
+        // A head's ruling on a work order at its round cap: the order applies the owner's verdict; Trina is not
+        // called.
     } else if direction::owner_chose(&st, &d).await {
         // Project direction's own: it goes ahead, stops or plans again; Trina is not called.
     } else if crate::integrate::owner_chose(&st, &d).await {
@@ -2829,6 +2836,7 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    use crate::formation::brakes::NewFinding;
     use crate::lead::{LeadFuture, LeadOutput};
     use crate::work::{NewBacklog, NewTask};
 
@@ -4693,7 +4701,7 @@ mod tests {
         let (db, dir) = store("api-reject").await;
         let app = router(AppState::new(db.clone(), Arc::new(Silent)));
         let t = task_at(&db, &app, "done", 1).await;
-        db.add_findings(t.id, 1, &[("minor".into(), "old note".into())])
+        db.add_findings(t.id, 1, &[NewFinding::plain("minor", "old note")])
             .await
             .unwrap();
         db.close_findings(t.id, "fixed").await.unwrap();
@@ -4726,8 +4734,15 @@ mod tests {
             ),
             (&json!("todo"), &json!("queued"), &json!(2), &json!(""))
         );
+        let open: Vec<(String, String)> = db
+            .open_findings(t.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.severity, f.text))
+            .collect();
         assert_eq!(
-            db.open_findings(t.id).await.unwrap(),
+            open,
             vec![(
                 "blocking".into(),
                 "Owner's comment: The logo must be blue".into()
@@ -4758,7 +4773,7 @@ mod tests {
         // The next round, capped so the task always gets one more pass.
         for (from, to) in [(0, 1), (1, 2), (max - 1, max - 1), (max, max - 1)] {
             let t = task_at(&db, &app, "blocked", from).await;
-            db.add_findings(t.id, from, &[("major".into(), "round to cents".into())])
+            db.add_findings(t.id, from, &[NewFinding::plain("major", "round to cents")])
                 .await
                 .unwrap();
             let (status, got) =
@@ -4777,7 +4792,7 @@ mod tests {
         }
         // From round 0: the open findings are set aside.
         let t = task_at(&db, &app, "cancelled", 2).await;
-        db.add_findings(t.id, 2, &[("major".into(), "round to cents".into())])
+        db.add_findings(t.id, 2, &[NewFinding::plain("major", "round to cents")])
             .await
             .unwrap();
         let (status, got) = call(
@@ -4948,7 +4963,7 @@ mod tests {
         let (db, dir) = store("api-reopen-refused").await;
         let app = router(AppState::new(db.clone(), Arc::new(Silent)));
         let t = task_at(&db, &app, "working", 1).await;
-        db.add_findings(t.id, 1, &[("major".into(), "round to cents".into())])
+        db.add_findings(t.id, 1, &[NewFinding::plain("major", "round to cents")])
             .await
             .unwrap();
         let history = db.findings_history(t.id).await.unwrap();

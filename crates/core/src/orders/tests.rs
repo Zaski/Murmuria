@@ -11,8 +11,8 @@ use crate::claude::Reply;
 use crate::db::now_ms;
 use crate::envelope::open;
 use crate::pipeline::tests::{
-    Scripted, add_task, approve, first_order, mirrored, orders_of, published, settle, setup, sh,
-    starling_runs, task_notices, writes_tip,
+    Scripted, add_task, approve, first_order, mirrored, orders_of, proven_finding, published,
+    settle, setup, sh, starling_runs, task_notices, writes_tip,
 };
 use crate::pipeline::{PipelineStore, ReviewOut};
 use crate::work::{NewTask, WorkStore};
@@ -55,10 +55,12 @@ fn stored(position: i64, title: &str) -> Order {
         formation: "solo".into(),
         rounds: 3,
         model: "sonnet".into(),
+        models: vec!["sonnet".into()],
         effort: "auto".into(),
         location: "remote".into(),
         what: "Do it".into(),
         done_when: "Done".into(),
+        bar: "Done".into(),
         delivers: "change".into(),
         size: "small".into(),
         ..Default::default()
@@ -245,13 +247,13 @@ async fn a_head_writes_a_report_and_a_change_and_the_starlings_work_from_their_o
 }
 
 #[tokio::test]
-async fn an_order_with_one_round_blocks_after_one_failed_review() {
+async fn an_order_with_one_round_goes_to_its_head_after_one_failed_review() {
     let mut worker = Scripted::new(
         Box::new(writes_tip),
         Box::new(|_, _| {
             Ok(ReviewOut {
                 approve: false,
-                findings: vec![("major".into(), "round to cents".into())],
+                findings: vec![proven_finding("major", "round to cents")],
                 summary: "no".into(),
                 reply: Reply::default(),
             })
@@ -263,22 +265,19 @@ async fn an_order_with_one_round_blocks_after_one_failed_review() {
         Ok(h)
     });
     let (st, _repo, p, t, dir) = setup("orders-rounds", worker, "normal").await;
-    let blocked = settle(&st, t).await;
-    assert_eq!(blocked.state, "blocked");
-    assert!(
-        blocked
-            .outcome
-            .contains("Not approved after 1 review rounds"),
-        "{}",
-        blocked.outcome
-    );
+    settle(&st, t).await;
+    // The head rules at the cap (this one drops it): the order never stops blocked.
+    let dropped = first_order(&st, t).await;
+    assert_eq!(dropped.state, "cancelled");
+    assert_eq!(dropped.outcome, "the head chose drop");
     assert_eq!(
         starling_runs(&st, p).await.len(),
         1,
         "one build, no second try"
     );
-    let order = st.store.work_order(blocked.id).await.unwrap().unwrap();
+    let order = st.store.work_order(dropped.id).await.unwrap().unwrap();
     assert_eq!(order.rounds, 1);
+    assert_eq!(order.verdict, "drop");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -949,16 +948,359 @@ async fn a_department_keeps_its_own_lessons_and_only_its_head_and_starlings_read
     let _ = std::fs::remove_dir_all(dir);
 }
 
+fn report(title: &str, formation: &str, starlings: i64) -> OrderAnswer {
+    OrderAnswer {
+        formation: formation.into(),
+        starlings,
+        model: "sonnet".into(),
+        delivers: "report".into(),
+        done_when: format!("{title} is answered"),
+        ..change(title, &format!("Answer {title}"))
+    }
+}
+
+#[tokio::test]
+async fn a_head_answer_in_each_formation_is_stored_with_its_starlings_parts_models_and_bar() {
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    worker.head = Box::new(|_, _| {
+        let part = |t: &str, f: &str| fit::PartAnswer {
+            title: t.into(),
+            what: format!("Write {t}"),
+            files: vec![f.into()],
+        };
+        Ok(answer(
+            "One of each",
+            vec![
+                report("Solo", "solo", 1),
+                OrderAnswer {
+                    parts: vec![
+                        part("Parser", "src/parse.rs"),
+                        part("Printer", "src/print.rs"),
+                    ],
+                    models: vec!["sonnet".into(), "haiku".into()],
+                    ..report("Parallel", "parallel", 2)
+                },
+                report("Chorus", "chorus", 3),
+                OrderAnswer {
+                    positions: vec!["Use a table".into(), "Use a tree".into()],
+                    ..report("Debate", "debate", 2)
+                },
+                OrderAnswer {
+                    legs: vec!["Draft it".into(), "Polish it".into()],
+                    ..report("Relay", "relay", 9)
+                },
+                // Each fallback, stored as solo.
+                OrderAnswer {
+                    parts: vec![part("Only", "src/only.rs")],
+                    ..report("Lone part", "parallel", 2)
+                },
+                OrderAnswer {
+                    positions: vec!["Only one".into()],
+                    ..report("Lone side", "debate", 2)
+                },
+            ],
+        ))
+    });
+    let (st, _repo, _, t, dir) = setup("orders-formations", worker, "normal").await;
+    let done = settle(&st, t).await;
+    assert_eq!(done.state, "done", "{}", done.outcome);
+    let orders = orders_of(&st, t).await;
+    assert_eq!(orders.len(), 7);
+    let mut views = Vec::new();
+    for o in &orders {
+        views.push(st.store.work_order(o.id).await.unwrap().unwrap());
+    }
+    let shape = |w: &super::WorkOrderView| (w.formation.clone(), w.starlings, w.models.clone());
+    let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(shape(&views[0]), ("solo".into(), 1, names(&["sonnet"])));
+    assert_eq!(
+        shape(&views[1]),
+        ("parallel".into(), 2, names(&["sonnet", "haiku"]))
+    );
+    assert_eq!(
+        views[1].parts,
+        [
+            fit::Part {
+                title: "Parser".into(),
+                what: "Write Parser".into(),
+                files: vec!["src/parse.rs".into()],
+            },
+            fit::Part {
+                title: "Printer".into(),
+                what: "Write Printer".into(),
+                files: vec!["src/print.rs".into()],
+            },
+        ]
+    );
+    assert_eq!(
+        shape(&views[2]),
+        ("chorus".into(), 3, names(&["sonnet", "opus", "haiku"]))
+    );
+    assert_eq!(
+        shape(&views[3]),
+        ("debate".into(), 2, names(&["sonnet", "sonnet"]))
+    );
+    assert_eq!(views[3].positions, ["Use a table", "Use a tree"]);
+    assert_eq!(shape(&views[4]), ("relay".into(), 4, names(&["sonnet"; 4])));
+    assert_eq!(views[4].legs, ["Draft it", "Polish it"]);
+    assert!(views[4].note.contains("9 starlings do not fit relay: 4"));
+    for (w, why) in [
+        (&views[5], "parallel needs 2 to 4 parts"),
+        (&views[6], "debate needs exactly 2 positions"),
+    ] {
+        assert_eq!(shape(w), ("solo".into(), 1, names(&["sonnet"])));
+        assert!(w.parts.is_empty() && w.positions.is_empty());
+        assert!(w.note.contains(why), "{}", w.note);
+    }
+    for (o, w) in orders.iter().zip(&views) {
+        assert_eq!(w.bar, o.done_when, "{}", w.code);
+        assert!(w.legs.len() as i64 <= w.starlings);
+        // Parallel, relay and chorus ran a starling per seat; a debate's sides argued and the head ruled for side 1;
+        // the others ran solo.
+        let several = matches!(w.formation.as_str(), "parallel" | "relay" | "chorus");
+        let (phase, kept) = match w.formation.as_str() {
+            "parallel" | "relay" => ("members", None),
+            "chorus" => ("examining", Some(1)),
+            "debate" => ("arbitrating", Some(1)),
+            _ => ("", None),
+        };
+        assert_eq!(
+            (w.phase.as_str(), w.kept_slot, w.verdict.as_str()),
+            (phase, kept, ""),
+            "{}",
+            w.code
+        );
+        if w.formation == "debate" {
+            assert!(!w.ruling.is_empty() && !w.dissent.is_empty());
+        }
+        let seats: Vec<Option<i64>> = sqlx::query_scalar(
+            "SELECT member FROM runs WHERE task_id = ? AND role = 'starling' ORDER BY member",
+        )
+        .bind(o.id)
+        .fetch_all(&st.store.pool)
+        .await
+        .unwrap();
+        let expected: Vec<Option<i64>> = if several {
+            (1..=w.starlings).map(Some).collect()
+        } else if w.formation == "debate" {
+            Vec::new()
+        } else {
+            vec![None]
+        };
+        assert_eq!(seats, expected, "{}", w.code);
+        if w.formation == "debate" {
+            let turns: Vec<Option<i64>> = sqlx::query_scalar(
+                "SELECT member FROM runs WHERE task_id = ? AND role = 'debater' ORDER BY member",
+            )
+            .bind(o.id)
+            .fetch_all(&st.store.pool)
+            .await
+            .unwrap();
+            assert_eq!(turns, [Some(1), Some(1), Some(2), Some(2)]);
+        }
+    }
+    // The plan says how each order is staffed.
+    let piece = st.store.task(t).await.unwrap().unwrap();
+    assert!(
+        piece.plan.contains("parts 2, models sonnet haiku"),
+        "{}",
+        piece.plan
+    );
+
+    // The bar stays what was agreed when the order was written.
+    sqlx::query("UPDATE tasks SET done_when = 'Something else' WHERE id = ?")
+        .bind(orders[0].id)
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        st.store
+            .work_order(orders[0].id)
+            .await
+            .unwrap()
+            .unwrap()
+            .bar,
+        "Solo is answered"
+    );
+    // A list the code cannot read comes back empty; the database refuses what is not a list.
+    sqlx::query("UPDATE work_orders SET parts = '[1, 2]', legs = '[{\"x\": 1}]' WHERE task_id = ?")
+        .bind(orders[1].id)
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+    let w = st.store.work_order(orders[1].id).await.unwrap().unwrap();
+    assert!(w.parts.is_empty() && w.legs.is_empty());
+    assert_eq!(w.models, ["sonnet", "haiku"]);
+    for bad in ["parts = '{}'", "models = 'not json'", "positions = '\"a\"'"] {
+        assert!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE work_orders SET {bad} WHERE task_id = {}",
+                orders[1].id
+            )))
+            .execute(&st.store.pool)
+            .await
+            .is_err(),
+            "{bad}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_head_reads_when_to_use_each_formation_that_runs() {
+    let sealed = head_message(&super::prompt::HeadInput::default());
+    let lines: Vec<&str> = sealed.text().lines().collect();
+    for (f, when) in [
+        ("solo", "for simple or cheap work"),
+        ("parallel", "for big work split into parts"),
+        ("chorus", "for critical work"),
+        ("debate", "for an open choice between two approaches"),
+        ("relay", "for work that builds step by step"),
+    ] {
+        assert!(fit::RUNNABLE_FORMATIONS.contains(&f));
+        let line = lines
+            .iter()
+            .find(|l| l.starts_with(&format!("- {f}: ")))
+            .unwrap_or_else(|| panic!("no line for {f}"));
+        assert!(line.contains(when), "{line}");
+    }
+}
+
+#[test]
+fn a_starling_of_a_formation_reads_only_its_own_seat() {
+    use super::prompt::{MemberBrief, StarlingInput};
+    use crate::formation::MemberKind;
+    let order = super::WorkOrderView {
+        code: "W-1.1".into(),
+        formation: "parallel".into(),
+        starlings: 3,
+        delivers: "change".into(),
+        parts: vec![
+            fit::Part {
+                title: "PART-ONE".into(),
+                what: "SECRET-PART-ONE".into(),
+                files: vec!["one.rs".into()],
+            },
+            fit::Part {
+                title: "PART-TWO".into(),
+                what: "Write two".into(),
+                files: vec!["two.rs".into()],
+            },
+        ],
+        positions: vec!["SECRET-POSITION".into()],
+        legs: vec!["SECRET-LEG".into()],
+        ..Default::default()
+    };
+    let input = |kind: MemberKind, brief: &str| StarlingInput {
+        order: order.clone(),
+        title: "Do it".into(),
+        what: "The whole order".into(),
+        member: Some(MemberBrief {
+            slot: 2,
+            of: 3,
+            kind,
+            title: "PART-TWO".into(),
+            brief: brief.into(),
+            files: vec!["two.rs".into()],
+            handoff: "Leg one did the parser".into(),
+            draft: "The draft so far".into(),
+        }),
+        ..Default::default()
+    };
+    let read = |i: &StarlingInput| {
+        let text = starling_message(i).text().to_owned();
+        for secret in [
+            "SECRET-PART-ONE",
+            "PART-ONE",
+            "SECRET-POSITION",
+            "SECRET-LEG",
+            "one.rs",
+        ] {
+            assert!(!text.contains(secret), "it reads {secret}");
+        }
+        let o = open(&text).unwrap();
+        for label in o.labels() {
+            assert!(STARLING_BLOCKS.contains(&label), "«{label}»");
+        }
+        (text, o)
+    };
+
+    let part = input(MemberKind::Part, "Write two");
+    let (text, o) = read(&part);
+    assert_eq!(
+        o.block("formation"),
+        Some("parallel, 3 starlings; you are part 2 of 3")
+    );
+    assert_eq!(o.block("part"), Some("PART-TWO\n\nWrite two"));
+    assert_eq!(o.all("part_file"), ["two.rs"]);
+    assert!(text.contains("Do only your `part`"));
+    assert!(o.block("handoff").is_none() && o.block("leg").is_none());
+
+    let (_, o) = read(&input(MemberKind::Position, "Use a tree"));
+    assert_eq!(o.block("position"), Some("Use a tree"));
+    assert!(o.block("part").is_none() && o.block("part_file").is_none());
+
+    let (text, o) = read(&input(MemberKind::Leg, "Polish it"));
+    assert_eq!(
+        (o.block("leg"), o.block("handoff")),
+        (Some("Polish it"), Some("Leg one did the parser"))
+    );
+    assert!(text.contains("End with your own handoff"));
+    assert!(o.block("draft").is_none(), "a change leg has no draft");
+    let mut report = input(MemberKind::Leg, "");
+    report.order.delivers = "report".into();
+    let (_, o) = read(&report);
+    assert_eq!(o.block("draft"), Some("The draft so far"));
+    assert!(o.block("leg").is_none());
+
+    let (text, o) = read(&input(MemberKind::Candidate, ""));
+    assert!(text.contains("Several starlings do this same order on their own"));
+    assert_eq!(
+        o.block("formation"),
+        Some("parallel, 3 starlings; you are candidate 2 of 3")
+    );
+
+    // Alone, it reads only the order's formation.
+    let alone = StarlingInput {
+        member: None,
+        ..part
+    };
+    let (_, o) = read(&alone);
+    assert_eq!(o.block("formation"), Some("parallel, 3 starlings"));
+    assert!(o.block("part").is_none());
+}
+
 #[tokio::test]
 async fn a_head_cannot_hand_out_what_the_code_will_not_run() {
-    // The shape of what a head is offered: one solo formation, models with tools, never an empty list in the schema.
+    // The shape of what a head is offered: the formations that run, models with tools, never an empty list in the
+    // schema.
     let schema = super::prompt::head_schema(&[], &[], &[]);
-    let order = &schema["properties"]["orders"]["items"]["properties"];
+    let items = &schema["properties"]["orders"]["items"];
+    let order = &items["properties"];
     assert!(order["specialty"].get("enum").is_none() && order["model"].get("enum").is_none());
+    assert!(order["models"]["items"].get("enum").is_none());
     assert_eq!(order["songs"]["maxItems"], 0);
     assert_eq!(
         order["formation"]["enum"],
         serde_json::json!(fit::RUNNABLE_FORMATIONS)
+    );
+    assert!(!fit::RUNNABLE_FORMATIONS.is_empty());
+    assert_eq!(order["starlings"]["maximum"], fit::MAX_STARLINGS);
+    for field in ["parts", "models", "positions", "legs"] {
+        assert!(
+            items["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == field),
+            "{field}"
+        );
+    }
+    assert_eq!(order["parts"]["maxItems"], fit::MAX_STARLINGS);
+    assert_eq!(order["positions"]["maxItems"], 2);
+    assert_eq!(
+        order["parts"]["items"]["required"],
+        serde_json::json!(["title", "what", "files"])
     );
     let models = fit::offered_models("sonnet", &["fable".into()]);
     let refs: Vec<String> = models.iter().map(|m| m.model_ref.clone()).collect();

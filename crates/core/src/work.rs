@@ -172,6 +172,9 @@ pub const KICKOFF_EFFECTS: &[&str] = &["go", "dropped"];
 pub const KEPT_EFFECTS: &[&str] = &["keep_work", "drop_work"];
 /// Who asks the decision about kept work.
 pub const KEPT_ASKER: &str = "integrator";
+/// What an option of a head's ruling on a work order at its round cap does: commit the order's change as it is, or
+/// drop the order. The order is the draft's, as for kept work.
+pub const RULING_EFFECTS: &[&str] = &["accept_order", "drop_order"];
 /// The purposes a decision may have (see `Decision::purpose`).
 pub const DECISION_PURPOSES: &[&str] = &["", "kickoff", "behalf"];
 
@@ -403,6 +406,9 @@ pub struct NewDecision {
     /// How a behalf decision was reached; only Project direction sets it.
     #[serde(skip)]
     pub basis: String,
+    /// The work order a head's ruling at the round cap is about; only the core sets it.
+    #[serde(skip)]
+    pub ruling_task: Option<i64>,
 }
 
 /// The JSON shape of a question for the owner, shared by the lead and every starling that may ask.
@@ -450,6 +456,10 @@ pub struct Run {
     pub digest: String,
     /// The request the run worked for (Project direction's calls).
     pub request_id: Option<i64>,
+    /// The model a starling was moved up from after a failed round; empty when it was not.
+    pub escalated_from: String,
+    /// The seat of a work order's formation the run worked in; None for the order's own calls.
+    pub member: Option<i64>,
 }
 
 /// Everything one turn of Trina's produced, written in one transaction.
@@ -523,6 +533,14 @@ pub(crate) async fn insert_decision(
     let kickoff = d.purpose == "kickoff";
     let kept = d.asked_by == KEPT_ASKER;
     let effect_of = |o: &NewOption| -> String {
+        // A head's ruling at the round cap: set by the core only, like the decision about kept work.
+        if d.ruling_task.is_some() {
+            return if RULING_EFFECTS.contains(&o.effect.as_str()) {
+                o.effect.clone()
+            } else {
+                String::new()
+            };
+        }
         // The decision about kept work: set by the core only (`effect` never comes from outside).
         if kept {
             return if KEPT_EFFECTS.contains(&o.effect.as_str()) {
@@ -567,8 +585,8 @@ pub(crate) async fn insert_decision(
     };
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO decisions(project_id, title, kind, group_id, context, round, previous_id, created_at, updated_at,
-           asked_by, summary, recommendation, backlog_id, request_id, purpose, basis)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+           asked_by, summary, recommendation, backlog_id, request_id, purpose, basis, ruling_task)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(project)
     .bind(d.title.trim())
@@ -598,6 +616,7 @@ pub(crate) async fn insert_decision(
         ""
     })
     .bind(d.basis.trim())
+    .bind(d.ruling_task)
     .fetch_one(&mut **tx)
     .await?;
     for (i, o) in d.options.iter().enumerate() {
@@ -1134,6 +1153,25 @@ async fn reopen(
         .execute(&mut *tx)
         .await?;
     }
+    // A work order run again is worked again: a verdict given at its round cap is spent (a change parked for the
+    // owner stays, and goes back into the worktree first), and every starling of its formation starts over on the
+    // model it has now.
+    sqlx::query(
+        "UPDATE work_orders SET verdict = '', verdict_note = '', phase = '', start_sha = '' WHERE task_id = ?",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE order_members SET state = 'waiting', rounds = 0, turns = 0, summary = '', checks = '',
+           commit_message = '', delivery = '', rebuttal = '', handoff = '', shared = '{}', patch = '', note = '',
+           updated_at = ?2
+         WHERE task_id = ?1",
+    )
+    .bind(id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
     if from_round_zero {
         sqlx::query("UPDATE findings SET state = 'deferred' WHERE task_id = ? AND state = 'open'")
             .bind(id)
@@ -1869,8 +1907,8 @@ impl WorkStore for Sqlite {
     async fn add_run(&self, r: Run) -> Result<i64, sqlx::Error> {
         sqlx::query(
             "INSERT INTO runs(project_id, task_id, role, provider, model, effort, tokens_in, tokens_out, tokens_cache,
-               cost_usd, duration_ms, ok, note, started_at, outcome, digest, request_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               cost_usd, duration_ms, ok, note, started_at, outcome, digest, request_id, escalated_from, member)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(r.project_id)
         .bind(r.task_id)
@@ -1889,6 +1927,8 @@ impl WorkStore for Sqlite {
         .bind(r.outcome)
         .bind(r.digest)
         .bind(r.request_id)
+        .bind(r.escalated_from)
+        .bind(r.member)
         .execute(&self.pool)
         .await
         .map(|done| done.last_insert_rowid())

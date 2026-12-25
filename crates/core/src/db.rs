@@ -783,6 +783,168 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A database as it was before migration 0026: a work order, a finding and a decision option with an effect.
+    #[tokio::test]
+    async fn migration_0026_gives_orders_their_bar_and_keeps_what_was_there() {
+        let dir = temp_dir("migrate-0026");
+        let options = SqliteConnectOptions::new()
+            .filename(dir.join("old.db"))
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        for m in MIGRATOR.iter().filter(|m| m.version < 26) {
+            sqlx::raw_sql(m.sql.as_ref()).execute(&pool).await.unwrap();
+        }
+        sqlx::raw_sql(
+            "INSERT INTO projects(id, name, created_at, updated_at) VALUES (1, 'A', 0, 0);
+             INSERT INTO tasks(id, project_id, title, done_when, created_at, updated_at, state_changed_at)
+               VALUES (1, 1, 'piece', '', 0, 0, 0), (2, 1, 'order', 'It prints the total', 0, 0, 0);
+             INSERT INTO work_orders(task_id, piece_id, batch, position, specialty, starlings, formation, rounds, model,
+               effort, location, created_at) VALUES (2, 1, 1, 1, 'implementation', 3, 'chorus', 2, 'sonnet', 'auto',
+               'remote', 0);
+             INSERT INTO findings(id, task_id, round, severity, text, created_at)
+               VALUES (1, 2, 1, 'major', 'round to cents', 0);
+             INSERT INTO decisions(id, project_id, title, created_at, updated_at) VALUES (1, 1, 'D', 0, 0);
+             INSERT INTO decision_options(id, decision_id, label, summary, recommended, effect)
+               VALUES (1, 1, 'Keep', 'keep it', 1, 'keep_work'), (2, 1, 'Drop', '', 0, 'drop_work');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let migration = MIGRATOR
+            .iter()
+            .find(|m| m.version == 26)
+            .expect("migration 0026");
+        sqlx::raw_sql(migration.sql.as_ref())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let order: (String, String, String, String, String, String, Option<i64>) = sqlx::query_as(
+            "SELECT bar, parts, models, positions, legs, phase, kept_slot FROM work_orders WHERE task_id = 2",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            order,
+            (
+                "It prints the total".into(),
+                "[]".into(),
+                "[]".into(),
+                "[]".into(),
+                "[]".into(),
+                String::new(),
+                None
+            ),
+            "the bar is the order's done_when as it was"
+        );
+        let finding: (String, String, i64, String, String) = sqlx::query_as(
+            "SELECT text, proof, unproven, basis, source FROM findings WHERE id = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            finding,
+            (
+                "round to cents".into(),
+                String::new(),
+                0,
+                String::new(),
+                String::new()
+            )
+        );
+        let options: Vec<(i64, String, String, i64, String)> = sqlx::query_as(
+            "SELECT id, label, summary, recommended, effect FROM decision_options ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            options,
+            [
+                (1, "Keep".into(), "keep it".into(), 1, "keep_work".into()),
+                (2, "Drop".into(), String::new(), 0, "drop_work".into())
+            ]
+        );
+        sqlx::query("UPDATE decision_options SET effect = 'accept_order' WHERE id = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE decision_options SET effect = 'drop_order' WHERE id = 2")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // The limits are in the database as well as in the code.
+        for (what, sql) in [
+            (
+                "an unknown effect",
+                "UPDATE decision_options SET effect = 'done' WHERE id = 1",
+            ),
+            (
+                "parts that are not a list",
+                "UPDATE work_orders SET parts = '{}' WHERE task_id = 2",
+            ),
+            (
+                "an unknown phase",
+                "UPDATE work_orders SET phase = 'dancing' WHERE task_id = 2",
+            ),
+            (
+                "an unknown verdict",
+                "UPDATE work_orders SET verdict = 'maybe' WHERE task_id = 2",
+            ),
+            (
+                "a fifth seat",
+                "INSERT INTO order_members(task_id, slot, kind, model, first_model, created_at, updated_at)
+                   VALUES (2, 5, 'candidate', 'sonnet', 'sonnet', 0, 0)",
+            ),
+            (
+                "a third debate turn",
+                "INSERT INTO order_members(task_id, slot, kind, model, first_model, turns, created_at, updated_at)
+                   VALUES (2, 1, 'position', 'sonnet', 'sonnet', 3, 0, 0)",
+            ),
+            (
+                "a member examining itself",
+                "INSERT INTO member_exams(task_id, candidate, examiner, created_at) VALUES (2, 1, 1, 0)",
+            ),
+            (
+                "an unknown finding source",
+                "UPDATE findings SET source = 'owner' WHERE id = 1",
+            ),
+        ] {
+            assert!(
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .execute(&pool)
+                    .await
+                    .is_err(),
+                "{what}"
+            );
+        }
+        sqlx::query(
+            "INSERT INTO order_members(task_id, slot, kind, model, first_model, created_at, updated_at)
+             VALUES (2, 1, 'candidate', 'sonnet', 'sonnet', 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A new database gets it with the rest.
+        let (db, dir) = store("fresh-0026").await;
+        let tables: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table'
+               AND name IN ('order_members', 'member_exams', 'member_faults')",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(tables, 3);
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn projects_are_created_listed_and_names_are_unique() {
         let (db, dir) = store("projects").await;
