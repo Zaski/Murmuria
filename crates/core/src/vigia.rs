@@ -870,8 +870,7 @@ pub async fn check_staged(
     let mut found = check_staged_repo(repo, "", links, allowed, vetoes).await?;
     for (prefix, at) in extra {
         // A linked repository has no linked folders of its own: only its `private/` stays local.
-        let local = [format!("{prefix}private")];
-        found.extend(check_staged_repo(at, prefix, &local, allowed, vetoes).await?);
+        found.extend(check_staged_repo(at, prefix, &[], allowed, vetoes).await?);
     }
     Ok(found)
 }
@@ -900,7 +899,11 @@ async fn check_staged_repo(
     .map(str::to_owned)
     .collect();
     let shown: Vec<String> = changed.iter().map(|p| format!("{prefix}{p}")).collect();
-    let mut found = privacy_findings(&shown, links);
+    // Judged by the paths inside the repository: a linked repository called `private` keeps its own files.
+    let mut found = privacy_findings(&changed, links);
+    for finding in &mut found {
+        finding.text.insert_str(0, prefix);
+    }
 
     let (at, tag) = (repo.to_path_buf(), prefix.to_owned());
     let leaks = tokio::task::spawn_blocking(move || {
@@ -1499,6 +1502,23 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].rule, Rule::Privacy);
         assert!(found[0].text.starts_with("shared/private/x.md is under"));
+    }
+
+    #[tokio::test]
+    async fn a_linked_repository_called_private_takes_its_own_files() {
+        let main = staged_repo("linked-private-main", &[("src/a.txt", "fine\n")]);
+        let notes = staged_repo(
+            "linked-private-notes",
+            &[("docs/plan.md", "plans\n"), ("private/x.md", "more\n")],
+        );
+        let extra = [("private/".to_owned(), notes.clone())];
+        let links = ["private".to_owned()];
+        let found = check_staged(&main, &extra, &links, &allowed(), &[]).await;
+        let _ = std::fs::remove_dir_all(&main);
+        let _ = std::fs::remove_dir_all(&notes);
+        let found = found.unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].text.starts_with("private/private/x.md is under"));
     }
 
     #[tokio::test]
