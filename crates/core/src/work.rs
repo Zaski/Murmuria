@@ -1109,7 +1109,12 @@ async fn reopen(
     finding: Option<&str>,
 ) -> Result<Reopened, sqlx::Error> {
     let now = now_ms();
-    let mut tx = db.pool.begin().await?;
+    // Immediate: it reads, then writes.
+    let mut tx = db.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let was: Option<String> = sqlx::query_scalar("SELECT state FROM tasks WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
     let task: Option<Task> = sqlx::query_as(
         "UPDATE tasks SET state = 'todo', stage = 'queued', outcome = '', pause_reason = '', paused_until = NULL,
            blocked_by_decision = NULL, waiting_for = '',
@@ -1155,7 +1160,8 @@ async fn reopen(
     }
     // A work order run again is worked again: a verdict given at its round cap is spent (a change parked for the
     // owner stays, and goes back into the worktree first), and every starling of its formation starts over on the
-    // model it has now. A change that only Vigía stopped is kept: Vigía looks at it again before anyone works on it.
+    // model it has now. A finished change no reviewer objects to is kept, so the order goes on from its checks: what
+    // blocked it was something else (a call that failed, Vigía, which looks at it again before anyone works on it).
     sqlx::query(
         "UPDATE work_orders SET verdict = '', verdict_note = '', phase = '', start_sha = '' WHERE task_id = ?",
     )
@@ -1167,13 +1173,12 @@ async fn reopen(
            commit_message = '', delivery = '', rebuttal = '', handoff = '', shared = '{}', patch = '', note = '',
            updated_at = ?2
          WHERE task_id = ?1 AND NOT (?3 AND kind = 'solo' AND state = 'done'
-           AND EXISTS (SELECT 1 FROM findings f WHERE f.task_id = ?1 AND f.state = 'open' AND f.source = 'lookout')
            AND NOT EXISTS (SELECT 1 FROM findings f
              WHERE f.task_id = ?1 AND f.state = 'open' AND f.source <> 'lookout'))",
     )
     .bind(id)
     .bind(now)
-    .bind(!from_round_zero && finding.is_none())
+    .bind(was.as_deref() == Some("blocked") && !from_round_zero && finding.is_none())
     .execute(&mut *tx)
     .await?;
     if from_round_zero {

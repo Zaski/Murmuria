@@ -2986,6 +2986,40 @@ async fn a_change_vigia_stopped_goes_on_as_it_is_once_the_owner_allows_it() {
 }
 
 #[tokio::test]
+async fn a_finished_change_is_not_built_again_after_its_review_broke() {
+    let (builds, looks) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (built_n, looked_n) = (builds.clone(), looks.clone());
+    let mut worker = Scripted::new(
+        Box::new(move |n, i| {
+            built_n.fetch_add(1, Ordering::SeqCst);
+            writes_tip(n, i)
+        }),
+        Box::new(move |_, _| {
+            if looked_n.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(CallError::Failed("the review broke".into()));
+            }
+            approve()
+        }),
+    );
+    worker.visto = Box::new(|_, _, _| Ok(looked(true, &[])));
+    let (st, repo, _, t, dir) = setup("review-broke", worker, "normal").await;
+    settle(&st, t).await;
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "blocked", "{order:?}");
+    st.store.retry_task(order.id, false).await.unwrap();
+    let done = settle(&st, t).await;
+    assert_eq!(done.state, "done", "{}", done.outcome);
+    assert_eq!(builds.load(Ordering::SeqCst), 1, "built once");
+    assert_eq!(looks.load(Ordering::SeqCst), 2, "reviewed again");
+    let range = format!("main..{}", done.branch);
+    assert_eq!(
+        sh(&repo, &["log", "--format=%s", &range]),
+        "Add the tip calculator"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn a_range_vigia_stops_at_integration_never_moves_main_nor_pushes() {
     // The staged change is clean; the commit message's signature is only in the range integration looks at.
     let Integ {
