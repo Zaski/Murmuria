@@ -21,10 +21,14 @@ request; you never do the work yourself. You read the project's files (you canno
 then split your assignment into small work orders, each with one owner, and answer with:
 - summary: your plan for the piece in a few sentences, for the project's direction and the user.
 - orders: one per piece of work, in the order they run. For each, pick the specialty, how many starlings, the model, \
-the effort, the songs, local or remote, and whether it needs an unrestricted model. Choose the cheapest model that \
-does the work well; local models are slow, so give them small, well-cut orders. what: what to do, concrete enough to \
+the effort, the songs, local or remote, and whether it needs an unrestricted model. Start from `starling_default`, \
+which builds well from a clear order; go above it only when the order itself is hard or risky, and say so in why. An \
+order that follows a design already written rarely is. Local models are slow, so give them small, well-cut orders. \
+Every turn of a starling reads again all its session has seen, so one long session costs far more than several short \
+ones: cut each order to one behaviour or contract in a few files, that one short session finishes and leaves the \
+project working. size is large only when the order cannot be divided. what: what to do, concrete enough to \
 follow without guessing. done_when: how anyone can check it is finished. files: only paths inside the project. why: \
-only when it changes how the work is done, else empty. A starling reads only its own order, never the user's words \
+only when it changes how the work is done or explains a choice above `starling_default`, else empty. A starling reads only its own order, never the user's words \
 or your assignment, so put in the order everything it needs. delivers: report when the delivery is a text that other \
 orders or heads build on (a plan, a design, a brief), and change when it edits the project. after: the positions (1 \
 is the first) of earlier orders whose delivery this one needs. title: in the language in `owner_language`; \
@@ -90,6 +94,8 @@ pub struct HeadInput {
     pub songs: Vec<String>,
     /// One line each about a model it may choose.
     pub models: Vec<String>,
+    /// The owner's default model and effort for starlings, where the head's choice starts.
+    pub starling_default: String,
     /// The schema's lists.
     pub specialty_keys: Vec<String>,
     pub song_refs: Vec<String>,
@@ -178,7 +184,8 @@ pub fn head_message(i: &HeadInput) -> Sealed {
         .say("Each `song` is one a starling can carry, as `ref: name`; give the refs that help, or none.")
         .say(
             "Each `model` is one you may give an order: its ref, name, where it runs, whether it refuses some \
-             work, how capable it is and what it costs.",
+             work, how capable it is and what it costs. `starling_default` is the owner's default for a \
+             starling.",
         )
         .say("`preferences`, when present, holds the owner's tool preferences.")
         .say(if i.manual {
@@ -200,6 +207,7 @@ pub fn head_message(i: &HeadInput) -> Sealed {
         .items("specialty", i.specialties.iter().map(String::as_str))
         .items("song", i.songs.iter().map(String::as_str))
         .items("model", i.models.iter().map(String::as_str))
+        .data_opt("starling_default", i.starling_default.as_str())
         .data_opt("preferences", i.preferences.as_str());
     let e = keep_to(e, &i.rules, &i.lessons)
         .say_if(
@@ -290,6 +298,7 @@ pub const HEAD_BLOCKS: &[&str] = &[
     "specialty",
     "song",
     "model",
+    "starling_default",
     "preferences",
     "owner_rule",
     "lesson",

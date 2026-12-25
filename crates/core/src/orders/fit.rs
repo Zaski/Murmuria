@@ -16,7 +16,7 @@ pub const RUNNABLE_FORMATIONS: &[&str] = &["solo"];
 /// What an order delivers: a change to the project, or a text other orders and heads build on.
 pub const DELIVERS: &[&str] = &["change", "report"];
 pub const SIZES: &[&str] = &["small", "normal", "large"];
-pub const MAX_ORDERS: usize = 8;
+pub const MAX_ORDERS: usize = 12;
 pub const MAX_STARLINGS: i64 = 4;
 pub const MAX_SONGS: usize = 5;
 pub const MAX_FILES: usize = 30;
@@ -1012,11 +1012,13 @@ mod tests {
     }
 
     #[test]
-    fn at_most_eight_orders_are_kept() {
-        let all: Vec<OrderAnswer> = (0..11).map(|i| order(&format!("o{i}"))).collect();
+    fn only_the_first_orders_up_to_the_limit_are_kept() {
+        let all: Vec<OrderAnswer> = (0..MAX_ORDERS + 3)
+            .map(|i| order(&format!("o{i}")))
+            .collect();
         let got = run(all, "sonnet").unwrap();
         assert_eq!(got.len(), MAX_ORDERS);
-        assert_eq!(got.last().unwrap().position, 8);
+        assert_eq!(got.last().unwrap().position, MAX_ORDERS as i64);
     }
 
     #[test]

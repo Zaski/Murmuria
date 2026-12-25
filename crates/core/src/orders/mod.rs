@@ -198,6 +198,7 @@ async fn head_stage<S: Store>(
             .map(|s| format!("{}: {}", s.reference, s.name))
             .collect(),
         models: models.iter().map(fit::Offered::line).collect(),
+        starling_default: format!("{starling_model}, {starling_effort} effort"),
         specialty_keys: specialties.iter().map(|s| s.key.clone()).collect(),
         song_refs: songs.iter().map(|s| s.reference.clone()).collect(),
         model_refs: models.iter().map(|m| m.model_ref.clone()).collect(),
