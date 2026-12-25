@@ -945,6 +945,92 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Migration 0027: the reviewer's runs and findings become the head's review and the last reviewer's become
+    /// Visto's, their settings go, and nothing else changes.
+    #[tokio::test]
+    async fn migration_0027_turns_the_reviewers_history_into_the_heads_review_and_vistos() {
+        let dir = temp_dir("migrate-0027");
+        let options = SqliteConnectOptions::new()
+            .filename(dir.join("old.db"))
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        for m in MIGRATOR.iter().filter(|m| m.version < 27) {
+            sqlx::raw_sql(m.sql.as_ref()).execute(&pool).await.unwrap();
+        }
+        sqlx::raw_sql(
+            "INSERT INTO projects(id, name, created_at, updated_at) VALUES (1, 'A', 0, 0);
+             INSERT INTO tasks(id, project_id, title, created_at, updated_at, state_changed_at)
+               VALUES (1, 1, 'order', 0, 0, 0);
+             INSERT INTO findings(id, task_id, round, severity, text, source, proof, created_at)
+               VALUES (1, 1, 1, 'major', 'round to cents', 'reviewer', 'tip.cr:1', 0),
+                      (2, 1, 1, 'minor', 'a leak', 'lookout', '', 0),
+                      (3, 1, 1, 'major', 'raw error shown', 'final_reviewer', 'tip.cr:9', 0);
+             INSERT INTO runs(project_id, role, provider, model, ok, started_at) VALUES
+               (1, 'reviewer', 'claude', 'm', 1, 0), (1, 'final_reviewer', 'claude', 'm', 1, 0);
+             INSERT INTO settings(project_id, key, value, updated_at) VALUES
+               (NULL, 'reviewer.effort', '\"max\"', 0), (1, 'head.model', '\"opus\"', 0),
+               (1, 'final_reviewer.model', '\"opus\"', 0);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let migration = MIGRATOR
+            .iter()
+            .find(|m| m.version == 27)
+            .expect("migration 0027");
+        sqlx::raw_sql(migration.sql.as_ref())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let findings: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT text, source, proof FROM findings ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            findings,
+            [
+                (
+                    "round to cents".into(),
+                    "head_review".into(),
+                    "tip.cr:1".into()
+                ),
+                ("a leak".into(), "lookout".into(), String::new()),
+                ("raw error shown".into(), "visto".into(), "tip.cr:9".into())
+            ]
+        );
+        let roles: Vec<String> = sqlx::query_scalar("SELECT role FROM runs ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(roles, ["head_review", "visto"]);
+        let keys: Vec<String> = sqlx::query_scalar("SELECT key FROM settings ORDER BY key")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(keys, ["head.model"]);
+        sqlx::query(
+            "INSERT INTO findings(task_id, round, severity, text, source, created_at)
+             VALUES (1, 2, 'major', 'print the total', 'head_review', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for source in ["owner", "reviewer", "final_reviewer"] {
+            assert!(
+                sqlx::query("UPDATE findings SET source = ? WHERE id = 1")
+                    .bind(source)
+                    .execute(&pool)
+                    .await
+                    .is_err(),
+                "{source} is no finding source"
+            );
+        }
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn projects_are_created_listed_and_names_are_unique() {
         let (db, dir) = store("projects").await;

@@ -1509,7 +1509,7 @@ mod tests {
         let (st, p, tasks, dir) = setup("drafts-retry", lead.clone(), Duration::ZERO, 1).await;
         let did = st
             .store
-            .ask_for_task(&tasks[0], "reviewer", &asked())
+            .ask_for_task(&tasks[0], "head_review", &asked())
             .await
             .unwrap();
         spawn_writer(st.clone(), p);
@@ -1681,7 +1681,7 @@ mod tests {
         let (st, p, tasks, dir) = setup("drafts-format", lead.clone(), Duration::ZERO, 1).await;
         let did = st
             .store
-            .ask_for_task(&tasks[0], "final_reviewer", &asked())
+            .ask_for_task(&tasks[0], "visto", &asked())
             .await
             .unwrap();
         spawn_writer(st.clone(), p);
@@ -1691,10 +1691,7 @@ mod tests {
         assert!(!d.context.contains("<script"));
         assert_eq!(
             questions(&st, p).await,
-            vec![format!(
-                "question|{}|{did}|final_reviewer|Storage",
-                tasks[0].id
-            )]
+            vec![format!("question|{}|{did}|visto|Storage", tasks[0].id)]
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1877,7 +1874,7 @@ mod tests {
                 DraftIn {
                     n: 2,
                     kind: DraftKind::Report,
-                    author: "reviewer".into(),
+                    author: "head_review".into(),
                     task_title: String::new(),
                     task_objective: String::new(),
                     task_request: String::new(),

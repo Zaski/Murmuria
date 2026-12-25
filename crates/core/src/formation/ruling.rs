@@ -53,7 +53,8 @@ pub(crate) async fn at_cap<S: Store>(
         .add_task_event(task.id, "at_cap", &clip(&why, 600))
         .await;
     let open = st.store.open_findings(task.id).await.unwrap_or_default();
-    let secret = open.iter().any(|f| f.source == "lookout");
+    let secret = open.iter().any(|f| f.source == "lookout")
+        || (cx.git && !report(cx) && pipeline::staged_secret(st, cx).await);
     let findings: Vec<String> = open
         .iter()
         .filter(|f| serious(f))
@@ -270,12 +271,8 @@ pub(crate) async fn apply_verdict<S: Store>(
                 .map_err(|e| Stop::Blocked(format!("The report could not be stored: {e}")))?;
         }
     } else if cx.git {
-        let (diff, leaks) =
-            pipeline::scan_change(task.id, &cx.cwd, &cx.folder, &cx.task.base_sha, &cx.links)
-                .await?;
-        if !leaks.is_empty() {
-            return drop_order(st, cx, "a possible secret is still in the change").await;
-        }
+        let (diff, _) =
+            pipeline::stage_change(&cx.cwd, &cx.folder, &cx.task.base_sha, &cx.links).await?;
         if diff.trim().is_empty() {
             to_backlog(st, cx).await;
             return Ok(Done {
@@ -285,13 +282,30 @@ pub(crate) async fn apply_verdict<S: Store>(
                 integrated: None,
             });
         }
+        // An accepted change still needs Vigía's pass: what it stops is dropped, never committed.
+        patch(st, task.id, stage("vigia")).await;
+        let pass = match pipeline::vigia_gate(st, cx).await? {
+            Ok(pass) => pass,
+            Err(found) => {
+                let secret = found.iter().any(|f| f.rule == crate::vigia::Rule::Secret);
+                let note = if secret {
+                    "a possible secret is still in the change".to_owned()
+                } else {
+                    clip(
+                        &format!("Vigía stops the change: {}", crate::vigia::summary(&found)),
+                        600,
+                    )
+                };
+                return drop_order(st, cx, &note).await;
+            }
+        };
         patch(st, task.id, stage("committing")).await;
         let msg = if member.commit_message.trim().is_empty() {
             format!("Task {}", task.id)
         } else {
             member.commit_message.clone()
         };
-        pipeline::commit_change(st, cx, &msg).await?;
+        pipeline::commit_change(st, cx, &msg, &pass).await?;
         branch = cx.branch.clone();
     }
     to_backlog(st, cx).await;

@@ -68,6 +68,17 @@ fn checks(v: &Value) -> bool {
     })
 }
 
+/// The owner's vetoes: objects with a `kind` (path, package or text), a non-empty `value` and an optional `note`.
+fn vetoes(v: &Value) -> bool {
+    v.as_array().is_some_and(|a| {
+        a.iter().all(|e| {
+            one_of(&e["kind"], &["path", "package", "text"])
+                && e["value"].as_str().is_some_and(|s| !s.trim().is_empty())
+                && e.get("note").is_none_or(Value::is_string)
+        })
+    })
+}
+
 /// A branch name with no spaces (so no argument can be split in two by it).
 fn branch_name(v: &Value) -> bool {
     v.as_str().is_some_and(|s| {
@@ -161,8 +172,8 @@ pub const KNOWN: &[Known] = &[
         valid: effort,
     },
     Known {
-        // The department heads: in Rumbo's council and when they write the work orders of their piece. They read
-        // the project, so only a model with tools will do.
+        // The department heads: in Rumbo's council, when they write the work orders of their piece and when they
+        // review what their starlings delivered. They read the project, so only a model with tools will do.
         key: "head.model",
         default: || json!("opus"),
         valid: |v| providers::valid_for(v, Needs::Tools),
@@ -196,24 +207,14 @@ pub const KNOWN: &[Known] = &[
         valid: effort,
     },
     Known {
-        key: "reviewer.model",
+        // Visto, Quality's review: fresh eyes through its lenses after the head approves an order that is not
+        // small, while Quality is on.
+        key: "visto.model",
         default: || json!("opus"),
         valid: |v| providers::valid_for(v, Needs::Tools),
     },
     Known {
-        key: "reviewer.effort",
-        default: || json!("high"),
-        valid: effort,
-    },
-    Known {
-        // The final reviewer looks at the whole change once more before it is committed (tasks that are not
-        // small), while Quality is on.
-        key: "final_reviewer.model",
-        default: || json!("opus"),
-        valid: |v| providers::valid_for(v, Needs::Tools),
-    },
-    Known {
-        key: "final_reviewer.effort",
+        key: "visto.effort",
         default: || json!("high"),
         valid: effort,
     },
@@ -305,6 +306,13 @@ pub const KNOWN: &[Known] = &[
         key: "vigia.licences",
         default: || json!(PERMISSIVE_LICENCES),
         valid: string_list,
+    },
+    Known {
+        // What the owner never allows in a change: a path, a dependency or a text, each with an optional note.
+        // Vigía checks them before every commit reaches the base branch and before every push.
+        key: "vigia.vetoes",
+        default: || json!([]),
+        valid: vetoes,
     },
 ];
 
@@ -475,6 +483,46 @@ mod tests {
         let model = known("integrator.model").unwrap();
         assert!((model.valid)(&json!("sonnet")));
         assert!(!(model.valid)(&json!("openai:gpt-5")));
+    }
+
+    #[test]
+    fn vetoes_are_a_list_of_kind_value_and_note() {
+        let all = effective(&[], &[]);
+        assert_eq!(get(&all, "vigia.vetoes").value, json!([]));
+        let k = known("vigia.vetoes").unwrap();
+        for ok in [
+            json!([]),
+            json!([{"kind": "path", "value": "secrets/**"}]),
+            json!([
+                {"kind": "package", "value": "left-pad", "note": "abandoned"},
+                {"kind": "text", "value": "internal.example", "note": ""}
+            ]),
+        ] {
+            assert!((k.valid)(&ok), "{ok}");
+        }
+        for bad in [
+            json!({"kind": "path", "value": "x"}),
+            json!(["path"]),
+            json!([{"kind": "path"}]),
+            json!([{"kind": "path", "value": ""}]),
+            json!([{"kind": "path", "value": "  "}]),
+            json!([{"kind": "path", "value": 3}]),
+            json!([{"kind": "licence", "value": "x"}]),
+            json!([{"value": "x"}]),
+            json!([{"kind": "text", "value": "x", "note": 1}]),
+            json!([{"kind": "text", "value": "x"}, "oops"]),
+        ] {
+            assert!(!(k.valid)(&bad), "{bad}");
+        }
+        // A stored value the check refuses falls back to the default.
+        let global = vec![(
+            "vigia.vetoes".to_owned(),
+            json!([{"kind": "x", "value": "y"}]),
+        )];
+        assert_eq!(
+            get(&effective(&global, &[]), "vigia.vetoes").source,
+            Source::Default
+        );
     }
 
     #[test]

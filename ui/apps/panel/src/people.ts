@@ -11,8 +11,8 @@ export type Role =
   | "head"
   | "specialist"
   | "starling"
-  | "reviewer"
-  | "final_reviewer"
+  | "head_review"
+  | "visto"
   | "integrator"
   | "lookout"
   | "coach"
@@ -48,8 +48,8 @@ export const ROLES: Record<Role, { hue: number; mark: string; guide?: Guide }> =
   head: { hue: 170, mark: "J" },
   specialist: { hue: 215, mark: "E" },
   starling: { hue: 200, mark: "E" },
-  reviewer: { hue: 150, mark: "R" },
-  final_reviewer: { hue: 120, mark: "V", guide: "visto" },
+  head_review: { hue: 170, mark: "J" },
+  visto: { hue: 120, mark: "V", guide: "visto" },
   integrator: { hue: 185, mark: "I" },
   lookout: { hue: 330, mark: "V", guide: "vigia" },
   coach: { hue: 80, mark: "S", guide: "silbo" },
@@ -104,6 +104,8 @@ export function useDepartments(project: number) {
 }
 
 export function roleName(r: string): string {
+  // Vigía's own runs carry its name; it is the lookout's guide.
+  if (r === "vigia") return tx("role.vigia");
   return r in ROLES ? tx(`role.${r}`) : r;
 }
 
@@ -112,8 +114,8 @@ export function stageRole(stage: string): Role | null {
   switch (stage) {
     case "ordering":
       return "head";
-    case "final_review":
-      return "final_reviewer";
+    case "visto":
+      return "visto";
     case "preparing":
     case "building":
     case "fixing":
@@ -121,9 +123,10 @@ export function stageRole(stage: string): Role | null {
     case "committing":
       return "starling";
     case "checking":
+    case "vigia":
       return "lookout";
-    case "reviewing":
-      return "reviewer";
+    case "head_review":
+      return "head_review";
     case "integrating":
       return "integrator";
     default:
@@ -132,24 +135,25 @@ export function stageRole(stage: string): Role | null {
 }
 
 /** Which switchable roles are on; a missing one counts as on. */
-export type Switches = Partial<Record<"final_reviewer", boolean>>;
+export type Switches = Partial<Record<"visto", boolean>>;
 
-/** The roles that can be switched off: the final reviewer, by its department (Quality). */
+/** The roles that can be switched off: Visto, by its department (Quality). */
 export function switches(departments?: Pick<Department, "key" | "active">[]): Switches {
-  return { final_reviewer: departments?.find((d) => d.key === "quality")?.active !== false };
+  return { visto: departments?.find((d) => d.key === "quality")?.active !== false };
 }
 
 /**
  * Who a task goes through. A piece is its head's, who splits it into work orders. A report order is one starling's
- * reading. A change order goes from its starling to the lookout, and unless it is small (record 0003) through the
- * reviewer and the final reviewer.
+ * reading, which its head and then Visto review unless it is small. A change order goes from its starling, unless it
+ * is small (record 0003), through its head's review and Visto, and last to the lookout (Vigía) before its commit.
+ * Visto works while Quality is on.
  */
 export function lane(task: Pick<Task, "size"> & { order?: Pick<WorkOrder, "delivers"> | null }, on: Switches = {}): Role[] {
   if (!task.order) return ["head"];
-  if (task.order.delivers === "report") return ["starling"];
-  if (task.size === "small") return ["starling", "lookout"];
-  const roles: Role[] = ["starling", "lookout", "reviewer"];
-  if (on.final_reviewer !== false) roles.push("final_reviewer");
+  if (task.size === "small") return task.order.delivers === "report" ? ["starling"] : ["starling", "lookout"];
+  const roles: Role[] = ["starling", "head_review"];
+  if (on.visto !== false) roles.push("visto");
+  if (task.order.delivers !== "report") roles.push("lookout");
   return roles;
 }
 

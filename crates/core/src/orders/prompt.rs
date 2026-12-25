@@ -225,7 +225,7 @@ impl StarlingInput {
 }
 
 /// Why the previous attempt is retried, as the last block.
-fn with_retry(e: Envelope, retry: &Option<detect::Retry>) -> Envelope {
+pub(crate) fn with_retry(e: Envelope, retry: &Option<detect::Retry>) -> Envelope {
     match retry {
         Some(r) => e
             .say(r.open)
@@ -248,6 +248,14 @@ fn assignment(t: &Task) -> String {
         "{}\n\n{}\n\nDone when: {}",
         t.title, t.objective, t.done_when
     )
+}
+
+/// What a head knows of its piece, as blocks: the assignment, the owner's own words and its department board.
+pub(crate) fn assigned(e: Envelope, piece: &Task, board: &HeadBoard) -> Envelope {
+    e.data("assignment", assignment(piece))
+        .data_opt("owners_words", piece.request.as_str())
+        .items("board_delivery", board.delivery.iter().map(String::as_str))
+        .items("board_open", board.open.iter().map(String::as_str))
 }
 
 pub fn head_message(i: &HeadInput) -> Sealed {
@@ -292,14 +300,8 @@ pub fn head_message(i: &HeadInput) -> Sealed {
             "Your orders may NOT use tools outside the owner's list."
         })
         .data("you_are", i.you_are.as_str())
-        .data("owner_language", i.owner_language.as_str())
-        .data("assignment", assignment(&i.piece))
-        .data_opt("owners_words", i.piece.request.as_str())
-        .items(
-            "board_delivery",
-            i.board.delivery.iter().map(String::as_str),
-        )
-        .items("board_open", i.board.open.iter().map(String::as_str))
+        .data("owner_language", i.owner_language.as_str());
+    let e = assigned(e, &i.piece, &i.board)
         .items("specialty", i.specialties.iter().map(String::as_str))
         .items("song", i.songs.iter().map(String::as_str))
         .items("model", i.models.iter().map(String::as_str))

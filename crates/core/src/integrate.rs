@@ -188,6 +188,7 @@ pub struct Config {
     pub remote: String,
     pub checks: Vec<crate::checks::Check>,
     pub licences: Vec<String>,
+    pub vetoes: Vec<crate::vigia::Veto>,
     pub model: String,
     pub effort: String,
 }
@@ -210,6 +211,7 @@ impl Config {
                         .collect()
                 })
                 .unwrap_or_default(),
+            vetoes: crate::vigia::vetoes(&get("vigia.vetoes")),
             model: text("integrator.model", "opus"),
             effort: crate::settings::effort_flag(&get("integrator.effort")),
         }
@@ -633,13 +635,12 @@ async fn pass<S: Store>(
             return Err(stop);
         }
     }
-    // (g) Vigía, on the commit that would move the base branch.
-    let found = crate::vigia::check(cwd, &main, "HEAD", links, &cfg.licences, true)
+    // (g) Vigía, on the commit that would move the base branch: a clean look is the pass the move needs.
+    let found = crate::vigia::check(cwd, &main, "HEAD", links, &cfg.licences, true, &cfg.vetoes)
         .await
         .map_err(|why| Stop::Unintegrated("vigia", why))?;
-    if !found.is_empty() {
-        return Err(Stop::Unintegrated("vigia", crate::vigia::summary(&found)));
-    }
+    let pass = crate::vigia::pass_if_clean(&found)
+        .map_err(|found| Stop::Unintegrated("vigia", crate::vigia::summary(&found)))?;
     // (h) Move the base branch, one at a time per repository.
     let lock = repo_lock(folder);
     let guard = lock.lock().await;
@@ -660,26 +661,7 @@ async fn pass<S: Store>(
     let listing = git(folder, &["worktree", "list", "--porcelain"])
         .await
         .map_err(conflict)?;
-    match checked_out(&listing, &cfg.base) {
-        // Someone has the base branch open (the owner's working copy): their files move with it, and a change of
-        // theirs that is in the way stops the merge, which then waits.
-        Some(at) => {
-            if let Err(why) = git(&at, &["merge", "--ff-only", &new]).await {
-                event(
-                    st,
-                    task.id,
-                    format!("the base branch is busy: {}", first_lines(&why, 2)),
-                )
-                .await;
-                return Err(Stop::Pause("main_busy"));
-            }
-        }
-        None => {
-            git(folder, &["update-ref", &base_ref, &new, &main])
-                .await
-                .map_err(conflict)?;
-        }
-    }
+    move_base(st, task.id, folder, &listing, cfg, &main, &new, &pass).await?;
     // (i) Publish, when the project allows it.
     let pushed = publish(st, task.id, folder, links, cfg, &main, &new).await;
     drop(guard);
@@ -1030,6 +1012,63 @@ async fn renumber_migrations(cwd: &Path, main: &str) -> Result<Vec<(String, Stri
     Ok(moves)
 }
 
+/// Move the base branch from `main` to `new`, which Vigía passed. Someone who has the base branch open (the owner's
+/// working copy) sees their files move with it, and a change of theirs that is in the way stops the merge, which then
+/// waits; otherwise the branch moves only if it still is at `main`.
+#[allow(clippy::too_many_arguments)]
+async fn move_base<S: Store>(
+    st: &AppState<S>,
+    task: i64,
+    folder: &Path,
+    listing: &str,
+    cfg: &Config,
+    main: &str,
+    new: &str,
+    _pass: &crate::vigia::Pass,
+) -> Result<(), Stop> {
+    match checked_out(listing, &cfg.base) {
+        Some(at) => {
+            if let Err(why) = git(&at, &["merge", "--ff-only", new]).await {
+                event(
+                    st,
+                    task,
+                    format!("the base branch is busy: {}", first_lines(&why, 2)),
+                )
+                .await;
+                return Err(Stop::Pause("main_busy"));
+            }
+        }
+        None => {
+            let base_ref = format!("refs/heads/{}", cfg.base);
+            git(folder, &["update-ref", &base_ref, new, main])
+                .await
+                .map_err(conflict)?;
+        }
+    }
+    Ok(())
+}
+
+/// Vigía's answer on what a push would send, as the pass the push needs or the reason it is not published.
+pub(crate) fn push_pass(
+    looked: Result<Vec<crate::vigia::Finding>, String>,
+) -> Result<crate::vigia::Pass, String> {
+    match looked {
+        Ok(found) => crate::vigia::pass_if_clean(&found)
+            .map_err(|found| format!("Vigía stopped the push: {}", crate::vigia::summary(&found))),
+        Err(why) => Err(format!("Vigía could not look: {why}")),
+    }
+}
+
+/// Push `refspec` of the repository at `repo` to `remote`, which Vigía passed.
+async fn push(
+    repo: &Path,
+    remote: &str,
+    refspec: &str,
+    _pass: &crate::vigia::Pass,
+) -> Result<String, String> {
+    git(repo, &["push", remote, refspec]).await
+}
+
 /// Push the base branch and the linked repositories that have an upstream, each after Vigía has looked at what goes
 /// out. A push that fails leaves the work integrated locally; it says so in the task's history and the next
 /// integration (or the sweep) tries again. True when the base branch was pushed.
@@ -1063,34 +1102,14 @@ async fn publish<S: Store>(
         .await
         .unwrap_or_else(|_| before.to_owned());
     let mut pushed = false;
-    match crate::vigia::check(folder, &from, new, links, &cfg.licences, false).await {
-        Ok(found) if found.is_empty() => {
-            match git(folder, &["push", &cfg.remote, &cfg.base]).await {
-                Ok(_) => pushed = true,
-                Err(why) => {
-                    event(st, task, format!("not published: {}", first_lines(&why, 2))).await
-                }
-            }
-        }
-        Ok(found) => {
-            event(
-                st,
-                task,
-                format!(
-                    "not published: Vigía stopped the push: {}",
-                    crate::vigia::summary(&found)
-                ),
-            )
-            .await;
-        }
-        Err(why) => {
-            event(
-                st,
-                task,
-                format!("not published: Vigía could not look: {why}"),
-            )
-            .await
-        }
+    let looked =
+        crate::vigia::check(folder, &from, new, links, &cfg.licences, false, &cfg.vetoes).await;
+    match push_pass(looked) {
+        Ok(pass) => match push(folder, &cfg.remote, &cfg.base, &pass).await {
+            Ok(_) => pushed = true,
+            Err(why) => event(st, task, format!("not published: {}", first_lines(&why, 2))).await,
+        },
+        Err(why) => event(st, task, format!("not published: {why}")).await,
     }
     // The linked repositories (private notes): the commit made for this task is already in each; push it.
     for rel in pipeline::shared_repos(folder, links) {
@@ -1112,10 +1131,20 @@ async fn publish<S: Store>(
         if ahead.is_empty() || ahead == "0" {
             continue;
         }
-        match crate::vigia::check(&real, "@{u}", "HEAD", &[], &cfg.licences, false).await {
-            Ok(found) if found.is_empty() => {
+        let looked = crate::vigia::check(
+            &real,
+            "@{u}",
+            "HEAD",
+            &[],
+            &cfg.licences,
+            false,
+            &cfg.vetoes,
+        )
+        .await;
+        match push_pass(looked) {
+            Ok(pass) => {
                 let target = format!("HEAD:refs/heads/{branch}");
-                if let Err(why) = git(&real, &["push", remote, &target]).await {
+                if let Err(why) = push(&real, remote, &target, &pass).await {
                     event(
                         st,
                         task,
@@ -1124,25 +1153,7 @@ async fn publish<S: Store>(
                     .await;
                 }
             }
-            Ok(found) => {
-                event(
-                    st,
-                    task,
-                    format!(
-                        "{rel} not published: Vigía stopped the push: {}",
-                        crate::vigia::summary(&found)
-                    ),
-                )
-                .await;
-            }
-            Err(why) => {
-                event(
-                    st,
-                    task,
-                    format!("{rel} not published: Vigía could not look: {why}"),
-                )
-                .await
-            }
+            Err(why) => event(st, task, format!("{rel} not published: {why}")).await,
         }
     }
     pushed

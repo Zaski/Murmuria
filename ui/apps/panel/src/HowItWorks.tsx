@@ -27,15 +27,17 @@ const ES = {
   trinaDo: "La única voz: apunta lo que pides como un encargo, te pregunta solo lo crítico y te cuenta cómo va.",
   rumboDo: "Dirige cada encargo: decide qué es, convoca a los departamentos que hacen falta y les dice a cada uno lo suyo. Lo grande o costoso espera tu visto bueno.",
   heads: "Jefes",
-  headsDo: "Conocen el porqué completo, leen su parte del plan de Rumbo, redactan las fichas de encargo y guardan la memoria de su departamento. Nunca hacen el trabajo.",
+  headsDo: "Conocen el porqué completo, leen su parte del plan de Rumbo, redactan las fichas de encargo, revisan lo que entregan sus estorninos y guardan la memoria de su departamento. Nunca hacen el trabajo.",
   starlings: "Estorninos",
   starlingsDo: "Hacen el trabajo leyendo solo su ficha de encargo.",
   path: "Cómo viaja una tarea",
-  pathHint: "Cada paso lo hace un estornino con su modelo y su esfuerzo. Si la revisión encuentra fallos, vuelve al estornino con la lista: como mucho 3 rondas.",
-  small: "Las tareas pequeñas van directas: estornino y vigía de secretos.",
+  pathHint: "Cada paso lo hace un estornino con su modelo y su esfuerzo. Si su jefe encuentra fallos al revisarlo, vuelve al estornino con la lista: como mucho 3 rondas.",
+  small: "Las tareas pequeñas van directas: estornino y Vigía.",
   always: "Siempre activo",
   rounds: "hasta 3 rondas",
-  lookoutDo: "Revisa cada cambio antes de guardarlo y de subirlo: ningún secreto sale.",
+  headReviewDo: "El jefe del departamento revisa lo que entrega cada estornino, con todo lo que sabe de la pieza.",
+  vistoDo: "Si Calidad está encendida en el proyecto, mira lo aprobado con ojos frescos y tres lentes: rendimiento, código limpio y seguridad.",
+  lookoutDo: "Antes de guardar o subir nada, comprueba secretos, licencias, privacidad y tus límites. En un proyecto publicado no se puede apagar.",
   departments: "Departamentos",
   departmentsHint: "Dieciséis departamentos en cuatro áreas, cada uno con su jefe. Cada tarea lleva el suyo, y en cada proyecto los enciendes o apagas en Equipo.",
   planned: "Planeado",
@@ -84,15 +86,17 @@ const EN: Words = {
   trinaDo: "The one voice: takes down what you ask as a request, asks you only what is critical and tells you how it goes.",
   rumboDo: "Directs each request: decides what it is, convenes the departments it needs and tells each one its part. Big or costly work waits for your go-ahead.",
   heads: "Heads",
-  headsDo: "Know the whole why, read their part of Rumbo's plan, write the work orders and keep their department's memory. They never do the work.",
+  headsDo: "Know the whole why, read their part of Rumbo's plan, write the work orders, review what their starlings deliver and keep their department's memory. They never do the work.",
   starlings: "Starlings",
   starlingsDo: "Do the work reading only their work order.",
   path: "How a task travels",
-  pathHint: "Each step is a starling with its model and effort. If the review finds faults, it goes back to the starling with the list: 3 rounds at most.",
-  small: "Small tasks go straight through: starling and secrets lookout.",
+  pathHint: "Each step is a starling with its model and effort. If its head finds faults in review, it goes back to the starling with the list: 3 rounds at most.",
+  small: "Small tasks go straight through: starling and Vigía.",
   always: "Always on",
   rounds: "up to 3 rounds",
-  lookoutDo: "Checks every change before it is saved and pushed: no secret gets out.",
+  headReviewDo: "The department's head reviews what each starling delivers, with all it knows of the piece.",
+  vistoDo: "When Quality is on for the project, looks at what was approved with fresh eyes and three lenses: performance, clean code and security.",
+  lookoutDo: "Before anything is saved or pushed, checks secrets, licences, privacy and your limits. On a published project it cannot be switched off.",
   departments: "Departments",
   departmentsHint: "Sixteen departments in four areas, each with its head. Every task carries its own, and in each project you switch them on or off in Team.",
   planned: "Planned",
@@ -127,9 +131,18 @@ const EN: Words = {
   toParity: "See parity",
 };
 
-// The final reviewer and the coach follow their departments per project. The integrator comes last: once, when every
-// work order of the piece is done.
-const PATH: Role[] = ["head", "starling", "lookout", "reviewer", "final_reviewer", "coach", "integrator"];
+// The chain of a change, in order: the head's work order, the starling, the head's review, Visto (when Quality is on)
+// and Vigía, who closes it before anything is committed or pushed. Visto and the coach follow their departments per
+// project. The integrator comes last: once, when every work order of the piece is done.
+const PATH: Role[] = ["head", "starling", "head_review", "visto", "lookout", "coach", "integrator"];
+
+/** What a step does: the page's own words where the role's short line is not enough. */
+function does(r: Role, w: Words): string {
+  if (r === "head_review") return w.headReviewDo;
+  if (r === "visto") return w.vistoDo;
+  if (r === "lookout") return w.lookoutDo;
+  return tx(`team.does.${r}`);
+}
 
 /** A murmuration drawn as marks along two crossing curves: the house's picture of a team that moves as one. */
 function Flock() {
@@ -177,7 +190,7 @@ export function HowItWorks() {
     <li key={r} className="how-step">
       <Avatar role={r} size={30} />
       <strong>{roleName(r)}</strong>
-      <span className="muted">{r === "lookout" ? w.lookoutDo : tx(`team.does.${r}`)}</span>
+      <span className="muted">{does(r, w)}</span>
       <span className="faint">{model(r) ?? w.always}</span>
     </li>
   );
@@ -250,7 +263,6 @@ export function HowItWorks() {
           <li>
             <span className="how-pair">
               <Avatar role="starling" size={28} />
-              <Avatar role="reviewer" size={28} />
             </span>
             <strong>{w.starlings}</strong>
             <span className="muted">{w.starlingsDo}</span>
@@ -263,7 +275,7 @@ export function HowItWorks() {
         <p className="hint">{w.pathHint}</p>
         <ol className="how-path">{PATH.map(step)}</ol>
         <p className="faint how-loop">
-          <Icon name="retry" size={15} /> {roleName("reviewer")} → {roleName("starling")}: {w.rounds}. {w.small}
+          <Icon name="retry" size={15} /> {roleName("head_review")} → {roleName("starling")}: {w.rounds}. {w.small}
         </p>
       </section>
 

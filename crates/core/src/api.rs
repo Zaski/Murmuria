@@ -5719,7 +5719,7 @@ mod tests {
             &db,
             pid,
             Some(logo),
-            "reviewer",
+            "head_review",
             (200, 20, 2),
             0.25,
             2000,
@@ -5815,7 +5815,7 @@ mod tests {
             [
                 ("starling", 3.0, 3),
                 ("lead", 1.0, 1),
-                ("reviewer", 0.25, 1)
+                ("head_review", 0.25, 1)
             ]
         );
         // The lead's run has no task: in the totals and by role, not by task.
@@ -5864,7 +5864,7 @@ mod tests {
         assert_eq!(ids, [site, logo]);
         assert_eq!(
             r["by_task"][1]["tokens_in"], 200,
-            "only the reviewer's run of the logo"
+            "only the head review's run of the logo"
         );
         assert_eq!(r["step"], "hour");
         assert_eq!(

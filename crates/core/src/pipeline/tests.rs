@@ -159,6 +159,19 @@ fn linked_paths_are_read_only_copies() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A Visto lens' answer: its verdict and its findings as (severity, text, proof).
+pub(crate) fn looked(approve: bool, findings: &[(&str, &str, &str)]) -> VistoOut {
+    VistoOut {
+        approve,
+        findings: findings
+            .iter()
+            .map(|(s, t, p)| (s.to_string(), t.to_string(), p.to_string()))
+            .collect(),
+        summary: if approve { "Looks right" } else { "Not yet" }.into(),
+        ..Default::default()
+    }
+}
+
 struct NoLead;
 impl Lead for NoLead {
     fn answer(&self, _: LeadInput) -> LeadFuture<'_> {
@@ -169,7 +182,10 @@ impl Lead for NoLead {
 type BuildFn = Box<dyn Fn(usize, &StarlingInput) -> Result<BuildOut, CallError> + Send + Sync>;
 type HeadFn = Box<dyn Fn(usize, &HeadInput) -> Result<HeadOut, CallError> + Send + Sync>;
 type ReportFn = Box<dyn Fn(usize, &StarlingInput) -> Result<ReportOut, CallError> + Send + Sync>;
-type ReviewFn = Box<dyn Fn(usize, &ReviewInput) -> Result<ReviewOut, CallError> + Send + Sync>;
+/// A Visto lens: its lens, how many Visto calls came before it (all lenses), and what it reads.
+type VistoFn = Box<dyn Fn(Lens, usize, &VistoInput) -> Result<VistoOut, CallError> + Send + Sync>;
+type HeadReviewFn =
+    Box<dyn Fn(usize, &HeadReviewInput) -> Result<ReviewOut, CallError> + Send + Sync>;
 type RememberFn =
     Box<dyn Fn(usize, &RememberInput) -> Result<RememberOut, CallError> + Send + Sync>;
 type ResolveFn = Box<dyn Fn(usize, &ResolveInput) -> Result<ResolveOut, CallError> + Send + Sync>;
@@ -180,14 +196,15 @@ type ArbitrateFn =
     Box<dyn Fn(usize, &ArbitrateInput) -> Result<ArbitrateOut, CallError> + Send + Sync>;
 
 /// A worker that follows a script; `slow` makes each build take a moment, to stop it midway. The head writes one
-/// change order that mirrors its piece, the final reviewer approves and the coach keeps nothing unless a test says
+/// change order that mirrors its piece, every Visto lens approves and the coach keeps nothing unless a test says
 /// otherwise.
 pub(crate) struct Scripted {
     pub(crate) build: BuildFn,
-    pub(crate) review: ReviewFn,
+    /// The head of the order's department reviewing what its starling delivered.
+    pub(crate) head_review: HeadReviewFn,
     pub(crate) head: HeadFn,
     pub(crate) report: ReportFn,
-    pub(crate) final_review: ReviewFn,
+    pub(crate) visto: VistoFn,
     pub(crate) remember: RememberFn,
     pub(crate) resolve: ResolveFn,
     pub(crate) resolves: AtomicUsize,
@@ -206,17 +223,17 @@ pub(crate) struct Scripted {
     pub(crate) heads: AtomicUsize,
     pub(crate) reports: AtomicUsize,
     pub(crate) builds: AtomicUsize,
-    pub(crate) reviews: AtomicUsize,
-    pub(crate) final_reviews: AtomicUsize,
+    pub(crate) head_reviews: AtomicUsize,
+    pub(crate) vistos: AtomicUsize,
     pub(crate) remembers: AtomicUsize,
     pub(crate) slow: bool,
 }
 
 impl Scripted {
-    pub(crate) fn new(build: BuildFn, review: ReviewFn) -> Self {
+    pub(crate) fn new(build: BuildFn, head_review: HeadReviewFn) -> Self {
         Self {
             build,
-            review,
+            head_review,
             head: Box::new(|n, i| Ok(mirrored(n, i))),
             report: Box::new(|_, _| {
                 Ok(ReportOut {
@@ -225,12 +242,7 @@ impl Scripted {
                     ..Default::default()
                 })
             }),
-            final_review: Box::new(|_, _| {
-                Ok(ReviewOut {
-                    approve: true,
-                    ..Default::default()
-                })
-            }),
+            visto: Box::new(|_, _, _| Ok(looked(true, &[]))),
             remember: Box::new(|_, _| Ok(RememberOut::default())),
             resolve: Box::new(|_, _| Err(CallError::NotInstalled)),
             resolves: AtomicUsize::new(0),
@@ -256,8 +268,8 @@ impl Scripted {
             heads: AtomicUsize::new(0),
             reports: AtomicUsize::new(0),
             builds: AtomicUsize::new(0),
-            reviews: AtomicUsize::new(0),
-            final_reviews: AtomicUsize::new(0),
+            head_reviews: AtomicUsize::new(0),
+            vistos: AtomicUsize::new(0),
             remembers: AtomicUsize::new(0),
             slow: false,
         }
@@ -273,9 +285,9 @@ impl Worker for Scripted {
         let n = self.reports.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move { (self.report)(n, &i) })
     }
-    fn final_review(&self, i: ReviewInput) -> WorkFuture<'_, ReviewOut> {
-        let n = self.final_reviews.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move { (self.final_review)(n, &i) })
+    fn visto(&self, i: VistoInput) -> WorkFuture<'_, VistoOut> {
+        let n = self.vistos.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { (self.visto)(i.lens, n, &i) })
     }
     fn remember(&self, i: RememberInput) -> WorkFuture<'_, RememberOut> {
         let n = self.remembers.fetch_add(1, Ordering::SeqCst);
@@ -290,9 +302,9 @@ impl Worker for Scripted {
             (self.build)(n, &i)
         })
     }
-    fn review(&self, i: ReviewInput) -> WorkFuture<'_, ReviewOut> {
-        let n = self.reviews.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move { (self.review)(n, &i) })
+    fn head_review(&self, i: HeadReviewInput) -> WorkFuture<'_, ReviewOut> {
+        let n = self.head_reviews.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { (self.head_review)(n, &i) })
     }
     fn resolve(&self, i: ResolveInput) -> WorkFuture<'_, ResolveOut> {
         let n = self.resolves.fetch_add(1, Ordering::SeqCst);
@@ -914,15 +926,17 @@ fn every_role(
         open: detect::RETRY_REFUSAL,
         reason: text(6),
     });
-    let review = ReviewInput {
-        task: t.clone(),
+    let visto = VistoInput {
+        lens: Lens::FreshEyes,
+        task: 7,
+        title: text(0),
+        what: text(1),
+        done_when: text(2),
+        files: vec![text(20)],
+        summary: text(8),
         diff: text(7),
-        build: BuildOut {
-            summary: text(8),
-            checks: text(9),
-            ..Default::default()
-        },
         round: 2,
+        rounds: 3,
         retry: retry.clone(),
         ..Default::default()
     };
@@ -1010,8 +1024,34 @@ fn every_role(
                 ..starling
             }),
         ),
-        ("reviewer", review_prompt(&review)),
-        ("final reviewer", final_review_prompt(&review)),
+        (
+            "head review",
+            head_review_message(&HeadReviewInput {
+                piece: t.clone(),
+                you_are: text(10),
+                owner_language: text(24),
+                board: crate::orders::store::HeadBoard {
+                    delivery: vec![text(25)],
+                    open: vec![text(26)],
+                },
+                rules: rules.clone(),
+                lessons: lessons.clone(),
+                order: order.clone(),
+                title: text(0),
+                what: text(1),
+                done_when: text(2),
+                orders: vec![text(23)],
+                settled: vec![text(13)],
+                summary: text(8),
+                checks: text(9),
+                diff: text(7),
+                round: 2,
+                rounds: 3,
+                retry: retry.clone(),
+                ..Default::default()
+            }),
+        ),
+        ("visto", crate::visto::visto_message(&visto)),
         (
             "integrator",
             resolve_prompt(&ResolveInput {
@@ -1110,7 +1150,8 @@ fn nothing_an_agent_reads_can_pass_for_an_instruction() {
                     "rounds",
                     "formation",
                     "history_finding",
-                    "candidate"
+                    "candidate",
+                    "lens"
                 ]
                 .contains(&l.as_str())),
             "the {role}'s blocks: {:?}",
@@ -1134,8 +1175,8 @@ fn a_lesson_that_calls_itself_a_rule_is_still_a_lesson() {
         std::slice::from_ref(&forged),
     ) {
         let o = open(s.text()).unwrap();
-        if role.ends_with("reviewer") {
-            // Reviewers judge the change against the task alone.
+        if role == "visto" {
+            // Visto reads the order and the change with fresh eyes: no lessons, no rules.
             assert!(o.all("lesson").is_empty() && o.all("owner_rule").is_empty());
             continue;
         }
@@ -1407,7 +1448,8 @@ async fn a_normal_run_is_ok_and_every_judged_role_is_recorded() {
             .collect()
     };
     assert_eq!(of("starling"), vec![("ok".into(), String::new()); 2]);
-    assert!(of("reviewer").iter().all(|r| r.0 == "ok"));
+    let heads = of("head_review");
+    assert!(!heads.is_empty() && heads.iter().all(|r| r.0 == "ok"));
     assert_eq!(of("head"), vec![("ok".into(), String::new())]);
     assert_eq!(
         of("coach"),
@@ -1452,7 +1494,7 @@ async fn a_builder_that_repeats_its_answer_blocks_the_task_at_once() {
     );
     let builder = runs_of(&st, p, "starling").await;
     assert_eq!(builder.len(), 2, "no third build");
-    assert_eq!(runs_of(&st, p, "reviewer").await.len(), 1);
+    assert_eq!(runs_of(&st, p, "head_review").await.len(), 1);
     let flagged: Vec<String> = outcomes(&st, p)
         .await
         .into_iter()
@@ -1486,7 +1528,7 @@ async fn fails_once_then_works(
                 .push(masked(starling_message(i).text()));
             if n == 0 { first(i) } else { writes_tip(n, i) }
         }),
-        Box::new(|_, _| panic!("small tasks skip the reviewer")),
+        Box::new(|_, _| panic!("small tasks skip the head's review")),
     );
     let (st, _repo, p, t, dir) = setup(tag, worker, "small").await;
     let piece = settle(&st, t).await;
@@ -1624,13 +1666,15 @@ async fn retries_spend_the_rounds_and_a_third_failure_of_another_kind_goes_to_th
 }
 
 #[tokio::test]
-async fn a_reviewer_that_refuses_is_asked_again_in_the_same_review_round() {
+async fn a_head_review_that_refuses_is_asked_again_in_the_same_review_round() {
     let prompts = Prompts::default();
     let seen = prompts.clone();
     let worker = Scripted::new(
         Box::new(writes_tip),
         Box::new(move |n, i| {
-            seen.lock().unwrap().push(masked(review_prompt(i).text()));
+            seen.lock()
+                .unwrap()
+                .push(masked(head_review_message(i).text()));
             assert_eq!(i.round, 1, "a retried review keeps its round");
             if n == 0 {
                 Ok(ReviewOut {
@@ -1652,6 +1696,267 @@ async fn a_reviewer_that_refuses_is_asked_again_in_the_same_review_round() {
     all_distinct(&prompts);
     assert_eq!(runs_of(&st, p, "starling").await.len(), 1);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---- the head's review ----
+
+/// A head whose one order delivers a report.
+fn report_order(o: &mut OrderAnswer) {
+    o.delivers = "report".into();
+}
+
+/// A head review that asks for changes with a serious finding a quote of the delivery proves.
+fn rejects_quoting(text: &str, quote: &str) -> Result<ReviewOut, CallError> {
+    rejects(
+        "major",
+        text,
+        Some(brakes::Proof {
+            kind: brakes::ProofKind::Quote,
+            at: "delivery".into(),
+            evidence: quote.into(),
+        }),
+    )
+}
+
+fn rejects_the_draft() -> Result<ReviewOut, CallError> {
+    rejects_quoting(
+        "The report leaves the rounding of the total out",
+        "leaves the rounding out",
+    )
+}
+
+/// The report a starling writes in its run `n`: the first leaves the rounding out.
+fn drafts(n: usize, _: &StarlingInput) -> Result<ReportOut, CallError> {
+    let delivery = if n == 0 {
+        "Draft one: the tip is 10 %, and it leaves the rounding out.".to_owned()
+    } else {
+        format!("Draft {}: the tip is 10 %, rounded to cents.", n + 1)
+    };
+    Ok(ReportOut {
+        summary: format!("Wrote draft {}", n + 1),
+        delivery,
+        reply: Reply {
+            model: "test".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn the_head_reviews_a_change_with_the_pieces_objective_and_its_board() {
+    let seen: Arc<Mutex<Vec<HeadReviewInput>>> = Arc::default();
+    let got = seen.clone();
+    let worker = Scripted::new(
+        Box::new(writes_tip),
+        Box::new(move |_, i| {
+            got.lock().unwrap().push(i.clone());
+            approve()
+        }),
+    );
+    let (st, _repo, p, t, dir) = setup("head-review-input", worker, "normal").await;
+    // Another open piece of the same department, held so it does not run: the head sees it on its board.
+    st.store
+        .file_tasks(
+            p,
+            "Otra cosa",
+            &[NewTask {
+                title: "Historial de propinas".into(),
+                objective: "Guardar las propinas".into(),
+                done_when: "Lista las propinas".into(),
+                size: "normal".into(),
+                ..Default::default()
+            }],
+            false,
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET department = 'engineering' WHERE project_id = ?")
+        .bind(p)
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET state = 'paused' WHERE project_id = ? AND id <> ?")
+        .bind(p)
+        .bind(t)
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    let i = &seen[0];
+    assert_eq!(
+        (i.piece.id, i.piece.objective.as_str()),
+        (t, "Calcular la propina")
+    );
+    assert_eq!(i.board.open, ["Historial de propinas (paused)"]);
+    assert!(i.you_are.starts_with("engineering: "), "{}", i.you_are);
+    assert_eq!(
+        (i.order.task_id, i.title.as_str()),
+        (order.id, "Calculadora de propinas")
+    );
+    assert_eq!(i.done_when, "Imprime propina y total");
+    assert_eq!((i.round, i.rounds), (1, MAX_ROUNDS));
+    assert!(i.diff.contains("tip.cr") && i.delivery.is_empty());
+    assert!(!i.owner_language.is_empty() && !i.model.is_empty());
+    // The head reads all of it in its message.
+    let o = open(head_review_message(i).text()).unwrap();
+    assert!(
+        o.block("assignment")
+            .is_some_and(|a| a.contains("Calcular la propina")),
+        "{:?}",
+        o.block("assignment")
+    );
+    assert_eq!(o.all("board_open"), ["Historial de propinas (paused)"]);
+    assert!(o.block("change").is_some_and(|c| c.contains("tip.cr")));
+    assert_eq!(calls(&st, order.id).await, (1, 1, 0));
+    assert_eq!(runs_of(&st, p, "head_review").await.len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_report_the_head_rejects_once_is_written_again_and_the_second_is_stored() {
+    let fixes: Prompts = Prompts::default();
+    let given = fixes.clone();
+    let reviewed: Prompts = Prompts::default();
+    let read = reviewed.clone();
+    let mut worker = Scripted::new(
+        Box::new(|_, _| unreachable!("a report order builds nothing")),
+        Box::new(move |n, i| {
+            read.lock()
+                .unwrap()
+                .push(format!("{} {}", i.round, i.delivery));
+            if n == 0 {
+                rejects_the_draft()
+            } else {
+                approve()
+            }
+        }),
+    );
+    one_order(&mut worker, report_order);
+    worker.report = Box::new(move |n, i| {
+        given.lock().unwrap().push(i.findings.join("\n"));
+        drafts(n, i)
+    });
+    let (st, _repo, _, t, dir) = setup("head-review-report", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "done");
+    let stored = st.store.work_order(order.id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.delivery,
+        "Draft 2: the tip is 10 %, rounded to cents."
+    );
+    assert_eq!(
+        sent(&reviewed),
+        [
+            "1 Draft one: the tip is 10 %, and it leaves the rounding out.",
+            "2 Draft 2: the tip is 10 %, rounded to cents."
+        ]
+    );
+    // The second draft is written with the head's finding, which it fixes.
+    assert_eq!(
+        sent(&fixes),
+        [
+            String::new(),
+            "[major] The report leaves the rounding of the total out (proof: delivery)".into()
+        ]
+    );
+    assert_eq!(calls(&st, order.id).await, (2, 2, 0));
+    assert_eq!(
+        stored_findings(&st, order.id).await,
+        vec![(
+            "major".into(),
+            false,
+            String::new(),
+            "head_review".into(),
+            "fixed".into()
+        )]
+    );
+    assert_eq!(order.review_round, 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_head_that_never_approves_stops_at_the_round_limit() {
+    let why: Prompts = Prompts::default();
+    let ruled_on = why.clone();
+    // A new proven point each round, so none repeats a fixed one.
+    let mut worker = Scripted::new(
+        Box::new(|_, _| unreachable!("a report order builds nothing")),
+        Box::new(|n, _| match n {
+            0 => rejects_the_draft(),
+            _ => rejects_quoting(
+                "The report never says who pays the tip",
+                "never says who pays",
+            ),
+        }),
+    );
+    worker.head = Box::new(|n, i| {
+        let mut h = mirrored(n, i);
+        h.answer.orders[0].delivers = "report".into();
+        h.answer.orders[0].rounds = 2;
+        Ok(h)
+    });
+    // Every draft is new, and every one still has both faults.
+    worker.report = Box::new(|n, _| {
+        Ok(ReportOut {
+            summary: format!("Wrote draft {}", n + 1),
+            delivery: format!(
+                "Draft {}: it leaves the rounding out and never says who pays.",
+                n + 1
+            ),
+            ..Default::default()
+        })
+    });
+    worker.rule = Box::new(move |_, i| {
+        ruled_on.lock().unwrap().push(i.why.clone());
+        Ok(ruled(Verdict::Drop))
+    });
+    let (st, _repo, _, t, dir) = setup("head-review-cap", worker, "normal").await;
+    settle(&st, t).await;
+    let order = first_order(&st, t).await;
+    assert_eq!(
+        (order.state.as_str(), order.stage.as_str()),
+        ("cancelled", "dropped")
+    );
+    let message = "Not approved by the head after 2 rounds. Last review: changes: The report never says who pays the tip";
+    assert_eq!(sent(&why), [message]);
+    let cap = st.store.task_events(order.id).await.unwrap();
+    let cap = cap.iter().find(|e| e.kind == "at_cap").expect("the cap");
+    assert_eq!(cap.note, message);
+    // Two drafts, two reviews, then the head's ruling: no third round.
+    assert_eq!(calls(&st, order.id).await, (2, 2, 1));
+    let stored = st.store.work_order(order.id).await.unwrap().unwrap();
+    assert!(stored.delivery.is_empty(), "a dropped report is not stored");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_small_order_runs_no_head_review() {
+    for delivers in ["change", "report"] {
+        let mut worker = Scripted::new(
+            Box::new(writes_tip),
+            Box::new(|_, _| panic!("small orders skip the head's review")),
+        );
+        if delivers == "report" {
+            one_order(&mut worker, report_order);
+            worker.report = Box::new(drafts);
+        }
+        let (st, _repo, p, t, dir) =
+            setup(&format!("head-review-small-{delivers}"), worker, "small").await;
+        assert_eq!(settle(&st, t).await.state, "done", "{delivers}");
+        let order = first_order(&st, t).await;
+        assert_eq!(order.state, "done", "{delivers}");
+        assert!(
+            runs_of(&st, p, "head_review").await.is_empty(),
+            "{delivers}"
+        );
+        assert_eq!(calls(&st, order.id).await.1, 0, "{delivers}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// A process that waits, with no console window, in its own group on Unix (so a kill reaches it).
@@ -1989,7 +2294,7 @@ async fn every_recorded_run_says_usage_once_with_its_version() {
 }
 
 #[tokio::test]
-async fn a_final_reviewer_that_never_approves_stops_at_the_round_limit() {
+async fn visto_that_never_approves_stops_at_the_round_limit() {
     let mut worker = Scripted::new(
         Box::new(|n, i| {
             std::fs::write(i.cwd.join("a.txt"), format!("{n}\n")).unwrap();
@@ -1997,24 +2302,26 @@ async fn a_final_reviewer_that_never_approves_stops_at_the_round_limit() {
         }),
         Box::new(|_, _| approve()),
     );
-    // A new proven point each round, so none repeats a fixed one.
+    // A new proven point each round, so none repeats a fixed one; the other lenses approve.
     const POINTS: [&str; 3] = [
         "The greeting is missing",
         "The footer overlaps the menu",
         "Colours fail the contrast check",
     ];
-    worker.final_review = Box::new(|n, _| {
-        Ok(ReviewOut {
-            approve: false,
-            findings: vec![ReviewFinding {
-                proof: Some(brakes::Proof::location("a.txt:1", "")),
-                ..proven_finding("major", POINTS[n.min(2)])
-            }],
-            summary: format!("still wrong in round {n}"),
-            ..Default::default()
+    worker.visto = Box::new(|lens, n, _| {
+        let round = (n / Lens::ALL.len()).min(2);
+        Ok(match lens {
+            Lens::FreshEyes => VistoOut {
+                summary: format!("still wrong in round {round}"),
+                ..looked(
+                    false,
+                    &[("major", POINTS[round], "a.txt:1 reads the old text")],
+                )
+            },
+            _ => looked(true, &[]),
         })
     });
-    let (st, _, p, t, dir) = setup("pipe-final-limit", worker, "normal").await;
+    let (st, _, p, t, dir) = setup("pipe-visto-limit", worker, "normal").await;
     settle(&st, t).await;
     // At the round limit the head rules (it drops it here): nothing stops blocked.
     let done = first_order(&st, t).await;
@@ -2030,14 +2337,225 @@ async fn a_final_reviewer_that_never_approves_stops_at_the_round_limit() {
         .collect();
     assert_eq!(cap.len(), 1);
     assert!(
-        cap[0].contains("final review") && cap[0].contains("still wrong"),
+        cap[0].starts_with(&format!(
+            "Not approved by Visto after {MAX_ROUNDS} rounds. Last review: "
+        )) && cap[0].contains("still wrong in round 2"),
         "{cap:?}"
     );
     assert_eq!(
-        runs_of(&st, p, "final_reviewer").await.len(),
-        MAX_ROUNDS as usize
+        runs_of(&st, p, "visto").await.len(),
+        Lens::ALL.len() * MAX_ROUNDS as usize
     );
     assert_eq!(runs_of(&st, p, "starling").await.len(), MAX_ROUNDS as usize);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn with_quality_on_the_heads_review_comes_first_then_the_four_lenses_then_the_commit() {
+    let seen: Prompts = Prompts::default();
+    let got = seen.clone();
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    worker.visto = Box::new(move |lens, _, i| {
+        // Nothing is committed yet: the change Visto reads is still only in the worktree.
+        let ahead = sh(&i.cwd, &["rev-list", "--count", "main..HEAD"]);
+        got.lock().unwrap().push(format!(
+            "{} {ahead} {} {}",
+            lens.key(),
+            i.diff.contains("tip.cr"),
+            i.done_when
+        ));
+        Ok(looked(true, &[]))
+    });
+    let (st, repo, p, t, dir) = setup("visto-order", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let mut lenses = sent(&seen);
+    lenses.sort();
+    assert_eq!(
+        lenses,
+        [
+            "clean_code 0 true Imprime propina y total",
+            "fresh_eyes 0 true Imprime propina y total",
+            "performance 0 true Imprime propina y total",
+            "security 0 true Imprime propina y total"
+        ]
+    );
+    let reviews: Vec<String> = roles(&st, p)
+        .await
+        .into_iter()
+        .filter(|r| r == "head_review" || r == "visto")
+        .collect();
+    assert_eq!(reviews, ["head_review", "visto", "visto", "visto", "visto"]);
+    let branch = sh(
+        &repo,
+        &["branch", "--list", "task/*", "--format=%(refname:short)"],
+    );
+    assert_eq!(
+        sh(&repo, &["rev-list", "--count", &format!("main..{branch}")]),
+        "1",
+        "committed once Visto approved"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_proven_blocking_finding_of_one_lens_goes_back_to_the_starling_and_the_next_round_passes()
+{
+    let fixes: Prompts = Prompts::default();
+    let given = fixes.clone();
+    let mut worker = Scripted::new(
+        Box::new(move |n, i| {
+            given.lock().unwrap().push(i.findings.join("\n"));
+            writes_tip(n, i)
+        }),
+        Box::new(|_, _| approve()),
+    );
+    worker.visto = Box::new(|lens, n, _| {
+        Ok(match (lens, n < Lens::ALL.len()) {
+            (Lens::Security, true) => looked(
+                false,
+                &[(
+                    "blocking",
+                    "The tip is read unchecked",
+                    "tip.cr:1 with input `-5`",
+                )],
+            ),
+            _ => looked(true, &[]),
+        })
+    });
+    let (st, _repo, p, t, dir) = setup("visto-blocks", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(
+        sent(&fixes),
+        [
+            String::new(),
+            "[blocking] security: The tip is read unchecked (proof: tip.cr:1 with input `-5`)"
+                .into()
+        ]
+    );
+    assert_eq!(
+        stored_findings(&st, order.id).await,
+        vec![(
+            "blocking".into(),
+            false,
+            String::new(),
+            "visto".into(),
+            "fixed".into()
+        )]
+    );
+    assert_eq!(runs_of(&st, p, "visto").await.len(), 2 * Lens::ALL.len());
+    assert_eq!(calls(&st, order.id).await, (2, 2, 0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn an_unproven_major_finding_of_visto_does_not_block() {
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    worker.visto = Box::new(|lens, _, _| {
+        Ok(match lens {
+            Lens::Performance => looked(false, &[("major", "The total is computed twice", "  ")]),
+            _ => looked(true, &[]),
+        })
+    });
+    let (st, _repo, p, t, dir) = setup("visto-unproven", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(calls(&st, order.id).await.0, 1, "no second round");
+    assert_eq!(runs_of(&st, p, "visto").await.len(), Lens::ALL.len());
+    let stored = stored_findings(&st, order.id).await;
+    assert_eq!(
+        stored,
+        vec![(
+            "minor".into(),
+            false,
+            String::new(),
+            "visto".into(),
+            "deferred".into()
+        )]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn with_quality_off_visto_never_runs_and_the_history_says_it_was_skipped() {
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    worker.visto = Box::new(|_, _, _| panic!("no Visto expected"));
+    let (st, _repo, p, t, dir) = setup("visto-off", worker, "normal").await;
+    st.store
+        .set_activation(p, 0, "quality", Some(false), crate::departments::By::Owner)
+        .await
+        .unwrap();
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    let runs: Vec<(String, String)> = st
+        .store
+        .task_runs(p)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.task_id == order.id && r.role == "visto")
+        .map(|r| (r.provider, r.note))
+        .collect();
+    assert_eq!(runs, [(String::new(), "skipped".into())]);
+    assert_eq!(
+        calls(&st, order.id).await,
+        (1, 1, 0),
+        "the head still reviews"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_report_gets_only_vistos_fresh_eyes_after_the_head() {
+    let seen: Prompts = Prompts::default();
+    let got = seen.clone();
+    let mut worker = Scripted::new(
+        Box::new(|_, _| unreachable!("a report order builds nothing")),
+        Box::new(|_, _| approve()),
+    );
+    one_order(&mut worker, report_order);
+    worker.report = Box::new(drafts);
+    worker.visto = Box::new(move |lens, n, i| {
+        got.lock().unwrap().push(format!(
+            "{} {} {}",
+            lens.key(),
+            i.diff.is_empty(),
+            i.delivery
+        ));
+        Ok(if n == 0 {
+            looked(
+                false,
+                &[(
+                    "major",
+                    "The report leaves the rounding out",
+                    "delivery: leaves the rounding out",
+                )],
+            )
+        } else {
+            looked(true, &[])
+        })
+    });
+    let (st, _repo, p, t, dir) = setup("visto-report", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(
+        sent(&seen),
+        [
+            "fresh_eyes true Draft one: the tip is 10 %, and it leaves the rounding out.",
+            "fresh_eyes true Draft 2: the tip is 10 %, rounded to cents."
+        ]
+    );
+    let stored = st.store.work_order(order.id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.delivery,
+        "Draft 2: the tip is 10 %, rounded to cents."
+    );
+    let reviews: Vec<String> = roles(&st, p)
+        .await
+        .into_iter()
+        .filter(|r| r == "head_review" || r == "visto")
+        .collect();
+    assert_eq!(reviews, ["head_review", "visto", "head_review", "visto"]);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -2137,7 +2655,7 @@ async fn the_coach_keeps_lessons_the_next_agents_read_and_its_failure_never_undo
 }
 
 #[tokio::test]
-async fn the_lookout_sends_a_leaked_token_back_and_small_tasks_skip_the_reviewer() {
+async fn the_lookout_sends_a_leaked_token_back_and_small_tasks_skip_the_head_review() {
     let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
     let worker = Scripted::new(
         Box::new(move |n, i| {
@@ -2153,7 +2671,7 @@ async fn the_lookout_sends_a_leaked_token_back_and_small_tasks_skip_the_reviewer
                 "Read the token from the environment",
             ))
         }),
-        Box::new(|_, _| panic!("small tasks skip the reviewer")),
+        Box::new(|_, _| panic!("small tasks skip the head's review")),
     );
     let (st, repo, _, t, dir) = setup("pipe-lookout", worker, "small").await;
     let done = settle(&st, t).await;
@@ -2161,6 +2679,339 @@ async fn the_lookout_sends_a_leaked_token_back_and_small_tasks_skip_the_reviewer
     let content = sh(&repo, &["show", &format!("{}:config.txt", done.branch)]);
     assert!(!content.contains("ghp_"));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---- Vigía: the last step before every commit ----
+
+/// A builder whose first round adds `bad` (a file and its text) next to the tip calculator and whose later rounds,
+/// told by Vigía what `seen` names, take it back out.
+fn stages_then_fixes(bad: &'static str, text: String, seen: &'static str) -> Scripted {
+    Scripted::new(
+        Box::new(move |n, i| {
+            if n == 0 {
+                std::fs::write(i.cwd.join(bad), &text).unwrap();
+            } else {
+                assert!(
+                    i.findings
+                        .iter()
+                        .any(|f| f.contains(seen) && f.contains("never commit it")),
+                    "{:?}",
+                    i.findings
+                );
+                let _ = std::fs::remove_file(i.cwd.join(bad));
+            }
+            writes_tip(n, i)
+        }),
+        Box::new(|_, _| approve()),
+    )
+}
+
+/// The order Vigía sent back once: nothing was committed with `bad`, the starling's fix was, and Vigía's two runs
+/// say what it found and then that the change was clean.
+async fn sent_back_once(st: &AppState<Sqlite>, repo: &Path, p: i64, t: i64, bad: &str) {
+    let done = settle(st, t).await;
+    assert_eq!(done.state, "done", "{done:?}");
+    let order = first_order(st, t).await;
+    let range = format!("main..{}", done.branch);
+    assert_eq!(
+        sh(repo, &["log", "--format=%s", &range]),
+        "Add the tip calculator",
+        "one commit, the fix"
+    );
+    let all = sh(repo, &["log", "--all", "--name-only", "--format="]);
+    assert!(!all.lines().any(|l| l.trim() == bad), "{all}");
+    let notes = runs_of(st, p, VIGIA).await;
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert_ne!(notes[0], "clean");
+    assert_eq!(notes[1], "clean");
+    let found = stored_findings(st, order.id).await;
+    assert!(
+        found.iter().any(|f| f.3 == "lookout" && f.0 == "blocking"),
+        "{found:?}"
+    );
+    assert_eq!(order.review_round, 1);
+}
+
+#[tokio::test]
+async fn a_change_order_goes_through_its_head_visto_and_vigia_before_the_commit() {
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    worker.visto = Box::new(|_, _, _| Ok(looked(true, &[])));
+    let (st, _repo, p, t, dir) = setup("vigia-chain", worker, "normal").await;
+    // The stages each task goes through, as the interfaces hear them; read while the work runs so none is lost.
+    let mut rx = st.events.subscribe();
+    let heard: Arc<Mutex<Vec<(i64, String)>>> = Arc::default();
+    let into = heard.clone();
+    let watch = tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(e) if e["kind"] == "tasks" => {
+                    let id = e["task"]["id"].as_i64().unwrap_or(0);
+                    let stage = e["task"]["stage"].as_str().unwrap_or("").to_owned();
+                    let mut seen = into.lock().unwrap();
+                    let last = seen.iter().rev().find(|(i, _)| *i == id).map(|(_, s)| s);
+                    if last != Some(&stage) {
+                        seen.push((id, stage));
+                    }
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    panic!("{n} events were lost")
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await.id;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    watch.abort();
+    let seen = heard.lock().unwrap().clone();
+    let stages: Vec<&str> = seen
+        .iter()
+        .filter(|(id, s)| {
+            *id == order && ["head_review", "visto", "vigia", "committing"].contains(&s.as_str())
+        })
+        .map(|(_, s)| s.as_str())
+        .collect();
+    assert_eq!(
+        stages,
+        ["head_review", "visto", "vigia", "committing"],
+        "{seen:?}"
+    );
+    let chain: Vec<String> = roles(&st, p)
+        .await
+        .into_iter()
+        .filter(|r| ["head_review", "visto", VIGIA].contains(&r.as_str()))
+        .collect();
+    let mut expected = vec!["head_review"];
+    expected.extend(Lens::ALL.iter().map(|_| "visto"));
+    expected.push(VIGIA);
+    assert_eq!(chain, expected, "head, then Visto's lenses, then Vigía");
+    assert_eq!(runs_of(&st, p, VIGIA).await, ["clean"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn vigia_sends_a_staged_secret_back_and_commits_the_fix() {
+    let token = format!("ghp_{}", "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2");
+    let worker = stages_then_fixes("keys.txt", format!("token = \"{token}\"\n"), "keys.txt");
+    let (st, repo, p, t, dir) = setup("vigia-secret", worker, "small").await;
+    sent_back_once(&st, &repo, p, t, "keys.txt").await;
+    assert!(!sh(&repo, &["log", "--all", "-p"]).contains("ghp_"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn vigia_sends_a_staged_gpl_dependency_back() {
+    let lock = r#"{"lockfileVersion": 3, "packages": {
+        "": {"name": "tip"},
+        "node_modules/viral": {"version": "2.1.0", "license": "GPL-3.0"}}}"#;
+    let worker = stages_then_fixes("package-lock.json", lock.to_owned(), "viral 2.1.0");
+    let (st, repo, p, t, dir) = setup("vigia-licence", worker, "small").await;
+    sent_back_once(&st, &repo, p, t, "package-lock.json").await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn vigia_sends_a_vetoed_path_back() {
+    let worker = stages_then_fixes("vendor.bin", "blob\n".to_owned(), "vendor.bin");
+    let (st, repo, p, t, dir) = setup("vigia-veto", worker, "small").await;
+    st.store
+        .set_setting(
+            Some(p),
+            "vigia.vetoes",
+            Some(&json!([{"kind": "path", "value": "vendor.bin", "note": "no binaries"}])),
+        )
+        .await
+        .unwrap();
+    sent_back_once(&st, &repo, p, t, "vendor.bin").await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn an_exposed_project_meets_vigia_even_with_security_switched_off() {
+    let worker = stages_then_fixes("vendor.bin", "blob\n".to_owned(), "vendor.bin");
+    let (st, repo, p, t, dir) = setup("vigia-exposed", worker, "small").await;
+    st.store
+        .set_setting(
+            Some(p),
+            "vigia.vetoes",
+            Some(&json!([{"kind": "path", "value": "vendor.bin", "note": "no binaries"}])),
+        )
+        .await
+        .unwrap();
+    st.store
+        .set_activation(p, 0, "security", Some(false), crate::departments::By::Owner)
+        .await
+        .unwrap();
+    assert!(!st.store.department_active(p, "security").await.unwrap());
+    // A remote makes the project exposed: the owner's choice no longer switches Vigía off.
+    let origin = dir.join("origin.git");
+    std::fs::create_dir_all(&origin).unwrap();
+    sh(&origin, &["init", "-q", "--bare", "-b", "main"]);
+    sh(
+        &repo,
+        &["remote", "add", "origin", &origin.to_string_lossy()],
+    );
+    assert!(st.store.project_exposed(p).await.unwrap());
+    sent_back_once(&st, &repo, p, t, "vendor.bin").await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_local_project_with_security_off_commits_and_says_vigia_was_skipped() {
+    let worker = Scripted::new(
+        Box::new(|n, i| {
+            assert!(i.findings.is_empty(), "{:?}", i.findings);
+            std::fs::write(i.cwd.join("vendor.bin"), "blob\n").unwrap();
+            writes_tip(n, i)
+        }),
+        Box::new(|_, _| approve()),
+    );
+    let (st, repo, p, t, dir) = setup("vigia-skipped", worker, "small").await;
+    st.store
+        .set_setting(
+            Some(p),
+            "vigia.vetoes",
+            Some(&json!([{"kind": "path", "value": "vendor.bin", "note": "no binaries"}])),
+        )
+        .await
+        .unwrap();
+    st.store
+        .set_activation(p, 0, "security", Some(false), crate::departments::By::Owner)
+        .await
+        .unwrap();
+    let done = settle(&st, t).await;
+    assert_eq!(done.state, "done", "{done:?}");
+    let tree = sh(&repo, &["ls-tree", "-r", "--name-only", &done.branch]);
+    assert!(tree.lines().any(|l| l == "vendor.bin"), "{tree}");
+    let order = first_order(&st, t).await;
+    let runs: Vec<(String, String)> = st
+        .store
+        .task_runs(p)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.task_id == order.id && r.role == VIGIA)
+        .map(|r| (r.provider, r.note))
+        .collect();
+    assert_eq!(runs, [(String::new(), "skipped".into())]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn vigia_at_the_round_limit_blocks_the_order_and_commits_nothing() {
+    let mut worker = Scripted::new(
+        Box::new(|n, i| {
+            std::fs::write(i.cwd.join("vendor.bin"), "blob\n").unwrap();
+            writes_tip(n, i)
+        }),
+        Box::new(|_, _| approve()),
+    );
+    with_rounds(&mut worker, 1);
+    let (st, repo, p, t, dir) = setup("vigia-cap", worker, "small").await;
+    st.store
+        .set_setting(
+            Some(p),
+            "vigia.vetoes",
+            Some(&json!([{"kind": "path", "value": "vendor.bin", "note": "no binaries"}])),
+        )
+        .await
+        .unwrap();
+    settle(&st, t).await;
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "blocked", "{order:?}");
+    assert!(
+        order
+            .outcome
+            .starts_with("Vigía still finds problems after 1 rounds: "),
+        "{}",
+        order.outcome
+    );
+    assert!(order.outcome.contains("vendor.bin"), "{}", order.outcome);
+    assert_eq!(
+        sh(&repo, &["rev-list", "--count", "--all"]),
+        "1",
+        "nothing committed"
+    );
+    assert_eq!(runs_of(&st, p, VIGIA).await.len(), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_range_vigia_stops_at_integration_never_moves_main_nor_pushes() {
+    // The staged change is clean; the commit message's signature is only in the range integration looks at.
+    let Integ {
+        st,
+        repo,
+        origin,
+        p,
+        t,
+        dir,
+    } = integ_setup(
+        "integ-vigia-range",
+        writes_file(
+            "tip.cr",
+            "puts 1\n",
+            "Add the tip calculator\n\nGenerated with a tool",
+        ),
+        true,
+    )
+    .await;
+    let start = sh(&repo, &["rev-parse", "main"]);
+    let done = settle(&st, t).await;
+    assert_eq!(
+        (done.state.as_str(), done.integration.as_str()),
+        ("blocked", "failed"),
+        "{done:?}"
+    );
+    assert_eq!(
+        runs_of(&st, p, VIGIA).await,
+        ["clean"],
+        "the commit had its pass"
+    );
+    assert_eq!(sh(&repo, &["rev-parse", "main"]), start, "main never moved");
+    assert_eq!(
+        sh(&origin, &["rev-parse", "main"]),
+        start,
+        "nothing was pushed"
+    );
+    assert_eq!(
+        sh(&origin, &["branch", "--format=%(refname:short)"]),
+        "main",
+        "no branch reached the remote"
+    );
+    assert!(
+        events(&st, t)
+            .await
+            .iter()
+            .all(|(_, note)| !note.starts_with("not published")),
+        "the push was never tried"
+    );
+    let notices = said(&st, p, "integration_failed|").await;
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.starts_with(&format!("integration_failed|{t}|vigia|"))),
+        "{notices:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_push_needs_a_clean_look_from_vigia() {
+    let found = vec![crate::vigia::Finding {
+        rule: crate::vigia::Rule::Secret,
+        text: "a possible token in keys.txt".into(),
+    }];
+    let why = crate::integrate::push_pass(Ok(found)).unwrap_err();
+    assert!(why.starts_with("Vigía stopped the push: "), "{why}");
+    assert!(
+        crate::integrate::push_pass(Err("git broke".into()))
+            .unwrap_err()
+            .contains("could not look")
+    );
+    assert!(!crate::integrate::push_pass(Ok(vec![])).unwrap().skipped());
 }
 
 #[tokio::test]
@@ -2782,6 +3633,11 @@ async fn finish(st: &AppState<Sqlite>, t: i64) -> Task {
             if running || orders.iter().any(|o| o.state == "working") {
                 continue;
             }
+            // Every order has ended but the piece is not closed yet: the head's last word is still on its way.
+            let ended = |o: &Task| o.state == "done" || o.state == "cancelled";
+            if !orders.is_empty() && orders.iter().all(ended) {
+                continue;
+            }
             if let Some(next) = orders.iter().find(|o| o.state == "todo") {
                 let (status, body) = http(st, "POST", &format!("/api/tasks/{}/run", next.id)).await;
                 assert_eq!(status, StatusCode::OK, "{body}");
@@ -3276,7 +4132,7 @@ async fn the_same_block_is_announced_once_even_after_a_restart_and_another_reaso
 async fn a_task_done_again_with_a_new_result_is_announced_again_but_not_a_repeat() {
     let worker = Scripted::new(
         Box::new(writes_tip),
-        Box::new(|_, _| unreachable!("small tasks skip the reviewer")),
+        Box::new(|_, _| unreachable!("small tasks skip the head's review")),
     );
     let (st, _repo, p, t, dir) = setup("notice-done", worker, "small").await;
     let done = settle(&st, t).await;
@@ -3434,7 +4290,7 @@ fn recorder(prompts: Arc<Mutex<Vec<(i64, String)>>>) -> Scripted {
             seen.push((i.task_id, masked(starling_message(i).text())));
             writes_tip(seen.len(), i)
         }),
-        Box::new(|_, _| unreachable!("small tasks skip the reviewer")),
+        Box::new(|_, _| unreachable!("small tasks skip the head's review")),
     )
 }
 
@@ -3510,7 +4366,7 @@ async fn a_retried_builder_after_a_resume_is_not_told_again() {
                 .push((i.task_id, masked(starling_message(i).text())));
             if n == 0 { refuses() } else { writes_tip(n, i) }
         }),
-        Box::new(|_, _| unreachable!("small tasks skip the reviewer")),
+        Box::new(|_, _| unreachable!("small tasks skip the head's review")),
     );
     let (st, _repo, p, t, dir) = setup("resume-retry", worker, "small").await;
     let t = write_order(&st, p, t).await;
@@ -3803,7 +4659,7 @@ async fn after_a_limit_lifts_the_next_builder_is_told_the_worktree_may_hold_chan
                 _ => writes_tip(n, i),
             }
         }),
-        Box::new(|_, _| unreachable!("small tasks skip the reviewer")),
+        Box::new(|_, _| unreachable!("small tasks skip the head's review")),
     );
     let (st, _repo, _, t, dir) = setup("limit-resume", worker, "small").await;
     let o = paused_by_tick(&st, t).await.id;
@@ -3941,8 +4797,7 @@ async fn one_cap_pause_has_one_notice_whatever_the_usage_and_the_path() {
 const LAUNCHED: &[(&str, &str, &str)] = &[
     ("head", "m-head", "low"),
     ("starling", "m-builder", "xhigh"),
-    ("reviewer", "m-reviewer", "max"),
-    ("final_reviewer", "m-final", "low"),
+    ("visto", "m-visto", "low"),
     ("coach", "m-coach", "medium"),
 ];
 
@@ -3960,10 +4815,15 @@ async fn set_launch_settings(st: &AppState<Sqlite>, p: i64) {
 }
 
 /// Every run of the project is stored with its role's launch model and effort; a starling's are its work order's,
-/// which the head chose and the code checked.
+/// which the head chose and the code checked. The head reviews on the head's settings.
 async fn assert_launched(st: &AppState<Sqlite>, runs: &[TaskRun]) {
     assert!(!runs.is_empty());
     for r in runs {
+        if r.role == VIGIA {
+            // Vigía is code: its run launches no model.
+            assert_eq!((r.model.as_str(), r.effort.as_str()), ("", ""));
+            continue;
+        }
         let (model, effort) = if r.role == "starling" {
             let wo = st
                 .store
@@ -3973,9 +4833,14 @@ async fn assert_launched(st: &AppState<Sqlite>, runs: &[TaskRun]) {
                 .expect("an order");
             (wo.model, crate::settings::effort_flag(&json!(wo.effort)))
         } else {
+            let role = if r.role == "head_review" {
+                "head"
+            } else {
+                r.role.as_str()
+            };
             let (_, model, effort) = LAUNCHED
                 .iter()
-                .find(|(role, _, _)| *role == r.role)
+                .find(|(name, _, _)| *name == role)
                 .unwrap_or_else(|| panic!("unexpected role {}", r.role));
             (model.to_string(), effort.to_string())
         };
@@ -4103,7 +4968,7 @@ async fn a_run_cut_by_a_limit_keeps_its_model_and_effort() {
 
 #[tokio::test]
 async fn a_successful_run_of_every_role_keeps_its_launch_model_not_the_agents() {
-    // The reviewer's finding gives the coach something to read; every answer names another model.
+    // The head's finding gives the coach something to read; every answer names another model.
     let worker = Scripted::new(
         Box::new(writes_tip),
         Box::new(|n, _| {
@@ -4127,7 +4992,9 @@ async fn a_successful_run_of_every_role_keeps_its_launch_model_not_the_agents() 
     assert_eq!(settle(&st, t).await.state, "done");
     let runs = runs_when(&st, p, |runs| runs.iter().any(|r| r.role == "coach")).await;
     let roles: std::collections::BTreeSet<&str> = runs.iter().map(|r| r.role.as_str()).collect();
-    let all: std::collections::BTreeSet<&str> = LAUNCHED.iter().map(|(r, _, _)| *r).collect();
+    let mut all: std::collections::BTreeSet<&str> = LAUNCHED.iter().map(|(r, _, _)| *r).collect();
+    all.insert("head_review");
+    all.insert(VIGIA);
     assert_eq!(roles, all, "every role ran");
     assert!(runs.iter().all(|r| r.ok));
     assert_launched(&st, &runs).await;
@@ -4139,7 +5006,7 @@ async fn each_switched_off_department_skips_only_its_own_stage() {
     for key in ["quality", "improvement"] {
         let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
         match key {
-            "quality" => worker.final_review = Box::new(|_, _| panic!("no final review expected")),
+            "quality" => worker.visto = Box::new(|_, _, _| panic!("no Visto expected")),
             _ => worker.remember = Box::new(|_, _| panic!("no coach expected")),
         }
         let (st, _repo, p, t, dir) = setup(&format!("dept-off-{key}"), worker, "normal").await;
@@ -4164,15 +5031,11 @@ async fn each_switched_off_department_skips_only_its_own_stage() {
             key != "improvement",
             "{key}"
         );
-        let final_review = runs_of(&st, p, "final_reviewer").await;
+        let visto = runs_of(&st, p, "visto").await;
         if key == "quality" {
-            assert_eq!(
-                final_review,
-                ["skipped"],
-                "a skipped final review is recorded"
-            );
+            assert_eq!(visto, ["skipped"], "a skipped Visto is recorded");
         } else {
-            assert_eq!(final_review, [""], "{key}");
+            assert_eq!(visto, [""; 4], "{key}");
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -4183,12 +5046,18 @@ async fn a_failed_run_of_any_role_keeps_its_launch_model() {
     fn fail<T>() -> Result<T, CallError> {
         Err(CallError::Failed("broke".into()))
     }
-    for role in ["head", "reviewer", "final_reviewer", "coach"] {
+    for role in ["head", "head_review", "visto", "coach"] {
         let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
         match role {
             "head" => worker.head = Box::new(|_, _| fail()),
-            "reviewer" => worker.review = Box::new(|_, _| fail()),
-            "final_reviewer" => worker.final_review = Box::new(|_, _| fail()),
+            "head_review" => worker.head_review = Box::new(|_, _| fail()),
+            // One lens fails; the others answer, so exactly one run failed.
+            "visto" => {
+                worker.visto = Box::new(|lens, _, _| match lens {
+                    Lens::Security => fail(),
+                    _ => Ok(looked(true, &[])),
+                })
+            }
             _ => worker.remember = Box::new(|_, _| fail()),
         }
         let (st, _repo, p, t, dir) = setup(&format!("launch-fail-{role}"), worker, "normal").await;
@@ -4683,7 +5552,7 @@ fn wt_dir(dir: &Path, p: i64, t: i64) -> PathBuf {
         .join(format!("t{t}"))
 }
 
-/// A builder that writes one file and a reviewer that approves.
+/// A builder that writes one file and a head that approves.
 fn writes_file(name: &'static str, body: &'static str, msg: &'static str) -> Scripted {
     Scripted::new(
         Box::new(move |_, i| {
@@ -5572,7 +6441,7 @@ async fn event_kinds(st: &AppState<Sqlite>, t: i64) -> Vec<String> {
         .collect()
 }
 
-/// How many builds, reviews and rulings an order's runs show: (starling, reviewer, head).
+/// How many builds, head reviews and rulings an order's runs show: (starling, head_review, head).
 async fn calls(st: &AppState<Sqlite>, order: i64) -> (i64, i64, i64) {
     let n = |role: &'static str| {
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runs WHERE task_id = ? AND role = ?")
@@ -5582,7 +6451,7 @@ async fn calls(st: &AppState<Sqlite>, order: i64) -> (i64, i64, i64) {
     };
     (
         n("starling").await.unwrap(),
-        n("reviewer").await.unwrap(),
+        n("head_review").await.unwrap(),
         n("head").await.unwrap(),
     )
 }
@@ -5613,7 +6482,7 @@ async fn an_unproven_major_finding_is_stored_minor_and_never_stops_the_order() {
             "minor".into(),
             true,
             "major".into(),
-            "reviewer".into(),
+            "head_review".into(),
             "deferred".into()
         )]
     );
@@ -5648,7 +6517,7 @@ async fn a_proven_major_finding_takes_a_round_of_fixes_with_its_proof() {
             "major".into(),
             false,
             String::new(),
-            "reviewer".into(),
+            "head_review".into(),
             "fixed".into()
         )]
     );
@@ -5696,11 +6565,11 @@ async fn a_finding_that_repeats_a_settled_point_is_dropped_and_logged() {
         settled[1].contains("fixed: The total is not rounded to cents"),
         "{settled:?}"
     );
-    let reviewer = review_prompt(&ReviewInput {
+    let head = head_review_message(&HeadReviewInput {
         settled: vec!["fixed: The total is not rounded to cents".into()],
         ..Default::default()
     });
-    let p = open(reviewer.text()).unwrap();
+    let p = open(head.text()).unwrap();
     assert_eq!(
         p.all("settled"),
         ["fixed: The total is not rounded to cents"]
@@ -5729,17 +6598,17 @@ async fn a_finding_that_repeats_a_settled_point_is_dropped_and_logged() {
 }
 
 #[tokio::test]
-async fn the_reviewer_judges_against_the_bar_agreed_when_the_order_was_written() {
+async fn the_head_judges_against_the_bar_agreed_when_the_order_was_written() {
     let bars: Prompts = Prompts::default();
     let seen = bars.clone();
     let worker = Scripted::new(
         Box::new(writes_tip),
         Box::new(move |_, i| {
-            let p = open(review_prompt(i).text()).unwrap();
+            let p = open(head_review_message(i).text()).unwrap();
             seen.lock()
                 .unwrap()
-                .push(p.block("bar").unwrap_or_default().to_owned());
-            // Something the bar never asked for: minor, however the reviewer marks it.
+                .push(p.block("done_when").unwrap_or_default().to_owned());
+            // Something the bar never asked for: minor, however the head marks it.
             Ok(ReviewOut {
                 approve: false,
                 findings: vec![ReviewFinding {
@@ -5766,7 +6635,7 @@ async fn the_reviewer_judges_against_the_bar_agreed_when_the_order_was_written()
             "minor".into(),
             false,
             "blocking".into(),
-            "reviewer".into(),
+            "head_review".into(),
             "deferred".into()
         )]
     );
@@ -5823,7 +6692,7 @@ async fn after_a_rejection_the_starling_moves_up_a_tier_and_stays_at_the_top() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A worker whose reviewer always finds the same proven problem, for an order of one round, with the head's verdict.
+/// A worker whose head always finds the same proven problem, for an order of one round, with the head's verdict.
 fn never_approved(verdict: Verdict) -> Scripted {
     let mut worker = Scripted::new(
         Box::new(writes_tip),
@@ -5832,7 +6701,12 @@ fn never_approved(verdict: Verdict) -> Scripted {
     with_rounds(&mut worker, 1);
     worker.rule = Box::new(move |_, i| {
         assert_eq!(i.bar, "Imprime propina y total");
-        assert!(i.why.contains("round 1 of 1"), "{}", i.why);
+        assert!(
+            i.why
+                .starts_with("Not approved by the head after 1 rounds. Last review: changes:"),
+            "{}",
+            i.why
+        );
         assert_eq!(
             i.findings,
             ["[major] The total is not rounded to cents (proof: tip.cr:1)"]
@@ -5994,23 +6868,22 @@ async fn at_the_cap_the_order_blocks_only_when_the_head_cannot_rule_twice() {
 
 #[tokio::test]
 async fn a_possible_secret_left_at_the_cap_is_never_accepted() {
+    // The head's review never approves, so the cap comes before Vigía looks; an accepted change still meets Vigía.
     let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
     let mut worker = Scripted::new(
         Box::new(move |n, i| {
+            writes_tip(n, i)?;
             std::fs::write(i.cwd.join("config.txt"), format!("token = \"{token}\"\n")).unwrap();
             Ok(built(
                 &format!("Kept the token, round {n}"),
                 "Add the config",
             ))
         }),
-        Box::new(|_, _| panic!("small orders skip the reviewer")),
+        Box::new(|_, _| rejects("major", "The total is not rounded to cents", at_tip())),
     );
     with_rounds(&mut worker, 1);
-    worker.rule = Box::new(|_, i| {
-        assert!(i.secret);
-        Ok(ruled(Verdict::Accept))
-    });
-    let (st, repo, p, t, dir) = setup("brake-cap-secret", worker, "small").await;
+    worker.rule = Box::new(|_, _| Ok(ruled(Verdict::Accept)));
+    let (st, repo, p, t, dir) = setup("brake-cap-secret", worker, "normal").await;
     settle(&st, t).await;
     let order = first_order(&st, t).await;
     assert_eq!(order.state, "cancelled");
@@ -6298,7 +7171,7 @@ async fn a_relay_cut_short_resumes_at_the_leg_it_was_on_and_never_redoes_a_finis
                 b.handoff = format!("after leg {slot}");
                 Ok(b)
             }),
-            Box::new(|_, _| panic!("small orders skip the reviewer")),
+            Box::new(|_, _| panic!("small orders skip the head's review")),
         );
         one_order(&mut w, relay_of);
         w
@@ -7085,7 +7958,7 @@ fn an_examiner_or_a_debate_side_is_compared_for_a_repeat_unless_its_last_answer_
             assert!(compares_with(role, outcome), "{role} after {outcome}");
         }
     }
-    for role in ["starling", "reviewer", "final_reviewer", "head"] {
+    for role in ["starling", "head_review", "visto", "head"] {
         for outcome in ["ok", "loop", "stalled", "refusal"] {
             assert!(compares_with(role, outcome), "{role} after {outcome}");
         }

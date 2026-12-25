@@ -106,7 +106,7 @@ pub struct NewFinding {
     /// It asked to be serious, without a proof that holds.
     pub unproven: bool,
     pub basis: Basis,
-    /// reviewer, final_reviewer or lookout.
+    /// head_review, visto, lookout or examiner.
     pub source: &'static str,
     /// The severity it was given, when the brakes lowered it.
     pub asked: String,
@@ -182,7 +182,7 @@ pub struct ProofSources<'a> {
     pub read: &'a dyn Fn(&str) -> Option<String>,
     pub diff: &'a str,
     pub delivery: &'a str,
-    /// Whether the one who found it could run commands (the reviewer can, the final reviewer cannot).
+    /// Whether the one who found it could run commands (the head reviewing a change can).
     pub commands: bool,
 }
 
@@ -785,7 +785,7 @@ mod tests {
         let cx = SiftContext {
             settled: &[],
             sources: sources(&read, "", true),
-            source: "reviewer",
+            source: "head_review",
         };
         let s = sift(&[finding("major", "bar", None)], &cx);
         assert!(!s.blocks());
@@ -793,7 +793,7 @@ mod tests {
         let f = &s.kept[0];
         assert_eq!(
             (f.severity.as_str(), f.unproven, f.asked.as_str(), f.source),
-            ("minor", true, "major", "reviewer")
+            ("minor", true, "major", "head_review")
         );
         // An unknown severity counts as major, and so needs a proof too.
         let s = sift(&[finding("urgent", "bar", None)], &cx);
@@ -871,7 +871,7 @@ mod tests {
         let cx = SiftContext {
             settled: &[],
             sources: sources(&read, "", true),
-            source: "reviewer",
+            source: "head_review",
         };
         let at = Some(Proof::location("tip.cr:5", "price"));
         let s = sift(&[finding("blocking", "new", at.clone())], &cx);
@@ -935,7 +935,7 @@ mod tests {
         let cx = SiftContext {
             settled: &settled,
             sources: sources(&read, "", true),
-            source: "reviewer",
+            source: "head_review",
         };
         let s = sift(
             &[finding(

@@ -507,7 +507,7 @@ mod tests {
     fn a_summary_adds_up_by_role_and_by_task() {
         let rows = [
             row("starling", Some(1), 10, 0.5),
-            row("reviewer", Some(1), 20, 0.25),
+            row("head_review", Some(1), 20, 0.25),
             row("starling", Some(2), 30, 2.0),
             row("lead", None, 40, 1.0),
         ];
@@ -536,7 +536,7 @@ mod tests {
             [
                 ("starling", 2.5, 2),
                 ("lead", 1.0, 1),
-                ("reviewer", 0.25, 1)
+                ("head_review", 0.25, 1)
             ]
         );
         let mut sum = UsageTotals::default();

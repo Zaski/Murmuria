@@ -592,8 +592,7 @@ pub fn rule_message(i: &RuleInput) -> Sealed {
         })
         .say_if(
             i.secret,
-            "The secrets lookout still finds a possible secret in the change: it cannot be committed, so the verdict \
-             is drop.",
+            "Vigía still finds a possible secret in the change: it cannot be committed, so the verdict is drop.",
         )
         .data("work_order", format!("{}: {}", o.code, i.task.title.trim()))
         .data("do", i.what.as_str())

@@ -819,6 +819,10 @@
   .languages .lang { flex: 1; font-weight: 550; }
   .languages li:first-child .lang { color: var(--accent-text); }
   .languages .row { max-width: 380px; }
+  .veto-list { list-style: none; padding: 0; margin: 0.4rem 0; display: grid; gap: 0.5rem; }
+  .veto { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
+  .veto input { flex: 1 1 10rem; min-width: 0; }
+  .veto select { flex: none; }
   .switch { position: relative; display: inline-block; width: 42px; height: 24px; flex: none; }
   .switch input { position: absolute; opacity: 0; inset: 0; cursor: pointer; z-index: 1; margin: 0; }
   .switch span { position: absolute; inset: 0; border-radius: 999px; background: var(--surface-3); border: 1px solid var(--border-strong); transition: background 150ms; }

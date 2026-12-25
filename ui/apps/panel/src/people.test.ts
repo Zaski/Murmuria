@@ -10,35 +10,38 @@ describe("lane", () => {
     expect(lane({ size: "normal", order: null })).toEqual(["head"]);
     expect(lane({ size: "normal" })).toEqual(["head"]);
   });
-  it("runs a change order from its starling through the lookout, the reviewer and the final reviewer", () => {
-    expect(lane({ size: "normal", order: order("change") })).toEqual(["starling", "lookout", "reviewer", "final_reviewer"]);
+  it("runs a change order from its starling through its head's review and Visto, and the lookout last", () => {
+    expect(lane({ size: "normal", order: order("change") })).toEqual(["starling", "head_review", "visto", "lookout"]);
   });
-  it("leaves out the final reviewer when its department is off", () => {
+  it("leaves out Visto when its department is off", () => {
     const off = switches([
       { key: "quality", active: false },
       { key: "engineering", active: true },
     ]);
-    expect(lane({ size: "large", order: order("change") }, off)).toEqual(["starling", "lookout", "reviewer"]);
-    expect(lane({ size: "normal", order: order("change") }, { final_reviewer: false })).toEqual(["starling", "lookout", "reviewer"]);
-    expect(switches([{ key: "quality", active: true }])).toEqual({ final_reviewer: true });
-    expect(switches([])).toEqual({ final_reviewer: true });
+    expect(lane({ size: "large", order: order("change") }, off)).toEqual(["starling", "head_review", "lookout"]);
+    expect(lane({ size: "normal", order: order("change") }, { visto: false })).toEqual(["starling", "head_review", "lookout"]);
+    expect(lane({ size: "normal", order: order("report") }, off)).toEqual(["starling", "head_review"]);
+    expect(switches([{ key: "quality", active: true }])).toEqual({ visto: true });
+    expect(switches([])).toEqual({ visto: true });
   });
   it("sends small orders straight from the starling to the lookout, whatever the switches", () => {
     expect(lane({ size: "small", order: order("change") }, switches([]))).toEqual(["starling", "lookout"]);
   });
-  it("gives a report order only its starling, for it changes nothing to look at", () => {
-    expect(lane({ size: "normal", order: order("report") })).toEqual(["starling"]);
+  it("has a report order written by its starling and reviewed by its head and Visto, unless it is small", () => {
+    expect(lane({ size: "normal", order: order("report") })).toEqual(["starling", "head_review", "visto"]);
+    expect(lane({ size: "small", order: order("report") })).toEqual(["starling"]);
   });
   it("knows who works at each stage", () => {
     expect(stageRole("ordering")).toBe("head");
     expect(stageRole("building")).toBe("starling");
     expect(stageRole("reporting")).toBe("starling");
     expect(stageRole("checking")).toBe("lookout");
-    expect(stageRole("reviewing")).toBe("reviewer");
-    expect(stageRole("final_review")).toBe("final_reviewer");
+    expect(stageRole("vigia")).toBe("lookout");
+    expect(stageRole("head_review")).toBe("head_review");
+    expect(stageRole("visto")).toBe("visto");
     expect(stageRole("integrating")).toBe("integrator");
     expect(stageRole("ordered")).toBeNull();
-    for (const gone of ["briefing", "planning", "reviewing_product"]) expect(stageRole(gone)).toBeNull();
+    for (const gone of ["briefing", "planning", "reviewing_product", "reviewing", "final_review"]) expect(stageRole(gone)).toBeNull();
   });
 });
 

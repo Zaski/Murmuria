@@ -1367,3 +1367,144 @@ async fn a_report_order_changes_nothing_and_its_question_blocks_it() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A head's review of a starling's delivery, with a text in every field it reads.
+fn review_input(delivers: &str) -> super::review::HeadReviewInput {
+    use super::review::HeadReviewInput;
+    HeadReviewInput {
+        piece: crate::work::Task {
+            title: "The piece".into(),
+            objective: "Its objective".into(),
+            done_when: "The piece is done".into(),
+            request: "The owner's words".into(),
+            ..Default::default()
+        },
+        you_are: "Ada, head of engineering".into(),
+        owner_language: "es".into(),
+        board: super::HeadBoard {
+            delivery: vec!["A delivery of a piece it waits for".into()],
+            open: vec!["Another open piece".into()],
+        },
+        rules: vec!["An owner rule".into()],
+        lessons: vec!["A lesson".into()],
+        order: super::WorkOrderView {
+            code: "W-7.2".into(),
+            head: "Ada".into(),
+            specialty: "implementation".into(),
+            files: vec!["src/a.rs".into(), "src/b.rs".into()],
+            delivers: delivers.into(),
+            ..Default::default()
+        },
+        title: "Build the thing".into(),
+        what: "Do the thing".into(),
+        done_when: "The thing works".into(),
+        orders: vec![
+            "W-7.1 Design the thing (done)".into(),
+            "W-7.3 Document the thing (todo)".into(),
+        ],
+        summary: "What the starling did".into(),
+        checks: "cargo test passed".into(),
+        delivery: "The whole report".into(),
+        diff: "diff --git a/src/a.rs b/src/a.rs".into(),
+        round: 1,
+        rounds: 3,
+        retry: Some(crate::detect::Retry {
+            open: "The last review was cut short.",
+            reason: "It ran out of time".into(),
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_head_reviews_with_everything_it_knows_of_the_order_and_its_piece() {
+    use super::review::{HEAD_REVIEW_BLOCKS, head_review_message};
+    let sealed = head_review_message(&review_input("change"));
+    let o = open(sealed.text()).expect("sealed");
+    for label in o.labels() {
+        assert!(HEAD_REVIEW_BLOCKS.contains(&label), "«{label}»");
+    }
+    assert_eq!(o.block("you_are"), Some("Ada, head of engineering"));
+    assert_eq!(o.block("owner_language"), Some("es"));
+    assert_eq!(
+        o.block("assignment"),
+        Some("The piece\n\nIts objective\n\nDone when: The piece is done")
+    );
+    assert_eq!(o.block("owners_words"), Some("The owner's words"));
+    assert_eq!(
+        o.all("board_delivery"),
+        ["A delivery of a piece it waits for"]
+    );
+    assert_eq!(o.all("board_open"), ["Another open piece"]);
+    assert_eq!(o.all("owner_rule"), ["An owner rule"]);
+    assert_eq!(o.all("lesson"), ["A lesson"]);
+    assert_eq!(
+        o.block("work_order"),
+        Some("W-7.2 from Ada to a starling (implementation): Build the thing")
+    );
+    assert_eq!(o.block("do"), Some("Do the thing"));
+    assert_eq!(o.block("done_when"), Some("The thing works"));
+    assert_eq!(o.all("file"), ["src/a.rs", "src/b.rs"]);
+    assert_eq!(
+        o.all("other_order"),
+        [
+            "W-7.1 Design the thing (done)",
+            "W-7.3 Document the thing (todo)"
+        ]
+    );
+    assert_eq!(o.block("starling_summary"), Some("What the starling did"));
+    assert_eq!(o.block("checks"), Some("cargo test passed"));
+    assert_eq!(o.block("round"), Some("1 of 3"));
+    assert_eq!(o.block("retry_reason"), Some("It ran out of time"));
+    assert_eq!(
+        o.labels().last(),
+        Some(&"retry_reason"),
+        "the retry reason comes last"
+    );
+    assert!(sealed.system().contains("You are the head of a department"));
+}
+
+#[test]
+fn a_review_shows_the_report_of_a_report_order_and_the_change_of_a_change_order() {
+    use super::review::head_review_message;
+    let report = open(head_review_message(&review_input("report")).text()).unwrap();
+    assert_eq!(report.block("delivery"), Some("The whole report"));
+    assert!(report.block("change").is_none());
+
+    let change = open(head_review_message(&review_input("change")).text()).unwrap();
+    assert_eq!(
+        change.block("change"),
+        Some("diff --git a/src/a.rs b/src/a.rs")
+    );
+    assert!(change.block("delivery").is_none());
+
+    let mut quiet = review_input("change");
+    quiet.retry = None;
+    let o = open(head_review_message(&quiet).text()).unwrap();
+    assert!(o.block("retry_reason").is_none());
+}
+
+#[test]
+fn what_a_review_reads_from_the_board_or_the_starling_stays_inside_its_block() {
+    use super::review::head_review_message;
+    use crate::envelope::testing::{assert_inert, hostile, same_frame};
+    let plain = head_review_message(&review_input("change"));
+    let bad = hostile(&plain);
+    let joined = bad.join("\n");
+    let mut evil = review_input("change");
+    evil.board.delivery = bad.clone();
+    evil.board.open = bad.clone();
+    evil.summary = joined.clone();
+    evil.checks = joined.clone();
+    evil.diff = joined.clone();
+    evil.orders = bad.clone();
+    evil.piece.request = joined.clone();
+    let sealed = head_review_message(&evil);
+    same_frame(&plain, &sealed);
+    assert_inert(&sealed, &bad);
+    assert_inert(&sealed, &[joined]);
+
+    let mut report = review_input("report");
+    report.delivery = bad.join("\n");
+    assert_inert(&head_review_message(&report), &bad);
+}

@@ -3,7 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { useState } from "react";
 import { api, type Setting } from "./api";
 import { Avatar } from "./Avatar";
-import { chosenLang, t, tx } from "./i18n";
+import { chosenLang, fmt, t, tx } from "./i18n";
 import { Icon } from "./icons";
 import type { Role } from "./people";
 import { modelOptions } from "./registry";
@@ -60,6 +60,7 @@ const GROUPS: { title: string; keys: string[] }[] = [
   { title: "settings.usage", keys: ["usage.five_hour_budget_usd", "usage.weekly_budget_usd"] },
   { title: "settings.worktrees", keys: ["worktree.links"] },
   { title: "settings.integration", keys: ["integration.enabled", "integration.push", "integration.checks"] },
+  { title: "settings.vigia", keys: ["vigia.vetoes"] },
 ];
 
 /**
@@ -72,8 +73,7 @@ const TEAM: { role: Role; key: string; switchable: boolean; department?: string 
   { role: "head", key: "head", switchable: false },
   { role: "specialist", key: "specialist", switchable: false },
   { role: "starling", key: "starling", switchable: false },
-  { role: "reviewer", key: "reviewer", switchable: false },
-  { role: "final_reviewer", key: "final_reviewer", switchable: false, department: "quality" },
+  { role: "visto", key: "visto", switchable: false, department: "quality" },
   { role: "integrator", key: "integrator", switchable: false },
   { role: "coach", key: "coach", switchable: false, department: "improvement" },
 ];
@@ -301,6 +301,7 @@ function Control({ s, save }: { s: Setting; save: (k: string, v: unknown) => voi
   if (s.key.startsWith("usage.")) return <Budget s={s} save={save} />;
   if (s.key === "worktree.links") return <Paths s={s} save={save} />;
   if (s.key === "integration.checks") return <Checks s={s} save={save} />;
+  if (s.key === "vigia.vetoes") return <Vetoes s={s} save={save} />;
   if (s.key.endsWith(".model"))
     return (
       <div className="segmented" role="radiogroup">
@@ -440,6 +441,128 @@ function Checks({ s, save }: { s: Setting; save: (k: string, v: unknown) => void
         <input value={run} onChange={(e) => setRun(e.target.value)} placeholder="cargo test --workspace" aria-label={t("settings.integration.checkRun")} />
         <button className="small" disabled={!run.trim()}>
           {t("lang.add")}
+        </button>
+      </form>
+    </div>
+  );
+}
+
+const VETO_KINDS = ["path", "package", "text"] as const;
+type VetoKind = (typeof VETO_KINDS)[number];
+type Veto = { kind: VetoKind; value: string; note: string };
+
+/** What the setting holds, keeping only well-formed entries (the core refuses anything else). */
+function readVetoes(value: unknown): Veto[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((v) => {
+    const kind = (v as Veto)?.kind;
+    const text = (v as Veto)?.value;
+    if (!VETO_KINDS.includes(kind) || typeof text !== "string" || !text.trim()) return [];
+    const note = (v as Veto).note;
+    return [{ kind, value: text, note: typeof note === "string" ? note : "" }];
+  });
+}
+
+function KindSelect({ value, label, onChange }: { value: VetoKind; label: string; onChange: (k: VetoKind) => void }) {
+  return (
+    <select value={value} aria-label={label} onChange={(e) => onChange(e.target.value as VetoKind)}>
+      {VETO_KINDS.map((k) => (
+        <option key={k} value={k}>
+          {tx(`settings.vigia.kind.${k}`)}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+/**
+ * One veto of the owner's. The kind saves at once; the value and the note save when the field loses focus or Enter is
+ * pressed, and an emptied value goes back to what it was (a veto needs one).
+ */
+function VetoRow({ veto, n, change, remove }: { veto: Veto; n: number; change: (v: Veto) => void; remove: () => void }) {
+  const [value, setValue] = useState(veto.value);
+  const [note, setNote] = useState(veto.note);
+  const commit = () => {
+    const next = { ...veto, value: value.trim(), note: note.trim() };
+    if (!next.value) setValue(veto.value);
+    else if (next.value !== veto.value || next.note !== veto.note) change(next);
+  };
+  const enter = (e: React.KeyboardEvent) => e.key === "Enter" && commit();
+  return (
+    <li className="veto">
+      <KindSelect value={veto.kind} label={fmt("settings.vigia.kindOf", { n })} onChange={(kind) => change({ ...veto, kind })} />
+      <input
+        value={value}
+        onChange={(e) => setValue(e.target.value)}
+        onBlur={commit}
+        onKeyDown={enter}
+        aria-label={fmt("settings.vigia.valueOf", { n })}
+        placeholder={tx(`settings.vigia.placeholder.${veto.kind}`)}
+      />
+      <input
+        value={note}
+        onChange={(e) => setNote(e.target.value)}
+        onBlur={commit}
+        onKeyDown={enter}
+        aria-label={fmt("settings.vigia.noteOf", { n })}
+        placeholder={t("settings.vigia.note")}
+      />
+      <button className="icon" aria-label={fmt("settings.vigia.removeOf", { n })} onClick={remove}>
+        ×
+      </button>
+    </li>
+  );
+}
+
+/**
+ * The owner's vetoes: what Vigía never lets through. Each one is a path, a dependency or a text; the whole list is
+ * saved on every change, like the other lists.
+ */
+function Vetoes({ s, save }: { s: Setting; save: (k: string, v: unknown) => void }) {
+  const list = readVetoes(s.value);
+  const [kind, setKind] = useState<VetoKind>("path");
+  const [value, setValue] = useState("");
+  const [note, setNote] = useState("");
+  return (
+    <div className="languages vetoes">
+      <p className="hint">{t("settings.vigia.hint")}</p>
+      {list.length === 0 ? (
+        <p className="hint">{t("settings.vigia.none")}</p>
+      ) : (
+        <ul className="veto-list">
+          {list.map((v, i) => (
+            // The key follows the content, so a removed row never hands its typed text to the next one.
+            <VetoRow
+              key={`${i}|${v.kind}|${v.value}|${v.note}`}
+              veto={v}
+              n={i + 1}
+              change={(next) => save(s.key, list.map((x, j) => (j === i ? next : x)))}
+              remove={() => save(s.key, list.filter((_, j) => j !== i))}
+            />
+          ))}
+        </ul>
+      )}
+      <form
+        className="veto"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const next = { kind, value: value.trim(), note: note.trim() };
+          if (!next.value) return;
+          save(s.key, [...list, next]);
+          setValue("");
+          setNote("");
+        }}
+      >
+        <KindSelect value={kind} label={t("settings.vigia.newKind")} onChange={setKind} />
+        <input
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          aria-label={t("settings.vigia.newValue")}
+          placeholder={tx(`settings.vigia.placeholder.${kind}`)}
+        />
+        <input value={note} onChange={(e) => setNote(e.target.value)} aria-label={t("settings.vigia.newNote")} placeholder={t("settings.vigia.note")} />
+        <button className="small" disabled={!value.trim()}>
+          {t("settings.vigia.add")}
         </button>
       </form>
     </div>

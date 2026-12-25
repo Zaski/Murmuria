@@ -29,4 +29,5 @@ pub mod settings;
 pub mod steps;
 pub mod usage;
 pub mod vigia;
+pub mod visto;
 pub mod work;

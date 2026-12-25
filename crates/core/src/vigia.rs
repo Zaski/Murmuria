@@ -6,9 +6,11 @@
 //! - privacy: no tracked path under a linked folder (the project's private notes and local instructions), nor
 //!   under `private/`;
 //! - licences: only for the packages that are new compared with the base. Cargo, npm and pnpm lockfiles are read;
-//!   a licence outside the allowed list, or none at all, stops it.
+//!   a licence outside the allowed list, or none at all, stops it;
+//! - the owner's vetoes: paths, dependencies and texts the owner never allows in a change.
 //!
-//! Task 8 (a mandatory Vigía in the review chain) can use the same `check`.
+//! It is also the last step of the review chain: `check_staged` looks at what a change order is about to commit,
+//! and a clean look is the `Pass` that a commit, a move of the base branch and a push each require.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -25,6 +27,7 @@ pub enum Rule {
     Signature,
     Privacy,
     Licence,
+    Veto,
 }
 
 /// One thing Vigía will not let through, in a line of English.
@@ -93,6 +96,166 @@ pub fn privacy_findings(changed: &[String], links: &[String]) -> Vec<Finding> {
                 Rule::Privacy,
                 format!("{path} is under {under}, which stays local: it must never be tracked in the repository"),
             ));
+        }
+    }
+    out
+}
+
+// ---- The owner's vetoes --------------------------------------------------------------------------------------
+
+/// What a veto looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VetoKind {
+    /// A changed path: a folder or file prefix, or a glob.
+    Path,
+    /// The name of a dependency the change adds to a lockfile.
+    Package,
+    /// A piece of text in a line the change adds.
+    Text,
+}
+
+/// One thing the owner never allows in a change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Veto {
+    pub kind: VetoKind,
+    pub value: String,
+    pub note: String,
+}
+
+/// The vetoes of the `vigia.vetoes` setting; an entry that is malformed is left out.
+pub fn vetoes(v: &Value) -> Vec<Veto> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let kind = match e["kind"].as_str()? {
+                "path" => VetoKind::Path,
+                "package" => VetoKind::Package,
+                "text" => VetoKind::Text,
+                _ => return None,
+            };
+            let value = e["value"].as_str()?.trim();
+            (!value.is_empty()).then(|| Veto {
+                kind,
+                value: value.to_owned(),
+                note: e["note"].as_str().unwrap_or_default().trim().to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// A path in the form the vetoes compare: lower case, `/` for `\`, no leading `./` or `/`, no trailing `/`.
+fn veto_path(path: &str) -> String {
+    let p = path.trim().replace('\\', "/").to_lowercase();
+    p.trim_start_matches("./").trim_matches('/').to_owned()
+}
+
+/// Whether `text` fits `pattern`, where `*` stands for any run of characters.
+fn wild(pattern: &[char], text: &[char]) -> bool {
+    match pattern.split_first() {
+        None => text.is_empty(),
+        Some(('*', rest)) => (0..=text.len()).any(|n| wild(rest, &text[n..])),
+        Some((c, rest)) => text
+            .split_first()
+            .is_some_and(|(t, tail)| t == c && wild(rest, tail)),
+    }
+}
+
+/// Whether the segments of a path fit the segments of a glob: `**` matches any number of segments (none too), and
+/// a `*` inside a segment never crosses a `/`.
+fn glob_segments(pattern: &[&str], path: &[&str]) -> bool {
+    match pattern.split_first() {
+        None => path.is_empty(),
+        Some((&"**", rest)) => (0..=path.len()).any(|n| glob_segments(rest, &path[n..])),
+        Some((seg, rest)) => path.split_first().is_some_and(|(p, tail)| {
+            let (s, p): (Vec<char>, Vec<char>) = (seg.chars().collect(), p.chars().collect());
+            wild(&s, &p) && glob_segments(rest, tail)
+        }),
+    }
+}
+
+/// Whether a changed path is under a veto's path: a prefix names the folder or file, a glob (any `*`) the path or
+/// one of the folders above it.
+fn path_vetoed(path: &str, value: &str) -> bool {
+    let (path, value) = (veto_path(path), veto_path(value));
+    if value.is_empty() {
+        return false;
+    }
+    if !value.contains('*') {
+        return path == value || path.starts_with(&format!("{value}/"));
+    }
+    let pattern: Vec<&str> = value.split('/').collect();
+    let segments: Vec<&str> = path.split('/').collect();
+    (1..=segments.len()).any(|n| glob_segments(&pattern, &segments[..n]))
+}
+
+/// The ways a change breaks the owner's vetoes. `changed` are the paths it touches, `added` its added lines as
+/// (path, line) pairs and `new_packages` the names of the dependencies it adds to the lockfiles.
+pub fn veto_findings(
+    changed: &[String],
+    added: &[(String, String)],
+    new_packages: &[String],
+    vetoes: &[Veto],
+) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for veto in vetoes {
+        let because = if veto.note.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", veto.note)
+        };
+        let value = veto.value.to_lowercase();
+        let mut say = |text: String| out.push(Finding::new(Rule::Veto, format!("{text}{because}")));
+        match veto.kind {
+            VetoKind::Path => {
+                for path in changed.iter().filter(|p| path_vetoed(p, &veto.value)) {
+                    say(format!("path {path} is vetoed by the owner"));
+                }
+            }
+            VetoKind::Package => {
+                let names: BTreeSet<&str> = new_packages
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|n| n.to_lowercase() == value)
+                    .collect();
+                for name in names {
+                    say(format!("package {name} is vetoed by the owner"));
+                }
+            }
+            VetoKind::Text => {
+                let files: BTreeSet<&str> = added
+                    .iter()
+                    .filter(|(_, line)| line.to_lowercase().contains(&value))
+                    .map(|(path, _)| path.as_str())
+                    .collect();
+                for path in files {
+                    say(format!(
+                        "text «{}» in {path} is vetoed by the owner",
+                        veto.value
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The lines a change adds, as (path, line): the `+` lines of `git diff -U0`, each with the file it belongs to.
+fn added_lines(patch: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut file: Option<String> = None;
+    // A `+++` line is a file header only before the first hunk: inside one it is an added line that starts `++`.
+    let mut in_hunk = false;
+    for line in patch.lines() {
+        if line.starts_with("diff --git ") {
+            (file, in_hunk) = (None, false);
+        } else if line.starts_with("@@") {
+            in_hunk = true;
+        } else if let (true, Some(text), Some(path)) = (in_hunk, line.strip_prefix('+'), &file) {
+            out.push((path.clone(), text.to_owned()));
+        } else if let (false, Some(name)) = (in_hunk, line.strip_prefix("+++ ")) {
+            let name = name.split('\t').next().unwrap_or(name).trim_matches('"');
+            file = name.strip_prefix("b/").map(str::to_owned);
         }
     }
     out
@@ -428,72 +591,136 @@ async fn tool_output(dir: &Path, program: &str, args: &[&str]) -> Result<Vec<u8>
     Ok(out.stdout)
 }
 
-/// The licences of what the change adds to the lockfiles, or the findings that say they could not be read.
+/// The two texts of a lockfile a change compares: the one before and the one after.
+struct LockChange<'a> {
+    /// The path in `repo`, which says the tool and where to run it.
+    path: &'a str,
+    /// The path as the findings show it (a linked repository's has its prefix).
+    label: &'a str,
+    before: &'a str,
+    after: &'a str,
+}
+
+/// The licences of what a lockfile change adds, or the finding that says they could not be read.
 async fn licences_of_change(
     repo: &Path,
-    base: &str,
-    tip: &str,
-    changed: &[String],
+    lock: &LockChange<'_>,
+    allowed: &[String],
+) -> Vec<Finding> {
+    let LockChange {
+        path,
+        label,
+        before,
+        after,
+    } = lock;
+    let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
+    let at: PathBuf = repo.join(dir);
+    let unread = |why: String| {
+        vec![Finding::new(
+            Rule::Licence,
+            format!("The licences of the new dependencies in {label} could not be read: {why}"),
+        )]
+    };
+    match file {
+        "Cargo.lock" => {
+            let new = new_cargo_packages(before, after);
+            if new.is_empty() {
+                return Vec::new();
+            }
+            let listed = tool_output(
+                &at,
+                "cargo",
+                &["metadata", "--format-version", "1", "--locked", "--offline"],
+            )
+            .await
+            .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()));
+            match listed {
+                Ok(meta) => licence_findings(&with_licences(new, &cargo_licences(&meta)), allowed),
+                Err(why) => unread(why),
+            }
+        }
+        "package-lock.json" => licence_findings(&new_npm_packages(before, after), allowed),
+        "pnpm-lock.yaml" => {
+            let new = new_pnpm_packages(before, after);
+            if new.is_empty() {
+                return Vec::new();
+            }
+            let listed = tool_output(&at, "pnpm", &["licenses", "list", "--json"])
+                .await
+                .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()));
+            match listed {
+                Ok(listing) => {
+                    licence_findings(&with_licences(new, &pnpm_licences(&listing)), allowed)
+                }
+                Err(why) => unread(why),
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The licences of what the revision `tip` adds to the lockfiles among `locks` compared with `base`. An empty `tip`
+/// is the index. `prefix` goes before the paths the findings show.
+async fn licences_of_range(
+    repo: &Path,
+    (base, tip): (&str, &str),
+    prefix: &str,
+    locks: &[String],
     allowed: &[String],
 ) -> Vec<Finding> {
     let mut out = Vec::new();
-    for path in changed {
-        let (dir, file) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
-        let at: PathBuf = repo.join(dir);
-        let unread = |why: String| {
-            Finding::new(
-                Rule::Licence,
-                format!("The licences of the new dependencies in {path} could not be read: {why}"),
-            )
+    for path in locks {
+        let (before, after) = (show(repo, base, path).await, show(repo, tip, path).await);
+        let lock = LockChange {
+            path,
+            label: &format!("{prefix}{path}"),
+            before: &before,
+            after: &after,
         };
-        match file {
-            "Cargo.lock" => {
-                let new =
-                    new_cargo_packages(&show(repo, base, path).await, &show(repo, tip, path).await);
-                if new.is_empty() {
-                    continue;
-                }
-                let listed = tool_output(
-                    &at,
-                    "cargo",
-                    &["metadata", "--format-version", "1", "--locked", "--offline"],
-                )
-                .await
-                .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()));
-                match listed {
-                    Ok(meta) => out.extend(licence_findings(
-                        &with_licences(new, &cargo_licences(&meta)),
-                        allowed,
-                    )),
-                    Err(why) => out.push(unread(why)),
-                }
-            }
-            "package-lock.json" => {
-                let new =
-                    new_npm_packages(&show(repo, base, path).await, &show(repo, tip, path).await);
-                out.extend(licence_findings(&new, allowed));
-            }
-            "pnpm-lock.yaml" => {
-                let new =
-                    new_pnpm_packages(&show(repo, base, path).await, &show(repo, tip, path).await);
-                if new.is_empty() {
-                    continue;
-                }
-                let listed = tool_output(&at, "pnpm", &["licenses", "list", "--json"])
-                    .await
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()));
-                match listed {
-                    Ok(listing) => out.extend(licence_findings(
-                        &with_licences(new, &pnpm_licences(&listing)),
-                        allowed,
-                    )),
-                    Err(why) => out.push(unread(why)),
-                }
-            }
-            _ => {}
-        }
+        out.extend(licences_of_change(repo, &lock, allowed).await);
     }
     out
+}
+
+/// The changed paths that are dependency lockfiles.
+fn lockfiles(changed: &[String]) -> Vec<String> {
+    changed
+        .iter()
+        .filter(|p| {
+            let file = p.rsplit('/').next().unwrap_or(p);
+            ["Cargo.lock", "package-lock.json", "pnpm-lock.yaml"].contains(&file)
+        })
+        .cloned()
+        .collect()
+}
+
+/// The names of the dependencies a lockfile change adds, read with no external tool.
+fn new_names(path: &str, before: &str, after: &str) -> Vec<String> {
+    match path.rsplit('/').next().unwrap_or(path) {
+        "Cargo.lock" => new_cargo_packages(before, after)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect(),
+        "package-lock.json" => new_npm_packages(before, after)
+            .into_iter()
+            .map(|p| p.name)
+            .collect(),
+        "pnpm-lock.yaml" => new_pnpm_packages(before, after)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The names of the dependencies `tip` adds to the lockfiles among `locks`, read from Git.
+async fn new_package_names(repo: &Path, base: &str, tip: &str, locks: &[String]) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for path in locks {
+        let (before, after) = (show(repo, base, path).await, show(repo, tip, path).await);
+        names.extend(new_names(path, &before, &after));
+    }
+    names.into_iter().collect()
 }
 
 fn secret_line(f: &murmuria_lookout::Finding) -> String {
@@ -512,7 +739,8 @@ fn secret_line(f: &murmuria_lookout::Finding) -> String {
 
 /// Everything Vigía checks on the commits `base..tip` of `repo`. `links` are the project's linked folders;
 /// `allowed` the licences a new dependency may have; `licences` is off when the checked-out files are not `tip`'s
-/// (a push of the base branch). An Err is a git failure that left the range unchecked, which also stops the task.
+/// (a push of the base branch). `vetoes` are the owner's, checked every time. An Err is a git failure that left the
+/// range unchecked, which also stops the task.
 pub async fn check(
     repo: &Path,
     base: &str,
@@ -520,6 +748,7 @@ pub async fn check(
     links: &[String],
     allowed: &[String],
     licences: bool,
+    vetoes: &[Veto],
 ) -> Result<Vec<Finding>, String> {
     let range = format!("{base}..{tip}");
     let changed: Vec<String> = git(
@@ -560,17 +789,145 @@ pub async fn check(
     .map_err(|e| e.to_string())??;
     found.extend(leaks.into_iter().map(|l| Finding::new(Rule::Secret, l)));
 
+    let locks = lockfiles(&changed);
     if licences {
-        let locks: Vec<String> = changed
-            .iter()
-            .filter(|p| {
-                let file = p.rsplit('/').next().unwrap_or(p);
-                ["Cargo.lock", "package-lock.json", "pnpm-lock.yaml"].contains(&file)
-            })
-            .cloned()
-            .collect();
-        found.extend(licences_of_change(repo, base, tip, &locks, allowed).await);
+        found.extend(licences_of_range(repo, (base, tip), "", &locks, allowed).await);
     }
+
+    let added = added_in(repo, vetoes, &[base, tip]).await?;
+    let packages = new_packages_in(repo, vetoes, (base, tip), &locks).await;
+    found.extend(veto_findings(&changed, &added, &packages, vetoes));
+    Ok(found)
+}
+
+/// The lines a change adds, when a text veto needs them: `rev` are the arguments of `git diff` that pick the change.
+async fn added_in(
+    repo: &Path,
+    vetoes: &[Veto],
+    rev: &[&str],
+) -> Result<Vec<(String, String)>, String> {
+    if !vetoes.iter().any(|v| v.kind == VetoKind::Text) {
+        return Ok(Vec::new());
+    }
+    let mut args = vec!["-c", "core.quotepath=false", "diff", "-U0", "--no-color"];
+    args.extend_from_slice(rev);
+    Ok(added_lines(&git(repo, &args).await?))
+}
+
+/// The names of the new dependencies in `locks`, when a package veto needs them.
+async fn new_packages_in(
+    repo: &Path,
+    vetoes: &[Veto],
+    (base, tip): (&str, &str),
+    locks: &[String],
+) -> Vec<String> {
+    if vetoes.iter().any(|v| v.kind == VetoKind::Package) {
+        new_package_names(repo, base, tip, locks).await
+    } else {
+        Vec::new()
+    }
+}
+
+/// Proof that Vigía has had its say on a change: the only way to get one is [`pass_if_clean`] or [`not_required`],
+/// so a commit that asks for a `Pass` cannot skip the check by accident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pass {
+    skipped: bool,
+}
+
+impl Pass {
+    /// Whether Vigía did not run because the project needs none (not exposed, and the security department is off).
+    pub fn skipped(&self) -> bool {
+        self.skipped
+    }
+}
+
+/// The pass of a change Vigía found nothing wrong with, or the findings that stop it.
+pub fn pass_if_clean(found: &[Finding]) -> Result<Pass, Vec<Finding>> {
+    if found.is_empty() {
+        Ok(Pass { skipped: false })
+    } else {
+        Err(found.to_vec())
+    }
+}
+
+/// The pass of a project that needs no Vigía: only when it is not exposed and the security department is off. None
+/// means Vigía must run.
+pub fn not_required(exposed: bool, security_on: bool) -> Option<Pass> {
+    (!exposed && !security_on).then_some(Pass { skipped: true })
+}
+
+/// Everything Vigía checks on what `repo` is about to commit (its staged change), and the same on each of `extra`,
+/// the linked repositories as (prefix such as `shared/`, path), whose paths show with their prefix. `links`,
+/// `allowed` and `vetoes` are as in [`check`]. An Err is a git failure that left the change unchecked.
+pub async fn check_staged(
+    repo: &Path,
+    extra: &[(String, PathBuf)],
+    links: &[String],
+    allowed: &[String],
+    vetoes: &[Veto],
+) -> Result<Vec<Finding>, String> {
+    let mut found = check_staged_repo(repo, "", links, allowed, vetoes).await?;
+    for (prefix, at) in extra {
+        // A linked repository has no linked folders of its own: only its `private/` stays local.
+        let local = [format!("{prefix}private")];
+        found.extend(check_staged_repo(at, prefix, &local, allowed, vetoes).await?);
+    }
+    Ok(found)
+}
+
+/// [`check_staged`] for one repository, with `prefix` before every path it shows or compares with the vetoes.
+async fn check_staged_repo(
+    repo: &Path,
+    prefix: &str,
+    links: &[String],
+    allowed: &[String],
+    vetoes: &[Veto],
+) -> Result<Vec<Finding>, String> {
+    let changed: Vec<String> = git(
+        repo,
+        &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "--diff-filter=ACMR",
+            "-z",
+        ],
+    )
+    .await?
+    .split('\0')
+    .filter(|p| !p.is_empty())
+    .map(str::to_owned)
+    .collect();
+    let shown: Vec<String> = changed.iter().map(|p| format!("{prefix}{p}")).collect();
+    let mut found = privacy_findings(&shown, links);
+
+    let (at, tag) = (repo.to_path_buf(), prefix.to_owned());
+    let leaks = tokio::task::spawn_blocking(move || {
+        murmuria_lookout::scan_staged(&at).map(|all| {
+            all.into_iter()
+                .map(|mut f| {
+                    f.path = format!("{tag}{}", f.path);
+                    secret_line(&f)
+                })
+                .collect::<Vec<_>>()
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    found.extend(leaks.into_iter().map(|l| Finding::new(Rule::Secret, l)));
+
+    let locks = lockfiles(&changed);
+    found.extend(licences_of_range(repo, ("HEAD", ""), prefix, &locks, allowed).await);
+
+    let added: Vec<(String, String)> = added_in(repo, vetoes, &["--cached"])
+        .await?
+        .into_iter()
+        .map(|(path, line)| (format!("{prefix}{path}"), line))
+        .collect();
+    let packages = new_packages_in(repo, vetoes, ("HEAD", ""), &locks).await;
+    found.extend(veto_findings(&shown, &added, &packages, vetoes));
     Ok(found)
 }
 
@@ -795,6 +1152,376 @@ mod tests {
             &pnpm_licences(&listing),
         );
         assert_eq!(licence_findings(&unknown, &allowed()).len(), 1);
+    }
+
+    fn veto(kind: VetoKind, value: &str, note: &str) -> Veto {
+        Veto {
+            kind,
+            value: value.to_owned(),
+            note: note.to_owned(),
+        }
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn vetoes_are_read_from_the_setting_and_malformed_ones_are_left_out() {
+        let read = vetoes(&json!([
+            {"kind": "path", "value": " secrets/ ", "note": "keys live elsewhere"},
+            {"kind": "package", "value": "left-pad"},
+            {"kind": "text", "value": "internal.example", "note": 3},
+            {"kind": "text", "value": ""},
+            {"kind": "licence", "value": "GPL"},
+            {"value": "x"},
+            "oops"
+        ]));
+        assert_eq!(
+            read,
+            vec![
+                veto(VetoKind::Path, "secrets/", "keys live elsewhere"),
+                veto(VetoKind::Package, "left-pad", ""),
+                veto(VetoKind::Text, "internal.example", ""),
+            ]
+        );
+        assert!(vetoes(&json!({"kind": "path"})).is_empty());
+        assert!(vetoes(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn a_path_veto_by_prefix_or_glob_is_one_finding() {
+        let changed = strings(&[
+            "src/main.rs",
+            "Secrets\\prod\\key.pem",
+            "docs/a/b/notes.md",
+            "docs/readme.md",
+            "ui/app.min.js",
+            "ui/deep/app.min.js",
+            "secretsauce.txt",
+        ]);
+        let one = |value: &str| -> Vec<String> {
+            veto_findings(&changed, &[], &[], &[veto(VetoKind::Path, value, "never")])
+                .into_iter()
+                .map(|f| f.text)
+                .collect()
+        };
+        // A folder, as a prefix: case and separators do not matter, and `secretsauce.txt` is not under it.
+        assert_eq!(
+            one("secrets"),
+            ["path Secrets\\prod\\key.pem is vetoed by the owner: never"]
+        );
+        assert_eq!(one("./SECRETS/prod/"), one("secrets"));
+        // A file, as a prefix of itself.
+        assert_eq!(
+            one("docs/readme.md"),
+            ["path docs/readme.md is vetoed by the owner: never"]
+        );
+        // `*` stays inside one segment, `**` crosses them.
+        assert_eq!(one("ui/*.min.js").len(), 1);
+        assert_eq!(one("ui/**/*.min.js").len(), 2);
+        assert_eq!(one("**/*.min.js").len(), 2);
+        assert_eq!(one("docs/*/notes.md").len(), 0);
+        assert_eq!(one("docs/**/notes.md").len(), 1);
+        // A glob that names a folder vetoes what is under it.
+        assert_eq!(one("docs/*").len(), 2);
+        assert!(one("elsewhere/**").is_empty());
+        let found = veto_findings(&changed, &[], &[], &[veto(VetoKind::Path, "src", "")]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].rule, Rule::Veto);
+        assert_eq!(found[0].text, "path src/main.rs is vetoed by the owner");
+    }
+
+    #[test]
+    fn a_package_veto_is_an_exact_name_in_any_case() {
+        let packages = strings(&["Left-Pad", "left-pad-extra", "@scope/left-pad"]);
+        let found = veto_findings(
+            &[],
+            &[],
+            &packages,
+            &[veto(VetoKind::Package, "LEFT-PAD", "abandoned")],
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].rule, Rule::Veto);
+        assert_eq!(
+            found[0].text,
+            "package Left-Pad is vetoed by the owner: abandoned"
+        );
+    }
+
+    #[test]
+    fn a_text_veto_is_a_substring_of_an_added_line_in_any_case() {
+        let added = vec![
+            ("src/a.rs".to_owned(), "let x = 1;".to_owned()),
+            (
+                "src/b.rs".to_owned(),
+                "// see https://Internal.Example/x".to_owned(),
+            ),
+            (
+                "src/b.rs".to_owned(),
+                "let y = \"internal.example\";".to_owned(),
+            ),
+        ];
+        let found = veto_findings(
+            &[],
+            &added,
+            &[],
+            &[veto(VetoKind::Text, "internal.example", "private host")],
+        );
+        // Two lines in one file are one finding.
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].rule, Rule::Veto);
+        assert_eq!(
+            found[0].text,
+            "text «internal.example» in src/b.rs is vetoed by the owner: private host"
+        );
+    }
+
+    #[test]
+    fn unrelated_changes_break_no_veto() {
+        let all = [
+            veto(VetoKind::Path, "secrets/**", ""),
+            veto(VetoKind::Package, "left-pad", ""),
+            veto(VetoKind::Text, "internal.example", ""),
+        ];
+        let changed = strings(&["src/main.rs", "Cargo.lock"]);
+        let added = vec![("src/main.rs".to_owned(), "fn main() {}".to_owned())];
+        assert!(veto_findings(&changed, &added, &strings(&["serde"]), &all).is_empty());
+        assert!(veto_findings(&changed, &added, &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn the_added_lines_of_a_patch_are_paired_with_their_file() {
+        let patch = "diff --git a/a.txt b/a.txt\nindex 1..2 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,0 +2,2 @@\n+one\n+++ two\n@@ -5 +6 @@\n-old\n+new\ndiff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\ndiff --git a/dir/my file.txt b/dir/my file.txt\n--- a/dir/my file.txt\n+++ b/dir/my file.txt\t\n@@ -0,0 +1 @@\n+spaced\n";
+        let pairs = |p: &[(&str, &str)]| -> Vec<(String, String)> {
+            p.iter()
+                .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            added_lines(patch),
+            pairs(&[
+                ("a.txt", "one"),
+                ("a.txt", "++ two"),
+                ("a.txt", "new"),
+                ("dir/my file.txt", "spaced")
+            ])
+        );
+    }
+
+    fn sh(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@users.noreply.github.com",
+            ])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn temp_repo(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("murmuria-vigia-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q", "-b", "main"]);
+        d
+    }
+
+    #[tokio::test]
+    async fn check_reports_the_vetoes_a_commit_breaks() {
+        let dir = temp_repo("vetoes");
+        std::fs::write(dir.join("a.txt"), "start\n").unwrap();
+        sh(&dir, &["add", "-A"]);
+        sh(&dir, &["commit", "-q", "-m", "first"]);
+        std::fs::create_dir_all(dir.join("vault")).unwrap();
+        std::fs::write(dir.join("vault/data.txt"), "nothing\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "start\ncall Internal.Example now\n").unwrap();
+        std::fs::write(
+            dir.join("Cargo.lock"),
+            "[[package]]\nname = \"left-pad\"\nversion = \"1.0.0\"\nsource = \"registry+x\"\n",
+        )
+        .unwrap();
+        sh(&dir, &["add", "-A"]);
+        sh(&dir, &["commit", "-q", "-m", "second"]);
+        let owner = [
+            veto(VetoKind::Path, "vault/", "kept local"),
+            veto(VetoKind::Text, "internal.example", "private host"),
+            veto(VetoKind::Package, "left-pad", ""),
+            veto(VetoKind::Path, "elsewhere", ""),
+        ];
+        let found = check(&dir, "HEAD~1", "HEAD", &[], &allowed(), false, &owner)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let vetoed: Vec<&str> = found
+            .iter()
+            .filter(|f| f.rule == Rule::Veto)
+            .map(|f| f.text.as_str())
+            .collect();
+        assert_eq!(
+            vetoed,
+            [
+                "path vault/data.txt is vetoed by the owner: kept local",
+                "text «internal.example» in a.txt is vetoed by the owner: private host",
+                "package left-pad is vetoed by the owner",
+            ]
+        );
+        assert_eq!(found.len(), 3, "{found:?}");
+    }
+
+    #[tokio::test]
+    async fn check_with_no_vetoes_finds_nothing_in_a_clean_commit() {
+        let dir = temp_repo("clean");
+        std::fs::write(dir.join("a.txt"), "start\n").unwrap();
+        sh(&dir, &["add", "-A"]);
+        sh(&dir, &["commit", "-q", "-m", "first"]);
+        std::fs::write(dir.join("a.txt"), "start\nmore\n").unwrap();
+        sh(&dir, &["add", "-A"]);
+        sh(&dir, &["commit", "-q", "-m", "second"]);
+        let found = check(&dir, "HEAD~1", "HEAD", &[], &allowed(), false, &[])
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// A repository with one commit and the given files staged on top of it.
+    fn staged_repo(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = temp_repo(tag);
+        std::fs::write(dir.join("base.txt"), "start\n").unwrap();
+        sh(&dir, &["add", "-A"]);
+        sh(&dir, &["commit", "-q", "-m", "first"]);
+        for (path, text) in files {
+            let file = dir.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        sh(&dir, &["add", "-A"]);
+        dir
+    }
+
+    /// What `check_staged` says about a repository with these staged files, and the repository is removed.
+    async fn staged_findings(tag: &str, files: &[(&str, &str)], vetoes: &[Veto]) -> Vec<Finding> {
+        let dir = staged_repo(tag, files);
+        let found = check_staged(&dir, &[], &[], &allowed(), vetoes).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        found.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_staged_token_is_a_secret_finding() {
+        let token = format!("{}{}", "ghp_", "c".repeat(36));
+        let found = staged_findings("staged-secret", &[("src/conf.txt", &token)], &[]).await;
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].rule, Rule::Secret);
+        assert!(found[0].text.contains("src/conf.txt"), "{}", found[0].text);
+    }
+
+    #[tokio::test]
+    async fn a_staged_gpl_package_is_a_licence_finding() {
+        let lock = r#"{"lockfileVersion": 3, "packages": {
+            "": {"name": "panel"},
+            "node_modules/viral": {"version": "2.1.0", "license": "GPL-3.0"},
+            "node_modules/fine": {"version": "1.0.0", "license": "MIT"}}}"#;
+        let found = staged_findings("staged-licence", &[("package-lock.json", lock)], &[]).await;
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].rule, Rule::Licence);
+        assert!(found[0].text.contains("viral 2.1.0 is under GPL-3.0"));
+    }
+
+    #[tokio::test]
+    async fn a_staged_vetoed_path_is_a_veto_finding() {
+        let owner = [veto(VetoKind::Path, "vault/", "kept local")];
+        let files = [("vault/data.txt", "nothing\n"), ("src/ok.txt", "fine\n")];
+        let found = staged_findings("staged-veto", &files, &owner).await;
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].rule, Rule::Veto);
+        assert_eq!(
+            found[0].text,
+            "path vault/data.txt is vetoed by the owner: kept local"
+        );
+    }
+
+    #[tokio::test]
+    async fn staged_vetoed_text_and_packages_are_read_from_the_index() {
+        let owner = [
+            veto(VetoKind::Text, "internal.example", ""),
+            veto(VetoKind::Package, "left-pad", ""),
+        ];
+        let lock =
+            "[[package]]\nname = \"left-pad\"\nversion = \"1.0.0\"\nsource = \"registry+x\"\n";
+        let files = [
+            ("base.txt", "start\ncall internal.example\n"),
+            ("Cargo.lock", lock),
+        ];
+        let found = staged_findings("staged-veto-text", &files, &owner).await;
+        let texts: Vec<&str> = found.iter().map(|f| f.text.as_str()).collect();
+        assert!(
+            texts.contains(&"text «internal.example» in base.txt is vetoed by the owner"),
+            "{texts:?}"
+        );
+        assert!(texts.contains(&"package left-pad is vetoed by the owner"));
+    }
+
+    #[tokio::test]
+    async fn a_staged_private_file_is_a_privacy_finding() {
+        let found =
+            staged_findings("staged-private", &[("private/notes.md", "plans\n")], &[]).await;
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].rule, Rule::Privacy);
+        assert!(
+            found[0]
+                .text
+                .starts_with("private/notes.md is under private")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_linked_repository_is_checked_with_its_prefix() {
+        let main = staged_repo("staged-main", &[("src/a.txt", "fine\n")]);
+        let shared = staged_repo("staged-shared", &[("private/x.md", "plans\n")]);
+        let extra = [("shared/".to_owned(), shared.clone())];
+        let found = check_staged(&main, &extra, &[], &allowed(), &[]).await;
+        let _ = std::fs::remove_dir_all(&main);
+        let _ = std::fs::remove_dir_all(&shared);
+        let found = found.unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].rule, Rule::Privacy);
+        assert!(found[0].text.starts_with("shared/private/x.md is under"));
+    }
+
+    #[tokio::test]
+    async fn a_clean_staged_change_passes() {
+        let found = staged_findings("staged-clean", &[("src/a.txt", "fine\n")], &[]).await;
+        assert!(found.is_empty(), "{found:?}");
+        let pass = pass_if_clean(&found).unwrap();
+        assert!(!pass.skipped());
+    }
+
+    #[test]
+    fn findings_give_no_pass() {
+        let found = vec![Finding::new(Rule::Secret, "one")];
+        assert_eq!(pass_if_clean(&found).unwrap_err(), found);
+    }
+
+    #[test]
+    fn vigia_is_not_required_only_when_unexposed_and_security_is_off() {
+        assert!(not_required(true, false).is_none());
+        assert!(not_required(false, true).is_none());
+        assert!(not_required(true, true).is_none());
+        let pass = not_required(false, false).unwrap();
+        assert!(pass.skipped());
     }
 
     #[test]

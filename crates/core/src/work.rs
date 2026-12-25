@@ -2243,7 +2243,7 @@ mod tests {
                     details: String::new(),
                     trigger_note: String::new(),
                 },
-                "reviewer",
+                "head_review",
                 "proposed",
             )
             .await
@@ -2478,7 +2478,7 @@ mod tests {
             details: String::new(),
             state: "proposed".into(),
             trigger_note: String::new(),
-            author: "reviewer".into(),
+            author: "head_review".into(),
             created_at: 0,
             updated_at: 0,
             open_decision_id: None,

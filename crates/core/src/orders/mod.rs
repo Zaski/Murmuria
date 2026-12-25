@@ -10,6 +10,7 @@
 
 pub mod fit;
 pub mod prompt;
+pub mod review;
 pub mod store;
 #[cfg(test)]
 mod tests;

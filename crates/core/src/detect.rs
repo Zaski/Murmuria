@@ -109,7 +109,7 @@ pub const EDIT_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
 /// What one run left behind, for [`classify`].
 #[derive(Debug, Clone, Default)]
 pub struct Evidence<'a> {
-    /// The agent's summary (a starling's, a reviewer's or a head's).
+    /// The agent's summary (a starling's, a reviewer's or a head's, writing orders or reviewing them).
     pub summary: &'a str,
     /// The CLI's plain result text.
     pub result: &'a str,
@@ -359,7 +359,7 @@ fn phrases(o: Outcome) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// A role as the board names it: «Builder», «Final reviewer».
+/// A role as the board names it: «Starling», «Head review».
 pub fn role_name(role: &str) -> String {
     let words = role.replace('_', " ");
     let mut chars = words.chars();
@@ -650,7 +650,7 @@ mod tests {
             ..no_loop.clone()
         };
         assert_eq!(classify("starling", &fresh).outcome, Outcome::Partial);
-        assert_eq!(classify("reviewer", &fresh).outcome, Outcome::Ok);
+        assert_eq!(classify("head_review", &fresh).outcome, Outcome::Ok);
         // A report has no diff: what it delivers is judged by its text, not by a change.
         let report = Evidence {
             diff: None,
@@ -691,8 +691,8 @@ mod tests {
         for (outcome, _, done) in KINDS {
             let f = Finding::new(outcome, "why".into());
             assert_eq!(
-                route("final_reviewer", &f, 1),
-                Some(Route::Block(format!("Final reviewer run {done}: why")))
+                route("visto", &f, 1),
+                Some(Route::Block(format!("Visto run {done}: why")))
             );
         }
         let same = Finding::new(Outcome::Repeated, "the same answer".into());
@@ -709,7 +709,7 @@ mod tests {
     #[test]
     fn an_ok_run_is_not_routed() {
         assert_eq!(route("starling", &Finding::ok(), 0), None);
-        assert_eq!(route("reviewer", &Finding::ok(), 3), None);
+        assert_eq!(route("head_review", &Finding::ok(), 3), None);
         let f = Finding::new(Outcome::Loop, "Read called 3 times".into());
         assert_eq!(
             out_of_rounds("head", &f, 3),
