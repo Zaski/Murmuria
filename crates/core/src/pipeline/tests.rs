@@ -12,6 +12,7 @@ use crate::orders::{HeadOut, OrderStore, ReportOut};
 use crate::work::NewOption;
 use crate::work::{DecisionStore, DocStore, NewTask, WorkStore};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 fn task(title: &str) -> Task {
     Task {
@@ -458,7 +459,8 @@ pub(crate) async fn setup(
 /// A starling's question once the writer has published it and posted its notice (this lead cannot write, so
 /// it comes out as the starling wrote it).
 pub(crate) async fn published(st: &AppState<Sqlite>, did: i64) -> crate::work::Decision {
-    for _ in 0..500 {
+    let by = Instant::now() + PATIENCE;
+    while Instant::now() < by {
         if let Some(d) = st.store.decision(did).await.unwrap() {
             let said = st.store.messages(d.project_id).await.unwrap();
             if said
@@ -605,7 +607,8 @@ pub(crate) async fn orders_of(st: &AppState<Sqlite>, piece: i64) -> Vec<Task> {
 
 /// The id of a piece's first work order, once its head has written it.
 pub(crate) async fn order_of(st: &AppState<Sqlite>, piece: i64) -> i64 {
-    for _ in 0..600 {
+    let by = Instant::now() + PATIENCE;
+    while Instant::now() < by {
         if let Some(o) = orders_of(st, piece).await.first() {
             return o.id;
         }
@@ -624,7 +627,8 @@ pub(crate) async fn first_order(st: &AppState<Sqlite>, piece: i64) -> Task {
 /// Run the scheduler until the piece's first order is running (or past that), and give its id.
 pub(crate) async fn start_order(st: &AppState<Sqlite>, piece: i64) -> i64 {
     let o = order_of(st, piece).await;
-    for _ in 0..300 {
+    let by = Instant::now() + PATIENCE;
+    while Instant::now() < by {
         tick(st).await;
         let running = st.pipeline.running.lock().unwrap().contains_key(&o);
         if running || st.store.task(o).await.unwrap().unwrap().state != "todo" {
@@ -2287,10 +2291,8 @@ async fn a_change_that_is_only_in_a_linked_repository_is_done_too() {
     let worker = Scripted::new(
         Box::new(|_, i| {
             std::fs::write(i.cwd.join("notes").join("a.md"), "two\n").unwrap();
-            Ok(built(
-                "He puesto al día la nota a.md. El proyecto no cambia: la tarea solo pedía la nota.",
-                "Update the note",
-            ))
+            // A short summary: the change is there, in the linked repository.
+            Ok(built("Hecho", "Update the note"))
         }),
         Box::new(|_, _| unreachable!()),
     );
@@ -2412,7 +2414,8 @@ async fn a_task_the_owner_withdraws_midway_stops_and_keeps_their_state() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     st.store.set_task_state(t, "cancelled").await.unwrap();
     // Under a loaded test run the worker may not even have made its branch yet: wait for it to let go.
-    for _ in 0..200 {
+    let by = Instant::now() + PATIENCE;
+    while Instant::now() < by {
         if st.pipeline.count() == 0 {
             break;
         }
@@ -2762,7 +2765,8 @@ pub(crate) async fn add_task(st: &AppState<Sqlite>, p: i64, title: &str, after: 
 /// Wait, without the scheduler, until the task leaves the pipeline. A piece whose head has written its orders has
 /// them started by the endpoint, as the owner does, one after the other.
 async fn finish(st: &AppState<Sqlite>, t: i64) -> Task {
-    for _ in 0..400 {
+    let by = Instant::now() + PATIENCE;
+    while Instant::now() < by {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let task = st.store.task(t).await.unwrap().unwrap();
         let busy = st.pipeline.running.lock().unwrap().contains_key(&t);
@@ -3566,7 +3570,8 @@ impl Cut {
 
 /// Wait, without the scheduler, until the task is back in the queue with a pause reason and nothing runs it.
 async fn wait_paused(st: &AppState<Sqlite>, t: i64) -> Task {
-    for _ in 0..200 {
+    let by = Instant::now() + PATIENCE;
+    while Instant::now() < by {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let task = st.store.task(t).await.unwrap().unwrap();
         let busy = st.pipeline.running.lock().unwrap().contains_key(&t);
@@ -3580,7 +3585,8 @@ async fn wait_paused(st: &AppState<Sqlite>, t: i64) -> Task {
 /// Scheduler passes until the work order of the piece `t` is paused, which it returns.
 async fn paused_by_tick(st: &AppState<Sqlite>, t: i64) -> Task {
     let o = order_of(st, t).await;
-    for _ in 0..200 {
+    let by = Instant::now() + PATIENCE;
+    while Instant::now() < by {
         tick(st).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         let task = st.store.task(o).await.unwrap().unwrap();
@@ -3815,7 +3821,8 @@ async fn a_cap_reached_mid_task_is_in_its_history_and_a_later_pause_is_announced
     st.store.set_task_state(a_order, "paused").await.unwrap();
     cap(&st, None, 100.0, None).await;
     let b_order = start_order(&st, b).await;
-    for _ in 0..100 {
+    let by = Instant::now() + PATIENCE;
+    while Instant::now() < by {
         if st.store.task(b_order).await.unwrap().unwrap().stage == "building" {
             break;
         }
@@ -3956,7 +3963,8 @@ async fn runs_when(
     p: i64,
     ready: impl Fn(&[TaskRun]) -> bool,
 ) -> Vec<TaskRun> {
-    for _ in 0..100 {
+    let by = Instant::now() + PATIENCE;
+    while Instant::now() < by {
         let runs = st.store.task_runs(p).await.unwrap();
         if ready(&runs) {
             return runs;
@@ -4018,7 +4026,8 @@ async fn a_run_killed_by_the_panic_button_keeps_its_model_and_effort() {
     set_launch_settings(&st, p).await;
     // The panic button is pressed while the starling's call is running.
     let o = start_order(&st, t).await;
-    for _ in 0..200 {
+    let by = Instant::now() + PATIENCE;
+    while Instant::now() < by {
         if st.store.task(o).await.unwrap().unwrap().stage == "building" {
             break;
         }
@@ -4171,7 +4180,8 @@ async fn a_failed_run_of_any_role_keeps_its_launch_model() {
 
 /// Run the scheduler until the task is out of the pipeline for now.
 async fn until_idle(st: &AppState<Sqlite>, t: i64) -> Task {
-    for _ in 0..200 {
+    let by = Instant::now() + PATIENCE;
+    while Instant::now() < by {
         tick(st).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         let task = st.store.task(t).await.unwrap().unwrap();
@@ -5050,6 +5060,11 @@ async fn two_commits_of_a_task_become_one_on_main() {
         files.contains("a.txt") && files.contains("b.txt"),
         "{files}"
     );
+    // Its message keeps the first commit's and names what the others did.
+    assert_eq!(
+        lf(sh(&repo, &["log", "-1", "--format=%B", "main"])).trim(),
+        "Part one\n\nAlso in this change:\n- Part two"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -5709,7 +5724,8 @@ async fn ruling_of(st: &AppState<Sqlite>, p: i64, order: i64) -> crate::work::De
         .fetch_one(&st.store.pool)
         .await
         .unwrap();
-    for _ in 0..500 {
+    let by = Instant::now() + PATIENCE;
+    while Instant::now() < by {
         if let Some(d) = st.store.decision(id).await.unwrap() {
             assert_eq!(d.project_id, p);
             return d;
@@ -5995,7 +6011,8 @@ async fn no_part_left(st: &AppState<Sqlite>, repo: &Path, p: i64, piece: i64, or
 
 /// Wait until the order has left the pipeline, its parts' places in the scheduler with it.
 async fn idle(st: &AppState<Sqlite>, order: i64) {
-    for _ in 0..600 {
+    let by = Instant::now() + PATIENCE;
+    while Instant::now() < by {
         let busy = {
             let r = st.pipeline.running.lock().unwrap();
             r.contains_key(&order)
@@ -6426,7 +6443,8 @@ async fn a_parallel_order_cancelled_midway_leaves_no_worktree() {
     let (st, repo, p, t, dir) = setup("parallel-cancel", worker, "normal").await;
     let o = start_order(&st, t).await;
     let first = crate::formation::git::member_dir(&st.pipeline.worktrees, p, o, 1);
-    for _ in 0..300 {
+    let by = Instant::now() + PATIENCE;
+    while Instant::now() < by {
         if first.join(".git").exists() {
             break;
         }

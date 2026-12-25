@@ -120,7 +120,94 @@ pub struct Reply {
 }
 
 /// Running calls by owner (a task id, or a negative project id for a lead), for the panic button.
-pub type Procs = Arc<Mutex<HashMap<i64, u32>>>;
+pub type Procs = Arc<Mutex<Running>>;
+
+/// The process of each running call, and what the calls that ended without an answer had used by then: a limit, a stall
+/// or a failure costs what it had spent all the same.
+#[derive(Debug, Default)]
+pub struct Running {
+    pids: HashMap<i64, u32>,
+    spent: HashMap<i64, Reply>,
+}
+
+impl std::ops::Deref for Running {
+    type Target = HashMap<i64, u32>;
+    fn deref(&self) -> &Self::Target {
+        &self.pids
+    }
+}
+
+impl std::ops::DerefMut for Running {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.pids
+    }
+}
+
+/// What the call under `key` had used when it ended without an answer; nothing when it is not known. It is given once.
+pub fn take_spent(procs: &Procs, key: i64) -> Reply {
+    procs
+        .lock()
+        .ok()
+        .and_then(|mut p| p.spent.remove(&key))
+        .unwrap_or_default()
+}
+
+/// The usage in the CLI's JSON result, with the model that did most of the work and the session.
+fn usage_of(data: &Value, model: &str) -> Reply {
+    let u = &data["usage"];
+    let n = |v: &Value| v.as_i64().unwrap_or(0);
+    let used_model = data["modelUsage"]
+        .as_object()
+        .and_then(|m| {
+            m.iter()
+                .max_by(|a, b| {
+                    let c = |v: &Value| v["costUSD"].as_f64().unwrap_or(0.0);
+                    c(a.1).total_cmp(&c(b.1))
+                })
+                .map(|(k, _)| k.clone())
+        })
+        .unwrap_or_else(|| model.to_owned());
+    Reply {
+        session_id: data["session_id"].as_str().map(str::to_owned),
+        model: used_model,
+        tokens_in: n(&u["input_tokens"]) + n(&u["cache_creation_input_tokens"]),
+        tokens_out: n(&u["output_tokens"]),
+        tokens_cache: n(&u["cache_read_input_tokens"]),
+        cost_usd: data["total_cost_usd"].as_f64().unwrap_or(0.0),
+        duration_ms: n(&data["duration_ms"]),
+        ..Default::default()
+    }
+}
+
+/// What a call that gave no answer had used. Its result line says it; a call stopped before that line has only the
+/// usage of the messages it got, with no cost, which only the CLI knows.
+fn spent(stdout: &str, model: &str) -> Reply {
+    let mut messages: HashMap<String, Value> = HashMap::new();
+    let mut result = None;
+    for v in stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+    {
+        if v["type"] == "assistant" {
+            // One message comes in several lines, each with the usage so far.
+            let id = v["message"]["id"].as_str().unwrap_or_default().to_owned();
+            messages.insert(id, v["message"]["usage"].clone());
+        } else if v.get("total_cost_usd").is_some() {
+            result = Some(usage_of(&v, model));
+        }
+    }
+    result.unwrap_or_else(|| {
+        messages.values().fold(Reply::default(), |sum, u| {
+            let one = usage_of(&serde_json::json!({ "usage": u }), model);
+            Reply {
+                tokens_in: sum.tokens_in + one.tokens_in,
+                tokens_out: sum.tokens_out + one.tokens_out,
+                tokens_cache: sum.tokens_cache + one.tokens_cache,
+                ..one
+            }
+        })
+    })
+}
 
 /// Settings every call gets: no attribution lines in commits or pull requests.
 pub const SETTINGS: &str = r#"{"attribution":{"commit":"","pr":""},"includeCoAuthoredBy":false}"#;
@@ -292,31 +379,10 @@ pub fn reply(stdout: &str, stderr: &str, model: &str) -> Result<Reply, CallError
             .filter(Value::is_object)
             .unwrap_or(Value::Null),
     };
-    let u = &data["usage"];
-    let n = |v: &Value| v.as_i64().unwrap_or(0);
-    let used_model = data["modelUsage"]
-        .as_object()
-        .and_then(|m| {
-            m.iter()
-                .max_by(|a, b| {
-                    let c = |v: &Value| v["costUSD"].as_f64().unwrap_or(0.0);
-                    c(a.1).total_cmp(&c(b.1))
-                })
-                .map(|(k, _)| k.clone())
-        })
-        .unwrap_or_else(|| model.to_owned());
     Ok(Reply {
         structured,
         result,
-        session_id: data["session_id"].as_str().map(str::to_owned),
-        model: used_model,
-        effort: String::new(),
-        tokens_in: n(&u["input_tokens"]) + n(&u["cache_creation_input_tokens"]),
-        tokens_out: n(&u["output_tokens"]),
-        tokens_cache: n(&u["cache_read_input_tokens"]),
-        cost_usd: data["total_cost_usd"].as_f64().unwrap_or(0.0),
-        duration_ms: n(&data["duration_ms"]),
-        tools: Vec::new(),
+        ..usage_of(&data, model)
     })
 }
 
@@ -355,16 +421,27 @@ async fn read_lines<R: tokio::io::AsyncRead + Unpin>(
     idle: Option<Duration>,
     log: Option<(&Log, &str)>,
 ) -> Result<String, ReadError> {
+    let mut all = Vec::new();
+    read_into(reader, idle, log, &mut all).await?;
+    Ok(String::from_utf8_lossy(&all).into_owned())
+}
+
+/// [`read_lines`] into `all`, which keeps what came before it stopped, whatever stopped it.
+async fn read_into<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    idle: Option<Duration>,
+    log: Option<(&Log, &str)>,
+    all: &mut Vec<u8>,
+) -> Result<(), ReadError> {
     use tokio::io::AsyncBufReadExt;
     let mut reader = tokio::io::BufReader::new(reader);
-    let mut all = Vec::new();
     loop {
         let start = all.len();
         let next = match idle {
-            Some(d) => tokio::time::timeout(d, reader.read_until(b'\n', &mut all))
+            Some(d) => tokio::time::timeout(d, reader.read_until(b'\n', all))
                 .await
                 .map_err(|_| ReadError::Idle(d))?,
-            None => reader.read_until(b'\n', &mut all).await,
+            None => reader.read_until(b'\n', all).await,
         };
         if let Some((log, prefix)) = log
             && all.len() > start
@@ -377,7 +454,7 @@ async fn read_lines<R: tokio::io::AsyncRead + Unpin>(
             log.write(&line);
         }
         match next {
-            Ok(0) => return Ok(String::from_utf8_lossy(&all).into_owned()),
+            Ok(0) => return Ok(()),
             Ok(_) => {}
             Err(e) => return Err(ReadError::Io(e.to_string())),
         }
@@ -529,6 +606,7 @@ pub async fn run(call: Call<'_>) -> Result<Reply, CallError> {
         && let Ok(mut p) = procs.lock()
     {
         p.insert(key, pid);
+        p.spent.remove(&key);
     }
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
@@ -543,6 +621,7 @@ pub async fn run(call: Call<'_>) -> Result<Reply, CallError> {
     let idle = if call.trace { call.idle_timeout } else { None };
     let log = call.log.clone();
     let err_log = call.log.clone();
+    let mut heard = Vec::new();
     // Stdout and stderr are read at once, so a full stderr pipe never holds the call up.
     let read = async {
         let err = tokio::spawn(async move {
@@ -553,22 +632,31 @@ pub async fn run(call: Call<'_>) -> Result<Reply, CallError> {
                 None => String::new(),
             }
         });
-        let out = match stdout {
-            Some(o) => read_lines(o, idle, log.as_ref().map(|l| (l, ""))).await?,
-            None => String::new(),
-        };
+        if let Some(o) = stdout {
+            read_into(o, idle, log.as_ref().map(|l| (l, "")), &mut heard).await?;
+        }
         let status = child
             .wait()
             .await
             .map_err(|e| ReadError::Io(e.to_string()))?;
-        Ok::<_, ReadError>((out, err.await.unwrap_or_default(), status))
+        Ok::<_, ReadError>((err.await.unwrap_or_default(), status))
     };
     let out = tokio::time::timeout(call.timeout, read).await;
+    let stdout = String::from_utf8_lossy(&heard);
     if let Some((procs, key)) = call.track
         && let Ok(mut p) = procs.lock()
     {
         p.remove(&key);
     }
+    // A call that gives no answer leaves what it had used for its run's record ([`take_spent`]).
+    let unanswered = |e: CallError| {
+        if let Some((procs, key)) = call.track
+            && let Ok(mut p) = procs.lock()
+        {
+            p.spent.insert(key, spent(&stdout, call.model));
+        }
+        e
+    };
     let note = |text: &str| {
         if let Some(l) = &call.log {
             l.write(format!("-- {text}\n").as_bytes());
@@ -580,17 +668,17 @@ pub async fn run(call: Call<'_>) -> Result<Reply, CallError> {
         if let Some(pid) = pid {
             kill_tree(pid);
         }
-        CallError::Stalled(why)
+        unanswered(CallError::Stalled(why))
     };
-    let (stdout, stderr) = match out {
-        Ok(Ok((o, e, status))) => {
+    let stderr = match out {
+        Ok(Ok((e, status))) => {
             note(&format!("exited with {status}"));
             step.say(format!("exited with {status}"));
-            (o, e)
+            e
         }
         Ok(Err(ReadError::Io(e))) => {
             step.say(format!("cannot read its answer: {e}"));
-            return Err(CallError::Failed(e));
+            return Err(unanswered(CallError::Failed(e)));
         }
         Ok(Err(ReadError::Idle(d))) => {
             return Err(stalled(format!(
@@ -605,7 +693,7 @@ pub async fn run(call: Call<'_>) -> Result<Reply, CallError> {
             )));
         }
     };
-    let mut out = reply(&stdout, &stderr, call.model)?;
+    let mut out = reply(&stdout, &stderr, call.model).map_err(unanswered)?;
     if call.trace {
         out.tools = tool_calls(&stdout);
     }
@@ -684,6 +772,38 @@ pub fn kill_all(procs: &Procs) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_without_an_answer_still_says_what_it_had_used() {
+        let said = |id: &str, out: i64| {
+            json!({"type": "assistant", "message": {"id": id, "content": [],
+                "usage": {"input_tokens": 1, "cache_creation_input_tokens": 10, "cache_read_input_tokens": 100, "output_tokens": out}}})
+            .to_string()
+        };
+        let cut = json!({"type": "result", "is_error": true, "result": "You've hit your 5-hour limit", "total_cost_usd": 9.03,
+            "usage": {"input_tokens": 139, "cache_creation_input_tokens": 400, "cache_read_input_tokens": 17000, "output_tokens": 97}});
+        // Stopped by a limit: the CLI closes with its own account.
+        let r = spent(&format!("{}\n{cut}\n", said("a", 5)), "opus");
+        assert_eq!(
+            (r.tokens_in, r.tokens_out, r.tokens_cache, r.cost_usd),
+            (539, 97, 17000, 9.03)
+        );
+        // Killed before that: what its messages used, each message counted once.
+        let r = spent(
+            &[said("a", 2), said("a", 5), said("b", 7), "{\"cut".into()].join("\n"),
+            "opus",
+        );
+        assert_eq!(
+            (r.tokens_in, r.tokens_out, r.tokens_cache, r.cost_usd),
+            (22, 12, 200, 0.0)
+        );
+        assert_eq!(spent("", "opus"), Reply::default());
+
+        let procs = Procs::default();
+        procs.lock().unwrap().spent.insert(7, r.clone());
+        assert_eq!(take_spent(&procs, 7), r);
+        assert_eq!(take_spent(&procs, 7), Reply::default(), "given once");
+    }
 
     #[test]
     fn the_five_hour_limit_is_a_limit_and_says_when_it_lifts() {

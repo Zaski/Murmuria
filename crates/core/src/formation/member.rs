@@ -11,7 +11,8 @@ use crate::claude::{self, CallError, Reply};
 use crate::detect;
 use crate::orders::prompt::StarlingInput;
 use crate::pipeline::{
-    Answer, Launch, Question, Stop, WorkFuture, failure, halt, judge, propose, reroute, staged_diff,
+    Answer, Launch, Question, Stop, WorkFuture, failure, halt, judge, judged_change, propose,
+    reroute,
 };
 use crate::work::NewDecision;
 
@@ -221,7 +222,7 @@ where
         let (out, found) = match call(&launch, retry.take()).await {
             Ok(o) => {
                 let change = match &changes {
-                    Some(wt) if cx.git => staged_diff(wt, &cx.folder).await.ok(),
+                    Some(wt) if cx.git => judged_change(wt, &cx.folder, &cx.links).await,
                     _ => None,
                 };
                 let answer = Answer {

@@ -726,11 +726,30 @@ async fn pass<S: Store>(
     Ok(Some(Pass::Done(Integrated { sha: new, pushed })))
 }
 
-/// `reset --soft` to where the task began and one commit with the first commit's message.
+/// `reset --soft` to where the task began and one commit with the first commit's message, which also names what each
+/// later commit did.
 async fn squash(cwd: &Path, from: &str) -> Result<(), String> {
-    let first = git(cwd, &["rev-list", "--reverse", &format!("{from}..HEAD")]).await?;
-    let first = first.lines().next().unwrap_or_default().to_owned();
-    let msg = git(cwd, &["log", "-1", "--format=%B", &first]).await?;
+    let range = format!("{from}..HEAD");
+    let all = git(cwd, &["rev-list", "--reverse", &range]).await?;
+    let first = all.lines().next().unwrap_or_default().to_owned();
+    let mut msg = git(cwd, &["log", "-1", "--format=%B", &first]).await?;
+    let later = git(
+        cwd,
+        &[
+            "log",
+            "--reverse",
+            "--format=- %s",
+            &format!("{first}..HEAD"),
+        ],
+    )
+    .await?;
+    if !later.trim().is_empty() {
+        msg = format!(
+            "{}\n\nAlso in this change:\n{}",
+            msg.trim_end(),
+            later.trim()
+        );
+    }
     git(cwd, &["reset", "--soft", from]).await?;
     commit_with(cwd, &msg, false).await
 }
@@ -905,7 +924,8 @@ pub(crate) async fn resolve_once<S: Store>(
                 note: why.chars().take(300).collect(),
                 ..Default::default()
             };
-            pipeline::record(st, &launch, &crate::claude::Reply::default(), false, end).await;
+            let spent = crate::claude::take_spent(&st.pipeline.procs, launch.key);
+            pipeline::record(st, &launch, &spent, false, end).await;
             if let Some(stop) = pipeline::halt(st, p.id, task.id).await {
                 return Err(stop);
             }

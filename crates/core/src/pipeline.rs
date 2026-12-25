@@ -3489,7 +3489,8 @@ async fn coach<S: crate::api::Store>(
             note: error_note(e),
             ..Default::default()
         };
-        record(st, &launch, &Reply::default(), false, end).await;
+        let spent = claude::take_spent(&st.pipeline.procs, launch.key);
+        record(st, &launch, &spent, false, end).await;
     }
     match out {
         Ok(o) => {
@@ -3920,6 +3921,20 @@ async fn sift_review<S: crate::api::Store>(
     sifted
 }
 
+/// The change a run is judged by. None when it cannot be read, and when the project has none but a linked repository
+/// does: that run did its work, and a missing change says nothing against it.
+pub(crate) async fn judged_change(cwd: &Path, folder: &Path, links: &[String]) -> Option<String> {
+    let diff = staged_diff(cwd, folder).await.ok()?;
+    if diff.trim().is_empty() {
+        for rel in shared_repos(folder, links) {
+            if !shared_changes(cwd, rel).await.ok()?.is_empty() {
+                return None;
+            }
+        }
+    }
+    Some(diff)
+}
+
 /// Stage everything in the worktree and its linked repositories' copies, and give the change a reviewer reads with
 /// the possible secrets the lookout finds in it (each a blocking finding with its place).
 pub(crate) async fn scan_change(
@@ -4167,7 +4182,7 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
             Ok(b) => {
                 // The change so far, to judge the run by; the checks below read it again.
                 let change = if cx.git {
-                    staged_diff(&cx.cwd, &cx.folder).await.ok()
+                    judged_change(&cx.cwd, &cx.folder, &cx.links).await
                 } else {
                     None
                 };
@@ -4522,7 +4537,7 @@ pub(crate) async fn failure<S: crate::api::Store>(
 ) -> Result<detect::Retry, Stop> {
     let (project, task, role) = (l.project, l.task, l.role);
     let mut stalled = None;
-    let nothing = Reply::default();
+    let spent = claude::take_spent(&st.pipeline.procs, l.key);
     match &e {
         CallError::Stalled(why) => {
             let found = detect::classify(
@@ -4538,7 +4553,7 @@ pub(crate) async fn failure<S: crate::api::Store>(
                 note: found.reason.clone(),
                 digest: String::new(),
             };
-            record(st, l, &nothing, false, end).await;
+            record(st, l, &spent, false, end).await;
             // Nothing of the stalled attempt may live on into the next one.
             claude::kill_one(&st.pipeline.procs, l.key);
             if let Ok(mut procs) = st.pipeline.procs.lock() {
@@ -4554,7 +4569,7 @@ pub(crate) async fn failure<S: crate::api::Store>(
                 note: error_note(other),
                 ..Default::default()
             };
-            record(st, l, &nothing, false, end).await;
+            record(st, l, &spent, false, end).await;
         }
     }
     if let Some(stop) = halt(st, project, task).await {
