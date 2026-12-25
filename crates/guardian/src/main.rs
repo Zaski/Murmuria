@@ -210,6 +210,7 @@ fn tick(app: &AppHandle) {
         .map(|p| Work {
             id: u64::from(*p),
             started: *s.seen.entry(*p).or_insert(now),
+            bytes: processes::memory_of(&tree(*p)),
         })
         .collect();
     let mem = murmuria_supervisor::read_memory();

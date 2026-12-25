@@ -2,7 +2,8 @@
 //! mode. While memory is short it freezes the most recent work and checks again, waiting longer each time (1 minute
 //! up to 10). When memory comes back, the work it froze resumes by itself. If there is nothing left to freeze it warns
 //! the user and waits; only when the warning goes unanswered for a while does it kill the most recent work, one piece
-//! at a time, so as little as possible is lost and everything stays resumable.
+//! at a time, so as little as possible is lost and everything stays resumable. Light work (an agent that only talks to
+//! a model in the cloud) goes on: stopping it gives nothing back.
 
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,8 @@ pub const MAX_DELAY: Duration = Duration::from_secs(600);
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(600);
 /// Memory must exceed the reserve by this much before frozen work resumes, so it does not flap.
 pub const RESUME_MARGIN: u64 = 512 * MIB;
+/// Work that holds less than this is light: the guard leaves it alone.
+pub const LIGHT: u64 = 768 * MIB;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -45,6 +48,8 @@ pub struct Memory {
 pub struct Work {
     pub id: u64,
     pub started: Instant,
+    /// The memory it holds, with everything below it.
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +106,18 @@ impl ResourceGuard {
     pub fn check(&mut self, now: Instant, mem: Memory, work: &[Work]) -> Vec<GuardAction> {
         let need = reserve(mem.total, self.mode);
         self.frozen.retain(|id| work.iter().any(|w| w.id == *id));
+        // What is frozen stays the guard's, however little it holds by now.
+        let work: Vec<Work> = work
+            .iter()
+            .filter(|w| w.bytes >= LIGHT || self.frozen.contains(&w.id))
+            .copied()
+            .collect();
+        if work.is_empty() {
+            self.delay = FIRST_DELAY;
+            self.next_check = None;
+            self.warned_at = None;
+            return Vec::new();
+        }
         if mem.available >= need.saturating_add(RESUME_MARGIN)
             || (mem.available >= need && self.frozen.is_empty())
         {
@@ -165,13 +182,16 @@ mod tests {
         }
     }
 
+    fn heavy(id: u64, started: Instant) -> Work {
+        Work {
+            id,
+            started,
+            bytes: 2 * GIB,
+        }
+    }
+
     fn work(t: Instant) -> Vec<Work> {
-        (1..=3)
-            .map(|i| Work {
-                id: i,
-                started: t + S * i as u32,
-            })
-            .collect()
+        (1..=3).map(|i| heavy(i, t + S * i as u32)).collect()
     }
 
     #[test]
@@ -188,6 +208,36 @@ mod tests {
             ResourceGuard::default()
                 .check(t, mem(32, 20.0), &work(t))
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn light_work_goes_on_while_memory_is_short() {
+        let t = Instant::now();
+        let light = Work {
+            bytes: 200 * MIB,
+            ..heavy(9, t + 9 * S)
+        };
+        let mut g = ResourceGuard::default();
+        assert!(g.check(t, mem(32, 2.0), &[light]).is_empty());
+        assert!(!g.is_warning(), "nothing to freeze and nothing to warn of");
+        let both = [heavy(1, t), light];
+        assert_eq!(
+            g.check(t + S, mem(32, 2.0), &both),
+            vec![GuardAction::Freeze(1)],
+            "the heavy one, though it is older"
+        );
+        // Frozen work may hold little by the time memory is back: it still resumes.
+        let shrunk = [
+            Work {
+                bytes: 50 * MIB,
+                ..heavy(1, t)
+            },
+            light,
+        ];
+        assert_eq!(
+            g.check(t + 2 * S, mem(32, 12.0), &shrunk),
+            vec![GuardAction::Resume(vec![1])]
         );
     }
 
@@ -236,13 +286,7 @@ mod tests {
     #[test]
     fn nothing_left_to_freeze_warns_then_kills_newest_after_no_answer() {
         let t = Instant::now();
-        let w = vec![
-            Work { id: 7, started: t },
-            Work {
-                id: 8,
-                started: t + S,
-            },
-        ];
+        let w = vec![heavy(7, t), heavy(8, t + S)];
         let mut g = ResourceGuard::default();
         g.check(t, mem(32, 1.0), &w);
         g.check(t + 60 * S, mem(32, 1.0), &w);
@@ -262,7 +306,7 @@ mod tests {
     #[test]
     fn postponing_the_warning_restarts_the_countdown() {
         let t = Instant::now();
-        let w = vec![Work { id: 1, started: t }];
+        let w = vec![heavy(1, t)];
         let mut g = ResourceGuard::default();
         g.check(t, mem(32, 1.0), &w);
         g.check(t + 60 * S, mem(32, 1.0), &w); // warn
@@ -283,12 +327,7 @@ mod tests {
         let mut g = ResourceGuard::default();
         let mut now = t;
         for i in 0..8u64 {
-            let w: Vec<Work> = (0..=i)
-                .map(|j| Work {
-                    id: j,
-                    started: t + S * j as u32,
-                })
-                .collect();
+            let w: Vec<Work> = (0..=i).map(|j| heavy(j, t + S * j as u32)).collect();
             now += MAX_DELAY;
             g.check(now, mem(32, 1.0), &w);
         }

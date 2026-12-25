@@ -118,6 +118,21 @@ pub fn kill_all(pids: &[u32], keep: &[u32]) -> usize {
         .count()
 }
 
+/// The memory these processes hold together, in bytes.
+pub fn memory_of(pids: &[u32]) -> u64 {
+    let pids: Vec<Pid> = pids.iter().map(|p| Pid::from_u32(*p)).collect();
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&pids),
+        false,
+        ProcessRefreshKind::nothing().with_memory(),
+    );
+    pids.iter()
+        .filter_map(|p| sys.process(*p))
+        .map(|p| p.memory())
+        .sum()
+}
+
 /// The processes whose parent is `pid`.
 pub fn children(pid: u32) -> Vec<u32> {
     let sys = snapshot();
