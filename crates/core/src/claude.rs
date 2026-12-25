@@ -361,6 +361,13 @@ pub fn reply(stdout: &str, stderr: &str, model: &str) -> Result<Reply, CallError
             return Err(CallError::Failed(tail(&all)));
         }
     };
+    // In a stream every line is JSON: when the last one is not the result, the CLI was stopped halfway.
+    if data["type"].as_str().is_some_and(|t| t != "result") {
+        return Err(CallError::Failed(format!(
+            "the Claude CLI ended without an answer {}",
+            tail(stderr)
+        )));
+    }
     let result = data["result"].as_str().unwrap_or_default().to_owned();
     if data["is_error"].as_bool().unwrap_or(false) {
         let what = format!("{} {} {}", data["subtype"], result, stderr);
@@ -798,6 +805,10 @@ mod tests {
             (22, 12, 200, 0.0)
         );
         assert_eq!(spent("", "opus"), Reply::default());
+        assert!(
+            matches!(reply(&said("a", 2), "", "opus"), Err(CallError::Failed(_))),
+            "a stream cut halfway is no answer"
+        );
 
         let procs = Procs::default();
         procs.lock().unwrap().spent.insert(7, r.clone());

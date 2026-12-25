@@ -81,11 +81,18 @@ pub const UNFINISHED_PHRASES: &[&str] = &[
     "no he terminado",
 ];
 
-/// Placeholders that mark unfinished code in the lines a starling added.
+/// Placeholders that mark unfinished code in the lines a starling added. The first is a word people also write about
+/// ([`is_mark`]).
 pub const STUB_MARKERS: &[&str] = &["TODO", "unimplemented!", "todo!(", "NotImplemented"];
 
-/// A word that marks unfinished code, matched as a whole word in any case.
+/// A word that marks unfinished code, in any case, where it stands as a mark ([`is_mark`]).
 pub const STUB_WORD: &str = "stub";
+
+/// What opens a comment in the languages people work in.
+const COMMENTS: &[&str] = &["//", "//!", "///", "#", "/*", "*", "--", "<!--", ";", "%"];
+
+/// How the reason of a run with a placeholder starts.
+const PLACEHOLDER: &str = "an added line has a placeholder";
 
 /// A starling that changed nothing must say why in at least this many characters.
 pub const MIN_EXPLANATION: usize = 40;
@@ -190,15 +197,37 @@ fn unquoted(line: &str, marker: &str) -> bool {
         .any(|(i, _)| !matches!(line[..i].chars().next_back(), Some('"' | '\'' | '`' | '«')))
 }
 
-/// Whether `word` stands in `line` as a whole word, in any case, unquoted.
-fn has_word(line: &str, word: &str) -> bool {
-    let lower = line.to_lowercase();
-    lower.match_indices(word).any(|(i, _)| {
-        let before = lower[..i].chars().next_back();
-        let after = lower[i + word.len()..].chars().next();
-        !before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '"' | '\'' | '`'))
-            && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+/// Whether `word` stands in `line` as a mark of unfinished work, not as a word of a sentence about them: whole,
+/// unquoted, and right where a comment opens or right before a colon or a parenthesis.
+fn is_mark(line: &str, word: &str) -> bool {
+    line.match_indices(word).any(|(i, _)| {
+        let (before, after) = (&line[..i], &line[i + word.len()..]);
+        let whole = !before
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '"' | '\'' | '`' | '«'))
+            && !after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let opens = before
+            .split_whitespace()
+            .next_back()
+            .is_none_or(|w| COMMENTS.contains(&w));
+        whole && (opens || after.starts_with([':', '(']))
     })
+}
+
+/// The mark of unfinished code in a line, if any.
+fn placeholder(line: &str) -> Option<&'static str> {
+    let (word, code) = STUB_MARKERS.split_first()?;
+    if is_mark(line, word) {
+        return Some(word);
+    }
+    if is_mark(&line.to_lowercase(), STUB_WORD) {
+        return Some(STUB_WORD);
+    }
+    code.iter().find(|m| unquoted(line, m)).copied()
 }
 
 /// Partial work of a starling: no change and no explanation, placeholders in the lines it added, or a summary that
@@ -211,13 +240,10 @@ pub fn partial(summary: &str, diff: Option<&str>, asked: bool) -> Option<String>
         if d.trim().is_empty() && summary.trim().chars().count() < MIN_EXPLANATION {
             return Some("no changes and no explanation why".into());
         }
-        for line in added_lines(d) {
-            if let Some(m) = STUB_MARKERS.iter().find(|m| unquoted(line, m)) {
-                return Some(format!("an added line has a placeholder ({m})"));
-            }
-            if has_word(line, STUB_WORD) {
-                return Some(format!("an added line has a placeholder ({STUB_WORD})"));
-            }
+        if let Some((line, m)) = added_lines(d).find_map(|l| placeholder(l).map(|m| (l, m))) {
+            // The line too: the starling must know which one, and it may be there on purpose.
+            let line: String = line.trim().chars().take(120).collect();
+            return Some(format!("{PLACEHOLDER} ({m}): {line}"));
         }
     }
     let said = normalize(summary);
@@ -379,12 +405,14 @@ pub fn out_of_rounds(role: &str, f: &Finding, rounds: i64) -> String {
 
 /// Where a flagged run goes. `earlier` is how many earlier runs of the task had the same outcome, whatever their
 /// role. Never the same thing twice: a repeated answer blocks at once, any other failure gets one retry with its
-/// reason and blocks the second time. None for an `Ok` run.
+/// reason and blocks the second time. None for an `Ok` run, and for a placeholder still there after the retry that
+/// named it: a mark in a line is only a hint, so the review, which reads the change, has the last word.
 pub fn route(role: &str, f: &Finding, earlier: usize) -> Option<Route> {
     match f.outcome {
         Outcome::Ok => None,
         Outcome::Repeated => Some(Route::Block(block_text(role, f))),
         _ if earlier == 0 => Some(Route::Retry(retry_note(f))),
+        Outcome::Partial if f.reason.starts_with(PLACEHOLDER) => None,
         _ => Some(Route::Block(block_text(role, f))),
     }
 }
@@ -483,6 +511,12 @@ mod tests {
             ),
             None
         );
+        // A sentence about placeholders is no placeholder.
+        let prose = format!(
+            "+++ b/p.rs\n+- has nothing that only looks done: no {STUB_WORD}s or {}s in place of it, no {STUB_WORD} left.\n",
+            todo()
+        );
+        assert_eq!(partial("Wrote the prompt", Some(&prose), false), None);
         // A question to the user is a stop on purpose.
         assert_eq!(partial("", Some(""), true), None);
         // Outside Git there is no diff to judge.

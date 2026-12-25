@@ -1442,6 +1442,11 @@ impl PipelineStore for Sqlite {
                                    AND NOT (o.state = 'cancelled'
                                             OR (o.state = 'done' AND o.integration NOT IN ('pending', 'failed'))))
                  AND t.id NOT IN (SELECT value FROM json_each(?4))
+               -- The orders of a piece share a worktree: while one has begun and is not finished (blocked, waiting or
+               -- paused), what it left there is its own, and no other order builds on it or commits it.
+                 AND (t.base_sha <> '' OR t.parent_id IS NULL
+                      OR NOT EXISTS (SELECT 1 FROM tasks s WHERE s.parent_id = t.parent_id AND s.id <> t.id
+                                       AND s.base_sha <> '' AND s.state NOT IN ('done', 'cancelled')))
                -- What is closest to the base branch goes first: a finished piece to integrate, then the work orders of
                -- the pieces already started, and only then a new piece, so no head plans on a base about to change.
                ORDER BY CASE WHEN t.integration IN ('pending', 'failed') THEN 0
@@ -2421,9 +2426,17 @@ fn copy_tree(src: &Path, dst: &Path, read_only: bool) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Stage everything and give the commit the worktree's change is measured from: where it parts from the owner's HEAD.
-async fn change_base(wt: &Path, folder: &Path) -> Result<String, String> {
+/// Stage everything and give the commit the worktree's change is measured from: `since`, where its work order began,
+/// so nobody reads again what the orders before it did; or, without one, where it parts from the owner's HEAD.
+async fn change_base(wt: &Path, folder: &Path, since: &str) -> Result<String, String> {
     git(wt, &["add", "-A"]).await?;
+    if !since.is_empty()
+        && git(wt, &["merge-base", "--is-ancestor", since, "HEAD"])
+            .await
+            .is_ok()
+    {
+        return Ok(since.to_owned());
+    }
     let head = git(folder, &["rev-parse", "HEAD"]).await?;
     Ok(git(wt, &["merge-base", "HEAD", &head])
         .await
@@ -2431,14 +2444,14 @@ async fn change_base(wt: &Path, folder: &Path) -> Result<String, String> {
 }
 
 /// The worktree's change in short: its files and their sizes.
-pub(crate) async fn staged_stat(wt: &Path, folder: &Path) -> Result<String, String> {
-    let base = change_base(wt, folder).await?;
+pub(crate) async fn staged_stat(wt: &Path, folder: &Path, since: &str) -> Result<String, String> {
+    let base = change_base(wt, folder, since).await?;
     git(wt, &["diff", "--cached", "--stat", &base]).await
 }
 
-/// Stage everything and return the change against the owner's HEAD, cut to a size a reviewer can read.
-pub(crate) async fn staged_diff(wt: &Path, folder: &Path) -> Result<String, String> {
-    let base = change_base(wt, folder).await?;
+/// Stage everything and return the change since `since` ([`change_base`]), cut to a size a reviewer can read.
+pub(crate) async fn staged_diff(wt: &Path, folder: &Path, since: &str) -> Result<String, String> {
+    let base = change_base(wt, folder, since).await?;
     let mut diff = git(wt, &["diff", "--cached", &base]).await?;
     if diff.len() > MAX_DIFF {
         let cut = (0..=MAX_DIFF)
@@ -3618,7 +3631,8 @@ pub(crate) async fn install_deps<S: crate::api::Store>(
 }
 
 /// Where a task works: the worktree of `owner` (the piece, which its work orders share) on its branch, made from
-/// `base` or reused, with the project's linked paths; or the project folder outside Git. The branch is recorded on `task`.
+/// `base` or reused, with the project's linked paths; or the project folder outside Git. The branch is recorded on
+/// `task`, and on a work order the commit it starts from: its own change is what comes after it.
 async fn place<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     p: &Project,
@@ -3632,7 +3646,8 @@ async fn place<S: crate::api::Store>(
         .await
         .map_err(Stop::Blocked)?;
     // A branch just made starts from the base branch's tip: that commit is where the piece's own work begins.
-    if started.is_some() {
+    let moved = started.is_some();
+    if moved {
         let fix = TaskPatch {
             base_sha: started,
             ..Default::default()
@@ -3640,6 +3655,15 @@ async fn place<S: crate::api::Store>(
         if let Some(t) = patch(st, owner.id, fix).await
             && t.id == task.id
         {
+            *task = t;
+        }
+    }
+    if owner.id != task.id && (moved || task.base_sha.is_empty()) {
+        let fix = TaskPatch {
+            base_sha: git(&wt, &["rev-parse", "HEAD"]).await.ok(),
+            ..Default::default()
+        };
+        if let Some(t) = patch(st, task.id, fix).await {
             *task = t;
         }
     }
@@ -3923,8 +3947,13 @@ async fn sift_review<S: crate::api::Store>(
 
 /// The change a run is judged by. None when it cannot be read, and when the project has none but a linked repository
 /// does: that run did its work, and a missing change says nothing against it.
-pub(crate) async fn judged_change(cwd: &Path, folder: &Path, links: &[String]) -> Option<String> {
-    let diff = staged_diff(cwd, folder).await.ok()?;
+pub(crate) async fn judged_change(
+    cwd: &Path,
+    folder: &Path,
+    since: &str,
+    links: &[String],
+) -> Option<String> {
+    let diff = staged_diff(cwd, folder, since).await.ok()?;
     if diff.trim().is_empty() {
         for rel in shared_repos(folder, links) {
             if !shared_changes(cwd, rel).await.ok()?.is_empty() {
@@ -3941,9 +3970,12 @@ pub(crate) async fn scan_change(
     task: i64,
     cwd: &Path,
     folder: &Path,
+    since: &str,
     links: &[String],
 ) -> Result<(String, Vec<NewFinding>), Stop> {
-    let mut diff = staged_diff(cwd, folder).await.map_err(Stop::Blocked)?;
+    let mut diff = staged_diff(cwd, folder, since)
+        .await
+        .map_err(Stop::Blocked)?;
     // The linked repositories the starling changed are reviewed and scanned with the order.
     let mut scanned = vec![(String::new(), cwd.to_path_buf())];
     for rel in shared_repos(folder, links) {
@@ -4182,7 +4214,7 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
             Ok(b) => {
                 // The change so far, to judge the run by; the checks below read it again.
                 let change = if cx.git {
-                    judged_change(&cx.cwd, &cx.folder, &cx.links).await
+                    judged_change(&cx.cwd, &cx.folder, &cx.task.base_sha, &cx.links).await
                 } else {
                     None
                 };
@@ -4264,7 +4296,8 @@ async fn review_and_commit<S: crate::api::Store>(
     // Deterministic checks first: they cost nothing.
     let diff = if cx.git {
         patch(st, task.id, stage("checking")).await;
-        let (diff, leaks) = scan_change(task.id, &cx.cwd, &cx.folder, &cx.links).await?;
+        let (diff, leaks) =
+            scan_change(task.id, &cx.cwd, &cx.folder, &cx.task.base_sha, &cx.links).await?;
         if !leaks.is_empty() {
             *round += 1;
             let _ = st

@@ -4287,6 +4287,99 @@ async fn claude_runs_are_recorded_under_claude() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Two orders that need nothing of each other.
+fn two_apart(_: usize, i: &HeadInput) -> Result<HeadOut, CallError> {
+    let one = |title: &str| crate::orders::fit::OrderAnswer {
+        title: title.into(),
+        what: format!("Write the file: {title}"),
+        done_when: "Done".into(),
+        delivers: "change".into(),
+        ..Default::default()
+    };
+    Ok(HeadOut {
+        answer: HeadAnswer {
+            summary: format!("Two files for {}", i.piece.title),
+            orders: vec![one("First"), one("Second")],
+            ..Default::default()
+        },
+        reply: Reply::default(),
+    })
+}
+
+#[tokio::test]
+async fn an_orders_review_reads_its_own_change_and_not_what_the_ones_before_did() {
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let diffs = seen.clone();
+    let mut worker = Scripted::new(
+        Box::new(|n, i| {
+            std::fs::write(i.cwd.join(format!("file{n}.txt")), "15%\n").unwrap();
+            Ok(built(&format!("Hecho {n}"), &format!("File {n}")))
+        }),
+        Box::new(move |_, i| {
+            diffs.lock().unwrap().push(i.diff.clone());
+            approve()
+        }),
+    );
+    worker.head = Box::new(two_apart);
+    let (st, _repo, _, t, dir) = setup("orders-own-diff", worker, "normal").await;
+    let done = settle(&st, t).await;
+    assert_eq!(done.state, "done", "{}", done.outcome);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].contains("file0.txt"), "{}", seen[0]);
+    assert!(
+        seen[1].contains("file1.txt") && !seen[1].contains("file0.txt"),
+        "{}",
+        seen[1]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn what_a_blocked_order_left_is_its_own_and_its_sisters_wait() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let built_so_far = calls.clone();
+    let mut worker = Scripted::new(
+        Box::new(move |n, i| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(i.cwd.join(format!("{}.txt", i.title)), "15%\n").unwrap();
+            if n == 0 {
+                return Err(CallError::Failed("it broke".into()));
+            }
+            Ok(built(&format!("Hecho {n}"), &format!("Write {}", i.title)))
+        }),
+        Box::new(|_, _| approve()),
+    );
+    worker.head = Box::new(two_apart);
+    let (st, repo, _, t, dir) = setup("orders-blocked-first", worker, "small").await;
+    let first = start_order(&st, t).await;
+    let by = Instant::now() + PATIENCE;
+    while Instant::now() < by {
+        if st.store.task(first).await.unwrap().unwrap().state == "blocked" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for _ in 0..6 {
+        tick(&st).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let states: Vec<String> = orders_of(&st, t)
+        .await
+        .into_iter()
+        .map(|o| o.state)
+        .collect();
+    assert_eq!(states, ["blocked", "todo"]);
+    assert_eq!(built_so_far.load(Ordering::SeqCst), 1, "the second waits");
+    // Once the first one can go on, both finish, each with its own commit.
+    st.store.retry_task(first, false).await.unwrap();
+    let done = settle(&st, t).await;
+    assert_eq!(done.state, "done", "{}", done.outcome);
+    let last = sh(&repo, &["show", "--name-only", "--format=", &done.branch]);
+    assert_eq!(last.trim(), "Second.txt");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn two_orders_of_one_piece_change_the_same_linked_repository_in_turn() {
     let mut worker = Scripted::new(

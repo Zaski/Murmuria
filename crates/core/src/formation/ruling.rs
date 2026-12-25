@@ -64,7 +64,7 @@ pub(crate) async fn at_cap<S: Store>(
     let change = if report(cx) {
         member.delivery.clone()
     } else if cx.git {
-        pipeline::staged_stat(&cx.cwd, &cx.folder)
+        pipeline::staged_stat(&cx.cwd, &cx.folder, &cx.task.base_sha)
             .await
             .unwrap_or_default()
     } else {
@@ -270,7 +270,9 @@ pub(crate) async fn apply_verdict<S: Store>(
                 .map_err(|e| Stop::Blocked(format!("The report could not be stored: {e}")))?;
         }
     } else if cx.git {
-        let (diff, leaks) = pipeline::scan_change(task.id, &cx.cwd, &cx.folder, &cx.links).await?;
+        let (diff, leaks) =
+            pipeline::scan_change(task.id, &cx.cwd, &cx.folder, &cx.task.base_sha, &cx.links)
+                .await?;
         if !leaks.is_empty() {
             return drop_order(st, cx, "a possible secret is still in the change").await;
         }

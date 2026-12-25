@@ -222,7 +222,9 @@ where
         let (out, found) = match call(&launch, retry.take()).await {
             Ok(o) => {
                 let change = match &changes {
-                    Some(wt) if cx.git => judged_change(wt, &cx.folder, &cx.links).await,
+                    Some(wt) if cx.git => {
+                        judged_change(wt, &cx.folder, &cx.task.base_sha, &cx.links).await
+                    }
                     _ => None,
                 };
                 let answer = Answer {
