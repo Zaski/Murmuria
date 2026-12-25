@@ -628,6 +628,10 @@ async fn pass<S: Store>(
             data.join("logs"),
         );
         if let Err(why) = crate::checks::run_all(&cfg.checks, cwd, &target, &logs, task.id).await {
+            // The guardian ends a heavy build when memory runs short: that says nothing about the change.
+            if st.pipeline.memory.was_short(now_ms()) {
+                return Err(Stop::Memory);
+            }
             return Err(Stop::Unintegrated("checks", why));
         }
         event(st, task.id, format!("{} checks passed", cfg.checks.len())).await;
@@ -901,7 +905,7 @@ pub(crate) async fn resolve_once<S: Store>(
                 )
             }
         }
-        Err(CallError::Failed(why)) => {
+        Err(CallError::Failed(why) | CallError::Cut(why)) => {
             let end = Ending {
                 note: why.chars().take(300).collect(),
                 ..Default::default()

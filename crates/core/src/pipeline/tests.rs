@@ -5284,6 +5284,159 @@ async fn an_orders_review_reads_its_own_change_and_not_what_the_ones_before_did(
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A computer of 32 GB whose free memory, in GB, the test sets.
+fn free_memory(st: &mut AppState<Sqlite>, gib: u64) -> Arc<std::sync::atomic::AtomicU64> {
+    use murmuria_supervisor::resources::{GIB, Memory};
+    let free = Arc::new(std::sync::atomic::AtomicU64::new(gib));
+    let read = free.clone();
+    let watch = crate::memory::Watch::new(move || {
+        Some(Memory {
+            total: 32 * GIB,
+            available: read.load(Ordering::SeqCst) * GIB,
+        })
+    });
+    st.pipeline = st.pipeline.clone().with_memory(watch);
+    free
+}
+
+/// Tick for a while and give the order as it is then.
+async fn after_ticks(st: &AppState<Sqlite>, order: i64) -> Task {
+    for _ in 0..8 {
+        tick(st).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    st.store.task(order).await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn orders_that_build_wait_for_memory_while_their_head_plans() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let worker = Scripted::new(
+        Box::new(move |n, i| {
+            count.fetch_add(1, Ordering::SeqCst);
+            writes_tip(n, i)
+        }),
+        Box::new(|_, _| approve()),
+    );
+    let (mut st, _repo, _, t, dir) = setup("memory-waits", worker, "small").await;
+    let free = free_memory(&mut st, 9);
+    let order = order_of(&st, t).await;
+    let waiting = after_ticks(&st, order).await;
+    assert_eq!(
+        (waiting.state.as_str(), waiting.pause_reason.as_str()),
+        ("todo", "memory")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "nothing was built");
+    free.store(20, Ordering::SeqCst);
+    let done = settle(&st, t).await;
+    assert_eq!(done.state, "done", "{}", done.outcome);
+    let order = st.store.task(order).await.unwrap().unwrap();
+    assert_eq!(order.pause_reason, "");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn work_the_guardian_stopped_goes_on_when_memory_is_back() {
+    let free: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicU64>>>> = Arc::default();
+    let inside = free.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let worker = Scripted::new(
+        Box::new(move |n, i| {
+            count.fetch_add(1, Ordering::SeqCst);
+            if n < 3 {
+                // More than one stop in a row: memory never blocks an order.
+                let free = inside.lock().unwrap().clone().unwrap();
+                free.store(5, Ordering::SeqCst);
+                return Err(CallError::Cut("ended without an answer".into()));
+            }
+            writes_tip(n, i)
+        }),
+        Box::new(|_, _| approve()),
+    );
+    let (mut st, _repo, _, t, dir) = setup("memory-stopped", worker, "small").await;
+    let mem = free_memory(&mut st, 20);
+    *free.lock().unwrap() = Some(mem.clone());
+    let order = start_order(&st, t).await;
+    for stops in 1..=3 {
+        let by = Instant::now() + PATIENCE;
+        loop {
+            let now = st.store.task(order).await.unwrap().unwrap();
+            if calls.load(Ordering::SeqCst) == stops
+                && (now.state.as_str(), now.pause_reason.as_str()) == ("todo", "memory")
+            {
+                break;
+            }
+            assert!(Instant::now() < by, "stop {stops}: {now:?}");
+            tick(&st).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        mem.store(20, Ordering::SeqCst);
+    }
+    let done = settle(&st, t).await;
+    assert_eq!(done.state, "done", "{}", done.outcome);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_call_that_ends_without_an_answer_is_tried_once_more_before_it_blocks() {
+    for (tag, cuts, end) in [("cut-once", 1, "done"), ("cut-twice", 2, "blocked")] {
+        let worker = Scripted::new(
+            Box::new(move |n, i| {
+                if n < cuts {
+                    return Err(CallError::Cut("ended without an answer".into()));
+                }
+                writes_tip(n, i)
+            }),
+            Box::new(|_, _| approve()),
+        );
+        let (st, _repo, _, t, dir) = setup(tag, worker, "small").await;
+        settle(&st, t).await;
+        let order = first_order(&st, t).await;
+        assert_eq!(order.state, end, "{tag}: {}", order.outcome);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_order_takes_its_question_with_it() {
+    let worker = Scripted::new(
+        Box::new(|_, _| {
+            Ok(BuildOut {
+                needs_user: "Which colour?".into(),
+                question: Some(crate::work::NewDecision {
+                    title: "Which colour?".into(),
+                    options: ["Red", "Blue"]
+                        .map(|label| crate::work::NewOption {
+                            label: label.into(),
+                            ..Default::default()
+                        })
+                        .into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        }),
+        Box::new(|_, _| approve()),
+    );
+    let (st, _repo, _, t, dir) = setup("cancelled-question", worker, "small").await;
+    settle(&st, t).await;
+    let order = first_order(&st, t).await;
+    let asked = order
+        .blocked_by_decision
+        .expect("the order waits for an answer");
+    published(&st, asked).await;
+    // The piece starts again from its head: that order is cancelled, and nobody waits for the answer.
+    st.store.retry_task(t, false).await.unwrap();
+    let d = st.store.decision(asked).await.unwrap().unwrap();
+    assert_eq!(
+        (d.state.as_str(), d.decided_by.as_deref(), d.chosen),
+        ("decided", Some("murmuria"), None)
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn what_a_blocked_order_left_is_its_own_and_its_sisters_wait() {
     let calls = Arc::new(AtomicUsize::new(0));

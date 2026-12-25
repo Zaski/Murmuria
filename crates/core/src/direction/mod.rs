@@ -413,7 +413,7 @@ impl<S: Store> Ctx<S> {
                     CallError::NotInstalled => "not installed".to_owned(),
                     CallError::Limit(t) => format!("limit: {t}"),
                     CallError::LostSession => "session lost".to_owned(),
-                    CallError::Failed(t) | CallError::Stalled(t) => t.clone(),
+                    CallError::Failed(t) | CallError::Stalled(t) | CallError::Cut(t) => t.clone(),
                     CallError::Unavailable(t) => format!("model not available yet: {t}"),
                 };
                 run.note = format!("{note}: {why}").chars().take(300).collect();

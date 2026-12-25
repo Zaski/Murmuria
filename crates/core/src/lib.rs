@@ -18,6 +18,7 @@ pub mod instance;
 pub mod integrate;
 pub mod keys;
 pub mod lead;
+pub mod memory;
 pub mod ollama;
 pub mod openai;
 pub mod orders;

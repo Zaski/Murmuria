@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 murmuria-platform.workspace = true
+murmuria-supervisor = { path = "../supervisor" }
 murmuria-api-types = { path = "../api-types" }
 murmuria-lookout = { path = "../lookout" }
 axum = { version = "0.8", features = ["ws"] }

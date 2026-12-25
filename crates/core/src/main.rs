@@ -124,11 +124,10 @@ async fn main() -> ExitCode {
         });
     }
     let state = api::AppState::new(db::Sqlite { pool }, Arc::new(lead))
-        .with_pipeline(pipeline::Pipeline::new(
-            Arc::new(worker),
-            procs.clone(),
-            data.join("worktrees"),
-        ))
+        .with_pipeline(
+            pipeline::Pipeline::new(Arc::new(worker), procs.clone(), data.join("worktrees"))
+                .with_memory(murmuria_core::memory::Watch::system()),
+        )
         .with_director(Arc::new(director))
         .with_models(models);
     pipeline::spawn(state.clone());

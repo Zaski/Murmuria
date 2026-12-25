@@ -23,6 +23,8 @@ pub enum CallError {
     /// The model cannot take the call yet (a local model still downloading, Ollama down, a provider busy): no call
     /// was made, and the same call can be tried again later. The text is a short state code.
     Unavailable(String),
+    /// The CLI ended without an answer: something outside stopped it (the guardian, the system, a crash).
+    Cut(String),
     Failed(String),
 }
 
@@ -34,7 +36,7 @@ impl CallError {
             CallError::NotInstalled => "the Claude CLI is not installed".to_owned(),
             CallError::LostSession => "lost session".to_owned(),
             CallError::Unavailable(t) => format!("model not available yet: {t}"),
-            CallError::Failed(t) | CallError::Stalled(t) => t.clone(),
+            CallError::Failed(t) | CallError::Stalled(t) | CallError::Cut(t) => t.clone(),
         }
     }
 }
@@ -363,7 +365,7 @@ pub fn reply(stdout: &str, stderr: &str, model: &str) -> Result<Reply, CallError
     };
     // In a stream every line is JSON: when the last one is not the result, the CLI was stopped halfway.
     if data["type"].as_str().is_some_and(|t| t != "result") {
-        return Err(CallError::Failed(format!(
+        return Err(CallError::Cut(format!(
             "the Claude CLI ended without an answer {}",
             tail(stderr)
         )));
@@ -874,7 +876,7 @@ mod tests {
         );
         assert_eq!(spent("", "opus"), Reply::default());
         assert!(
-            matches!(reply(&said("a", 2), "", "opus"), Err(CallError::Failed(_))),
+            matches!(reply(&said("a", 2), "", "opus"), Err(CallError::Cut(_))),
             "a stream cut halfway is no answer"
         );
 

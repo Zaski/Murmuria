@@ -2432,6 +2432,7 @@ dependencies = [
  "murmuria-api-types",
  "murmuria-lookout",
  "murmuria-platform",
+ "murmuria-supervisor",
  "reqwest",
  "serde",
  "serde_json",

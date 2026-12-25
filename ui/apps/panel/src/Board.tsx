@@ -296,6 +296,7 @@ export function TaskCard(props: {
   const hue = dept ? deptHue(dept) : null;
   const modelWait = task.pause_reason.startsWith("model|") ? modelWaitText(task.pause_reason) : null;
   const mainWait = task.pause_reason === "main_busy" || task.pause_reason === "main_moved" ? tx(`task.pause.${task.pause_reason}`) : null;
+  const memoryWait = task.state === "todo" && task.pause_reason === "memory";
   const unreviewed = task.state === "done" && runs.some((r) => r.note === "skipped");
   const roles = new Map<string, { n: number; model: string; effort: string }>();
   for (const r of runs.filter((r) => r.note !== "skipped"))
@@ -392,6 +393,7 @@ export function TaskCard(props: {
       {limitUntil !== null && paused && <p className="hint">{fmt("status.limitHeld", { provider: "Claude", when: at(limitUntil) })}</p>}
       {modelWait !== null && paused && <p className="hint">{modelWait}</p>}
       {mainWait !== null && paused && <p className="hint">{mainWait}</p>}
+      {memoryWait && <p className="hint">{t("task.pause.memory")}</p>}
       {!hold && limitUntil === null && modelWait === null && mainWait === null && paused && <p className="hint">{t("task.cli")}</p>}
       {task.state === "blocked" && !waiting && task.outcome && (
         <p className="why">

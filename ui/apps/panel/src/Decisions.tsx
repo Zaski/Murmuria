@@ -464,7 +464,11 @@ function Row({ project, chain }: { project: number; chain: Decision[] }) {
         <Avatar role={asker(d)} size={22} />
         <span className="title">{d.title}</span>
         <span className="thread-outcome">
-          {st === "sent" ? t("decisions.waitingFeedback") : chosen ? chosen.label : t("decisions.answeredFree")}
+          {st === "sent"
+            ? t("decisions.waitingFeedback")
+            : chosen
+              ? chosen.label
+              : t(st === "taken" ? "decisions.notNeeded" : "decisions.answeredFree")}
         </span>
         <time className="faint">{ago(d.updated_at)}</time>
         <Icon name="right" size={16} />
@@ -574,6 +578,7 @@ export function DecisionPage({ project, id }: { project: number; id: number }) {
               <Icon name="check" /> {fmt("decisions.teamChose", { label: chosen.label })}
             </span>
           )}
+          {st === "taken" && !chosen && <span className="chip info">{t("decisions.notNeededHint")}</span>}
           {shown.request_id !== null && <PlanChip project={project} request={shown.request_id} />}
         </div>
         {st === "taken" && current && shown.purpose === "behalf" && <p className="hint">{t("plan.revokeHint")}</p>}

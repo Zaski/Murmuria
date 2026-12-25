@@ -1204,6 +1204,19 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         project: i64,
         reason: Option<&str>,
     ) -> impl Future<Output = Result<u64, sqlx::Error>> + Send;
+    /// The project's queued tasks that build something on this computer: a finished piece to integrate, an order that
+    /// changes files (its reviewers build it too) and whatever the guardian stopped before. New pieces count too once [`AHEAD`] wait for their orders, so heads do not
+    /// plan far ahead on a base that will change.
+    fn heavy_tasks(
+        &self,
+        project: i64,
+    ) -> impl Future<Output = Result<Vec<i64>, sqlx::Error>> + Send;
+    /// Say on exactly these queued tasks that they wait for memory. Returns how many changed.
+    fn set_memory_pause(
+        &self,
+        project: i64,
+        tasks: &[i64],
+    ) -> impl Future<Output = Result<u64, sqlx::Error>> + Send;
     fn set_autorun(
         &self,
         project: Option<i64>,
@@ -1689,6 +1702,38 @@ impl PipelineStore for Sqlite {
             .execute(&self.pool)
             .await
             .map(|_| ())
+    }
+
+    async fn heavy_tasks(&self, project: i64) -> Result<Vec<i64>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT t.id FROM tasks t LEFT JOIN work_orders w ON w.task_id = t.id
+             WHERE t.project_id = ?1 AND t.state = 'todo' AND t.stage NOT IN ('proposed', 'ordered')
+               AND (t.integration IN ('pending', 'failed')
+                 OR w.delivers = 'change'
+                 OR EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = t.id AND e.kind = 'memory_wait')
+                 OR (t.parent_id IS NULL
+                   AND (SELECT count(*) FROM tasks o WHERE o.project_id = ?1 AND o.state = 'todo'
+                          AND o.stage = 'ordered') >= ?2))",
+        )
+        .bind(project)
+        .bind(AHEAD)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    async fn set_memory_pause(&self, project: i64, tasks: &[i64]) -> Result<u64, sqlx::Error> {
+        Ok(sqlx::query(
+            "UPDATE tasks SET pause_reason = CASE WHEN pause_reason = '' THEN ?3 ELSE '' END
+             WHERE project_id = ?1 AND state = 'todo'
+               AND ((pause_reason = '' AND id IN (SELECT value FROM json_each(?2)))
+                 OR (pause_reason = ?3 AND id NOT IN (SELECT value FROM json_each(?2))))",
+        )
+        .bind(project)
+        .bind(serde_json::to_string(tasks).unwrap_or_else(|_| "[]".into()))
+        .bind(crate::memory::REASON)
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
     }
 
     async fn set_cap_pause(&self, project: i64, reason: Option<&str>) -> Result<u64, sqlx::Error> {
@@ -2415,6 +2460,8 @@ pub struct Pipeline {
     /// The package managers that install a worktree's dependencies; None looks for them when a task starts
     /// ([`crate::deps::Tools::find`]). A path that is not a file counts as not found.
     pub deps: Option<crate::deps::Tools>,
+    /// Says when there is no room for work that builds.
+    pub memory: Arc<crate::memory::Watch>,
 }
 
 impl Pipeline {
@@ -2426,7 +2473,14 @@ impl Pipeline {
             procs,
             worktrees,
             deps: None,
+            memory: Arc::new(crate::memory::Watch::off()),
         }
+    }
+
+    /// The same, with work that builds waiting while `memory` says there is no room.
+    pub fn with_memory(mut self, memory: crate::memory::Watch) -> Self {
+        self.memory = Arc::new(memory);
+        self
     }
 
     /// The same, with these package managers.
@@ -2510,6 +2564,7 @@ pub async fn tick<S: crate::api::Store>(st: &crate::api::AppState<S>) {
     let Ok(projects) = st.store.runnable_projects().await else {
         return;
     };
+    let room = st.pipeline.memory.room(now_ms());
     for p in projects {
         if st.pipeline.count() >= MAX_PARALLEL {
             break;
@@ -2525,7 +2580,24 @@ pub async fn tick<S: crate::api::Store>(st: &crate::api::AppState<S>) {
             continue;
         }
         // Work that touches what a finished, not yet integrated branch touches waits for that branch.
-        let held = crate::integrate::held(&st.store, p.id).await;
+        let mut held = crate::integrate::held(&st.store, p.id).await;
+        // Work that builds waits for memory; what only talks to a model goes on.
+        let heavy = if room {
+            Vec::new()
+        } else {
+            st.store.heavy_tasks(p.id).await.unwrap_or_default()
+        };
+        if let Ok(n) = st.store.set_memory_pause(p.id, &heavy).await
+            && n > 0
+        {
+            crate::steps::note(format!(
+                "project {}: {} tasks wait for memory",
+                p.id,
+                heavy.len()
+            ));
+            st.emit("tasks", p.id, json!({}));
+        }
+        held.extend(heavy);
         if let Ok(Some(task)) = st.store.claim_task(p.id, now_ms(), None, &held).await {
             launch(st, p, task);
         }
@@ -2615,6 +2687,10 @@ pub(crate) enum Stop {
     /// The role's model cannot take the call yet (a local model still downloading, Ollama down, a provider busy):
     /// the model id and the state code. The task waits and tries again.
     ModelWait(String, String),
+    /// The guardian stopped the work because memory ran short: it goes on when there is room.
+    Memory,
+    /// A call ended without an answer for once: the task goes back to the queue (a second time soon after blocks it).
+    Cut(String),
     Stopped,
     Withdrawn,
     /// A piece's head wrote its work orders: the piece waits for them.
@@ -2640,6 +2716,8 @@ impl Stop {
 
 /// How long a task waits for a model that is not ready before it is tried again.
 const MODEL_WAIT: i64 = 5 * 60_000;
+/// How many pieces may wait for their orders before no more heads are called while memory is short.
+const AHEAD: i64 = 4;
 
 /// A notice about the whole project, posted only if the project's last notice of `kind` has another fingerprint.
 /// Kept in the database, so a restart does not post it again.
@@ -3313,6 +3391,13 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
                 },
             )
             .await;
+        }
+        Err(Stop::Memory) => {
+            let reason = crate::memory::REASON;
+            pause(st, id, None, reason, "memory_wait", reason).await;
+        }
+        Err(Stop::Cut(why)) => {
+            pause(st, id, None, "", CUT, &why).await;
         }
         Err(Stop::Limit(limit)) => {
             let body = format!("limit|{}|{}", limit.until, limit.text);
@@ -4907,8 +4992,22 @@ pub(crate) async fn failure<S: crate::api::Store>(
             let (_, model) = crate::providers::run_identity(&l.model);
             Stop::ModelWait(model, state)
         }
-        CallError::Failed(why) | CallError::Stalled(why) => Stop::Blocked(why),
+        CallError::Cut(_) if st.pipeline.memory.was_short(now_ms()) => Stop::Memory,
+        CallError::Cut(why) if !cut_lately(st, task).await => Stop::Cut(why),
+        CallError::Failed(why) | CallError::Stalled(why) | CallError::Cut(why) => {
+            Stop::Blocked(why)
+        }
     })
+}
+
+/// The event of a call that ended without an answer.
+const CUT: &str = "cut";
+
+/// Whether a call of the task already ended without an answer within the last hour.
+async fn cut_lately<S: crate::api::Store>(st: &crate::api::AppState<S>, task: i64) -> bool {
+    let events = st.store.task_events(task).await.unwrap_or_default();
+    let since = now_ms() - 60 * 60_000;
+    events.iter().any(|e| e.kind == CUT && e.created_at > since)
 }
 
 /// Stop everything now: autorun off in every project and every running agent killed.

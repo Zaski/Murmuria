@@ -624,6 +624,8 @@ async fn requeued<S: Store>(st: &AppState<S>, done: Reopened) -> Result<Json<Tas
                 crate::claude::kill_task(&st.pipeline.procs, t.id);
             }
         }
+        // A cancelled order takes its question with it.
+        st.emit("decisions", task.project_id, json!({}));
     }
     st.emit("tasks", task.project_id, json!({"task": task}));
     st.emit("projects", task.project_id, json!({}));
@@ -1331,9 +1333,10 @@ async fn lead_turn<S: Store>(
                     )
                 }
                 LeadError::LostSession => ("lead_failed|session".to_owned(), None),
-                LeadError::Failed(t) | LeadError::Stalled(t) | LeadError::Unavailable(t) => {
-                    (format!("lead_failed|{t}"), None)
-                }
+                LeadError::Failed(t)
+                | LeadError::Stalled(t)
+                | LeadError::Unavailable(t)
+                | LeadError::Cut(t) => (format!("lead_failed|{t}"), None),
             };
             let _ = st.store.add_message(project, "lead", "notice", &code).await;
             st.record_run(Run {
@@ -1435,6 +1438,10 @@ async fn update_task<S: Store>(
     };
     // If an agent is on it, it stops now; the pipeline sees the new state and leaves it as it is.
     crate::claude::kill_task(&st.pipeline.procs, id);
+    if t.state == "cancelled" {
+        // It takes its question with it.
+        st.emit("decisions", t.project_id, json!({}));
+    }
     match t.parent_id {
         // A piece: its open work orders follow it, and the starlings on them stop too.
         None => {
