@@ -62,18 +62,22 @@ pub fn log_name(task: i64) -> String {
     format!("integrate-t{task}.log")
 }
 
-fn extensions() -> &'static [&'static str] {
-    if cfg!(windows) {
-        &["", ".exe", ".cmd", ".bat"]
-    } else {
+/// What a program's file may end in. Windows only starts files of its own kinds, and an npm package leaves a shell
+/// script without an extension next to its `.cmd`: the bare name counts there only when it already ends in one.
+fn extensions(program: &str) -> &'static [&'static str] {
+    const RUNS: &[&str] = &[".exe", ".cmd", ".bat"];
+    let name = program.to_ascii_lowercase();
+    if !cfg!(windows) || RUNS.iter().any(|e| name.ends_with(e)) {
         &[""]
+    } else {
+        RUNS
     }
 }
 
 fn first_file(dirs: &[PathBuf], program: &str) -> Option<PathBuf> {
     dirs.iter()
         .flat_map(|d| {
-            extensions()
+            extensions(program)
                 .iter()
                 .map(move |e| d.join(format!("{program}{e}")))
         })
@@ -285,6 +289,10 @@ mod tests {
             "vitest"
         };
         std::fs::write(bin.join(name), "").unwrap();
+        assert_eq!(resolve(&dir, "vitest"), Some(bin.join(name)));
+        assert_eq!(resolve(&dir, name), Some(bin.join(name)));
+        // npm leaves a shell script of the same name next to it, which Windows cannot start.
+        std::fs::write(bin.join("vitest"), "#!/bin/sh\n").unwrap();
         assert_eq!(resolve(&dir, "vitest"), Some(bin.join(name)));
         assert!(resolve(&dir, "no-such-program-here").is_none());
         // git is always installed where these tests run.
