@@ -3707,6 +3707,39 @@ async fn a_limit_mid_build_pauses_the_task_with_its_history_and_blocks_nothing()
 }
 
 #[tokio::test]
+async fn a_limit_mid_review_goes_on_from_the_review_and_builds_nothing_again() {
+    let limit = Arc::new(Mutex::new(Some(limit_text(reset_in(2)))));
+    let (builds, reviews) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+    let (built, reviewed, cut) = (builds.clone(), reviews.clone(), limit.clone());
+    let worker = Scripted::new(
+        Box::new(move |n, i| {
+            *built.lock().unwrap() += 1;
+            writes_tip(n, i)
+        }),
+        Box::new(move |_, _| {
+            *reviewed.lock().unwrap() += 1;
+            match cut.lock().unwrap().clone() {
+                Some(text) => Err(CallError::Limit(text)),
+                None => Ok(ReviewOut {
+                    approve: true,
+                    ..Default::default()
+                }),
+            }
+        }),
+    );
+    let (st, _repo, _p, t, dir) = setup("limit-mid-review", worker, "medium").await;
+    let o = paused_by_tick(&st, t).await.id;
+    assert_eq!((*builds.lock().unwrap(), *reviews.lock().unwrap()), (1, 1));
+
+    *limit.lock().unwrap() = None;
+    lift(&st, o).await;
+    assert_eq!(settle(&st, o).await.state, "done");
+    assert_eq!(*builds.lock().unwrap(), 1, "its work was already done");
+    assert!(*reviews.lock().unwrap() >= 2, "only the review runs again");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn tasks_paused_by_one_limit_share_one_notice_even_after_a_restart() {
     let cut = Cut::default();
     let (first, second) = (reset_in(2), reset_in(3));

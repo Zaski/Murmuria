@@ -194,6 +194,20 @@ pub fn local_env(ollama_url: &str, model: &str) -> Vec<(String, String)> {
     env
 }
 
+/// How far a Claude session may grow, in tokens, before the CLI sums it up and goes on from the summary. Each step
+/// reads the whole session again, so a long one left to the CLI's own size (several hundred thousand) costs most of
+/// what an order costs. The CLI takes 100,000 at least.
+const SESSION_WINDOW: u32 = 150_000;
+
+/// The environment of a call to Claude: the caller's, and [`SESSION_WINDOW`] unless the caller set its own.
+fn claude_env(mut env: Vec<(String, String)>) -> Vec<(String, String)> {
+    const KEY: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+    if !env.iter().any(|(k, _)| k == KEY) {
+        env.push((KEY.into(), SESSION_WINDOW.to_string()));
+    }
+    env
+}
+
 /// The CLI's arguments for a call: its system prompt, its tools, its schema.
 fn cli_args(c: &AgentCall<'_>) -> Vec<String> {
     let mut args = Vec::new();
@@ -281,7 +295,7 @@ pub async fn run_agent(models: &Models, c: AgentCall<'_>) -> Result<Reply, CallE
                 idle_timeout: c.idle_timeout,
                 track: c.track,
                 what: c.what,
-                env: c.env,
+                env: claude_env(c.env),
                 log,
             })
             .await
@@ -701,6 +715,18 @@ mod tests {
         );
         assert!(args(&dir.join("bin")).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_claude_session_is_summed_up_before_it_grows_too_long() {
+        let key = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+        let own = ("CARGO_TARGET_DIR".to_owned(), "target".to_owned());
+        assert_eq!(
+            claude_env(vec![own.clone()]),
+            [own, (key.to_owned(), "150000".to_owned())]
+        );
+        let set = vec![(key.to_owned(), "200000".to_owned())];
+        assert_eq!(claude_env(set.clone()), set, "a caller may set its own");
     }
 
     #[tokio::test]

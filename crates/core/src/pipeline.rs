@@ -40,7 +40,7 @@ use crate::formation::prompt::{
     ArbitrateInput, ArbitrateOut, DebateInput, DebateOut, ExamineInput, ExamineOut, RuleInput,
     RuleOut, Verdict,
 };
-use crate::formation::{MemberPatch, OrderCtx, Seat, ruling};
+use crate::formation::{MemberPatch, MemberState, OrderCtx, Seat, ruling};
 use crate::orders::fit::clip;
 use crate::orders::prompt::{HeadInput, StarlingInput};
 use crate::orders::{HeadOut, ReportOut};
@@ -4152,6 +4152,9 @@ async fn after_review<S: crate::api::Store>(
 /// `whole` is the work a formation's starlings already left in the worktree (the legs of a relay, the merged parts),
 /// as one answer: the first build is skipped unless findings are open, and the commit keeps its message and summary
 /// whatever the fixes say. `seat` is the starling that fixes.
+///
+/// A lone starling's answer waits in its seat, `done`, from the end of its build to the next one: a limit or a restart
+/// that cuts the checks or the reviews goes on from them, and the same work is never built twice.
 pub(crate) async fn change_loop<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     cx: &OrderCtx,
@@ -4165,7 +4168,10 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
     let mut round = task.review_round;
     // Why the starling's last attempt is retried: the last block of its next message, never the same message twice.
     let mut retry: Option<detect::Retry> = None;
-    let mut done_already = whole.clone();
+    let mut done_already = match &whole {
+        Some(w) => Some(w.clone()),
+        None => built_before(st, cx, seat.slot).await,
+    };
     loop {
         let findings: Vec<String> = st
             .store
@@ -4175,7 +4181,7 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
             .iter()
             .map(OpenFinding::line)
             .collect();
-        // The formation's work goes straight to the checks, unless a review it had before a stop left findings.
+        // Work already done goes straight to the checks, unless a review it had before a stop left findings.
         if let Some(built) = done_already.take().filter(|_| findings.is_empty()) {
             if let Some(done) =
                 review_and_commit(st, cx, seat, &mut round, built, whole.as_ref()).await?
@@ -4194,6 +4200,13 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
             }),
         )
         .await;
+        if whole.is_none() {
+            let at_work = MemberPatch {
+                state: Some(MemberState::Working),
+                ..Default::default()
+            };
+            let _ = st.store.patch_member(task.id, seat.slot, at_work).await;
+        }
         // Asked each round: the first starling run after the restart ends it, so a retry does not repeat it.
         let resumed = st.store.resumed_since_build(task.id).await.unwrap_or(false);
         let mut launch = Launch::new(p.id, task.id, "starling", &seat.model, &effort);
@@ -4250,10 +4263,11 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
                 Box::new(Question::new(&built.needs_user, built.question)),
             ));
         }
-        // What the starling said, for the head's ruling and its commit should the order reach its cap. A formation's
-        // seats keep what each of them did; their fixes are the order's.
+        // What the starling said, for the head's ruling and its commit should the order reach its cap, and for the
+        // checks should a stop cut them. A formation's seats keep what each of them did; their fixes are the order's.
         if whole.is_none() {
             let said = MemberPatch {
+                state: Some(MemberState::Done),
                 summary: Some(built.summary.clone()),
                 checks: Some(built.checks.clone()),
                 commit_message: Some(built.commit_message.clone()),
@@ -4268,6 +4282,34 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
             return Ok(done);
         }
     }
+}
+
+/// What the starling in seat `slot` answered when it had finished its change and a stop cut what comes after; None when
+/// there is work to build. A worktree that lost the change is built again.
+async fn built_before<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    cx: &OrderCtx,
+    slot: i64,
+) -> Option<BuildOut> {
+    let members = st.store.members(cx.task.id).await.ok()?;
+    let m = members
+        .into_iter()
+        .find(|m| m.slot == slot && m.state == MemberState::Done && !m.summary.trim().is_empty())?;
+    if cx.git {
+        judged_change(&cx.cwd, &cx.folder, &cx.task.base_sha, &cx.links)
+            .await
+            .filter(|d| !d.trim().is_empty())?;
+    }
+    crate::steps::note(format!(
+        "task {}: already built, goes on from its checks",
+        cx.task.id
+    ));
+    Some(BuildOut {
+        summary: m.summary,
+        checks: m.checks,
+        commit_message: m.commit_message,
+        ..Default::default()
+    })
 }
 
 /// After a build: the lookout, the reviewer and the final reviewer, then the commit. None when it takes another
