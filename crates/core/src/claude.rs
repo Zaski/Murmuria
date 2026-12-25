@@ -119,6 +119,47 @@ pub struct Reply {
     pub duration_ms: i64,
     /// The tool calls made, in order; empty unless the call was traced.
     pub tools: Vec<ToolCall>,
+    /// The rate-limit signals the CLI printed during the call; empty when it printed none.
+    pub rate: Vec<RateSignal>,
+}
+
+/// One rate-limit signal of the CLI: the state of one usage window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RateSignal {
+    /// The window the CLI names (`five_hour`, `seven_day`, `seven_day_opus`, `seven_day_sonnet`, `overage`).
+    pub window: String,
+    /// `allowed`, `allowed_warning` or `rejected`.
+    pub status: String,
+    /// When the window resets, in ms.
+    pub resets_at: Option<i64>,
+    /// How much of the window is used, in percent (0..100).
+    pub utilization: Option<f64>,
+}
+
+/// The rate-limit signals in the CLI's output: the `rate_limit_info` of every top-level `rate_limit_event` line.
+/// Lines that are not JSON and fields it does not know are ignored.
+pub fn rate_signals(stdout: &str) -> Vec<RateSignal> {
+    stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .filter(|v| v["type"] == "rate_limit_event")
+        .filter_map(|v| {
+            let info = v.get("rate_limit_info").filter(|i| i.is_object())?;
+            let text = |key: &str| info[key].as_str().unwrap_or_default().to_owned();
+            Some(RateSignal {
+                window: text("rateLimitType"),
+                status: text("status"),
+                resets_at: info["resetsAt"]
+                    .as_f64()
+                    .filter(|s| s.is_finite() && *s >= 0.0)
+                    .map(|s| (s * 1000.0).round() as i64),
+                utilization: info["utilization"]
+                    .as_f64()
+                    .filter(|u| u.is_finite() && *u >= 0.0)
+                    .map(|u| if u <= 1.0 { u * 100.0 } else { u }),
+            })
+        })
+        .collect()
 }
 
 /// Running calls by owner (a task id, or a negative project id for a lead), for the panic button.
@@ -181,8 +222,8 @@ fn usage_of(data: &Value, model: &str) -> Reply {
     }
 }
 
-/// What a call that gave no answer had used. Its result line says it; a call stopped before that line has only the
-/// usage of the messages it got, with no cost, which only the CLI knows.
+/// What a call that gave no answer had used, with the rate-limit signals it printed. Its result line says it; a call
+/// stopped before that line has only the usage of the messages it got, with no cost, which only the CLI knows.
 fn spent(stdout: &str, model: &str) -> Reply {
     let mut messages: HashMap<String, Value> = HashMap::new();
     let mut result = None;
@@ -198,7 +239,7 @@ fn spent(stdout: &str, model: &str) -> Reply {
             result = Some(usage_of(&v, model));
         }
     }
-    result.unwrap_or_else(|| {
+    let used = result.unwrap_or_else(|| {
         messages.values().fold(Reply::default(), |sum, u| {
             let one = usage_of(&serde_json::json!({ "usage": u }), model);
             Reply {
@@ -208,7 +249,11 @@ fn spent(stdout: &str, model: &str) -> Reply {
                 ..one
             }
         })
-    })
+    });
+    Reply {
+        rate: rate_signals(stdout),
+        ..used
+    }
 }
 
 /// Settings every call gets: no attribution lines in commits or pull requests.
@@ -391,6 +436,7 @@ pub fn reply(stdout: &str, stderr: &str, model: &str) -> Result<Reply, CallError
     Ok(Reply {
         structured,
         result,
+        rate: rate_signals(stdout),
         ..usage_of(&data, model)
     })
 }
@@ -848,6 +894,123 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(beats(), then, "nothing it started lives on");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `rate_limit_event` line of `--output-format stream-json --verbose`, as the CLI prints it.
+    const RATE_EVENT: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1798304400,"rateLimitType":"seven_day","utilization":0.81,"overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"surpassedThreshold":0.75,"unifiedWindows":{"five_hour":{"utilization":0.25,"resetsAt":1798243800,"status":"allowed"},"seven_day":{"utilization":0.81,"resetsAt":1798304400,"status":"allowed_warning","surpassedThreshold":0.75}},"usageScopes":{"others":{}},"overageEnabled":false},"uuid":"00000000-0000-4000-8000-000000000001","session_id":"00000000-0000-4000-8000-000000000002","written_at":"2026-01-01T00:00:00.000Z"}"#;
+    /// The result line of `--output-format json`: it carries no rate-limit field.
+    const JSON_RESULT: &str = r#"{"duration_api_ms":769,"stop_reason":"end_turn","session_id":"00000000-0000-4000-8000-000000000002","total_cost_usd":0.00032892,"usage":{"input_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":32572,"output_tokens":6},"modelUsage":{"claude-haiku-5-5":{"inputTokens":2,"outputTokens":6,"costUSD":0.00032892}},"is_error":false,"num_turns":1,"subtype":"success","result":"Ok.","type":"result","duration_ms":869,"uuid":"00000000-0000-4000-8000-000000000003"}"#;
+
+    fn event(info: Value) -> String {
+        json!({"type": "rate_limit_event", "rate_limit_info": info}).to_string()
+    }
+
+    #[test]
+    fn the_rate_limit_event_of_the_cli_is_read() {
+        let signals = rate_signals(&format!("{RATE_EVENT}\n{JSON_RESULT}\n"));
+        assert_eq!(
+            signals,
+            vec![RateSignal {
+                window: "seven_day".into(),
+                status: "allowed_warning".into(),
+                resets_at: Some(1_798_304_400_000),
+                utilization: Some(81.0),
+            }]
+        );
+        assert!(rate_signals(JSON_RESULT).is_empty());
+        assert!(rate_signals("").is_empty());
+    }
+
+    #[test]
+    fn a_rate_signal_without_the_optional_fields_still_counts() {
+        let signals = rate_signals(&event(
+            json!({"status": "rejected", "rateLimitType": "five_hour"}),
+        ));
+        assert_eq!(
+            signals,
+            vec![RateSignal {
+                window: "five_hour".into(),
+                status: "rejected".into(),
+                resets_at: None,
+                utilization: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn utilization_is_read_as_a_fraction_or_as_percent() {
+        let of = |u: Value| {
+            rate_signals(&event(json!({"status": "allowed", "utilization": u})))[0].utilization
+        };
+        assert_eq!(of(json!(0.5)), Some(50.0));
+        assert_eq!(of(json!(1)), Some(100.0));
+        assert_eq!(of(json!(0)), Some(0.0));
+        assert_eq!(of(json!(81.5)), Some(81.5));
+        assert_eq!(of(json!(-1)), None);
+        assert_eq!(of(json!("0.5")), None);
+    }
+
+    #[test]
+    fn a_reset_in_seconds_is_given_in_ms() {
+        let at = |v: Value| {
+            rate_signals(&event(json!({"status": "allowed", "resetsAt": v})))[0].resets_at
+        };
+        assert_eq!(at(json!(1_798_243_800)), Some(1_798_243_800_000));
+        assert_eq!(at(json!(1_798_243_800.5)), Some(1_798_243_800_500));
+        assert_eq!(at(json!("soon")), None);
+    }
+
+    #[test]
+    fn a_broken_line_is_skipped() {
+        let out = format!(
+            "{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"sta\n{RATE_EVENT}\nnot json\n[1]\n"
+        );
+        assert_eq!(rate_signals(&out).len(), 1);
+        let no_info = json!({"type": "rate_limit_event", "rate_limit_info": "x"}).to_string();
+        assert!(rate_signals(&no_info).is_empty());
+    }
+
+    #[test]
+    fn the_words_rate_limit_event_in_a_message_are_no_signal() {
+        let tool_result = json!({"type": "user", "message": {"content": [{"type": "tool_result",
+            "content": RATE_EVENT}]}})
+        .to_string();
+        let assistant = json!({"type": "assistant", "message": {"id": "a", "content": [
+            {"type": "text", "text": RATE_EVENT}]}})
+        .to_string();
+        let nested = json!({"type": "assistant", "message": {"type": "rate_limit_event",
+            "rate_limit_info": {"status": "rejected"}}})
+        .to_string();
+        assert!(rate_signals(&format!("{tool_result}\n{assistant}\n{nested}\n")).is_empty());
+    }
+
+    #[test]
+    fn a_reply_and_a_call_without_an_answer_carry_the_signals() {
+        let out = format!("{RATE_EVENT}\n{JSON_RESULT}\n");
+        let ok = reply(&out, "", "haiku").unwrap();
+        assert_eq!(ok.rate, rate_signals(RATE_EVENT));
+        assert_eq!(ok.rate.len(), 1);
+        assert!(reply(JSON_RESULT, "", "haiku").unwrap().rate.is_empty());
+
+        let limited = json!({"type": "result", "is_error": true, "subtype": "success",
+            "result": "You've hit your 5-hour limit · resets 1:10am (Europe/Madrid)", "total_cost_usd": 0.1,
+            "usage": {"input_tokens": 1, "output_tokens": 1}})
+        .to_string();
+        let rejected = event(
+            json!({"status": "rejected", "rateLimitType": "five_hour", "resetsAt": 1_798_243_800}),
+        );
+        let out = format!("{rejected}\n{limited}\n");
+        let text = reply(&out, "", "haiku").unwrap_err().text();
+        assert!(text.starts_with("limit: "), "{text}");
+        let used = spent(&out, "haiku");
+        assert_eq!(used.rate.len(), 1);
+        assert_eq!(used.rate[0].status, "rejected");
+        assert_eq!(used.rate[0].window, "five_hour");
+        // A call cut before its result line keeps them too.
+        assert_eq!(
+            spent(&format!("{rejected}\n{{\"cut"), "haiku").rate.len(),
+            1
+        );
     }
 
     #[test]
