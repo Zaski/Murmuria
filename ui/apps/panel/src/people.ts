@@ -57,6 +57,11 @@ export const ROLES: Record<Role, { hue: number; mark: string; guide?: Guide }> =
   claude: { hue: 35, mark: "" },
 };
 
+/** How a role looks. One this panel does not know yet (the core is newer than the page) gets a plain disc. */
+export function roleLook(r: string): { hue: number; mark: string; guide?: Guide } {
+  return ROLES[r as Role] ?? { hue: 220, mark: r.charAt(0).toUpperCase() };
+}
+
 /** The house's department colours; a project's own departments take a steady one from their key. */
 export const DEPT_HUE: Record<string, number> = {
   service: 48,

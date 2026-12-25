@@ -1,9 +1,9 @@
 import { Icon } from "./icons";
-import { portrait, ROLES, type Role, roleName } from "./people";
+import { portrait, type Role, roleLook, roleName } from "./people";
 
 /** A starling's avatar: its guide's portrait when a department head plays the role, else a disc with its mark. */
 export function Avatar({ role, size = 28, busy = false }: { role: Role; size?: number; busy?: boolean }) {
-  const r = ROLES[role];
+  const r = roleLook(role);
   const face = portrait(r.guide);
   return (
     <span

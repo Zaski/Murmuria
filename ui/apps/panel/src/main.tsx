@@ -10,6 +10,7 @@ import {
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { Home, Layout } from "./App";
+import { Broken } from "./Broken";
 import { connect } from "./events";
 import { api } from "./api";
 import { chosenLang, lang } from "./i18n";
@@ -77,7 +78,10 @@ const docPage = createRoute({
 const settings = createRoute({ getParentRoute: () => root, path: "/settings", component: GlobalSettings });
 const how = createRoute({ getParentRoute: () => root, path: "/how", component: HowItWorks });
 
-const router = createRouter({ routeTree: root.addChildren([home, project, decisionPage, requestPage, docPage, projectTab, settings, how]) });
+const router = createRouter({
+  routeTree: root.addChildren([home, project, decisionPage, requestPage, docPage, projectTab, settings, how]),
+  defaultErrorComponent: Broken,
+});
 
 declare module "@tanstack/react-router" {
   interface Register {
