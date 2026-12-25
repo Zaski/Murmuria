@@ -1,7 +1,7 @@
 //! A real local run, end to end: the builder role on a local model through the Claude CLI and a running Ollama,
-//! in a Git repository, writing a file. It skips, saying why, when the CLI or Ollama is missing, Ollama is too old,
-//! or the model is not pulled yet; MURMURIA_SKIP_LIVE_OLLAMA=1 skips it on purpose. It takes minutes: the model
-//! loads and works on this computer.
+//! in a Git repository, writing a file. It takes minutes and the graphics card, for the model loads and works on this
+//! computer, so it runs only when asked: MURMURIA_LIVE_OLLAMA=1. Then it still skips, saying why, when the CLI or
+//! Ollama is missing, Ollama is too old, or the model is not pulled yet.
 
 use std::io::Write;
 use std::path::Path;
@@ -34,8 +34,8 @@ fn git(dir: &Path, args: &[&str]) {
 
 #[tokio::test]
 async fn a_starling_on_a_local_model_writes_the_file_it_was_asked_for() {
-    if std::env::var("MURMURIA_SKIP_LIVE_OLLAMA").is_ok_and(|v| v == "1") {
-        return skip("MURMURIA_SKIP_LIVE_OLLAMA=1");
+    if !std::env::var("MURMURIA_LIVE_OLLAMA").is_ok_and(|v| v == "1") {
+        return skip("set MURMURIA_LIVE_OLLAMA=1 to run it");
     }
     let Some(claude) = find_claude() else {
         return skip("the Claude Code CLI is not installed");

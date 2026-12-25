@@ -672,11 +672,15 @@ pub async fn run(call: Call<'_>) -> Result<Reply, CallError> {
     let stalled = |why: String| {
         note(&why);
         step.say(format!("{why}: stopping it and what it started"));
-        if let Some(pid) = pid {
-            kill_tree(pid);
-        }
         unanswered(CallError::Stalled(why))
     };
+    // Before anything returns: dropping the child ends it alone, and what it started could no longer be found.
+    if matches!(out, Err(_) | Ok(Err(ReadError::Idle(_))))
+        && let Some(pid) = pid
+    {
+        let stop = tokio::task::spawn_blocking(move || kill_tree_now(pid));
+        let _ = tokio::time::timeout(Duration::from_secs(10), stop).await;
+    }
     let stderr = match out {
         Ok(Ok((e, status))) => {
             note(&format!("exited with {status}"));
@@ -711,26 +715,28 @@ pub async fn run(call: Call<'_>) -> Result<Reply, CallError> {
     Ok(out)
 }
 
-/// Stop a process and everything it started.
 /// Stop a process and everything below it. It waits on its own thread, never on the caller's: a handler or a
 /// scheduler that asks for it keeps serving.
 pub fn kill_tree(pid: u32) {
-    std::thread::spawn(move || {
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let _ = std::process::Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &pid.to_string()])
-                .creation_flags(0x0800_0000)
-                .output();
-        }
-        #[cfg(unix)]
-        {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", &format!("-{pid}")])
-                .output();
-        }
-    });
+    std::thread::spawn(move || kill_tree_now(pid));
+}
+
+/// [`kill_tree`], done when it returns. The process must still be running: what it started is found through it.
+fn kill_tree_now(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .creation_flags(0x0800_0000)
+            .output();
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .output();
+    }
 }
 
 /// Stop one tracked agent and everything below it; false when none runs under that key. Its entry goes at once. An
@@ -779,6 +785,68 @@ pub fn kill_all(procs: &Procs) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_call_out_of_time_ends_with_everything_it_started() {
+        let dir = crate::db::tests::temp_dir("claude-out-of-time");
+        std::fs::create_dir_all(&dir).unwrap();
+        // The call starts another program, which leaves a mark every second for as long as it lives.
+        #[cfg(windows)]
+        let (exe, files) = (
+            dir.join("cli.cmd"),
+            [
+                ("cli.cmd", "@echo off\r\ncmd /c \"%~dp0beat.cmd\"\r\n"),
+                (
+                    "beat.cmd",
+                    "@echo off\r\n:again\r\necho x>> \"%~dp0beats\"\r\nping -n 2 127.0.0.1 >nul\r\ngoto again\r\n",
+                ),
+            ],
+        );
+        #[cfg(unix)]
+        let (exe, files) = (
+            dir.join("cli.sh"),
+            [
+                ("cli.sh", "#!/bin/sh\nsh \"$(dirname \"$0\")/beat.sh\"\n"),
+                (
+                    "beat.sh",
+                    "while true; do echo x >> \"$(dirname \"$0\")/beats\"; sleep 1; done\n",
+                ),
+            ],
+        );
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let out = run(Call {
+            exe: &exe,
+            cwd: &dir,
+            model: "opus",
+            effort: "",
+            args: vec![],
+            message: crate::envelope::Envelope::new("You build.")
+                .say("Do it")
+                .seal(),
+            timeout: Duration::from_secs(4),
+            trace: false,
+            idle_timeout: None,
+            track: None,
+            what: "a call that never ends".into(),
+            env: vec![],
+            log: None,
+        })
+        .await;
+        assert!(matches!(out, Err(CallError::Stalled(_))), "{out:?}");
+        let beats = || std::fs::read(dir.join("beats")).unwrap_or_default().len();
+        let then = beats();
+        assert!(then > 0, "the other program was running");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(beats(), then, "nothing it started lives on");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_call_without_an_answer_still_says_what_it_had_used() {
