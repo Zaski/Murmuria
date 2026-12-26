@@ -6058,6 +6058,64 @@ async fn a_forced_conflict_is_resolved_by_the_integrator() {
 }
 
 #[tokio::test]
+async fn what_the_integrator_changes_beside_the_conflict_reaches_main_too() {
+    let worker = conflicting(Box::new(|_, i| {
+        std::fs::write(i.cwd.join("README.md"), "Both versions\n").unwrap();
+        std::fs::write(i.cwd.join("beside.txt"), "Needed by both\n").unwrap();
+        std::fs::remove_file(i.cwd.join("app.txt")).unwrap();
+        Ok(ResolveOut {
+            resolved: true,
+            summary: "Kept both and moved a file".into(),
+            ..Default::default()
+        })
+    }));
+    let Integ {
+        st, repo, t, dir, ..
+    } = integ_setup("integ-conflict-beside", worker, false).await;
+    std::fs::write(repo.join("app.txt"), "app\n").unwrap();
+    sh(&repo, &["add", "-A"]);
+    sh(&repo, &["commit", "-q", "-m", "Add the app"]);
+    let done = settle(&st, t).await;
+    assert_eq!(
+        (done.state.as_str(), done.integration.as_str()),
+        ("done", "integrated"),
+        "{done:?}"
+    );
+    let show = |path: &str| lf(sh(&repo, &["show", &format!("main:{path}")]));
+    assert_eq!(show("README.md"), "Both versions");
+    assert_eq!(show("beside.txt"), "Needed by both");
+    assert_eq!(
+        sh(&repo, &["ls-tree", "--name-only", "main", "app.txt"]),
+        ""
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_resolution_that_leaves_nothing_keeps_the_dropped_commit() {
+    let worker = conflicting(Box::new(|_, i| {
+        std::fs::write(i.cwd.join("README.md"), "Main version\n").unwrap();
+        Ok(ResolveOut {
+            resolved: true,
+            summary: "Main already says it".into(),
+            ..Default::default()
+        })
+    }));
+    let Integ {
+        st, repo, t, dir, ..
+    } = integ_setup("integ-conflict-nothing", worker, false).await;
+    let done = settle(&st, t).await;
+    assert_eq!(done.state, "done", "{done:?}");
+    assert_eq!(task_branches(&repo), "");
+    let kept = format!("refs/murmuria/dropped/{t}");
+    assert_eq!(
+        sh(&repo, &["log", "-1", "--format=%s", &kept]),
+        "Reword the readme for the task"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn a_conflict_the_integrator_cannot_resolve_stops_after_two_tries_and_leaves_main_alone() {
     let worker = conflicting(Box::new(|_, _| {
         Ok(ResolveOut {

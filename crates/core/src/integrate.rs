@@ -420,6 +420,13 @@ async fn rebasing(cwd: &Path) -> bool {
     false
 }
 
+/// Whether a worktree holds no change at all; false when Git cannot say.
+async fn nothing_changed(cwd: &Path) -> bool {
+    git(cwd, &["status", "--porcelain"])
+        .await
+        .is_ok_and(|s| s.trim().is_empty())
+}
+
 /// A rebase left halfway is aborted: the branch goes back to where it was.
 async fn abort_rebase(cwd: &Path) {
     if rebasing(cwd).await {
@@ -580,6 +587,7 @@ async fn pass<S: Store>(
         event(st, task.id, format!("squashed {count} commits into one")).await;
     }
     // (d) Rebase onto the base branch's tip; the integrator resolves what Git cannot.
+    let tip = rev(cwd, "HEAD").await.map_err(conflict)?;
     rebase(st, p, task, cwd, &main, &from, cfg).await?;
     patch(
         st,
@@ -597,7 +605,12 @@ async fn pass<S: Store>(
         .await
         .map_err(conflict)?;
     if ahead == "0" {
-        // The base branch already has this work: nothing to move.
+        // The base branch already has this work: nothing to move. The task's commit stays under a ref of its own, so no
+        // work is ever only in a commit nothing names.
+        let kept = format!("refs/murmuria/dropped/{}", task.id);
+        git(cwd, &["update-ref", &kept, &tip])
+            .await
+            .map_err(conflict)?;
         event(st, task.id, "the work is already in the base branch").await;
         return Ok(Some(Pass::Done(Integrated {
             sha: main,
@@ -755,8 +768,12 @@ async fn rebase<S: Store>(
     while let Some(err) = failed.take() {
         let files = unmerged(cwd).await;
         if files.is_empty() {
-            // A resolution that left nothing to commit: the task's change is already there.
-            if rebasing(cwd).await && git(cwd, &["rebase", "--skip"]).await.is_ok() {
+            // A resolution that left nothing to commit: the task's change is already there. Only a clean worktree says
+            // so: with anything in it the commit failed for another reason, and skipping it would lose the work.
+            if rebasing(cwd).await
+                && nothing_changed(cwd).await
+                && git(cwd, &["rebase", "--skip"]).await.is_ok()
+            {
                 return Ok(());
             }
             return Err(conflict(format!(
@@ -817,9 +834,9 @@ async fn rebase<S: Store>(
         {
             Some(reason) => failed = Some(reason),
             None => {
-                let mut add = vec!["add", "-A", "--"];
-                add.extend(files.iter().map(String::as_str));
-                git(cwd, &add).await.map_err(conflict)?;
+                // All it touched, not only the conflicted files: what both sides meant together may need a change
+                // elsewhere, and Git goes on with nothing left unstaged.
+                git(cwd, &["add", "-A"]).await.map_err(conflict)?;
                 failed = git(cwd, &["-c", "core.editor=true", "rebase", "--continue"])
                     .await
                     .err();

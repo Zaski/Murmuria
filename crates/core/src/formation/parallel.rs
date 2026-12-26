@@ -412,9 +412,10 @@ async fn merge_one<S: Store>(
         let (model, effort) = (&cfg.model, &cfg.effort);
         match resolve_once(st, p, &cx.task, w, model, effort, &files, sides, &mut retry).await? {
             None => {
-                let mut add = vec!["add", "-A", "--"];
-                add.extend(files.iter().map(String::as_str));
-                pipeline::git(w, &add).await.map_err(Stop::Blocked)?;
+                // All it touched, not only the conflicted files.
+                pipeline::git(w, &["add", "-A"])
+                    .await
+                    .map_err(Stop::Blocked)?;
                 return Ok(Ok(()));
             }
             Some(why) => last = why,
