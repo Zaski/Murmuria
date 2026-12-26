@@ -1041,6 +1041,13 @@
   .usage-body { display: grid; gap: 0.8rem; align-content: start; overflow-anchor: none; transition: opacity 160ms var(--ease-out); }
   .usage-body.loading { opacity: 0.6; }
   .usage-stat { display: grid; gap: 0.15rem; align-content: start; }
+  .meter.paid { color: inherit; text-decoration: none; padding: 0.1rem 0.4rem; border-radius: var(--r-sm); }
+  .meter.paid:hover { background: var(--surface-2); }
+  .meter.paid.some b { color: var(--bad); }
+  .real-money { display: grid; gap: 0.6rem; }
+  .real-money-head { display: flex; gap: 0.6rem; align-items: center; justify-content: space-between; }
+  .real-money-now strong { font-family: var(--font-display); font-size: 1.6rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .real-money-ask { display: grid; gap: 0.6rem; padding: 0.8rem; border: 1px solid var(--bad); border-radius: var(--r-sm); }
   .usage-trend { display: grid; gap: 0.5rem; }
   .usage-trend-head { display: flex; gap: 0.2rem 1rem; align-items: center; justify-content: space-between; flex-wrap: wrap; }
   .usage-trend-head h3 { font-size: 0.9rem; font-weight: 600; color: var(--text-2); }

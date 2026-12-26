@@ -16,7 +16,7 @@ import {
   type RequestState,
 } from "./api";
 import { Avatar, Face } from "./Avatar";
-import { fmt, t, tx, usd } from "./i18n";
+import { est, fmt, t, tx } from "./i18n";
 import { Icon } from "./icons";
 import { deptHue } from "./people";
 
@@ -187,7 +187,7 @@ function Estimate({ plan }: { plan: PlanView }) {
     <div className={`plan-estimate ${e.fits ? "" : "over"}`}>
       <div className="plan-estimate-head">
         <strong>{t("plan.estimate")}</strong>
-        <span>{usd(e.usd)}</span>
+        <span title={t("money.estimated.hint")}>{est(e.usd)}</span>
         {e.week_pct !== null ? (
           <span className={`chip ${e.fits ? "ok" : "bad"}`}>{fmt("plan.estimate.week", { pct: pct(e.week_pct) })}</span>
         ) : (
@@ -206,7 +206,7 @@ function Estimate({ plan }: { plan: PlanView }) {
       )}
       <p className="faint small-text">
         {tx(`plan.basis.${e.basis}`)}
-        {e.spent_usd > 0 && ` ${fmt("plan.estimate.spent", { usd: usd(e.spent_usd) })}`}
+        {e.spent_usd > 0 && ` ${fmt("plan.estimate.spent", { usd: est(e.spent_usd) })}`}
       </p>
     </div>
   );

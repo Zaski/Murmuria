@@ -891,6 +891,7 @@ pub async fn write_drafts<S: Store>(st: &AppState<S>, project: i64, drafts: Vec<
                     tokens_out: out.env.tokens_out,
                     tokens_cache: out.env.tokens_cache,
                     cost_usd: out.env.cost_usd,
+                    paid_usd: out.env.paid_usd,
                     duration_ms: out.env.duration_ms,
                     ok: true,
                     note: format!("drafts: {}", calling.len()),

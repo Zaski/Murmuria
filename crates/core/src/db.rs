@@ -191,6 +191,19 @@ pub struct Spend {
     pub project_id: i64,
     pub started_at: i64,
     pub cost_usd: f64,
+    /// What was really charged.
+    pub paid_usd: f64,
+}
+
+/// How much of the plan a window has used, as its provider last said it.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct PlanWindow {
+    pub provider: String,
+    /// The window as [`Window::as_str`] writes it.
+    pub usage_window: String,
+    pub used_pct: f64,
+    pub resets_at: i64,
+    pub seen_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -235,6 +248,13 @@ pub trait CapStore: Clone + Send + Sync + 'static {
         &self,
         since: i64,
     ) -> impl Future<Output = Result<Vec<Spend>, sqlx::Error>> + Send;
+    /// What was really charged since a time, in every project (`crate::money`).
+    fn paid_since(&self, since: i64) -> impl Future<Output = Result<f64, sqlx::Error>> + Send;
+    /// How much of its plan each provider last said it has used.
+    fn plan_windows(&self) -> impl Future<Output = Result<Vec<PlanWindow>, sqlx::Error>> + Send;
+    /// Keep what a provider just said of its plan's windows; an older reading never replaces a newer one.
+    fn see_plan(&self, seen: &[PlanWindow])
+    -> impl Future<Output = Result<(), sqlx::Error>> + Send;
     fn add_cap(&self, cap: NewCap) -> impl Future<Output = Result<i64, sqlx::Error>> + Send;
     fn record_usage_event(
         &self,
@@ -295,11 +315,46 @@ impl CapStore for Sqlite {
 
     async fn spend_since(&self, since: i64) -> Result<Vec<Spend>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT project_id, started_at, cost_usd FROM runs WHERE started_at > ? AND cost_usd > 0",
+            "SELECT project_id, started_at, cost_usd, paid_usd FROM runs WHERE started_at > ? AND cost_usd > 0",
         )
         .bind(since)
         .fetch_all(&self.pool)
         .await
+    }
+
+    async fn paid_since(&self, since: i64) -> Result<f64, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT TOTAL(paid_usd) FROM runs WHERE started_at >= ? AND paid_usd > 0",
+        )
+        .bind(since)
+        .fetch_one(&self.pool)
+        .await
+    }
+
+    async fn plan_windows(&self) -> Result<Vec<PlanWindow>, sqlx::Error> {
+        sqlx::query_as("SELECT * FROM plan_windows")
+            .fetch_all(&self.pool)
+            .await
+    }
+
+    async fn see_plan(&self, seen: &[PlanWindow]) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        for w in seen {
+            sqlx::query(
+                "INSERT INTO plan_windows(provider, usage_window, used_pct, resets_at, seen_at) VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT(provider, usage_window) DO UPDATE SET used_pct = excluded.used_pct,
+                   resets_at = excluded.resets_at, seen_at = excluded.seen_at
+                 WHERE excluded.seen_at >= plan_windows.seen_at",
+            )
+            .bind(&w.provider)
+            .bind(&w.usage_window)
+            .bind(w.used_pct)
+            .bind(w.resets_at)
+            .bind(w.seen_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await
     }
 
     async fn add_cap(&self, cap: NewCap) -> Result<i64, sqlx::Error> {

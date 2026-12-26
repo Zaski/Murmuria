@@ -148,13 +148,32 @@ impl<S> AppState<S> {
     }
 }
 
-impl<S: WorkStore> AppState<S> {
+impl<S: Store> AppState<S> {
+    /// Keep what a call's signals say of the plan's windows: the caps are measured against it. When the plan charges
+    /// extra usage and the limit of real money refuses it, Claude is held.
+    pub async fn saw_plan(&self, signals: &[crate::claude::RateSignal]) {
+        let money = self.models.money.lock().map(|m| *m).unwrap_or_default();
+        if money.refuses().is_some() && crate::usage::stop_extra(&self.limits, signals, now_ms()) {
+            self.emit("usage", 0, json!({}));
+        }
+        let seen = crate::usage::seen("claude", signals, now_ms());
+        if seen.is_empty() {
+            return;
+        }
+        if let Err(e) = self.store.see_plan(&seen).await {
+            crate::steps::note(format!("the plan's usage was not kept: {e}"));
+        }
+    }
+
     /// Store a run and tell the interfaces once, with the project's new usage version (the run's id).
     /// A run that could not be stored is logged and announces nothing.
     pub async fn record_run(&self, run: Run) -> Option<i64> {
-        let (project, task) = (run.project_id, run.task_id);
+        let (project, task, paid) = (run.project_id, run.task_id, run.paid_usd > 0.0);
         match self.store.add_run(run).await {
             Ok(id) => {
+                if paid {
+                    crate::money::refresh(self).await;
+                }
                 self.emit("usage", project, json!({"version": id, "task_id": task}));
                 Some(id)
             }
@@ -407,6 +426,7 @@ async fn usage_now<S: Store>(State(st): State<AppState<S>>) -> Result<Json<Value
     let now = now_ms();
     let global = st.store.settings(None).await.map_err(database)?;
     let all = settings::effective(&global, &[]);
+    let plan = st.store.plan_windows().await.map_err(database)?;
     let mut windows = serde_json::Map::new();
     for window in [crate::db::Window::FiveHour, crate::db::Window::Weekly] {
         let spends = st
@@ -414,24 +434,28 @@ async fn usage_now<S: Store>(State(st): State<AppState<S>>) -> Result<Json<Value
             .spend_since(now - crate::usage::span_ms(window))
             .await
             .map_err(database)?;
-        let used: f64 = spends.iter().map(|s| s.cost_usd).sum();
         let budget = all
             .iter()
             .find(|e| e.key == crate::usage::budget_key(window))
             .and_then(|e| e.value.as_f64())
             .unwrap_or(0.0);
+        let plan = crate::usage::of_plan(&plan, window, now);
+        let w = crate::usage::measure(window, &spends, budget, plan.as_ref(), 100.0, now);
         windows.insert(
             window.as_str().to_owned(),
             json!({
-                "used_usd": used,
-                "budget_usd": budget,
-                "used_pct": (budget > 0.0).then(|| used / budget * 100.0),
+                "used_usd": w.used_usd,
+                "budget_usd": w.budget_usd,
+                "used_pct": w.used_pct,
+                "resets_at": w.resets_at,
             }),
         );
     }
     let working = st.pipeline.count();
     let leads = st.busy.lock().map(|b| b.len()).unwrap_or(0);
+    let money = crate::money::read(&st, now).await.map_err(database)?;
     Ok(Json(json!({
+        "money": money,
         "providers": [{
             "provider": "claude",
             "limit": crate::usage::active(&st.limits, "claude", now),
@@ -1253,6 +1277,7 @@ async fn lead_turn<S: Store>(
                 tokens_out: out.tokens_out,
                 tokens_cache: out.tokens_cache,
                 cost_usd: out.cost_usd,
+                paid_usd: out.paid_usd,
                 duration_ms: out.duration_ms,
                 ok: true,
                 started_at: started,
@@ -1420,6 +1445,7 @@ async fn lead_fallback<S: Store>(
             run.tokens_out = out.tokens_out;
             run.tokens_cache = out.tokens_cache;
             run.cost_usd = out.cost_usd;
+            run.paid_usd = out.paid_usd;
             run.duration_ms = out.duration_ms;
             run.ok = true;
             Some(out)
@@ -3073,6 +3099,9 @@ async fn put_setting<S: Store>(
     }
     if let Some(id) = p.project_id {
         must_exist(&st, id).await?;
+        if p.key == crate::money::CAP_KEY {
+            return Err(invalid("project_id", "This setting is for all of Murmuria"));
+        }
     }
     st.store
         .set_setting(
@@ -3082,6 +3111,15 @@ async fn put_setting<S: Store>(
         )
         .await
         .map_err(database)?;
+    if p.key == crate::money::CAP_KEY {
+        crate::money::refresh(&st).await;
+        let money = st.models.money.lock().map(|m| *m).unwrap_or_default();
+        if money.refuses().is_none() {
+            crate::usage::allow_extra(&st.limits);
+            st.pipeline.kick();
+        }
+        st.emit("usage", 0, json!({}));
+    }
     st.emit("settings", p.project_id.unwrap_or(0), json!({}));
     // Back to autopilot: what waited for a go-ahead goes ahead.
     if p.key == "project.mode"
@@ -6136,6 +6174,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_plans_real_usage_moves_the_meters_and_the_caps_and_real_money_is_apart() {
+        let (db, dir) = store("api-real-usage").await;
+        let st = AppState::new(db.clone(), Arc::new(Silent));
+        let app = router(st.clone());
+        let (pid, _) = usage_project(&db, &app, "Real").await;
+        let week = now_ms() + 3 * 24 * 3_600_000;
+        let said = |used: f64| crate::claude::RateSignal {
+            window: "seven_day".into(),
+            status: "allowed".into(),
+            resets_at: Some(week),
+            utilization: Some(used),
+            overage: false,
+        };
+        let cap =
+            json!({"project_id": pid, "window": "weekly", "pct": 80, "may_exceed_global": true});
+        call(&app, "POST", "/api/caps", Some(cap)).await;
+
+        st.saw_plan(&[said(79.0)]).await;
+        assert!(crate::usage::check(&st, pid, now_ms()).await.is_none());
+        st.saw_plan(&[said(80.0)]).await;
+        let over = crate::usage::check(&st, pid, now_ms()).await.expect("over");
+        assert_eq!((over.used_pct, over.resumes_at), (80.0, Some(week)));
+
+        let (_, now) = call(&app, "GET", "/api/usage", None).await;
+        let weekly = &now["providers"][0]["windows"]["weekly"];
+        assert_eq!(
+            (weekly["used_pct"].as_f64(), weekly["resets_at"].as_i64()),
+            (Some(80.0), Some(week))
+        );
+        assert_eq!(
+            now["money"],
+            json!({"month_cap_usd": 0.0, "month_paid_usd": 0.0}),
+            "the plan charges nothing more"
+        );
+
+        // A run that was charged counts as real money at once, and the runners know the limit.
+        st.record_run(Run {
+            project_id: pid,
+            role: "coach".into(),
+            provider: "openai".into(),
+            cost_usd: 1.5,
+            paid_usd: 1.5,
+            ok: true,
+            started_at: now_ms(),
+            ..Run::default()
+        })
+        .await;
+        let limit = json!({"key": "money.month_cap_usd", "value": 1});
+        let (status, _) = call(&app, "PUT", "/api/settings", Some(limit)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, now) = call(&app, "GET", "/api/usage", None).await;
+        assert_eq!(
+            now["money"],
+            json!({"month_cap_usd": 1.0, "month_paid_usd": 1.5})
+        );
+        let refused = st.models.money.lock().unwrap().refuses().unwrap();
+        assert!(refused.contains("1.50 of 1.00 USD"), "{refused}");
+        let own = json!({"project_id": pid, "key": "money.month_cap_usd", "value": 50});
+        let (status, _) = call(&app, "PUT", "/api/settings", Some(own)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "one limit for everything");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn a_recorded_run_says_usage_once_with_the_new_version() {
         let (db, dir) = store("api-usage-version").await;
         let st = AppState::new(db.clone(), Arc::new(Silent));
@@ -6280,12 +6382,12 @@ mod tests {
         assert_eq!(
             list[0]["usage"],
             json!({"runs": 3, "tokens_in": 700, "tokens_out": 70, "tokens_cache": 7,
-                   "cost_usd": 1.25, "duration_ms": 7000})
+                   "cost_usd": 1.25, "paid_usd": 0.0, "duration_ms": 7000})
         );
         assert_eq!(
             list[1]["usage"],
             json!({"runs": 1, "tokens_in": 300, "tokens_out": 30, "tokens_cache": 3,
-                   "cost_usd": 2.0, "duration_ms": 3000})
+                   "cost_usd": 2.0, "paid_usd": 0.0, "duration_ms": 3000})
         );
         assert_eq!(
             (list[2]["id"].as_i64(), list[2]["usage"]["runs"].as_i64()),
@@ -6304,7 +6406,7 @@ mod tests {
         assert_eq!(
             s["totals"],
             json!({"runs": 5, "tokens_in": 1500, "tokens_out": 150, "tokens_cache": 15,
-                   "cost_usd": 4.25, "duration_ms": 15000})
+                   "cost_usd": 4.25, "paid_usd": 0.0, "duration_ms": 15000})
         );
         let roles: Vec<(&str, f64, i64)> = s["by_role"]
             .as_array()
@@ -6331,9 +6433,9 @@ mod tests {
             s["by_task"],
             json!([
                 {"task_id": site, "title": "Site", "runs": 1, "tokens_in": 300, "tokens_out": 30,
-                 "tokens_cache": 3, "cost_usd": 2.0, "duration_ms": 3000},
+                 "tokens_cache": 3, "cost_usd": 2.0, "paid_usd": 0.0, "duration_ms": 3000},
                 {"task_id": logo, "title": "Logo", "runs": 3, "tokens_in": 700, "tokens_out": 70,
-                 "tokens_cache": 7, "cost_usd": 1.25, "duration_ms": 7000}
+                 "tokens_cache": 7, "cost_usd": 1.25, "paid_usd": 0.0, "duration_ms": 7000}
             ])
         );
         // The series: by the day from the earliest run, adding up to the totals; nothing before it to compare.
@@ -6378,13 +6480,13 @@ mod tests {
         assert_eq!(
             r["series"],
             json!([{"start": 2000, "end": 4000, "runs": 2, "tokens_in": 500, "tokens_out": 50,
-                    "tokens_cache": 5, "cost_usd": 2.25, "duration_ms": 5000}])
+                    "tokens_cache": 5, "cost_usd": 2.25, "paid_usd": 0.0, "duration_ms": 5000}])
         );
         // The same length right before: the run at 1000 counts, the one at 2000 does not.
         assert_eq!(
             r["previous"],
             json!({"runs": 1, "tokens_in": 100, "tokens_out": 10, "tokens_cache": 1,
-                   "cost_usd": 0.5, "duration_ms": 1000})
+                   "cost_usd": 0.5, "paid_usd": 0.0, "duration_ms": 1000})
         );
         // A run without a task (the lead's) counts in the series, while by task only lists the logo.
         let (_, r) = call(&app, "GET", &format!("{summary}?from=4000&to=6000"), None).await;
@@ -6426,7 +6528,7 @@ mod tests {
             ),
             (
                 json!({"runs": 0, "tokens_in": 0, "tokens_out": 0, "tokens_cache": 0,
-                       "cost_usd": 0.0, "duration_ms": 0}),
+                       "cost_usd": 0.0, "paid_usd": 0.0, "duration_ms": 0}),
                 json!([]),
                 json!([])
             )

@@ -121,6 +121,8 @@ pub struct Reply {
     pub tools: Vec<ToolCall>,
     /// The rate-limit signals the CLI printed during the call; empty when it printed none.
     pub rate: Vec<RateSignal>,
+    /// What the call was really charged, in US dollars: nothing for the plan and for local models.
+    pub paid_usd: f64,
 }
 
 /// One rate-limit signal of the CLI: the state of one usage window.
@@ -134,32 +136,79 @@ pub struct RateSignal {
     pub resets_at: Option<i64>,
     /// How much of the window is used, in percent (0..100).
     pub utilization: Option<f64>,
+    /// The call was using the account's extra usage, which is charged by use.
+    pub overage: bool,
 }
 
-/// The rate-limit signals in the CLI's output: the `rate_limit_info` of every top-level `rate_limit_event` line.
-/// Lines that are not JSON and fields it does not know are ignored.
+/// The rate-limit signals in the CLI's output, from the `rate_limit_info` of every top-level `rate_limit_event` line:
+/// one for every window it knows (`unifiedWindows`), or the one it is about when it lists none. Lines that are not JSON
+/// and fields it does not know are ignored.
 pub fn rate_signals(stdout: &str) -> Vec<RateSignal> {
+    let signal = |window: &str, w: &Value, overage: bool| RateSignal {
+        window: window.to_owned(),
+        status: w["status"].as_str().unwrap_or_default().to_owned(),
+        resets_at: w["resetsAt"]
+            .as_f64()
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .map(|s| (s * 1000.0).round() as i64),
+        utilization: w["utilization"]
+            .as_f64()
+            .filter(|u| u.is_finite() && *u >= 0.0)
+            .map(|u| if u <= 1.0 { u * 100.0 } else { u }),
+        overage,
+    };
     stdout
         .lines()
+        // Most lines are messages: only the ones that may be an event are parsed.
+        .filter(|l| l.contains("rate_limit_event"))
         .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
         .filter(|v| v["type"] == "rate_limit_event")
-        .filter_map(|v| {
-            let info = v.get("rate_limit_info").filter(|i| i.is_object())?;
-            let text = |key: &str| info[key].as_str().unwrap_or_default().to_owned();
-            Some(RateSignal {
-                window: text("rateLimitType"),
-                status: text("status"),
-                resets_at: info["resetsAt"]
-                    .as_f64()
-                    .filter(|s| s.is_finite() && *s >= 0.0)
-                    .map(|s| (s * 1000.0).round() as i64),
-                utilization: info["utilization"]
-                    .as_f64()
-                    .filter(|u| u.is_finite() && *u >= 0.0)
-                    .map(|u| if u <= 1.0 { u * 100.0 } else { u }),
-            })
+        .flat_map(|v| {
+            let info = &v["rate_limit_info"];
+            if !info.is_object() {
+                return Vec::new();
+            }
+            let overage = info["isUsingOverage"] == true;
+            match info["unifiedWindows"].as_object().filter(|w| !w.is_empty()) {
+                Some(all) => all.iter().map(|(k, w)| signal(k, w, overage)).collect(),
+                None => {
+                    let about = info["rateLimitType"].as_str().unwrap_or_default();
+                    vec![signal(about, info, overage)]
+                }
+            }
         })
         .collect()
+}
+
+/// Whether a call was charged by use: with an API key instead of the plan, or on the plan's extra usage. The whole call
+/// counts then, since the CLI does not say how much of it was.
+fn charged(stdout: &str, rate: &[RateSignal]) -> bool {
+    rate.iter().any(|r| r.overage)
+        || stdout
+            .lines()
+            .filter(|l| l.contains("apiKeySource"))
+            .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+            .filter(|v| v["type"] == "system" && v["subtype"] == "init")
+            .any(|v| {
+                v["apiKeySource"]
+                    .as_str()
+                    .is_some_and(|k| !k.is_empty() && k != "none")
+            })
+}
+
+/// A call's reply with what the rest of its output says: the plan's windows and what was really charged.
+fn with_signals(reply: Reply, stdout: &str) -> Reply {
+    let rate = rate_signals(stdout);
+    let paid_usd = if charged(stdout, &rate) {
+        reply.cost_usd
+    } else {
+        0.0
+    };
+    Reply {
+        rate,
+        paid_usd,
+        ..reply
+    }
 }
 
 /// Running calls by owner (a task id, or a negative project id for a lead), for the panic button.
@@ -250,10 +299,7 @@ fn spent(stdout: &str, model: &str) -> Reply {
             }
         })
     });
-    Reply {
-        rate: rate_signals(stdout),
-        ..used
-    }
+    with_signals(used, stdout)
 }
 
 /// Settings every call gets: no attribution lines in commits or pull requests.
@@ -433,12 +479,12 @@ pub fn reply(stdout: &str, stderr: &str, model: &str) -> Result<Reply, CallError
             .filter(Value::is_object)
             .unwrap_or(Value::Null),
     };
-    Ok(Reply {
+    let answered = Reply {
         structured,
         result,
-        rate: rate_signals(stdout),
         ..usage_of(&data, model)
-    })
+    };
+    Ok(with_signals(answered, stdout))
 }
 
 /// The tool calls in the CLI's `stream-json` output: the `tool_use` blocks of its assistant messages, in order.
@@ -910,12 +956,23 @@ mod tests {
         let signals = rate_signals(&format!("{RATE_EVENT}\n{JSON_RESULT}\n"));
         assert_eq!(
             signals,
-            vec![RateSignal {
-                window: "seven_day".into(),
-                status: "allowed_warning".into(),
-                resets_at: Some(1_798_304_400_000),
-                utilization: Some(81.0),
-            }]
+            [
+                RateSignal {
+                    window: "five_hour".into(),
+                    status: "allowed".into(),
+                    resets_at: Some(1_798_243_800_000),
+                    utilization: Some(25.0),
+                    overage: false,
+                },
+                RateSignal {
+                    window: "seven_day".into(),
+                    status: "allowed_warning".into(),
+                    resets_at: Some(1_798_304_400_000),
+                    utilization: Some(81.0),
+                    overage: false,
+                }
+            ],
+            "every window it knows, not only the one the event is about"
         );
         assert!(rate_signals(JSON_RESULT).is_empty());
         assert!(rate_signals("").is_empty());
@@ -933,6 +990,7 @@ mod tests {
                 status: "rejected".into(),
                 resets_at: None,
                 utilization: None,
+                overage: false,
             }]
         );
     }
@@ -965,7 +1023,7 @@ mod tests {
         let out = format!(
             "{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"sta\n{RATE_EVENT}\nnot json\n[1]\n"
         );
-        assert_eq!(rate_signals(&out).len(), 1);
+        assert_eq!(rate_signals(&out).len(), 2);
         let no_info = json!({"type": "rate_limit_event", "rate_limit_info": "x"}).to_string();
         assert!(rate_signals(&no_info).is_empty());
     }
@@ -985,11 +1043,28 @@ mod tests {
     }
 
     #[test]
+    fn only_a_key_or_the_extra_usage_charges_a_call() {
+        let init = |key: &str| {
+            json!({"type": "system", "subtype": "init", "apiKeySource": key}).to_string()
+        };
+        let paid = |first: &str| {
+            let r = reply(&format!("{first}\n{JSON_RESULT}\n"), "", "haiku").unwrap();
+            assert_eq!(r.cost_usd, 0.00032892, "the estimate stays the same");
+            r.paid_usd
+        };
+        assert_eq!(paid(&init("none")), 0.0, "the plan");
+        assert_eq!(paid(RATE_EVENT), 0.0, "the plan");
+        assert_eq!(paid(&init("ANTHROPIC_API_KEY")), 0.00032892);
+        let extra = event(json!({"status": "allowed", "isUsingOverage": true}));
+        assert_eq!(paid(&extra), 0.00032892);
+    }
+
+    #[test]
     fn a_reply_and_a_call_without_an_answer_carry_the_signals() {
         let out = format!("{RATE_EVENT}\n{JSON_RESULT}\n");
         let ok = reply(&out, "", "haiku").unwrap();
         assert_eq!(ok.rate, rate_signals(RATE_EVENT));
-        assert_eq!(ok.rate.len(), 1);
+        assert_eq!(ok.rate.len(), 2);
         assert!(reply(JSON_RESULT, "", "haiku").unwrap().rate.is_empty());
 
         let limited = json!({"type": "result", "is_error": true, "subtype": "success",

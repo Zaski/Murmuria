@@ -49,6 +49,8 @@ pub struct Models {
     pub claude: Option<PathBuf>,
     /// Base URLs that replace a provider's own (tests point them at a mock).
     pub endpoints: HashMap<String, String>,
+    /// What may be charged now by the providers paid by use (`crate::money`): nothing until it is read.
+    pub money: Mutex<crate::money::Money>,
     /// Held by the one local call that may run; the others wait for it.
     pub(crate) gate: tokio::sync::Mutex<()>,
     /// Each provider's last health, with when it was taken.
@@ -83,6 +85,7 @@ impl Models {
             logs,
             claude,
             endpoints,
+            money: Mutex::default(),
             gate: tokio::sync::Mutex::new(()),
             health: Mutex::default(),
         }
@@ -227,12 +230,19 @@ pub fn local_env(ollama_url: &str, model: &str) -> Vec<(String, String)> {
 /// what an order costs. The CLI takes 100,000 at least.
 const SESSION_WINDOW: u32 = 150_000;
 
-/// The environment of a call to Claude: the caller's, and [`SESSION_WINDOW`] unless the caller set its own.
+/// The environment of a call to Claude: the caller's, [`SESSION_WINDOW`] and the plan, unless the caller set its own.
 fn claude_env(mut env: Vec<(String, String)>) -> Vec<(String, String)> {
-    const KEY: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
-    if !env.iter().any(|(k, _)| k == KEY) {
-        env.push((KEY.into(), SESSION_WINDOW.to_string()));
-    }
+    let mut or = |key: &str, value: String| {
+        if !env.iter().any(|(k, _)| k == key) {
+            env.push((key.into(), value));
+        }
+    };
+    or(
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+        SESSION_WINDOW.to_string(),
+    );
+    // A key left in the computer's environment would charge every call by use instead of using the plan.
+    or("ANTHROPIC_API_KEY", String::new());
     env
 }
 
@@ -422,6 +432,8 @@ async fn run_local(models: &Models, c: AgentCall<'_>, m: &ModelInfo) -> Result<R
         Ok(mut e) => {
             // The CLI makes up a cost for a model it does not know: a local run costs nothing.
             e.cost_usd = 0.0;
+            e.paid_usd = 0.0;
+            e.rate = Vec::new();
             e.model = m.id.to_owned();
             e.effort = String::new();
             Ok(e)
@@ -451,6 +463,11 @@ async fn run_remote(
             p.name
         )));
     };
+    // It is charged by use: never without the owner's limit, nor past it.
+    let money = models.money.lock().map(|m| *m).unwrap_or_default();
+    if let Some(why) = money.refuses() {
+        return Err(CallError::Failed(why));
+    }
     // Only the levels this provider takes.
     let effort = providers::effort_for(c.model, c.effort);
     let waiting = Waiting::new(c.track);
@@ -765,9 +782,16 @@ mod tests {
         let own = ("CARGO_TARGET_DIR".to_owned(), "target".to_owned());
         assert_eq!(
             claude_env(vec![own.clone()]),
-            [own, (key.to_owned(), "150000".to_owned())]
+            [
+                own,
+                (key.to_owned(), "150000".to_owned()),
+                ("ANTHROPIC_API_KEY".to_owned(), String::new())
+            ]
         );
-        let set = vec![(key.to_owned(), "200000".to_owned())];
+        let set = vec![
+            (key.to_owned(), "200000".to_owned()),
+            ("ANTHROPIC_API_KEY".to_owned(), "k".to_owned()),
+        ];
         assert_eq!(claude_env(set.clone()), set, "a caller may set its own");
     }
 
@@ -797,6 +821,16 @@ mod tests {
             target_root: dir.join("target"),
             models: models.clone(),
         };
+        // Paid by use: refused while the owner has set no monthly limit.
+        let model = "openai:gpt-5";
+        let ask = |text_only| AgentCall {
+            text_only,
+            ..call(Path::new("claude"), &dir, model, "")
+        };
+        let refused = run_agent(&models, ask(true)).await.unwrap_err().text();
+        assert!(refused.contains("paying is off"), "{refused}");
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+        models.money.lock().unwrap().month_cap_usd = 5.0;
         let out = worker
             .remember(RememberInput {
                 task: crate::work::Task {

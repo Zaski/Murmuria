@@ -11,7 +11,7 @@ import { Chat } from "./Chat";
 import { DecisionPage, Decisions } from "./Decisions";
 import { Docs } from "./Docs";
 import { groupOf } from "./groups";
-import { at, fmt, t, tx, usd } from "./i18n";
+import { at, est, fmt, t, tx, usd } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { roleName, stageRole } from "./people";
 import { PlanPage } from "./Plan";
@@ -213,16 +213,17 @@ function ProjectStatus({ p }: { p: ProjectSummary }) {
         usage.data && (
           <Link
             className="usage-line"
-            title={`${t("status.usage")}. ${capsLine}`}
+            title={`${t("status.money.hint")} ${capsLine}`}
             to="/p/$projectId/$tab"
             params={{ projectId: String(id), tab: "usage" }}
             resetScroll={false}
           >
-            {(["five_hour", "weekly"] as const).map((w) => (
-              <span key={w}>
-                <span className="muted">{w === "five_hour" ? t("top.fiveHour") : t("top.weekly")}</span> <b>{usd(usage.data![w].project_usd)}</b>
-              </span>
-            ))}
+            <span>
+              <span className="muted">{t("status.paid")}</span> <b>{usd(usage.data.weekly.project_paid_usd)}</b>
+            </span>
+            <span>
+              <span className="muted">{t("status.saved")}</span> <b>{est(usage.data.weekly.project_usd - usage.data.weekly.project_paid_usd)}</b>
+            </span>
           </Link>
         )
       )}

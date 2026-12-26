@@ -90,6 +90,8 @@ pub struct DirectorReply {
     pub tokens_out: i64,
     pub tokens_cache: i64,
     pub cost_usd: f64,
+    /// What was really charged.
+    pub paid_usd: f64,
     pub duration_ms: i64,
 }
 
@@ -157,6 +159,7 @@ impl Director for ClaudeDirector {
                 tokens_out: r.tokens_out,
                 tokens_cache: r.tokens_cache,
                 cost_usd: r.cost_usd,
+                paid_usd: r.paid_usd,
                 duration_ms: r.duration_ms,
             })
         })
@@ -509,6 +512,7 @@ impl<S: Store> Ctx<S> {
                 run.tokens_out = r.tokens_out;
                 run.tokens_cache = r.tokens_cache;
                 run.cost_usd = r.cost_usd;
+                run.paid_usd = r.paid_usd;
                 run.duration_ms = r.duration_ms;
                 run.ok = true;
                 run.note = note.chars().take(300).collect();
@@ -613,6 +617,12 @@ fn plan_json(p: &Plan) -> String {
 fn usage_text(costs: &plan::Costs, weekly: Option<&crate::usage::WindowUse>) -> String {
     let mut s = String::new();
     match weekly {
+        Some(w) if w.resets_at.is_some() => s.push_str(&format!(
+            "The owner's plan has used {:.0}% of this week, with all they do with it; this project may use up to \
+             {:.0}%.",
+            w.used_pct.unwrap_or(0.0),
+            w.cap_pct
+        )),
         Some(w) if w.budget_usd > 0.0 => s.push_str(&format!(
             "This week every project together used {:.0}% of the weekly budget of {:.2} USD; this project may use up \
              to {:.0}%.",
@@ -628,6 +638,10 @@ fn usage_text(costs: &plan::Costs, weekly: Option<&crate::usage::WindowUse>) -> 
             c.usd, c.basis
         ));
     }
+    s.push_str(
+        "\nThese costs are estimates of what the work would cost paid by use. Under the plan or on local models nothing \
+         is charged: never tell the owner they are money spent.",
+    );
     s
 }
 

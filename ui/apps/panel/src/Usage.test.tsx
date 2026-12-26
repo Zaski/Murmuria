@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UsageSummary, UsageTotals, WindowUse } from "./api";
-import { fmt, lang, t, tx, txIn, usd } from "./i18n";
+import { fmt, lang, t, tx, txIn, est, usd } from "./i18n";
 
 const { api } = vi.hoisted(() => ({ api: { usageSummary: vi.fn(), usage: vi.fn(), caps: vi.fn() } }));
 vi.mock("./api", () => ({ api }));
@@ -23,6 +23,7 @@ const totals = (over: Partial<UsageTotals> = {}): UsageTotals => ({
   tokens_out: 0,
   tokens_cache: 0,
   cost_usd: 0,
+  paid_usd: 0,
   duration_ms: 0,
   ...over,
 });
@@ -69,7 +70,9 @@ const window = (w: string, used: number, cap: number, over = false): WindowUse =
   used_pct: used,
   cap_pct: cap,
   over: over ? { window: w, used_pct: used, cap_pct: cap, resumes_at: null } : null,
+  resets_at: null,
   project_usd: used / 2,
+  project_paid_usd: 0,
 });
 
 function show() {
@@ -95,10 +98,21 @@ afterEach(() => {
 });
 
 describe("the usage view", () => {
+  it("keeps the money really charged apart from what the plan saved", async () => {
+    api.usageSummary.mockResolvedValue({ ...seeded, totals: totals({ runs: 5, cost_usd: 3.5, paid_usd: 1.25 }) });
+    show();
+    const card = (label: string) => screen.getByText(label).closest(".usage-stat")!;
+    await screen.findByText(t("usage.paid"));
+    expect(within(card(t("usage.paid")) as HTMLElement).getByText(usd(1.25))).toBeTruthy();
+    expect(within(card(t("usage.saved")) as HTMLElement).getByText(est(2.25))).toBeTruthy();
+    expect(screen.getByText(t("money.estimated.legend"))).toBeTruthy();
+    expect(screen.getByText(fmt("usage.project", { paid: usd(0), saved: est(15) }))).toBeTruthy();
+  });
+
   it("shows the totals, both windows against their caps, and the breakdowns with each task row linking to its task", async () => {
     api.usageSummary.mockResolvedValue(seeded);
     show();
-    expect(await screen.findByText(usd(3.5))).toBeTruthy();
+    expect(await screen.findByText(est(3.5))).toBeTruthy();
     expect(screen.getByText("5")).toBeTruthy();
     expect(screen.getByText(fmt("usage.of", { used: 30, cap: 60 }))).toBeTruthy();
     expect(screen.getByText(fmt("usage.of", { used: 88, cap: 80 }))).toBeTruthy();
@@ -107,7 +121,7 @@ describe("the usage view", () => {
 
     const byRole = screen.getByText(t("usage.byRole")).closest("details")!;
     expect(within(byRole).getAllByRole("listitem")).toHaveLength(2);
-    expect(within(byRole).getByText(usd(2.5))).toBeTruthy();
+    expect(within(byRole).getByText(est(2.5))).toBeTruthy();
 
     const byTask = screen.getByText(t("usage.byTask")).closest("details")!;
     const links = within(byTask).getAllByRole("link");
@@ -123,7 +137,7 @@ describe("the usage view", () => {
     show();
     expect(await screen.findByText(t("usage.empty"))).toBeTruthy();
     expect(screen.queryByText(t("usage.byRole"))).toBeNull();
-    expect(screen.queryByText(t("usage.cost"))).toBeNull();
+    expect(screen.queryByText(t("usage.saved"))).toBeNull();
     await waitFor(() => expect(screen.getAllByRole("meter")).toHaveLength(2));
   });
 
@@ -136,7 +150,7 @@ describe("the usage view", () => {
     let land: (s: UsageSummary) => void = () => {};
     api.usageSummary.mockImplementationOnce(() => new Promise<UsageSummary>((r) => (land = r)));
     show();
-    await screen.findByText(usd(3.5));
+    await screen.findByText(est(3.5));
     const weekFrom = api.usageSummary.mock.calls[0][1] as number;
     expect(Date.now() - weekFrom).toBeGreaterThanOrEqual(7 * 86_400_000);
 
@@ -147,11 +161,11 @@ describe("the usage view", () => {
     expect(monthFrom).toBeLessThanOrEqual(before - 30 * 86_400_000 + 1000);
     expect(monthFrom).toBeLessThan(weekFrom);
     // The old numbers stay on screen while the new range loads.
-    expect(screen.getByText(usd(3.5))).toBeTruthy();
+    expect(screen.getByText(est(3.5))).toBeTruthy();
     expect(screen.getByRole("radio", { name: t("usage.range.month") }).getAttribute("aria-checked")).toBe("true");
 
     land({ ...seeded, totals: totals({ runs: 9, cost_usd: 8 }) });
-    expect(await screen.findByText(usd(8))).toBeTruthy();
+    expect(await screen.findByText(est(8))).toBeTruthy();
     fireEvent.click(screen.getByRole("radio", { name: t("usage.range.all") }));
     await waitFor(() => expect(api.usageSummary).toHaveBeenCalledTimes(3));
     expect(api.usageSummary.mock.calls[2][1]).toBeUndefined();
@@ -174,19 +188,19 @@ describe("the usage trend", () => {
 
     // Focus with nothing picked reads the latest bucket; the arrow goes one back.
     fireEvent.focus(plot);
-    expect(within(readout).getByText(usd(2.5))).toBeTruthy();
+    expect(within(readout).getByText(est(2.5))).toBeTruthy();
     fireEvent.keyDown(plot, { key: "ArrowLeft" });
-    expect(within(readout).getByText(usd(0))).toBeTruthy();
+    expect(within(readout).getByText(est(0))).toBeTruthy();
     fireEvent.keyDown(plot, { key: "Home" });
-    expect(within(readout).getByText(usd(1))).toBeTruthy();
+    expect(within(readout).getByText(est(1))).toBeTruthy();
     fireEvent.blur(plot);
     expect(readout.textContent).toBe("");
 
     fireEvent.pointerEnter(targets[2]);
-    expect(within(readout).getByText(usd(2.5))).toBeTruthy();
+    expect(within(readout).getByText(est(2.5))).toBeTruthy();
     expect(within(readout).getByText(tokens(new Intl.NumberFormat(lang, { notation: "compact", maximumFractionDigits: 1 }).format(54_000)))).toBeTruthy();
     fireEvent.click(targets[0]);
-    expect(within(readout).getByText(usd(1))).toBeTruthy();
+    expect(within(readout).getByText(est(1))).toBeTruthy();
   });
 
   it("draws no chart when nothing ran, or when there is no series to draw", async () => {
@@ -198,14 +212,14 @@ describe("the usage trend", () => {
 
     api.usageSummary.mockResolvedValue({ ...seeded, series: [] });
     show();
-    expect(await screen.findByText(usd(3.5))).toBeTruthy();
+    expect(await screen.findByText(est(3.5))).toBeTruthy();
     expect(screen.queryByRole("group", { name: tx("usage.trend.chart.day") })).toBeNull();
   });
 
   it("says which way the cost went against the period before", async () => {
     api.usageSummary.mockResolvedValue(seeded);
     show();
-    const line = fmt("usage.trend.rising", { pct: 75, before: tx("usage.trend.before.week"), was: usd(2) });
+    const line = fmt("usage.trend.rising", { pct: 75, before: tx("usage.trend.before.week"), was: est(2) });
     expect(await screen.findByText(line)).toBeTruthy();
   });
 
@@ -234,7 +248,12 @@ describe("the usage view's words", () => {
       "usage.range.week",
       "usage.range.month",
       "usage.range.all",
-      "usage.cost",
+      "usage.paid",
+      "usage.paid.none",
+      "usage.paid.some",
+      "usage.saved",
+      "usage.saved.hint",
+      "usage.resets",
       "usage.runs",
       "usage.tokens",
       "usage.byRole",

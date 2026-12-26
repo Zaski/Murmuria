@@ -4,6 +4,7 @@ import { useState } from "react";
 import { api, type Setting } from "./api";
 import { Avatar } from "./Avatar";
 import { chosenLang, fmt, t, tx } from "./i18n";
+import { RealMoney } from "./RealMoney";
 import { Icon } from "./icons";
 import type { Role } from "./people";
 import { modelOptions, vetoModelOptions } from "./registry";
@@ -243,6 +244,7 @@ export function SettingsPanel({ project }: { project?: number }) {
     <div className="settings">
       {project !== undefined && <p className="muted">{t("settings.project")}</p>}
       <TeamTable byKey={byKey} project={project} save={save} />
+      {project === undefined && <RealMoney />}
       {GROUPS.map((g) => (
         <section key={g.title} id={g.id} className="card">
           <h3>{tx(g.title)}</h3>

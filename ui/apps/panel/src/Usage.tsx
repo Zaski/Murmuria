@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 import { api, type UsageSummary, type UsageTotals, type WindowUse } from "./api";
 import { Avatar } from "./Avatar";
 import { capText } from "./caps";
-import { count, fmt, lang, t, tx, usd } from "./i18n";
+import { at, count, est, fmt, lang, t, tx, usd } from "./i18n";
 import { ROLES, type Role, roleName } from "./people";
 import {
   axisLabel,
@@ -82,6 +82,7 @@ export function Usage({ id }: { id: number }) {
         ) : (
           <>
             <Totals totals={s.totals} />
+            <p className="hint">{t("money.estimated.legend")}</p>
             <Trend summary={s} range={summary.data!.range} />
             <Breakdown title={t("usage.byRole")} n={s.by_role.length}>
               <ul className="usage-rows">
@@ -126,7 +127,7 @@ export function Usage({ id }: { id: number }) {
   );
 }
 
-/** One window now: the share of the budget used, the project's cap marked on the bar, and what this project spent. */
+/** One window now: the share of the plan used, the project's cap marked on the bar, and what this project's work is worth. */
 function WindowMeter({ window, use, cap }: { window: "five_hour" | "weekly"; use: WindowUse; cap?: number }) {
   const capPct = cap ?? use.cap_pct;
   const m = meter(use.used_pct, capPct);
@@ -164,19 +165,28 @@ function WindowMeter({ window, use, cap }: { window: "five_hour" | "weekly"; use
       ) : (
         <p className="usage-big muted">{t("usage.noBudget")}</p>
       )}
-      <p className="small muted">{fmt("usage.project", { usd: usd(use.project_usd) })}</p>
+      {use.resets_at && <p className="small muted">{fmt("usage.resets", { when: at(use.resets_at) })}</p>}
+      <p className="small muted">
+        {fmt("usage.project", { paid: usd(use.project_paid_usd), saved: est(use.project_usd - use.project_paid_usd) })}
+      </p>
     </div>
   );
 }
 
-/** The range at a glance: what it cost, how many runs, and the tokens they moved. */
+/** The range at a glance: what was really charged, what the plan saved, how many runs, and the tokens they moved. */
 function Totals({ totals }: { totals: UsageTotals }) {
   const tokens = totals.tokens_in + totals.tokens_out + totals.tokens_cache;
   return (
     <div className="usage-totals">
       <div className="card usage-stat">
-        <span className="muted small">{t("usage.cost")}</span>
-        <strong>{usd(totals.cost_usd)}</strong>
+        <span className="muted small">{t("usage.paid")}</span>
+        <strong>{usd(totals.paid_usd)}</strong>
+        <span className="faint small">{t(totals.paid_usd > 0 ? "usage.paid.some" : "usage.paid.none")}</span>
+      </div>
+      <div className="card usage-stat">
+        <span className="muted small">{t("usage.saved")}</span>
+        <strong>{est(totals.cost_usd - totals.paid_usd)}</strong>
+        <span className="faint small">{t("usage.saved.hint")}</span>
       </div>
       <div className="card usage-stat">
         <span className="muted small">{t("usage.runs")}</span>
@@ -218,7 +228,7 @@ function Trend({ summary: s, range }: { summary: UsageSummary; range: Range }) {
       ? fmt(`usage.trend.${dir.dir}`, {
           pct: dir.pct,
           before: tx(`usage.trend.before.${range}`),
-          was: dir.by === "cost" ? usd(s.previous.cost_usd) : tokens(tokensOf(s.previous)),
+          was: dir.by === "cost" ? est(s.previous.cost_usd) : tokens(tokensOf(s.previous)),
         })
       : "";
   const move = (e: React.KeyboardEvent) => {
@@ -238,7 +248,7 @@ function Trend({ summary: s, range }: { summary: UsageSummary; range: Range }) {
           {b && (
             <>
               <span>{bucketLabel(b, s.step)}</span>
-              <b>{usd(b.cost_usd)}</b>
+              <b>{est(b.cost_usd)}</b>
               <span className="muted">{tokens(tokensOf(b))}</span>
             </>
           )}
@@ -305,7 +315,7 @@ function Share({ pct }: { pct: number }) {
 function RowCost({ totals }: { totals: UsageTotals }) {
   return (
     <span className="usage-cost">
-      <b>{usd(totals.cost_usd)}</b>
+      <b title={t("money.estimated.hint")}>{est(totals.cost_usd)}</b>
       <span className="faint small">{count("task.runs", totals.runs)}</span>
     </span>
   );

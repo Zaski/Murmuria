@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, type Decision, type Task } from "./api";
 import { BlocksTasks, waitedDecision, waitingText } from "./blocked";
 import { Board, TaskCard } from "./Board";
-import { count, fmt, t, tx, usd } from "./i18n";
+import { count, fmt, t, tx, est } from "./i18n";
 
 const task: Task = {
   id: 1,
@@ -34,7 +34,7 @@ const task: Task = {
   created_at: 0,
   updated_at: 0,
   state_changed_at: 0,
-  usage: { runs: 0, tokens_in: 0, tokens_out: 0, tokens_cache: 0, cost_usd: 0, duration_ms: 0 },
+  usage: { runs: 0, tokens_in: 0, tokens_out: 0, tokens_cache: 0, cost_usd: 0, paid_usd: 0, duration_ms: 0 },
 };
 
 const decision = (id: number, over: Partial<Decision> = {}): Decision => ({
@@ -275,7 +275,7 @@ describe("the cost on a task card", () => {
     const paid: Task = { ...queued, usage: { ...queued.usage, runs: 3, cost_usd: 0.42 } };
     const { container } = await show(card(paid), []);
     const line = container.querySelector(".task-cost");
-    expect(line?.textContent).toBe(fmt("task.cost", { usd: usd(0.42), runs: count("task.runs", 3) }));
+    expect(line?.textContent).toBe(fmt("task.cost", { usd: est(0.42), runs: count("task.runs", 3) }));
     expect(line?.classList.contains("risen")).toBe(false);
   });
 

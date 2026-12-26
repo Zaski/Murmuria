@@ -3,7 +3,7 @@ import type { UsageBucket, UsageSummary, UsageTotals } from "./api";
 import { fmt, t } from "./i18n";
 import { direction, hasUsage, meter, rangeFrom, shares, showCost, trendBars, usageError } from "./usageView";
 
-const zero: UsageTotals = { runs: 0, tokens_in: 0, tokens_out: 0, tokens_cache: 0, cost_usd: 0, duration_ms: 0 };
+const zero: UsageTotals = { runs: 0, tokens_in: 0, tokens_out: 0, tokens_cache: 0, cost_usd: 0, paid_usd: 0, duration_ms: 0 };
 
 describe("the usage view's sums", () => {
   it("starts each range that far back, and all of it has no start", () => {

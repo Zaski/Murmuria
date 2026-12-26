@@ -6,7 +6,7 @@ import { AuditFold } from "./Audit";
 import { Avatar } from "./Avatar";
 import { waitedDecision, waitingText } from "./blocked";
 import { capText, parseCap } from "./caps";
-import { ago, at, count, fmt, t, tx, usd } from "./i18n";
+import { ago, at, count, est, fmt, t, tx } from "./i18n";
 import { Icon } from "./icons";
 import {
   deptHue,
@@ -331,8 +331,8 @@ export function TaskCard(props: {
           )}
         </span>
         {showCost(task) && (
-          <span className={`task-cost${props.risen ? " risen" : ""}`}>
-            {fmt("task.cost", { usd: usd(task.usage.cost_usd), runs: count("task.runs", task.usage.runs) })}
+          <span className={`task-cost${props.risen ? " risen" : ""}`} title={t("money.estimated.hint")}>
+            {fmt("task.cost", { usd: est(task.usage.cost_usd), runs: count("task.runs", task.usage.runs) })}
           </span>
         )}
         {(waits.length > 0 || unblocks.length > 0 || task.parent_id || orders.length > 0) && (

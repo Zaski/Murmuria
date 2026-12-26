@@ -232,8 +232,15 @@ pub const KNOWN: &[Known] = &[
         valid: effort,
     },
     Known {
-        // What the agents may spend in a window, in US dollars of the calls' cost: the base the usage caps are a
-        // percentage of. 0 = not measured, so only a cap of 0 % stops anything.
+        // The most that may really be charged in a calendar month, in US dollars, by whatever is paid by use
+        // (`crate::money`). 0 = nothing may.
+        key: crate::money::CAP_KEY,
+        default: || json!(0),
+        valid: money,
+    },
+    Known {
+        // What the calls of a window may cost, estimated in US dollars: what the usage caps are a percentage of until
+        // the provider says how much of the plan is used. 0 = not measured, so only a cap of 0 % stops anything then.
         key: "usage.five_hour_budget_usd",
         default: || json!(0),
         valid: money,

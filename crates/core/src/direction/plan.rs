@@ -1514,10 +1514,12 @@ pub(crate) mod tests {
             window: Window::Weekly,
             budget_usd: budget,
             used_usd: budget * used_pct / 100.0,
+            resets_at: None,
             used_pct: (budget > 0.0).then_some(used_pct),
             cap_pct: cap,
             over: None,
             project_usd: 0.0,
+            project_paid_usd: 0.0,
         }
     }
 

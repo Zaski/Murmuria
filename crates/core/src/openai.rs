@@ -173,6 +173,7 @@ pub async fn chat(http: &reqwest::Client, c: Chat<'_>) -> Result<Reply, CallErro
         duration_ms: started.elapsed().as_millis() as i64,
         tools: Vec::new(),
         rate: Vec::new(),
+        paid_usd: cost_usd,
     })
 }
 

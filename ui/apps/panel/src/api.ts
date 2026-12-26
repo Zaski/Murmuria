@@ -117,7 +117,10 @@ export type UsageTotals = {
   tokens_in: number;
   tokens_out: number;
   tokens_cache: number;
+  /** What it would have cost paid by use: an estimate. */
   cost_usd: number;
+  /** What was really charged. */
+  paid_usd: number;
   duration_ms: number;
 };
 export type RoleUsage = UsageTotals & { role: string };
@@ -242,8 +245,12 @@ export type BlockedTask = { task_id: number; title: string };
 export type DecisionKind = "product" | "design" | "technical" | "process" | "cost" | "parity";
 
 export type ProviderLimit = { provider: string; until: number; known: boolean; text: string; since: number };
-export type Spend = { used_usd: number; budget_usd: number; used_pct: number | null };
+/** A window of a provider: `used_pct` is what the provider says of the plan, or the estimate against a budget. */
+export type Spend = { used_usd: number; budget_usd: number; used_pct: number | null; resets_at: number | null };
+/** Real money this month, in all of Murmuria: the most that may be charged (0: nothing) and what was. */
+export type Money = { month_cap_usd: number; month_paid_usd: number };
 export type Usage = {
+  money: Money;
   providers: { provider: string; limit: ProviderLimit | null; windows: { five_hour: Spend; weekly: Spend } }[];
   working: number;
   leads: number;
@@ -356,9 +363,13 @@ export type WindowUse = {
   budget_usd: number;
   used_usd: number;
   used_pct: number | null;
+  /** When the plan's window starts again, once its provider said it. */
+  resets_at: number | null;
   cap_pct: number;
   over: UsageOver | null;
+  /** What this project's work would have cost paid by use, and what it was really charged. */
   project_usd: number;
+  project_paid_usd: number;
 };
 
 export class ApiFailure extends Error {

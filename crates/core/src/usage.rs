@@ -1,8 +1,8 @@
-//! Enforcing the usage caps (record 0003). The source of usage is the `runs` table: every agent call, in a task or
-//! in the lead's chat, writes its cost there. A window's usage is what all projects spent in it (the last five
-//! hours, the last seven days) as a share of that window's budget, a setting with the usual layers. A project is
-//! over its cap when that share reaches the cap that applies to it. A budget of 0 means "not measured": only a
-//! cap of 0 % (no usage at all for that project) is enforced then.
+//! Enforcing the usage caps (record 0003). A project is over its cap when the share of a window that is used reaches the
+//! cap that applies to it. That share is what the provider itself says of the owner's plan ([`seen`]), which counts all
+//! they do with it, in Murmuria or outside. Until the provider says it, the share is what the runs of every project
+//! would cost in the window (the last five hours, the last seven days) against that window's budget, a setting; with
+//! no budget either, nothing is measured and only a cap of 0 % (no usage at all for that project) is enforced.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -12,7 +12,8 @@ use serde::Serialize;
 
 use crate::api::{AppState, Store};
 use crate::caps;
-use crate::db::{Spend, Window};
+use crate::claude::RateSignal;
+use crate::db::{PlanWindow, Spend, Window};
 use crate::settings;
 
 const HOUR: i64 = 3_600_000;
@@ -67,16 +68,70 @@ pub struct WindowUse {
     pub window: Window,
     pub budget_usd: f64,
     pub used_usd: f64,
-    /// None while the window has no budget.
+    /// None while nobody said how much is used and the window has no budget.
     pub used_pct: Option<f64>,
+    /// When the plan's window starts again, once its provider said it.
+    pub resets_at: Option<i64>,
     pub cap_pct: f64,
     pub over: Option<Over>,
     /// What this project itself spent in the window.
     pub project_usd: f64,
+    /// What the project's own runs were really charged in the window.
+    pub project_paid_usd: f64,
 }
 
-/// Pure part: the spending of one window against its budget and cap.
-pub fn measure(window: Window, spends: &[Spend], budget: f64, cap_pct: f64, now: i64) -> WindowUse {
+/// The window a provider's name for it stands for; None for one the caps do not know.
+fn window_of(name: &str) -> Option<Window> {
+    match name {
+        "five_hour" => Some(Window::FiveHour),
+        "seven_day" => Some(Window::Weekly),
+        _ => None,
+    }
+}
+
+/// What the signals of a call say of the plan's windows: the last word on each one.
+pub fn seen(provider: &str, signals: &[RateSignal], now: i64) -> Vec<PlanWindow> {
+    let mut out: Vec<PlanWindow> = Vec::new();
+    for s in signals {
+        let (Some(window), Some(used_pct), Some(resets_at)) =
+            (window_of(&s.window), s.utilization, s.resets_at)
+        else {
+            continue;
+        };
+        out.retain(|w| w.usage_window != window.as_str());
+        out.push(PlanWindow {
+            provider: provider.to_owned(),
+            usage_window: window.as_str().to_owned(),
+            used_pct,
+            resets_at,
+            seen_at: now,
+        });
+    }
+    out
+}
+
+/// What the provider last said of a window, as it is now: once the window has started again nothing of it is used, until
+/// a call says otherwise.
+pub fn of_plan(all: &[PlanWindow], window: Window, now: i64) -> Option<PlanWindow> {
+    let mut w = all
+        .iter()
+        .find(|w| w.provider == "claude" && w.usage_window == window.as_str())
+        .cloned()?;
+    if w.resets_at <= now {
+        w.used_pct = 0.0;
+    }
+    Some(w)
+}
+
+/// Pure part: one window against its cap, by what the provider says of the plan, or else by the spending and a budget.
+pub fn measure(
+    window: Window,
+    spends: &[Spend],
+    budget: f64,
+    plan: Option<&PlanWindow>,
+    cap_pct: f64,
+    now: i64,
+) -> WindowUse {
     let span = span_ms(window);
     let mut inside: Vec<&Spend> = spends
         .iter()
@@ -84,13 +139,24 @@ pub fn measure(window: Window, spends: &[Spend], budget: f64, cap_pct: f64, now:
         .collect();
     inside.sort_by_key(|s| s.started_at);
     let used = inside.iter().fold(0.0, |a, s| a + s.cost_usd);
-    let used_pct = (budget > 0.0).then(|| used / budget * 100.0);
+    let used_pct = match plan {
+        Some(w) => Some(w.used_pct),
+        None => (budget > 0.0).then(|| used / budget * 100.0),
+    };
+    let starts_again = plan.map(|w| w.resets_at).filter(|at| *at > now);
     let over = if cap_pct <= 0.0 {
         Some(Over {
             window,
             used_pct: used_pct.unwrap_or(0.0),
             cap_pct,
             resumes_at: None,
+        })
+    } else if let Some(w) = plan {
+        (w.used_pct >= cap_pct).then_some(Over {
+            window,
+            used_pct: w.used_pct,
+            cap_pct,
+            resumes_at: starts_again,
         })
     } else {
         used_pct.filter(|p| *p >= cap_pct).map(|p| {
@@ -114,9 +180,11 @@ pub fn measure(window: Window, spends: &[Spend], budget: f64, cap_pct: f64, now:
         budget_usd: budget,
         used_usd: used,
         used_pct,
+        resets_at: starts_again,
         cap_pct,
         over,
         project_usd: 0.0,
+        project_paid_usd: 0.0,
     }
 }
 
@@ -130,6 +198,7 @@ pub async fn report<S: Store>(
     let global = st.store.settings(None).await?;
     let own = st.store.settings(Some(project)).await?;
     let all = settings::effective(&global, &own);
+    let plan = st.store.plan_windows().await?;
     let mut out = Vec::new();
     for window in [Window::FiveHour, Window::Weekly] {
         let rules = st.store.caps(window).await?;
@@ -140,7 +209,13 @@ pub async fn report<S: Store>(
             .and_then(|e| e.value.as_f64())
             .unwrap_or(0.0);
         let spends = st.store.spend_since(now - span_ms(window)).await?;
-        let mut used = measure(window, &spends, budget, cap.pct, now);
+        let plan = of_plan(&plan, window, now);
+        let mut used = measure(window, &spends, budget, plan.as_ref(), cap.pct, now);
+        used.project_paid_usd = spends
+            .iter()
+            .filter(|s| s.project_id == project)
+            .map(|s| s.paid_usd)
+            .sum();
         used.project_usd = spends
             .iter()
             .filter(|s| s.project_id == project)
@@ -214,6 +289,50 @@ pub fn hit(limits: &Limits, provider: &str, text: &str, now: i64) -> (ProviderLi
     }
 }
 
+/// What the hold says when the plan charges extra usage the owner did not allow ([`stop_extra`]).
+pub const EXTRA_NOT_ALLOWED: &str =
+    "it began to charge extra usage, and your monthly limit of real money does not allow it";
+
+/// Hold Claude until its plan starts again: it began to charge extra usage and nothing more may be charged. True when
+/// it is news.
+pub fn stop_extra(limits: &Limits, signals: &[RateSignal], now: i64) -> bool {
+    let Some(extra) = signals.iter().rev().find(|s| s.overage) else {
+        return false;
+    };
+    // The window that ran out is the one to wait for; both may have, so the later one.
+    let until = signals
+        .iter()
+        .filter(|s| s.utilization.is_some_and(|u| u >= 100.0))
+        .filter_map(|s| s.resets_at)
+        .max()
+        .or(extra.resets_at)
+        .filter(|t| *t > now);
+    let Ok(mut map) = limits.lock() else {
+        return false;
+    };
+    if map.get("claude").is_some_and(|l| l.until > now) {
+        return false;
+    }
+    map.insert(
+        "claude".into(),
+        ProviderLimit {
+            provider: "claude".into(),
+            until: until.unwrap_or(now + 10 * 60_000),
+            known: until.is_some(),
+            text: EXTRA_NOT_ALLOWED.into(),
+            since: now,
+        },
+    );
+    true
+}
+
+/// The owner allows real money now: what [`stop_extra`] held goes on.
+pub fn allow_extra(limits: &Limits) {
+    if let Ok(mut map) = limits.lock() {
+        map.retain(|_, l| l.text != EXTRA_NOT_ALLOWED);
+    }
+}
+
 /// What passes after a limit's own time before anything counts on it being gone. The queue and what the limit cut short
 /// share it, so the task that was cut is there to be claimed when the queue opens and no other one takes its place.
 pub const LIFT_MARGIN: i64 = 15_000;
@@ -237,7 +356,10 @@ pub struct UsageTotals {
     pub tokens_in: i64,
     pub tokens_out: i64,
     pub tokens_cache: i64,
+    /// What it would have cost paid by use: an estimate.
     pub cost_usd: f64,
+    /// What was really charged.
+    pub paid_usd: f64,
     pub duration_ms: i64,
 }
 
@@ -248,6 +370,7 @@ impl UsageTotals {
         self.tokens_out += o.tokens_out;
         self.tokens_cache += o.tokens_cache;
         self.cost_usd += o.cost_usd;
+        self.paid_usd += o.paid_usd;
         self.duration_ms += o.duration_ms;
     }
 }
@@ -498,6 +621,7 @@ mod tests {
                 tokens_out: tokens_in * 2,
                 tokens_cache: 1,
                 cost_usd: cost,
+                paid_usd: 0.0,
                 duration_ms: 100,
             },
         }
@@ -522,6 +646,7 @@ mod tests {
                 tokens_out: 200,
                 tokens_cache: 4,
                 cost_usd: 3.75,
+                paid_usd: 0.0,
                 duration_ms: 400,
             }
         );
@@ -603,45 +728,123 @@ mod tests {
             project_id: 1,
             started_at: NOW - ago_h * HOUR,
             cost_usd: cost,
+            paid_usd: 0.0,
         }
     }
 
     #[test]
     fn under_the_cap_nothing_stops() {
-        let w = measure(Window::FiveHour, &[spend(1, 2.0)], 10.0, 50.0, NOW);
+        let w = measure(Window::FiveHour, &[spend(1, 2.0)], 10.0, None, 50.0, NOW);
         assert_eq!(w.used_pct, Some(20.0));
         assert!(w.over.is_none());
+    }
+
+    fn signal(window: &str, used: f64, resets_at: i64) -> RateSignal {
+        RateSignal {
+            window: window.into(),
+            status: "allowed".into(),
+            resets_at: Some(resets_at),
+            utilization: Some(used),
+            overage: false,
+        }
+    }
+
+    #[test]
+    fn the_last_word_of_the_provider_on_each_window_is_kept() {
+        let said = [
+            signal("five_hour", 20.0, NOW + HOUR),
+            signal("seven_day", 79.0, NOW + 9 * HOUR),
+            signal("seven_day_opus", 90.0, NOW + 9 * HOUR),
+            signal("seven_day", 81.0, NOW + 9 * HOUR),
+        ];
+        let kept = seen("claude", &said, NOW);
+        let kept: Vec<_> = kept
+            .iter()
+            .map(|w| (w.usage_window.as_str(), w.used_pct))
+            .collect();
+        assert_eq!(kept, [("five_hour", 20.0), ("weekly", 81.0)]);
+    }
+
+    #[test]
+    fn extra_usage_the_owner_did_not_allow_holds_claude_until_the_plan_starts_again() {
+        let limits = Limits::default();
+        let mut week = signal("seven_day", 100.0, NOW + 9 * HOUR);
+        let said = |w: &RateSignal| [signal("five_hour", 20.0, NOW + HOUR), w.clone()];
+        assert!(!stop_extra(&limits, &said(&week), NOW), "nothing extra yet");
+        week.overage = true;
+        assert!(stop_extra(&limits, &said(&week), NOW));
+        assert!(!stop_extra(&limits, &said(&week), NOW), "said once");
+        assert_eq!(
+            active(&limits, "claude", NOW).map(|l| (l.until, l.known)),
+            Some((NOW + 9 * HOUR, true))
+        );
+        allow_extra(&limits);
+        assert!(active(&limits, "claude", NOW).is_none());
+        // Allowing it lifts nothing else.
+        hit(&limits, "claude", "rate limit", NOW);
+        allow_extra(&limits);
+        assert!(active(&limits, "claude", NOW).is_some());
+    }
+
+    #[test]
+    fn a_cap_is_measured_against_what_the_provider_says_of_the_plan() {
+        let plan = seen("claude", &[signal("seven_day", 81.0, NOW + 9 * HOUR)], NOW);
+        let at = |now| of_plan(&plan, Window::Weekly, now).unwrap();
+        // Neither the budget nor what the runs cost matters once the provider spoke.
+        let w = |cap| {
+            measure(
+                Window::Weekly,
+                &[spend(1, 1.0)],
+                0.0,
+                Some(&at(NOW)),
+                cap,
+                NOW,
+            )
+        };
+        let over = w(80.0).over.expect("over 80 %");
+        assert_eq!(
+            (over.used_pct, over.resumes_at),
+            (81.0, Some(NOW + 9 * HOUR))
+        );
+        assert!(w(100.0).over.is_none());
+        assert_eq!(w(100.0).used_pct, Some(81.0));
+        // A window that started again has used nothing yet.
+        let later = NOW + 10 * HOUR;
+        let again = measure(Window::Weekly, &[], 0.0, Some(&at(later)), 80.0, later);
+        assert_eq!((again.used_pct, again.resets_at), (Some(0.0), None));
+        assert!(again.over.is_none());
+        assert!(of_plan(&plan, Window::FiveHour, NOW).is_none());
     }
 
     #[test]
     fn reaching_the_cap_stops_and_names_when_old_usage_leaves() {
         // 10 $ budget, cap 50 %: 3 $ four hours ago and 3 $ one hour ago make 60 %.
         let spends = [spend(4, 3.0), spend(1, 3.0)];
-        let w = measure(Window::FiveHour, &spends, 10.0, 50.0, NOW);
+        let w = measure(Window::FiveHour, &spends, 10.0, None, 50.0, NOW);
         let over = w.over.expect("over the cap");
         assert_eq!(over.used_pct, 60.0);
         // The older run leaves the five-hour window one hour from now; 30 % is under the cap.
         assert_eq!(over.resumes_at, Some(NOW + HOUR));
         // Right at the cap counts as reached.
-        let exact = measure(Window::FiveHour, &[spend(1, 5.0)], 10.0, 50.0, NOW);
+        let exact = measure(Window::FiveHour, &[spend(1, 5.0)], 10.0, None, 50.0, NOW);
         assert!(exact.over.is_some());
     }
 
     #[test]
     fn usage_older_than_the_window_does_not_count() {
-        let w = measure(Window::FiveHour, &[spend(6, 9.0)], 10.0, 50.0, NOW);
+        let w = measure(Window::FiveHour, &[spend(6, 9.0)], 10.0, None, 50.0, NOW);
         assert_eq!(w.used_usd, 0.0);
         assert!(w.over.is_none());
-        let week = measure(Window::Weekly, &[spend(6, 9.0)], 10.0, 50.0, NOW);
+        let week = measure(Window::Weekly, &[spend(6, 9.0)], 10.0, None, 50.0, NOW);
         assert!(week.over.is_some());
     }
 
     #[test]
     fn without_a_budget_only_a_zero_cap_stops() {
         let spends = [spend(1, 100.0)];
-        let w = measure(Window::Weekly, &spends, 0.0, 10.0, NOW);
+        let w = measure(Window::Weekly, &spends, 0.0, None, 10.0, NOW);
         assert_eq!((w.used_pct, w.over), (None, None));
-        let zero = measure(Window::Weekly, &spends, 0.0, 0.0, NOW);
+        let zero = measure(Window::Weekly, &spends, 0.0, None, 0.0, NOW);
         let over = zero.over.expect("a 0 % cap always stops");
         assert_eq!(over.resumes_at, None);
     }
@@ -669,6 +872,7 @@ mod tests {
                 tokens_out: 5,
                 tokens_cache: 1,
                 cost_usd: 0.5,
+                paid_usd: 0.0,
                 duration_ms: 100,
             },
         }

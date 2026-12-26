@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import { ApiFailure, api, type ProjectSummary, type Spend, type Usage } from "./api";
+import { ApiFailure, api, type Money, type ProjectSummary, type Spend, type Usage } from "./api";
 import { useLive } from "./events";
 import { GROUPS, type Group, groupOf, needs, starlings } from "./groups";
 import { ago, at, fmt, t, tx, usd } from "./i18n";
@@ -64,6 +64,7 @@ function TopBar({ usage, nav, onNav }: { usage?: Usage; nav: boolean; onNav: () 
             )}
           </div>
         ))}
+        {usage && <Paid money={usage.money} />}
       </div>
       <span className={`crew ${busy ? "on" : ""}`} title={busy === 0 ? t("top.idle") : undefined}>
         {busy > 0 ? (
@@ -120,14 +121,32 @@ function ThemePick() {
   );
 }
 
-/** One window of a provider: a bar when a budget is set, else what the starlings spent. */
+/** Real money charged this month: always in sight, zero included. */
+function Paid({ money }: { money: Money }) {
+  const { month_cap_usd: cap, month_paid_usd: paid } = money;
+  return (
+    <Link
+      to="/settings"
+      hash="money"
+      className={`meter paid ${paid > 0 ? "some" : ""}`}
+      title={cap > 0 ? fmt("top.paid.on", { paid: usd(paid), cap: usd(cap) }) : fmt("top.paid.off", { paid: usd(paid) })}
+    >
+      <span className="meter-label">{t("top.paid")}</span>
+      <b>{usd(paid)}</b>
+    </Link>
+  );
+}
+
+/** One window of the plan: the share its provider says is used, and when it starts again. */
 function Meter({ label, spend }: { label: string; spend: Spend }) {
   const pct = spend.used_pct;
+  const used = pct === null ? t("top.unknown") : fmt("top.used", { pct: Math.round(pct) });
+  const resets = spend.resets_at ? `, ${fmt("top.resets", { when: at(spend.resets_at) })}` : "";
   return (
-    <span className="meter" title={pct === null ? `${label}: ${usd(spend.used_usd)}` : `${label}: ${usd(spend.used_usd)} (${Math.round(pct)} %)`}>
+    <span className="meter" title={`${label}: ${used}${resets}`}>
       <span className="meter-label">{label}</span>
       {pct === null ? (
-        <span className="muted">{usd(spend.used_usd)}</span>
+        <span className="muted">?</span>
       ) : (
         <>
           <span className="bar" aria-hidden="true">

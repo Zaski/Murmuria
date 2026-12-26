@@ -448,7 +448,10 @@ pub struct Run {
     pub tokens_in: i64,
     pub tokens_out: i64,
     pub tokens_cache: i64,
+    /// What it would cost paid by use: an estimate for the plan, 0 for a local model.
     pub cost_usd: f64,
+    /// What was really charged ([`crate::money`]).
+    pub paid_usd: f64,
     pub duration_ms: i64,
     pub ok: bool,
     pub note: String,
@@ -1418,7 +1421,7 @@ macro_rules! usage_sums {
     () => {
         "COUNT(*) AS runs, COALESCE(SUM(tokens_in), 0) AS tokens_in,
          COALESCE(SUM(tokens_out), 0) AS tokens_out, COALESCE(SUM(tokens_cache), 0) AS tokens_cache,
-         TOTAL(cost_usd) AS cost_usd, COALESCE(SUM(duration_ms), 0) AS duration_ms"
+         TOTAL(cost_usd) AS cost_usd, TOTAL(paid_usd) AS paid_usd, COALESCE(SUM(duration_ms), 0) AS duration_ms"
     };
 }
 
@@ -1991,8 +1994,8 @@ impl WorkStore for Sqlite {
         sqlx::query(
             "INSERT INTO runs(project_id, task_id, role, provider, model, effort, tokens_in, tokens_out, tokens_cache,
                cost_usd, duration_ms, ok, note, started_at, outcome, digest, request_id, escalated_from, member,
-               rerouted_from)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               rerouted_from, paid_usd)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(r.project_id)
         .bind(r.task_id)
@@ -2014,6 +2017,7 @@ impl WorkStore for Sqlite {
         .bind(r.escalated_from)
         .bind(r.member)
         .bind(r.rerouted_from)
+        .bind(r.paid_usd)
         .execute(&self.pool)
         .await
         .map(|done| done.last_insert_rowid())
@@ -2053,7 +2057,7 @@ impl WorkStore for Sqlite {
         to: Option<i64>,
     ) -> Result<Vec<UsagePoint>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT started_at, 1 AS runs, tokens_in, tokens_out, tokens_cache, cost_usd, duration_ms
+            "SELECT started_at, 1 AS runs, tokens_in, tokens_out, tokens_cache, cost_usd, paid_usd, duration_ms
              FROM runs
              WHERE project_id = ?1 AND (?2 IS NULL OR started_at >= ?2) AND (?3 IS NULL OR started_at < ?3)
              ORDER BY started_at, id",

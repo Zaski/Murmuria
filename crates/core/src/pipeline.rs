@@ -2639,6 +2639,7 @@ pub fn spawn<S: crate::api::Store>(st: crate::api::AppState<S>) {
 
 /// Start what can start now. Public for tests.
 pub async fn tick<S: crate::api::Store>(st: &crate::api::AppState<S>) {
+    crate::money::refresh(st).await;
     // While the provider's own limit lasts, nothing starts: it would only fail again.
     if usage::active(&st.limits, "claude", now_ms()).is_some() {
         return;
@@ -3000,6 +3001,7 @@ pub(crate) async fn record<S: crate::api::Store>(
         tokens_out: env.tokens_out,
         tokens_cache: env.tokens_cache,
         cost_usd: env.cost_usd,
+        paid_usd: env.paid_usd,
         duration_ms: if env.duration_ms > 0 {
             env.duration_ms
         } else {
@@ -3015,6 +3017,7 @@ pub(crate) async fn record<S: crate::api::Store>(
         member: l.member,
         rerouted_from: l.rerouted_from.clone(),
     };
+    st.saw_plan(&env.rate).await;
     st.record_run(run).await;
 }
 

@@ -468,6 +468,7 @@ async fn ask<S: Store>(
     };
     let (provider, model) = crate::providers::run_identity(model);
     let now = now_ms();
+    st.saw_plan(&reply.rate).await;
     st.record_run(Run {
         project_id: work.project,
         task_id: work.task,
@@ -480,6 +481,7 @@ async fn ask<S: Store>(
         tokens_out: reply.tokens_out,
         tokens_cache: reply.tokens_cache,
         cost_usd: reply.cost_usd,
+        paid_usd: reply.paid_usd,
         duration_ms: if reply.duration_ms > 0 {
             reply.duration_ms
         } else {

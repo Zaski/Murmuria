@@ -63,6 +63,8 @@ pub struct LeadOutput {
     pub tokens_out: i64,
     pub tokens_cache: i64,
     pub cost_usd: f64,
+    /// What was really charged.
+    pub paid_usd: f64,
     pub duration_ms: i64,
 }
 
@@ -416,6 +418,7 @@ fn reply_to_output(e: crate::claude::Reply) -> LeadOutput {
         tokens_out: e.tokens_out,
         tokens_cache: e.tokens_cache,
         cost_usd: e.cost_usd,
+        paid_usd: e.paid_usd,
         duration_ms: e.duration_ms,
     }
 }
