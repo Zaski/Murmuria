@@ -6,7 +6,8 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -17,8 +18,27 @@ use crate::keys::KeyStore;
 use crate::ollama::{Ollama, Readiness};
 use crate::providers::{self, ModelInfo, ProviderInfo, ProviderKind};
 
+/// Whose vetoes bind an agent call: a project's, named directly or through one of its tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Project(i64),
+    Task(i64),
+}
+
+/// The owner's vetoes in effect for a scope, read when a call is about to start. An error means they cannot be
+/// known, and the call does not start (the vetoes are a hard limit).
+pub trait VetoSource: Send + Sync {
+    fn vetoes(
+        &self,
+        scope: Scope,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<crate::vigia::Veto>, String>> + Send + '_>>;
+}
+
 /// Everything the runners and the health check share: one per core.
 pub struct Models {
+    /// Where the gate of [`run_agent`] reads the vetoes; set once by the core. Without one, no call is gated (a
+    /// state built for a test, or a tool that has no project).
+    pub(crate) veto_source: OnceLock<Arc<dyn VetoSource>>,
     /// For the OpenAI-compatible providers.
     pub http: reqwest::Client,
     pub ollama: Ollama,
@@ -56,6 +76,7 @@ impl Models {
     ) -> Self {
         let (http, local) = clients();
         Self {
+            veto_source: OnceLock::new(),
             http,
             ollama: Ollama::new(local, ollama_url, models_dir),
             keys,
@@ -103,6 +124,11 @@ impl Models {
         )
     }
 
+    /// Where every call reads the owner's vetoes. The first source set stays.
+    pub fn set_veto_source(&self, source: Arc<dyn VetoSource>) {
+        let _ = self.veto_source.set(source);
+    }
+
     /// Where a provider's API is.
     pub fn base_url(&self, p: &ProviderInfo) -> String {
         if let Some(u) = self.endpoints.get(p.id) {
@@ -147,6 +173,8 @@ pub struct AgentCall<'a> {
     /// The Claude Code CLI; None when it is not installed.
     pub exe: Option<&'a Path>,
     pub cwd: &'a Path,
+    /// Whose vetoes the call is held to.
+    pub scope: Scope,
     /// A model ref (see [`providers`]).
     pub model: &'a str,
     /// The effort for the provider, as [`providers::effort_for`] gives it.
@@ -270,8 +298,21 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// Run one agent call on the model its ref names.
+/// Run one agent call on the model its ref names. Every role's call passes here, so this is where a model the
+/// project's vetoes name is refused before anything starts.
 pub async fn run_agent(models: &Models, c: AgentCall<'_>) -> Result<Reply, CallError> {
+    if let Some(source) = models.veto_source.get() {
+        let vetoes = source
+            .vetoes(c.scope)
+            .await
+            .map_err(|e| CallError::Failed(format!("the owner's vetoes cannot be read: {e}")))?;
+        if crate::vigia::model_vetoed(c.model, &vetoes) {
+            return Err(CallError::Failed(format!(
+                "model {} is vetoed by the owner",
+                c.model
+            )));
+        }
+    }
     let Some((provider, model)) = providers::resolve(c.model) else {
         return Err(CallError::Failed(format!("unknown model {}", c.model)));
     };
@@ -520,6 +561,7 @@ mod tests {
         AgentCall {
             exe: Some(exe),
             cwd,
+            scope: Scope::Project(1),
             model,
             effort,
             schema: Some(serde_json::json!({"type": "object"})),
@@ -783,6 +825,106 @@ mod tests {
         assert!(body["response_format"]["json_schema"]["schema"].is_object());
         let log = std::fs::read_to_string(dir.join("logs/agents/t7.log")).unwrap();
         assert!(log.contains("Build the button.") && !log.contains(&key));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A source of vetoes that answers the same for every scope.
+    struct Fixed(Result<Vec<crate::vigia::Veto>, String>);
+
+    impl VetoSource for Fixed {
+        fn vetoes(
+            &self,
+            _: Scope,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<crate::vigia::Veto>, String>> + Send + '_>>
+        {
+            Box::pin(async move { self.0.clone() })
+        }
+    }
+
+    fn model_veto(model: &str) -> crate::vigia::Veto {
+        crate::vigia::Veto {
+            kind: crate::vigia::VetoKind::Model,
+            value: model.into(),
+            note: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vetoed_model_never_starts_a_process_and_another_one_does() {
+        let dir = crate::db::tests::temp_dir("runner-vetoed");
+        let exe = fake_claude(&dir.join("bin"));
+        let models = Models::for_tests("http://127.0.0.1:9", HashMap::new(), &dir);
+        models.set_veto_source(Arc::new(Fixed(Ok(vec![model_veto("claude:Sonnet")]))));
+        let refused = run_agent(&models, call(&exe, &dir, "sonnet", "high")).await;
+        assert_eq!(
+            refused,
+            Err(CallError::Failed(
+                "model sonnet is vetoed by the owner".into()
+            ))
+        );
+        assert!(args(&dir.join("bin")).is_empty(), "no process was started");
+        run_agent(&models, call(&exe, &dir, "opus", "high"))
+            .await
+            .unwrap();
+        assert_eq!(args(&dir.join("bin")).len(), 1, "an allowed model runs");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn vetoes_that_cannot_be_read_stop_the_call_instead_of_letting_it_through() {
+        let dir = crate::db::tests::temp_dir("runner-vetoes-unread");
+        let exe = fake_claude(&dir.join("bin"));
+        let models = Models::for_tests("http://127.0.0.1:9", HashMap::new(), &dir);
+        models.set_veto_source(Arc::new(Fixed(Err("disk is gone".into()))));
+        let refused = run_agent(&models, call(&exe, &dir, "opus", "high")).await;
+        assert!(
+            matches!(&refused, Err(CallError::Failed(t)) if t.contains("cannot be read") && t.contains("disk is gone")),
+            "{refused:?}"
+        );
+        assert!(args(&dir.join("bin")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_role_set_to_a_vetoed_model_gets_a_failed_call_and_no_process() {
+        use crate::pipeline::RememberInput;
+        use crate::pipeline::{ClaudeWorker, Worker};
+        let dir = crate::db::tests::temp_dir("runner-role-vetoed");
+        let exe = fake_claude(&dir.join("bin"));
+        let models = Arc::new(Models::for_tests(
+            "http://127.0.0.1:9",
+            HashMap::new(),
+            &dir,
+        ));
+        models.set_veto_source(Arc::new(Fixed(Ok(vec![model_veto("sonnet")]))));
+        let worker = ClaudeWorker {
+            exe: Some(exe),
+            procs: Procs::default(),
+            build_timeout: Duration::from_secs(5),
+            review_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(5),
+            target_root: dir.join("target"),
+            models,
+        };
+        let out = worker
+            .remember(RememberInput {
+                task: crate::work::Task {
+                    id: 7,
+                    title: "Button".into(),
+                    ..Default::default()
+                },
+                cwd: dir.clone(),
+                model: "sonnet".into(),
+                effort: "high".into(),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(&out, Err(CallError::Failed(t)) if t.contains("is vetoed by the owner")),
+            "{:?}",
+            out.map(|o| o.lessons)
+        );
+        assert!(args(&dir.join("bin")).is_empty(), "no process was started");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

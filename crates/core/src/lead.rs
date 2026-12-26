@@ -48,6 +48,8 @@ pub struct LeadInput {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LeadOutput {
     pub reply: String,
+    /// Whether the model answered in the structured shape: a reply without it may be a refusal.
+    pub structured: bool,
     /// The request this turn wrote, before the code checks it.
     pub request: Option<NewRequest>,
     /// The owner's words Trina learned in this turn, before the code checks them.
@@ -62,6 +64,28 @@ pub struct LeadOutput {
     pub tokens_cache: i64,
     pub cost_usd: f64,
     pub duration_ms: i64,
+}
+
+impl LeadInput {
+    /// The same turn as a one-shot call on `model`: no session to resume and no project folder (the empty scratch
+    /// folder), the owner's words, the rules, the state and the answer shape unchanged.
+    pub fn one_shot_on(&self, model: &str) -> LeadInput {
+        LeadInput {
+            session: None,
+            folder: None,
+            model: model.to_owned(),
+            effort: crate::providers::effort_for(model, &self.effort),
+            ..self.clone()
+        }
+    }
+}
+
+impl LeadOutput {
+    /// Why this turn is a refusal to take the request on: the reply opens by declining and no structured answer
+    /// came. A refusal quoted later in a reply does not count.
+    pub fn refusal(&self) -> Option<String> {
+        crate::detect::refusal("", &self.reply, None, self.structured)
+    }
 }
 
 pub use crate::claude::CallError as LeadError;
@@ -302,6 +326,7 @@ impl ClaudeLead {
         let reply = crate::runner::run_agent(
             &self.models,
             crate::runner::AgentCall {
+                scope: crate::runner::Scope::Project(input.project_id),
                 exe: self.exe.as_deref(),
                 cwd: &cwd,
                 model: &input.model,
@@ -341,6 +366,7 @@ impl ClaudeLead {
         let env = crate::runner::run_agent(
             &self.models,
             crate::runner::AgentCall {
+                scope: crate::runner::Scope::Project(input.project_id),
                 exe: self.exe.as_deref(),
                 cwd: &self.scratch,
                 model: &input.model,
@@ -367,7 +393,9 @@ impl ClaudeLead {
 }
 
 fn reply_to_output(e: crate::claude::Reply) -> LeadOutput {
-    let s = serde_json::from_value::<Structured>(e.structured.clone()).unwrap_or(Structured {
+    let parsed = serde_json::from_value::<Structured>(e.structured.clone()).ok();
+    let structured = parsed.is_some();
+    let s = parsed.unwrap_or(Structured {
         reply: e.result.clone(),
         request: vec![],
         glossary: vec![],
@@ -376,6 +404,7 @@ fn reply_to_output(e: crate::claude::Reply) -> LeadOutput {
     });
     LeadOutput {
         reply: s.reply,
+        structured,
         request: s.request.into_iter().next(),
         glossary: s.glossary,
         backlog: s.backlog,
@@ -465,6 +494,53 @@ mod tests {
         let o = parse(&out.to_string(), "", "m").unwrap();
         assert_eq!(o.reply, "Hola");
         assert_eq!(o.request, None);
+    }
+
+    #[test]
+    fn only_an_unstructured_reply_that_opens_by_declining_is_a_refusal() {
+        let said = |text: &str, structured: bool| LeadOutput {
+            reply: text.into(),
+            structured,
+            ..LeadOutput::default()
+        };
+        assert!(said("I can't help with that.", false).refusal().is_some());
+        assert_eq!(said("I can't help with that.", true).refusal(), None);
+        assert_eq!(
+            said("Hecho. Dijo: I can't help with that", false).refusal(),
+            None
+        );
+        let plain = parse(
+            &json!({"is_error": false, "result": "Hola"}).to_string(),
+            "",
+            "m",
+        )
+        .unwrap();
+        assert!(!plain.structured);
+        let structured = json!({"is_error": false, "result": "", "structured_output": {
+            "reply": "Hola", "request": [], "glossary": [], "backlog": [], "decisions": []}});
+        assert!(parse(&structured.to_string(), "", "m").unwrap().structured);
+    }
+
+    #[test]
+    fn the_one_shot_turn_keeps_the_input_but_drops_the_session_and_the_folder() {
+        let input = LeadInput {
+            project_id: 3,
+            owner_words: "words".into(),
+            folder: Some("a-folder".into()),
+            session: Some("s1".into()),
+            model: "claude:opus".into(),
+            effort: "high".into(),
+            rules: vec!["a rule".into()],
+            ..LeadInput::default()
+        };
+        let to = input.one_shot_on("ollama:m");
+        assert_eq!((to.session, to.folder), (None, None));
+        assert_eq!(to.model, "ollama:m");
+        assert_eq!(to.effort, crate::providers::effort_for("ollama:m", "high"));
+        assert_eq!(
+            (to.project_id, to.owner_words, to.rules),
+            (3, "words".into(), vec!["a rule".into()])
+        );
     }
 
     #[test]

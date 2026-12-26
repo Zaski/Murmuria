@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { modelName } from "./Board";
+import { modelName } from "./registry";
 import { deptHue, deptLabel, lane, specialtyName, stageRole, switches } from "./people";
 import { tx } from "./i18n";
 

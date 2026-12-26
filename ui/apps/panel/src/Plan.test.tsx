@@ -306,6 +306,28 @@ describe("a plan under way", () => {
     expect((await screen.findByRole("status")).textContent).toContain(t("plan.state.planning"));
   });
 
+  it("for a request Vigía stopped before any plan, says what that means and leads to the vetoes", async () => {
+    serve(null, "vetoed");
+    await show(<PlanPage project={1} number={3} />);
+    expect((await screen.findByRole("status")).textContent).toContain(t("plan.state.vetoed"));
+    const stopped = screen.getByRole("region", { name: t("plan.stopped.title") });
+    expect(stopped.textContent).toContain(t("plan.stopped.why"));
+    const link = screen.getByRole("link", { name: new RegExp(t("plan.stopped.toVetoes")) });
+    expect(link.getAttribute("href")).toBe("/p/1/settings#vetoes");
+    // The same state is given to a request Vigía could not judge, so its words never say the owner vetoed it.
+    for (const l of ["es", "en"] as const) {
+      expect(txIn(l, "plan.state.vetoed")).not.toMatch(/por ti|by you/i);
+      expect(txIn(l, "plan.stopped.why")).toMatch(/Vigía/);
+    }
+  });
+
+  it("shows nothing of a stop on a plan Vigía let through", async () => {
+    serve(plan());
+    await show(<PlanPage project={1} number={3} />);
+    await screen.findByText(t("plan.kickoff.title"));
+    expect(screen.queryByText(t("plan.stopped.title"))).toBeNull();
+  });
+
   it("says when the request does not exist", async () => {
     vi.spyOn(api, "plan").mockRejectedValue(new ApiFailure(404, "not_found", null));
     vi.spyOn(api, "requests").mockResolvedValue([]);
@@ -343,6 +365,12 @@ describe("Project direction in the chat", () => {
     "replanned|3|2|Web de la panadería",
     "direction_failed|3|Web de la panadería",
     "budget_over|3|Web de la panadería",
+    "replan_vetoed|3|veto|Web de la panadería",
+    "fallback|3|rumbo|Modelo libre|Web de la panadería",
+    "fallback|3|trina|Modelo libre|Web de la panadería",
+    "replan_vetoed|3|unjudged|Web de la panadería",
+    "vetoed|3|veto|Web de la panadería",
+    "vetoed|3|unjudged|Web de la panadería",
   ];
 
   it("words each notice with the request's title and links to its plan", () => {
@@ -355,23 +383,61 @@ describe("Project direction in the chat", () => {
       expect(noticeTarget({ body }), body).toMatchObject({ to: "plan", number: 3 });
     }
     expect(noticeText({ body: notices[1] })).toContain("125");
+    expect(noticeText({ body: notices[6] })).toContain("Rumbo");
+    expect(noticeText({ body: notices[7] })).toContain("Trina");
+    expect(noticeText({ body: notices[6] })).not.toBe(noticeText({ body: notices[7] }));
+    expect(noticeText({ body: notices[5] })).not.toBe(noticeText({ body: notices[8] }));
     expect(noticeTarget({ body: "task_done|3|x|y" })).not.toMatchObject({ to: "plan" });
     const m = (body: string) => ({ author: "lead" as const, kind: "notice" as const, body });
     expect(tone(m(notices[0]))).toBe("ask");
     expect(tone(m(notices[1]))).toBe("ask");
     expect(tone(m(notices[3]))).toBe("problem");
+    expect(tone(m(notices[5]))).toBe("problem");
+    expect(tone(m(notices[6]))).toBe("info");
     expect(tone(m(notices[2]))).toBe("info");
   });
 
+  it("tells a vetoed request from one Vigía could not judge, and says what to do with each", () => {
+    const veto = "vetoed|3|veto|Web de la panadería";
+    const unjudged = "vetoed|3|unjudged|Web de la panadería";
+    expect(noticeText({ body: veto })).toBe(fmt("notice.vetoed.veto", { code: "R-3", title: "Web de la panadería" }));
+    expect(noticeText({ body: unjudged })).toBe(fmt("notice.vetoed.unjudged", { code: "R-3", title: "Web de la panadería" }));
+    expect(noticeText({ body: veto })).toContain("R-3");
+    // Both lead to the request's plan, where its state says Vigía stopped it and the way on is to the vetoes.
+    for (const body of [veto, unjudged]) {
+      expect(noticeTarget({ body })).toEqual({ to: "plan", number: 3, label: t("notice.seePlan"), primary: false });
+    }
+    const m = (body: string) => ({ author: "lead" as const, kind: "notice" as const, body });
+    expect(tone(m(veto))).toBe("problem");
+    expect(tone(m(unjudged))).toBe("problem");
+    expect(stateTone("vetoed")).toBe("warn");
+  });
+
   it("has every notice in both languages, plainly", () => {
-    for (const code of ["kickoff", "budget_warn", "replanned", "direction_failed", "budget_over", "seePlan", "decideKickoff"]) {
+    const codes = [
+      "kickoff",
+      "budget_warn",
+      "replanned",
+      "direction_failed",
+      "budget_over",
+      "vetoed.veto",
+      "vetoed.unjudged",
+      "replan_vetoed.veto",
+      "replan_vetoed.unjudged",
+      "fallback.rumbo",
+      "fallback.trina",
+      "seePlan",
+      "thisRequest",
+      "decideKickoff",
+    ];
+    for (const code of codes) {
       const es = txIn("es", `notice.${code}`);
       const en = txIn("en", `notice.${code}`);
       expect(es).not.toBe(`notice.${code}`);
       expect(en).not.toBe(es);
       for (const s of [es, en]) {
         expect(s).not.toMatch(/\||#\d|[a-z]+_[a-z]+|·/);
-        expect(s.replace(/\{(title|pct)\}/g, "")).not.toMatch(/[{}]/);
+        expect(s.replace(/\{(title|pct|model|code)\}/g, "")).not.toMatch(/[{}]/);
       }
     }
   });

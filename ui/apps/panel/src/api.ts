@@ -277,6 +277,64 @@ export type Lesson = {
 
 export type Finding = { severity: "blocking" | "major" | "minor"; text: string };
 
+/** The request a piece came from and the fallback model it was moved to, when it was. */
+export type AuditRequest = {
+  number: number;
+  fallback: "" | "trina" | "rumbo";
+  fallback_model: string;
+  fallback_reason: string;
+};
+
+export type AuditVeto = {
+  verdict: "clear" | "vetoed" | "unjudged";
+  broken: string[];
+  reason: string;
+  model: string;
+};
+
+/** One seat of an order: the model that did a part, the one it began with and how it changed. */
+export type AuditSeat = {
+  slot: number;
+  kind: "solo" | "part" | "candidate" | "position" | "leg";
+  part: string;
+  model: string;
+  first_model: string;
+  restricted: boolean;
+  rerouted_from: string;
+  reroute_reason: string;
+  escalated: boolean;
+  state: string;
+};
+
+export type AuditRun = {
+  role: string;
+  member: number | null;
+  model: string;
+  effort: string;
+  outcome: string;
+  rerouted_from: string;
+  escalated_from: string;
+  started_at: number;
+};
+
+export type AuditOrder = {
+  task_id: number;
+  title: string;
+  formation: string;
+  unrestricted: boolean;
+  state: string;
+  veto: AuditVeto | null;
+  seats: AuditSeat[];
+  runs: AuditRun[];
+};
+
+/** Which model did each part of a piece (or of one order), with reroutes, escalations and vetoes. */
+export type TaskAudit = {
+  request: AuditRequest | null;
+  orders: AuditOrder[];
+  head_runs: AuditRun[];
+};
+
 export type Setting = {
   key: string;
   value: unknown;
@@ -407,7 +465,7 @@ export type RequestSummary = {
   /** English, for the team. */
   title: string;
   owner_title: string;
-  /** received before Project direction's first job; then planning, replanning or its latest plan's state. */
+  /** received before Project direction's first job; then planning, replanning, vetoed (a veto of work stops it before any plan) or its latest plan's state. */
   state: RequestState;
   /** Trina's reply that carries its receipt. */
   message_id: number | null;
@@ -421,7 +479,7 @@ export type RequestSummary = {
   direction: DirectionBrief | null;
 };
 
-export type RequestState = "received" | "planning" | "replanning" | PlanState;
+export type RequestState = "received" | "planning" | "replanning" | "vetoed" | PlanState;
 export type PlanState = "kickoff" | "filed" | "done" | "dropped" | "superseded" | "fallback";
 export type RequestSize = "question" | "script" | "improvement" | "project";
 
@@ -660,6 +718,7 @@ export const api = {
   /** 409 `use_retry` from done or cancelled to todo: a finished task comes back only through `retryTask`. */
   setTaskState: (id: number, state: TaskState) => call<Task>("PATCH", `/api/tasks/${id}`, { state }),
   findings: (id: number) => call<Finding[]>("GET", `/api/tasks/${id}/findings`),
+  audit: (id: number) => call<TaskAudit>("GET", `/api/tasks/${id}/audit`),
   setAutorun: (id: number, autorun: boolean) => call<Project>("PATCH", `/api/projects/${id}`, { autorun }),
   setArchived: (id: number, archived: boolean) => call<Project>("PATCH", `/api/projects/${id}`, { archived }),
   approveTask: (id: number) => call<Task>("POST", `/api/tasks/${id}/approve`),

@@ -24,7 +24,10 @@ then split your assignment into small work orders, each with one owner, and answ
 - summary: your plan for the piece in a few sentences, for the project's direction and the user.
 - orders: one per piece of work, in the order they run. For each, pick the specialty, the formation and how many \
 starlings, the model, the effort, the songs, local or remote, and whether it needs an unrestricted model. models: one \
-model per starling, the first the order's model; empty gives every starling the order's model. Start from \
+model per starling, the first the order's model; empty gives every starling the order's model. Split your work so \
+each part goes to the best model that accepts it: what a restricted model would refuse goes in an order of its own \
+with `unrestricted` true (it runs locally), and the rest goes to the most capable restricted model that fits. An \
+order that needs both lists the others in `after`, and your review covers the whole. Start from \
 `starling_default`, which builds well from a clear order; go above it only when the order itself is hard or risky, \
 and say so in why. An order that follows a design already written rarely is. Local models are slow, so give them \
 small, well-cut orders. Every turn of a starling reads again all its session has seen, so one long session costs far \
@@ -154,6 +157,8 @@ pub struct HeadInput {
     pub ask_keys: Vec<String>,
     pub manual: bool,
     pub may_choose: bool,
+    /// One line each about a kind of work the owner forbids (their vetoes of work), with the owner's note.
+    pub veto: Vec<String>,
     /// What the owner said of an earlier delivery of the piece.
     pub findings: Vec<String>,
     /// Why its last orders could not be used, on a corrective call.
@@ -324,6 +329,12 @@ pub fn head_message(i: &HeadInput) -> Sealed {
         .data_opt("preferences", i.preferences.as_str());
     let e = keep_to(e, &i.rules, &i.lessons)
         .say_if(
+            !i.veto.is_empty(),
+            "Each `veto` is a kind of work the owner forbids, with the owner's note when there is one. Never plan \
+             that work: no order may ask for it, whatever the model.",
+        )
+        .items("veto", i.veto.iter().map(String::as_str))
+        .say_if(
             !i.findings.is_empty(),
             "Each `finding` is what the user said of an earlier delivery of this piece: your orders must answer it.",
         )
@@ -461,6 +472,7 @@ pub const HEAD_BLOCKS: &[&str] = &[
     "preferences",
     "owner_rule",
     "lesson",
+    "veto",
     "finding",
     "unusable",
     "retry_reason",

@@ -123,6 +123,10 @@ async fn main() -> ExitCode {
             }
         });
     }
+    // Every agent call is held to the owner's vetoes, whoever makes it.
+    models.set_veto_source(Arc::new(murmuria_core::vigia_judge::StoreVetoes(
+        db::Sqlite { pool: pool.clone() },
+    )));
     let state = api::AppState::new(db::Sqlite { pool }, Arc::new(lead))
         .with_pipeline(
             pipeline::Pipeline::new(Arc::new(worker), procs.clone(), data.join("worktrees"))

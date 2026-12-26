@@ -27,6 +27,7 @@ async function load(l: Lang): Promise<Mods> {
 function samples({ i }: Mods) {
   const who = (r: string) => i.tx(`role.${r}`);
   const at = i.at;
+  const plan = { to: "plan", number: 3, label: i.t("notice.seePlan"), primary: false };
   const toDecisions = { to: "tab", tab: "decisions", label: i.t("msg.toDecisions") };
   return [
     {
@@ -138,6 +139,17 @@ function samples({ i }: Mods) {
       target: { to: "tab", tab: "usage", label: i.t("notice.toUsage") },
     },
     { body: `lead_limit|${until}|${PROVIDER}`, line: i.fmt("notice.lead_limit_at", { when: at(until) }), target: null },
+    // A request's plan is where a refused coordination and a veto are seen.
+    ...["rumbo", "trina"].map((who) => ({
+      body: `fallback|3|${who}|claude-sonnet-5-5|Web de la panadería`,
+      line: i.fmt(`notice.fallback.${who}`, { code: "R-3", title: "Web de la panadería" }),
+      target: plan,
+    })),
+    ...["veto", "unjudged"].map((cause) => ({
+      body: `vetoed|3|${cause}|Web de la panadería`,
+      line: i.fmt(`notice.vetoed.${cause}`, { code: "R-3", title: "Web de la panadería" }),
+      target: plan,
+    })),
     { body: "lead_failed|boom", line: i.t("notice.lead_failed"), target: null },
     { body: "lead_failed|session", line: i.t("notice.lead_failed.session"), target: null },
     { body: "lead_failed|database", line: i.t("notice.lead_failed.database"), target: null },
@@ -273,6 +285,10 @@ describe("a notice's button", () => {
     expect(await hrefs(`question|${TASK}|${DECISION}|starling|Precios`)).toEqual([`/p/1/decisions/${DECISION}`]);
     expect(await hrefs(`question|${TASK}|404|starling|Precios`)).toEqual(["/p/1/decisions"]);
     expect(await hrefs(`task_waiting|${TASK}|Precios`)).toEqual(["/p/1/decisions"]);
+    expect(await hrefs("fallback|3|rumbo|claude-sonnet-5-5|Precios")).toEqual(["/p/1/requests/3"]);
+    expect(await hrefs("fallback|3|trina|claude-sonnet-5-5|Precios")).toEqual(["/p/1/requests/3"]);
+    expect(await hrefs("vetoed|3|veto|Precios")).toEqual(["/p/1/requests/3"]);
+    expect(await hrefs("vetoed|3|unjudged|Precios")).toEqual(["/p/1/requests/3"]);
   });
 
   it("is left out where the next step is writing again, right below", async () => {

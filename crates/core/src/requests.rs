@@ -132,6 +132,12 @@ pub struct RequestSummary {
     /// Open items.
     pub open: i64,
     pub created_at: i64,
+    /// Who planned the request when its planner could not (`trina` or `rumbo`); empty when nobody stood in.
+    pub fallback: String,
+    /// The model that stood in; empty when none did.
+    pub fallback_model: String,
+    /// Why the planner could not; empty when nobody stood in.
+    pub fallback_reason: String,
     /// What Project direction made of it so far; None until its first plan.
     pub direction: Option<crate::direction::store::DirectionBrief>,
 }
@@ -421,6 +427,15 @@ fn fit_point(p: &NewPoint, original: &Normalised, keys: &[String], open: bool) -
     })
 }
 
+/// A request's title as a chat notice carries it: the owner's own, else the team's, safe between the notice's `|`.
+pub fn notice_title(owner_title: &str, title: &str) -> String {
+    crate::work::notice_part(if owner_title.trim().is_empty() {
+        title
+    } else {
+        owner_title
+    })
+}
+
 /// Check Trina's request against the owner's message: unknown kinds, empty points, points without quotes and
 /// unknown or never-hinted departments are dropped, counts and lengths capped. None when no numbered point is left.
 pub fn fit(new: &NewRequest, original: &str, keys: &[String]) -> Option<Fitted> {
@@ -624,6 +639,9 @@ struct Parts {
     state: String,
     message_id: Option<i64>,
     created_at: i64,
+    fallback: String,
+    fallback_model: String,
+    fallback_reason: String,
     original: String,
     language: String,
     refers_to: String,
@@ -696,6 +714,9 @@ fn assemble(p: Parts) -> RequestView {
         linked: points.iter().filter(|x| x.linked).count() as i64,
         open: open_items.len() as i64,
         created_at: p.created_at,
+        fallback: p.fallback,
+        fallback_model: p.fallback_model,
+        fallback_reason: p.fallback_reason,
         direction: None,
     };
     let mut view = RequestView {
@@ -724,6 +745,9 @@ impl Fitted {
             state: "received".into(),
             message_id: None,
             created_at: 0,
+            fallback: String::new(),
+            fallback_model: String::new(),
+            fallback_reason: String::new(),
             original: self.original.clone(),
             language: self.language.clone(),
             refers_to: self.refers_to.clone(),
@@ -833,6 +857,9 @@ struct RequestRow {
     refers_to: String,
     message_id: Option<i64>,
     created_at: i64,
+    fallback: String,
+    fallback_model: String,
+    fallback_reason: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -871,14 +898,15 @@ impl Sqlite {
         from: i64,
     ) -> Result<Vec<RequestView>, sqlx::Error> {
         // The state the owner sees: received, then planning while Project direction works on it (replanning when
-        // it already had a plan), then its latest plan's state.
+        // it already had a plan), then `vetoed` while a veto of work holds it, then its latest plan's state.
         let rows: Vec<RequestRow> = sqlx::query_as(
             "SELECT r.id, r.number, r.title, r.owner_title, r.language, r.original, r.refers_to, r.message_id,
-                    r.created_at,
+                    r.created_at, r.fallback, r.fallback_model, r.fallback_reason,
                     CASE
                       WHEN EXISTS (SELECT 1 FROM direction_jobs j WHERE j.request_id = r.id AND j.done_at IS NULL)
                         THEN CASE WHEN EXISTS (SELECT 1 FROM direction_plans p WHERE p.request_id = r.id)
                                   THEN 'replanning' ELSE 'planning' END
+                      WHEN r.vetoed = 1 THEN 'vetoed'
                       ELSE coalesce((SELECT p.state FROM direction_plans p WHERE p.request_id = r.id
                                      ORDER BY p.version DESC LIMIT 1), r.state)
                     END AS state
@@ -964,6 +992,9 @@ impl Sqlite {
                     state: r.state,
                     message_id: r.message_id,
                     created_at: r.created_at,
+                    fallback: r.fallback,
+                    fallback_model: r.fallback_model,
+                    fallback_reason: r.fallback_reason,
                     original: r.original,
                     language: r.language,
                     refers_to: r.refers_to,

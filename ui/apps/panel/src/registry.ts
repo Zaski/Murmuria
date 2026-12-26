@@ -4,6 +4,15 @@
 import type { ModelCost, ModelHealth, ProviderHealth } from "./api";
 import { fmt, tx } from "./i18n";
 
+/** A model as people say it: "claude-sonnet-5-5" is "Sonnet 5.5", "opus" is "Opus"; anything else as it came. */
+export function modelName(model: string): string {
+  const m = /^(?:claude-)?([a-z]+)((?:-\d+)*)$/.exec(model.trim());
+  if (!m) return model;
+  const family = m[1].charAt(0).toUpperCase() + m[1].slice(1);
+  const version = m[2].split("-").filter(Boolean).join(".");
+  return version ? `${family} ${version}` : family;
+}
+
 /** The roles that work from their prompt alone, so a provider without tools may take them. */
 export const TEXT_ROLES = ["coach"];
 
@@ -48,6 +57,24 @@ export function modelOptions(list: ProviderHealth[], roleKey: string, current: s
       const offered = p.models.filter((m) => m.state !== "not_offered");
       if (offered.length) groups.push({ label: p.name, options: offered.map((m) => ({ value: m.ref, label: m.label })) });
     }
+  }
+  const all = groups.flatMap((g) => g.options.map((o) => o.value));
+  if (current && !all.includes(current)) groups.push({ label: tx("prov.group.current"), options: [{ value: current, label: current }] });
+  return groups.filter((g) => g.options.length > 0);
+}
+
+/**
+ * The models a veto can bar, grouped by provider: every model the registry knows, by its ref, whether or not it is ready
+ * (a veto holds for when it is). The saved value is always among them; with no registry yet, Claude's models, by the
+ * same refs the registry gives them.
+ */
+export function vetoModelOptions(list: ProviderHealth[], current: string): ModelGroup[] {
+  const groups: ModelGroup[] = list.map((p) => ({
+    label: p.name,
+    options: p.models.map((m) => ({ value: m.ref, label: p.kind === "claude_cli" ? claudeLabel(m.id) : m.label })),
+  }));
+  if (!list.some((p) => p.kind === "claude_cli")) {
+    groups.unshift({ label: "Claude", options: CLAUDE.map((id) => ({ value: `claude:${id}`, label: claudeLabel(id) })) });
   }
   const all = groups.flatMap((g) => g.options.map((o) => o.value));
   if (current && !all.includes(current)) groups.push({ label: tx("prov.group.current"), options: [{ value: current, label: current }] });

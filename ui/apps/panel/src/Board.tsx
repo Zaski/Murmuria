@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { api, type Department, type Graph, type Lesson, type Task, type TaskRun, type TaskState, type WorkOrder } from "./api";
+import { AuditFold } from "./Audit";
 import { Avatar } from "./Avatar";
 import { waitedDecision, waitingText } from "./blocked";
 import { capText, parseCap } from "./caps";
@@ -25,7 +26,7 @@ import { CardControls } from "./CardControls";
 import { Details } from "./Decisions";
 import { Objective } from "./Objective";
 import { Prose } from "./prose";
-import { modelWaitText } from "./registry";
+import { modelName, modelWaitText } from "./registry";
 import { actionError, dependentsOf, taskControls } from "./taskControls";
 import { useCostMarks } from "./costMarks";
 import { showCost } from "./usageView";
@@ -197,15 +198,6 @@ export function lessonGroups(lessons: Lesson[], departments?: Department[]): { k
 export function brain(model: string, effort: string): string {
   const name = modelName(model);
   return effort ? fmt("run.brain", { model: name, effort: tx(`effort.word.${effort}`) }) : name;
-}
-
-/** A model as people say it: "claude-sonnet-5-5" is "Sonnet 5.5", "opus" is "Opus"; anything else as it came. */
-export function modelName(model: string): string {
-  const m = /^(?:claude-)?([a-z]+)((?:-\d+)*)$/.exec(model.trim());
-  if (!m) return model;
-  const family = m[1].charAt(0).toUpperCase() + m[1].slice(1);
-  const version = m[2].split("-").filter(Boolean).join(".");
-  return version ? `${family} ${version}` : family;
 }
 
 /** A dependency or child chip: the other task's number, coloured by its state. */
@@ -445,6 +437,7 @@ export function TaskCard(props: {
         </details>
       )}
       {task.order && <OrderSheet order={task.order} department={dept} departments={props.departments} />}
+      {!isProposed(task) && (task.state !== "todo" || isWaiting(task) || runs.length > 0) && <AuditFold task={task} />}
       {task.branch && (
         <p className="small">
           {t("task.branch")}: <code>{task.branch}</code>

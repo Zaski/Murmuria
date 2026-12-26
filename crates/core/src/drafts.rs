@@ -42,6 +42,9 @@ pub struct DecisionDraft {
     /// A head's ruling on a work order at its round cap: its options accept or drop the order.
     #[serde(default)]
     pub ruling: bool,
+    /// The owner's choice for a part a restricted model refused: its options move the part or leave it.
+    #[serde(default)]
+    pub refusal: bool,
 }
 
 impl DecisionDraft {
@@ -49,6 +52,8 @@ impl DecisionDraft {
     pub fn effects(&self) -> &'static [&'static str] {
         if self.ruling {
             crate::work::RULING_EFFECTS
+        } else if self.refusal {
+            crate::work::REFUSAL_EFFECTS
         } else if self.decision.asked_by == crate::work::KEPT_ASKER {
             crate::work::KEPT_EFFECTS
         } else {
@@ -1868,6 +1873,7 @@ mod tests {
                             ..Default::default()
                         },
                         ruling: false,
+                        refusal: false,
                     }),
                     report: None,
                 },

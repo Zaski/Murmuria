@@ -14,7 +14,7 @@ export type NoticeTarget =
   | { to: "task"; id: number }
   | { to: "decision"; id: number }
   | { to: "doc"; id: number; label: string }
-  | { to: "tab"; tab: "board" | "usage" | "decisions"; label: string }
+  | { to: "tab"; tab: "board" | "usage" | "decisions" | "settings"; label: string }
   | { to: "plan"; number: number; label: string; primary: boolean }
   | null;
 
@@ -26,6 +26,15 @@ const split = (body: string) => {
 const positive = (s: string | undefined) => {
   const n = Number(s);
   return Number.isInteger(n) && n > 0 ? n : null;
+};
+
+/** Why Vigía stopped a request: a veto it breaks, or, for anything else, that it could not be judged. */
+const vetoCause = (s: string | undefined) => (s === "veto" ? "veto" : "unjudged");
+
+/** A request as people know it, `R-3`; an unreadable number gives nothing to name it by. */
+const requestCode = (s: string | undefined) => {
+  const n = positive(s);
+  return n ? `R-${n}` : t("notice.thisRequest");
 };
 
 const until = (s: string | undefined) => (/^\d+$/.test(s ?? "") && Number(s) > 0 ? Number(s) : null);
@@ -92,7 +101,8 @@ export function noticeText(m: Pick<Message, "body">): string {
       return reason === "session" || reason === "database" ? tx(`notice.lead_failed.${reason}`) : t("notice.lead_failed");
     }
     // Project direction's: `kickoff|n|decision|title`, `budget_warn|n|decision|pct|title`, `replanned|n|version|title`,
-    // `direction_failed|n|title` and `budget_over|n|title`.
+    // `direction_failed|n|title`, `budget_over|n|title`, `vetoed|n|<veto|unjudged>|title` (a request with no plan),
+    // `replan_vetoed|n|<veto|unjudged>|title` (its plan goes on) and `fallback|n|<who>|<model>|title`.
     case "kickoff":
     case "replanned":
       return fmt(`notice.${code}`, { title: rest.slice(2).join("|") });
@@ -101,6 +111,14 @@ export function noticeText(m: Pick<Message, "body">): string {
     case "direction_failed":
     case "budget_over":
       return fmt(`notice.${code}`, { title: rest.slice(1).join("|") });
+    case "vetoed":
+    case "replan_vetoed":
+      return fmt(`notice.${code}.${vetoCause(rest[1])}`, { code: requestCode(rest[0]), title: rest.slice(2).join("|") });
+    case "fallback":
+      return fmt(`notice.fallback.${rest[1] === "trina" ? "trina" : "rumbo"}`, {
+        code: requestCode(rest[0]),
+        title: rest.slice(3).join("|"),
+      });
   }
   const key = `notice.${code}`;
   return tx(key) === key ? t("msg.info") : tx(key);
@@ -121,7 +139,8 @@ export function waitingDecision(body: string): number | null {
 
 /**
  * Where a notice's button leads: the task card, the decision, the doc, or a tab. Trina's notices about her own
- * reply (`lead_*` other than a cap) have none: the action is writing again, in the composer right below.
+ * reply (`lead_*` other than a cap) have none: the action is writing again, in the composer right below. That is
+ * also the action for a request Vigía could not judge and that has no plan to show.
  */
 export function noticeTarget(m: Pick<Message, "body">): NoticeTarget {
   const { code, rest } = split(m.body);
@@ -158,9 +177,12 @@ export function noticeTarget(m: Pick<Message, "body">): NoticeTarget {
     case "lead_cap":
       return { to: "tab", tab: "usage", label: t("notice.toUsage") };
     case "kickoff":
+    case "vetoed":
     case "budget_warn":
     case "replanned":
     case "direction_failed":
+    case "replan_vetoed":
+    case "fallback":
     case "budget_over": {
       const number = positive(rest[0]);
       const primary = code === "kickoff" || code === "budget_warn";

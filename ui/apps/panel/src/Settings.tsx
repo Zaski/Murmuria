@@ -6,7 +6,7 @@ import { Avatar } from "./Avatar";
 import { chosenLang, fmt, t, tx } from "./i18n";
 import { Icon } from "./icons";
 import type { Role } from "./people";
-import { modelOptions } from "./registry";
+import { modelOptions, vetoModelOptions } from "./registry";
 import { Providers } from "./Providers";
 import { applyTheme, storedTheme, THEMES } from "./theme";
 
@@ -52,7 +52,7 @@ export function GlobalSettings() {
   );
 }
 
-const GROUPS: { title: string; keys: string[] }[] = [
+const GROUPS: { title: string; keys: string[]; id?: string }[] = [
   {
     title: "settings.tools",
     keys: ["tools.script_languages", "tools.prefer_installed", "tools.installs", "tools.heads_may_choose"],
@@ -60,7 +60,9 @@ const GROUPS: { title: string; keys: string[] }[] = [
   { title: "settings.usage", keys: ["usage.five_hour_budget_usd", "usage.weekly_budget_usd"] },
   { title: "settings.worktrees", keys: ["worktree.links"] },
   { title: "settings.integration", keys: ["integration.enabled", "integration.push", "integration.checks"] },
-  { title: "settings.vigia", keys: ["vigia.vetoes"] },
+  { title: "settings.models", keys: ["models.refusals"] },
+  // The plan of a request Vigía stopped links here.
+  { title: "settings.vigia", keys: ["vigia.vetoes"], id: "vetoes" },
 ];
 
 /**
@@ -242,7 +244,7 @@ export function SettingsPanel({ project }: { project?: number }) {
       {project !== undefined && <p className="muted">{t("settings.project")}</p>}
       <TeamTable byKey={byKey} project={project} save={save} />
       {GROUPS.map((g) => (
-        <section key={g.title} className="card">
+        <section key={g.title} id={g.id} className="card">
           <h3>{tx(g.title)}</h3>
           {g.keys.map((k) => {
             const s = byKey.get(k);
@@ -282,6 +284,7 @@ function Control({ s, save }: { s: Setting; save: (k: string, v: unknown) => voi
         <span aria-hidden="true" />
       </label>
     );
+  if (s.key === "models.refusals") return <Refusals s={s} save={save} />;
   if (s.key === "tools.installs")
     return (
       <div className="segmented" role="radiogroup">
@@ -319,6 +322,27 @@ function Control({ s, save }: { s: Setting; save: (k: string, v: unknown) => voi
       </div>
     );
   return <code>{JSON.stringify(s.value)}</code>;
+}
+
+const REFUSALS = ["reroute", "ask", "never"] as const;
+
+/** What happens when a model with restrictions refuses a part: one choice, each with a line saying what it does. */
+function Refusals({ s, save }: { s: Setting; save: (k: string, v: unknown) => void }) {
+  const current = REFUSALS.find((v) => v === s.value) ?? "reroute";
+  return (
+    <div className="refusals">
+      <select value={current} aria-label={tx(`settings.${s.key}`)} aria-describedby="refusals-hint" onChange={(e) => save(s.key, e.target.value)}>
+        {REFUSALS.map((v) => (
+          <option key={v} value={v}>
+            {tx(`settings.models.refusals.${v}`)}
+          </option>
+        ))}
+      </select>
+      <p className="hint" id="refusals-hint">
+        {tx(`settings.models.refusals.${current}.hint`)}
+      </p>
+    </div>
+  );
 }
 
 /** A budget in dollars: committed when the field loses focus or Enter is pressed. */
@@ -447,7 +471,7 @@ function Checks({ s, save }: { s: Setting; save: (k: string, v: unknown) => void
   );
 }
 
-const VETO_KINDS = ["path", "package", "text"] as const;
+const VETO_KINDS = ["path", "package", "text", "work", "model"] as const;
 type VetoKind = (typeof VETO_KINDS)[number];
 type Veto = { kind: VetoKind; value: string; note: string };
 
@@ -475,30 +499,74 @@ function KindSelect({ value, label, onChange }: { value: VetoKind; label: string
   );
 }
 
+/** The value of a model veto: one of the registry's models, or empty until one is chosen. */
+function ModelSelect({ value, label, onChange, onBlur }: { value: string; label: string; onChange: (ref: string) => void; onBlur?: () => void }) {
+  const providers = useQuery({ queryKey: ["providers"], queryFn: () => api.providers() });
+  return (
+    <select value={value} aria-label={label} onChange={(e) => onChange(e.target.value)} onBlur={onBlur}>
+      {!value && <option value="">{tx("settings.vigia.placeholder.model")}</option>}
+      {vetoModelOptions(providers.data ?? [], value).map((g) => (
+        <optgroup key={g.label} label={g.label}>
+          {g.options.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
+          ))}
+        </optgroup>
+      ))}
+    </select>
+  );
+}
+
+/** A model is chosen from a list and the others typed: what was entered for one means nothing to the other. */
+const crossesModel = (a: VetoKind, b: VetoKind) => (a === "model") !== (b === "model");
+
 /**
- * One veto of the owner's. The kind saves at once; the value and the note save when the field loses focus or Enter is
- * pressed, and an emptied value goes back to what it was (a veto needs one).
+ * One veto of the owner's. The value and the note save when the field loses focus or Enter is pressed, a chosen model at
+ * once. A new kind saves at once with the value it has, except between a model and the typed kinds, where it waits for
+ * a new value. A value left empty goes back to the saved veto (a veto needs one).
  */
 function VetoRow({ veto, n, change, remove }: { veto: Veto; n: number; change: (v: Veto) => void; remove: () => void }) {
+  const [kind, setKind] = useState(veto.kind);
   const [value, setValue] = useState(veto.value);
   const [note, setNote] = useState(veto.note);
-  const commit = () => {
-    const next = { ...veto, value: value.trim(), note: note.trim() };
-    if (!next.value) setValue(veto.value);
-    else if (next.value !== veto.value || next.note !== veto.note) change(next);
+  const save = (next: Veto) => {
+    if (next.value && (next.kind !== veto.kind || next.value !== veto.value || next.note !== veto.note)) change(next);
+  };
+  const commit = () => save({ kind, value: value.trim(), note: note.trim() });
+  const revertIfEmpty = () => {
+    if (value.trim()) return;
+    setKind(veto.kind);
+    setValue(veto.value);
+  };
+  const pickKind = (k: VetoKind) => {
+    setKind(k);
+    if (crossesModel(k, kind)) setValue("");
+    else save({ kind: k, value: value.trim(), note: note.trim() });
+  };
+  const pickModel = (ref: string) => {
+    setValue(ref);
+    save({ kind, value: ref, note: note.trim() });
   };
   const enter = (e: React.KeyboardEvent) => e.key === "Enter" && commit();
   return (
     <li className="veto">
-      <KindSelect value={veto.kind} label={fmt("settings.vigia.kindOf", { n })} onChange={(kind) => change({ ...veto, kind })} />
-      <input
-        value={value}
-        onChange={(e) => setValue(e.target.value)}
-        onBlur={commit}
-        onKeyDown={enter}
-        aria-label={fmt("settings.vigia.valueOf", { n })}
-        placeholder={tx(`settings.vigia.placeholder.${veto.kind}`)}
-      />
+      <KindSelect value={kind} label={fmt("settings.vigia.kindOf", { n })} onChange={pickKind} />
+      {kind === "model" ? (
+        <ModelSelect value={value} label={fmt("settings.vigia.valueOf", { n })} onChange={pickModel} onBlur={revertIfEmpty} />
+      ) : (
+        <input
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          onBlur={() => {
+            revertIfEmpty();
+            commit();
+          }}
+          onKeyDown={enter}
+          aria-label={fmt("settings.vigia.valueOf", { n })}
+          placeholder={tx(`settings.vigia.placeholder.${kind}`)}
+        />
+      )}
       <input
         value={note}
         onChange={(e) => setNote(e.target.value)}
@@ -515,8 +583,8 @@ function VetoRow({ veto, n, change, remove }: { veto: Veto; n: number; change: (
 }
 
 /**
- * The owner's vetoes: what Vigía never lets through. Each one is a path, a dependency or a text; the whole list is
- * saved on every change, like the other lists.
+ * The owner's vetoes: what Vigía never lets through. Each one is a path, a dependency, a text, a kind of work or a
+ * model; the whole list is saved on every change, like the other lists.
  */
 function Vetoes({ s, save }: { s: Setting; save: (k: string, v: unknown) => void }) {
   const list = readVetoes(s.value);
@@ -553,13 +621,24 @@ function Vetoes({ s, save }: { s: Setting; save: (k: string, v: unknown) => void
           setNote("");
         }}
       >
-        <KindSelect value={kind} label={t("settings.vigia.newKind")} onChange={setKind} />
-        <input
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-          aria-label={t("settings.vigia.newValue")}
-          placeholder={tx(`settings.vigia.placeholder.${kind}`)}
+        <KindSelect
+          value={kind}
+          label={t("settings.vigia.newKind")}
+          onChange={(k) => {
+            setKind(k);
+            if (crossesModel(k, kind)) setValue("");
+          }}
         />
+        {kind === "model" ? (
+          <ModelSelect value={value} label={t("settings.vigia.newValue")} onChange={setValue} />
+        ) : (
+          <input
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+            aria-label={t("settings.vigia.newValue")}
+            placeholder={tx(`settings.vigia.placeholder.${kind}`)}
+          />
+        )}
         <input value={note} onChange={(e) => setNote(e.target.value)} aria-label={t("settings.vigia.newNote")} placeholder={t("settings.vigia.note")} />
         <button className="small" disabled={!value.trim()}>
           {t("settings.vigia.add")}

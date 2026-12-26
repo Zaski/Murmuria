@@ -19,7 +19,7 @@ export function tone(m: Pick<Message, "author" | "kind" | "body">): Tone {
   const code = m.body.split("|")[0];
   if (code === "task_done" || code === "task_integrated" || code === "answered") return "done";
   if (["task_waiting", "decision", "question", "shared_left", "kickoff", "budget_warn"].includes(code)) return "ask";
-  if (m.kind === "error" || ["task_blocked", "integration_failed", "lead_failed", "lead_not_installed", "direction_failed", "budget_over"].includes(code))
+  if (m.kind === "error" || ["task_blocked", "integration_failed", "lead_failed", "lead_not_installed", "direction_failed", "vetoed", "replan_vetoed", "budget_over"].includes(code))
     return "problem";
   return "info";
 }

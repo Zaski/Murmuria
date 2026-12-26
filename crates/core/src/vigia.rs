@@ -19,6 +19,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::pipeline::git;
+use crate::providers;
 
 /// What a finding is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +113,13 @@ pub enum VetoKind {
     Package,
     /// A piece of text in a line the change adds.
     Text,
+    /// JSON kind `work`: a kind of work, in the owner's words, that no model may do. Vigía judges a request or an
+    /// order against it before work starts; it says nothing about a change, so `veto_findings` skips it.
+    Work,
+    /// JSON kind `model`: a model ref no role may run on. It is about who works, not about a change, so
+    /// `veto_findings` skips it; see [`model_vetoed`]. A head is not offered the model, a model it picks is
+    /// replaced, and `runner::run_agent` refuses any call on it.
+    Model,
 }
 
 /// One thing the owner never allows in a change.
@@ -132,6 +140,8 @@ pub fn vetoes(v: &Value) -> Vec<Veto> {
                 "path" => VetoKind::Path,
                 "package" => VetoKind::Package,
                 "text" => VetoKind::Text,
+                "work" => VetoKind::Work,
+                "model" => VetoKind::Model,
                 _ => return None,
             };
             let value = e["value"].as_str()?.trim();
@@ -142,6 +152,56 @@ pub fn vetoes(v: &Value) -> Vec<Veto> {
             })
         })
         .collect()
+}
+
+/// The vetoes of work: the kinds of work no model may do.
+pub fn work_vetoes(v: &[Veto]) -> Vec<&Veto> {
+    v.iter().filter(|x| x.kind == VetoKind::Work).collect()
+}
+
+/// A model ref in the form the vetoes compare: the provider and model id of [`providers::run_identity`], lower case.
+fn model_identity(model_ref: &str) -> Option<(String, String)> {
+    let r = model_ref.trim().to_lowercase();
+    if r.is_empty() {
+        return None;
+    }
+    Some(providers::run_identity(&r))
+}
+
+/// The Claude family a model id belongs to: the catalog's bare name (`sonnet`) that is the id or one of its
+/// hyphen-separated parts (`claude-sonnet-4-5`).
+fn claude_family(id: &str) -> Option<&'static str> {
+    providers::models_of("claude")
+        .map(|m| m.id)
+        .find(|family| id.split('-').any(|part| part == *family))
+}
+
+/// Whether a model ref is vetoed by a veto of kind `model`. Refs are compared by provider and model id, ignoring
+/// case, so `Sonnet` and `claude:sonnet` are one model; a bare Claude name and a full id of its family
+/// (`sonnet` and `claude-sonnet-4-5`) match each other, while two different full ids do not.
+pub fn model_vetoed(model_ref: &str, v: &[Veto]) -> bool {
+    let Some((provider, id)) = model_identity(model_ref) else {
+        return false;
+    };
+    v.iter()
+        .filter(|x| x.kind == VetoKind::Model)
+        .filter_map(|x| model_identity(&x.value))
+        .any(|(p, other)| {
+            p == provider
+                && (other == id
+                    || (provider == "claude"
+                        && claude_family(&id).is_some_and(|family| {
+                            claude_family(&other) == Some(family)
+                                && (id == family || other == family)
+                        })))
+        })
+}
+
+/// The model that takes refused work: the most capable unrestricted one that works with tools and no veto bars.
+pub fn first_unrestricted(v: &[Veto]) -> Option<&'static providers::ModelInfo> {
+    providers::unrestricted_models(true)
+        .into_iter()
+        .find(|m| !model_vetoed(m.model_ref, v))
 }
 
 /// A path in the form the vetoes compare: lower case, `/` for `\`, no leading `./` or `/`, no trailing `/`.
@@ -235,6 +295,8 @@ pub fn veto_findings(
                     ));
                 }
             }
+            // Not about a change: work is judged before it starts, models when a role is given one.
+            VetoKind::Work | VetoKind::Model => {}
         }
     }
     out
@@ -1167,6 +1229,102 @@ mod tests {
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn work_and_model_vetoes_are_read_and_a_malformed_one_is_left_out() {
+        let read = vetoes(&json!([
+            {"kind": "work", "value": " scraping sites that forbid it ", "note": "terms of use"},
+            {"kind": "model", "value": "ollama:qwen3.8:27b"},
+            {"kind": "work", "value": ""},
+            {"kind": "model"},
+            {"kind": "model", "value": 3},
+            {"kind": "work", "value": "no note", "note": 3}
+        ]));
+        assert_eq!(
+            read,
+            vec![
+                veto(
+                    VetoKind::Work,
+                    "scraping sites that forbid it",
+                    "terms of use"
+                ),
+                veto(VetoKind::Model, "ollama:qwen3.8:27b", ""),
+                veto(VetoKind::Work, "no note", ""),
+            ]
+        );
+        let work: Vec<&str> = work_vetoes(&read)
+            .iter()
+            .map(|v| v.value.as_str())
+            .collect();
+        assert_eq!(work, ["scraping sites that forbid it", "no note"]);
+        assert!(work_vetoes(&[veto(VetoKind::Path, "src", "")]).is_empty());
+    }
+
+    #[test]
+    fn veto_findings_ignores_work_and_model_vetoes() {
+        let changed = strings(&["src/main.rs", "ollama:qwen3.8:27b"]);
+        let added = vec![(
+            "src/main.rs".to_owned(),
+            "scraping sites that forbid it".to_owned(),
+        )];
+        let found = veto_findings(
+            &changed,
+            &added,
+            &strings(&["sonnet"]),
+            &[
+                veto(VetoKind::Work, "scraping sites that forbid it", ""),
+                veto(VetoKind::Work, "src", ""),
+                veto(VetoKind::Model, "sonnet", ""),
+                veto(VetoKind::Model, "ollama:qwen3.8:27b", ""),
+            ],
+        );
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn a_vetoed_model_matches_by_provider_and_id_ignoring_case() {
+        let only = |value: &str| [veto(VetoKind::Model, value, "")];
+        // A bare Claude name, its provider form, case variants and the full id of its family are one model.
+        for (vetoed, asked) in [
+            ("sonnet", "sonnet"),
+            ("sonnet", "SONNET"),
+            ("Sonnet", "claude:sonnet"),
+            ("sonnet", "claude-sonnet-4-5"),
+            ("claude-sonnet-4-5", "sonnet"),
+            ("Claude-Sonnet-4-5", "CLAUDE-SONNET-4-5"),
+            (
+                "ollama:huihui_ai/qwen3.8-abliterated:27b",
+                "OLLAMA:Huihui_AI/Qwen3.8-Abliterated:27b",
+            ),
+            ("openai:gpt-5", "openai:GPT-5"),
+        ] {
+            assert!(
+                model_vetoed(asked, &only(vetoed)),
+                "{asked} against {vetoed}"
+            );
+        }
+        for (vetoed, asked) in [
+            ("sonnet", "opus"),
+            ("sonnet", "claude-opus-4-1"),
+            ("claude-sonnet-4-5", "claude-sonnet-5-5"),
+            ("sonnet", "ollama:sonnet"),
+            ("openai:gpt-5", "openai:gpt-5-mini"),
+            ("openai:gpt-5", "openrouter:openai/gpt-5"),
+            ("sonnet", ""),
+            ("", "sonnet"),
+        ] {
+            assert!(
+                !model_vetoed(asked, &only(vetoed)),
+                "{asked} against {vetoed}"
+            );
+        }
+        // Only vetoes of kind `model` count, and with none nothing is vetoed.
+        assert!(!model_vetoed(
+            "sonnet",
+            &[veto(VetoKind::Work, "sonnet", "")]
+        ));
+        assert!(!model_vetoed("sonnet", &[]));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use crate::detect;
 use crate::orders::prompt::StarlingInput;
 use crate::pipeline::{
     Answer, Launch, Question, Stop, WorkFuture, failure, halt, judge, judged_change, propose,
-    reroute,
+    reroute, worktree_state,
 };
 use crate::work::NewDecision;
 
@@ -213,24 +213,34 @@ where
         .into_iter()
         .find(|m| m.slot == slot)
         .ok_or_else(|| Stop::Blocked(format!("Seat {slot} of the order is missing")))?;
-    let mut seat = Seat::new(slot, &member.model, &cx.order.model);
+    let mut seat = Seat::new(slot, &member.model, &cx.order.model).marked(cx);
     let mut round = member.rounds;
     let mut retry = None;
     loop {
         let mut launch = Launch::member(cx.p.id, task, slot, role, &seat.model, effort);
         launch.escalated_from = seat.escalated_from();
+        launch.rerouted_from = seat.rerouted_from();
+        let built_in = changes.as_deref().filter(|_| cx.git);
+        let before = match built_in {
+            Some(wt) => worktree_state(wt, &cx.folder, &cx.links).await,
+            None => None,
+        };
         let (out, found) = match call(&launch, retry.take()).await {
             Ok(o) => {
-                let change = match &changes {
-                    Some(wt) if cx.git => {
-                        judged_change(wt, &cx.folder, &cx.task.base_sha, &cx.links).await
+                let (change, untouched) = match built_in {
+                    Some(wt) => {
+                        let change =
+                            judged_change(wt, &cx.folder, &cx.task.base_sha, &cx.links).await;
+                        let after = worktree_state(wt, &cx.folder, &cx.links).await;
+                        (change, before.is_some() && before == after)
                     }
-                    _ => None,
+                    None => (None, false),
                 };
                 let answer = Answer {
                     summary: &o.summary,
                     gist: o.gist.clone(),
                     diff: change.as_deref(),
+                    untouched,
                     asked: !o.needs_user.is_empty(),
                 };
                 let found = judge(st, &launch, &o.reply, answer).await;
@@ -262,6 +272,9 @@ where
         };
         if let Some(stop) = halt(st, cx.p.id, task).await {
             return Err(stop);
+        }
+        if seat.reroute(st, cx, &found).await? {
+            continue;
         }
         match reroute(st, &launch, &mut round, cx.limit, &found).await {
             Ok(Some(note)) => {

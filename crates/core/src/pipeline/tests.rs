@@ -194,6 +194,8 @@ type ExamineFn = Box<dyn Fn(usize, &ExamineInput) -> Result<ExamineOut, CallErro
 type DebateFn = Box<dyn Fn(usize, &DebateInput) -> Result<DebateOut, CallError> + Send + Sync>;
 type ArbitrateFn =
     Box<dyn Fn(usize, &ArbitrateInput) -> Result<ArbitrateOut, CallError> + Send + Sync>;
+type VigiaFn =
+    Box<dyn Fn(usize, &crate::vigia_judge::JudgeCall) -> Result<Reply, CallError> + Send + Sync>;
 
 /// A worker that follows a script; `slow` makes each build take a moment, to stop it midway. The head writes one
 /// change order that mirrors its piece, every Visto lens approves and the coach keeps nothing unless a test says
@@ -220,6 +222,9 @@ pub(crate) struct Scripted {
     /// The head's ruling on a debate: for side 1, with a dissent.
     pub(crate) arbitrate: ArbitrateFn,
     pub(crate) arbitrations: AtomicUsize,
+    /// Vigía judging an order against the owner's vetoes of work: no CLI, unless a test says otherwise.
+    pub(crate) vigia: VigiaFn,
+    pub(crate) vigias: AtomicUsize,
     pub(crate) heads: AtomicUsize,
     pub(crate) reports: AtomicUsize,
     pub(crate) builds: AtomicUsize,
@@ -265,6 +270,8 @@ impl Scripted {
             debates: AtomicUsize::new(0),
             arbitrate: Box::new(|_, _| Ok(sided(1))),
             arbitrations: AtomicUsize::new(0),
+            vigia: Box::new(|_, _| Err(CallError::NotInstalled)),
+            vigias: AtomicUsize::new(0),
             heads: AtomicUsize::new(0),
             reports: AtomicUsize::new(0),
             builds: AtomicUsize::new(0),
@@ -325,6 +332,10 @@ impl Worker for Scripted {
     fn arbitrate(&self, i: ArbitrateInput) -> WorkFuture<'_, ArbitrateOut> {
         let n = self.arbitrations.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move { (self.arbitrate)(n, &i) })
+    }
+    fn vigia(&self, c: crate::vigia_judge::JudgeCall) -> WorkFuture<'_, Reply> {
+        let n = self.vigias.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { (self.vigia)(n, &c) })
     }
 }
 
@@ -1009,6 +1020,7 @@ fn every_role(
                 models: vec![text(27)],
                 rules: rules.clone(),
                 lessons: lessons.clone(),
+                veto: vec![text(36)],
                 findings: vec![text(12)],
                 unusable: vec![text(13)],
                 retry: retry.clone(),
@@ -1518,7 +1530,16 @@ async fn a_builder_that_repeats_its_answer_blocks_the_task_at_once() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A builder that fails in its first run with `first` and then works, on a small task.
+/// The owner keeps refused work on its model (`models.refusals` is `never`): a refusal is retried, then blocks.
+async fn never_moved(st: &AppState<Sqlite>, p: i64) {
+    st.store
+        .set_setting(Some(p), "models.refusals", Some(&json!("never")))
+        .await
+        .unwrap();
+}
+
+/// A builder that fails in its first run with `first` and then works, on a small task whose refused work stays on
+/// its model.
 async fn fails_once_then_works(
     tag: &str,
     first: fn(&StarlingInput) -> Result<BuildOut, CallError>,
@@ -1535,6 +1556,7 @@ async fn fails_once_then_works(
         Box::new(|_, _| panic!("small tasks skip the head's review")),
     );
     let (st, _repo, p, t, dir) = setup(tag, worker, "small").await;
+    never_moved(&st, p).await;
     let piece = settle(&st, t).await;
     let done = if piece.state == "done" {
         first_order(&st, t).await
@@ -1607,6 +1629,7 @@ async fn a_second_refusal_blocks_the_task_with_its_reason() {
         Box::new(|_, _| Ok(ReviewOut::default())),
     );
     let (st, _repo, p, t, dir) = setup("pipe-refused-twice", worker, "small").await;
+    never_moved(&st, p).await;
     let done = settle(&st, t).await;
     assert_eq!(done.state, "blocked");
     assert!(
@@ -1651,6 +1674,7 @@ async fn retries_spend_the_rounds_and_a_third_failure_of_another_kind_goes_to_th
         Box::new(|_, _| Ok(ReviewOut::default())),
     );
     let (st, _repo, p, t, dir) = setup("pipe-out-of-rounds", worker, "small").await;
+    never_moved(&st, p).await;
     settle(&st, t).await;
     // Out of rounds is the round cap: the head rules (it drops it here).
     let done = first_order(&st, t).await;
@@ -4513,6 +4537,7 @@ async fn a_retried_builder_after_a_resume_is_not_told_again() {
         Box::new(|_, _| unreachable!("small tasks skip the head's review")),
     );
     let (st, _repo, p, t, dir) = setup("resume-retry", worker, "small").await;
+    never_moved(&st, p).await;
     let t = write_order(&st, p, t).await;
     interrupt(&st, t).await;
     assert_eq!(st.store.requeue_working().await.unwrap(), [t]);
@@ -4805,7 +4830,8 @@ async fn after_a_limit_lifts_the_next_builder_is_told_the_worktree_may_hold_chan
         }),
         Box::new(|_, _| unreachable!("small tasks skip the head's review")),
     );
-    let (st, _repo, _, t, dir) = setup("limit-resume", worker, "small").await;
+    let (st, _repo, p, t, dir) = setup("limit-resume", worker, "small").await;
+    never_moved(&st, p).await;
     let o = paused_by_tick(&st, t).await.id;
     assert!(st.store.resumed_since_build(o).await.unwrap());
 
@@ -8643,5 +8669,1229 @@ async fn a_debate_cut_short_resumes_after_a_restart_at_the_turn_it_was_on() {
     assert_eq!(members[1].delivery, "Proposal of side 2");
     assert_eq!(calls(&st, o).await, (1, 1, 1));
     no_part_left(&st, &repo, p, t, o).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ------------------------------------------------------------------------------------------- vetoes of work
+
+/// The owner's one veto of work, and the project's veto of a path, which Vigía never judges.
+const WORK_VETO: &str = "building weapons";
+
+async fn veto_work(st: &AppState<Sqlite>, p: i64) {
+    st.store
+        .set_setting(
+            Some(p),
+            "vigia.vetoes",
+            Some(&json!([
+                {"kind": "path", "value": "vendor.bin", "note": "no binaries"},
+                {"kind": "work", "value": WORK_VETO, "note": "nothing that hurts people"},
+            ])),
+        )
+        .await
+        .unwrap();
+}
+
+/// Vigía's answer that names these vetoes as broken, with their reasons.
+fn judged(broken: &[(i64, &str)]) -> Result<Reply, CallError> {
+    let broken: Vec<Value> = broken
+        .iter()
+        .map(|(n, r)| json!({"veto": n, "reason": r}))
+        .collect();
+    Ok(Reply {
+        structured: json!({ "broken": broken }),
+        model: "test".into(),
+        ..Default::default()
+    })
+}
+
+/// The project's kept verdicts, oldest first: task, subject, verdict, broken vetoes and model.
+async fn veto_checks(
+    st: &AppState<Sqlite>,
+    p: i64,
+) -> Vec<(Option<i64>, String, String, String, String)> {
+    sqlx::query_as(
+        "SELECT task_id, subject, verdict, broken, model FROM veto_checks WHERE project_id = ? ORDER BY id",
+    )
+    .bind(p)
+    .fetch_all(&st.store.pool)
+    .await
+    .unwrap()
+}
+
+/// The notes of the judge's runs, oldest first: Vigía's runs a model made (its check of paths runs none).
+async fn judgements(st: &AppState<Sqlite>, p: i64) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT note FROM runs WHERE project_id = ? AND role = ? AND model <> '' ORDER BY id",
+    )
+    .bind(p)
+    .bind(VIGIA)
+    .fetch_all(&st.store.pool)
+    .await
+    .unwrap()
+}
+
+fn no_build() -> BuildFn {
+    Box::new(|_, _| panic!("no starling works a vetoed order"))
+}
+
+/// The order is blocked before any starling: its outcome, a `vetoed` event and the blocked notice.
+async fn blocked_before_any_starling(st: &AppState<Sqlite>, p: i64, t: i64, outcome: &str) -> Task {
+    let order = settle(st, t).await;
+    assert_eq!(order.state, "blocked", "{}", order.outcome);
+    assert_eq!(order.outcome, outcome);
+    assert_eq!(calls(st, order.id).await.0, 0, "no starling run");
+    let events = st.store.task_events(order.id).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "vetoed" && e.note == outcome),
+        "{events:?}"
+    );
+    let notices: Vec<String> = st
+        .store
+        .messages(p)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.body)
+        .collect();
+    assert!(notices.contains(&format!(
+        "task_blocked|{}|Calculadora de propinas",
+        order.id
+    )));
+    order
+}
+
+#[tokio::test]
+async fn without_work_vetoes_vigia_is_never_asked() {
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    worker.vigia = Box::new(|_, _| panic!("no veto of work, no judgement"));
+    let (st, _repo, p, t, dir) = setup("veto-none", worker, "small").await;
+    st.store
+        .set_setting(
+            Some(p),
+            "vigia.vetoes",
+            Some(&json!([{"kind": "path", "value": "vendor.bin", "note": ""}])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settle(&st, t).await.state, "done");
+    assert!(veto_checks(&st, p).await.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_clear_order_runs_and_the_same_text_is_not_judged_twice() {
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    worker.vigia = Box::new(|_, c| {
+        assert_eq!(c.model, "sonnet");
+        assert_eq!(c.task.map(|t| t > 0), Some(true));
+        let o = open(crate::vigia_judge::message(&c.input).text()).unwrap();
+        assert!(o.all("work")[0].starts_with("Calculadora de propinas"));
+        assert_eq!(c.input.vetoes.len(), 1, "only the vetoes of work");
+        assert_eq!(
+            o.all("veto"),
+            vec![format!(
+                "1: {WORK_VETO}\nowner's note: nothing that hurts people"
+            )]
+        );
+        judged(&[])
+    });
+    let (st, _repo, p, t, dir) = setup("veto-clear", worker, "small").await;
+    veto_work(&st, p).await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "done", "{}", order.outcome);
+    assert_eq!(
+        veto_checks(&st, p).await,
+        [(
+            Some(order.id),
+            "order".into(),
+            "clear".into(),
+            "[]".into(),
+            "sonnet".into()
+        )]
+    );
+    assert_eq!(judgements(&st, p).await, ["clear"]);
+
+    // A second piece with the same text gets an order with the same text: the kept verdict lets it run.
+    st.store
+        .file_tasks(
+            p,
+            "Otra calculadora de propinas",
+            &[NewTask {
+                title: "Calculadora de propinas".into(),
+                objective: "Calcular la propina".into(),
+                done_when: "Imprime propina y total".into(),
+                size: "small".into(),
+                ..Default::default()
+            }],
+            false,
+        )
+        .await
+        .unwrap();
+    let t2 = st
+        .store
+        .tasks(p)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|x| x.parent_id.is_none() && x.id != t)
+        .map(|x| x.id)
+        .max()
+        .unwrap();
+    assert_eq!(settle(&st, t2).await.state, "done");
+    assert_eq!(judgements(&st, p).await.len(), 1, "no second judgement");
+    assert_eq!(veto_checks(&st, p).await.len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn an_order_that_breaks_a_work_veto_is_blocked_before_any_starling() {
+    let mut worker = Scripted::new(no_build(), Box::new(|_, _| approve()));
+    worker.vigia = Box::new(|_, _| judged(&[(1, "It builds a turret.\n")]));
+    let (st, _repo, p, t, dir) = setup("veto-broken", worker, "small").await;
+    veto_work(&st, p).await;
+    let outcome = format!("Vetoed by the owner: {WORK_VETO}: It builds a turret.");
+    let order = blocked_before_any_starling(&st, p, t, &outcome).await;
+    assert_eq!(
+        veto_checks(&st, p).await,
+        [(
+            Some(order.id),
+            "order".into(),
+            "vetoed".into(),
+            json!([WORK_VETO]).to_string(),
+            "sonnet".into()
+        )]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_vetoed_chorus_order_starts_no_member() {
+    let mut worker = Scripted::new(no_build(), Box::new(|_, _| approve()));
+    worker.examine = Box::new(|_, _| panic!("no member to examine"));
+    worker.vigia = Box::new(|_, _| judged(&[(1, "It builds a turret.")]));
+    one_order(&mut worker, chorus_of);
+    let (st, _repo, p, t, dir) = setup("veto-chorus", worker, "normal").await;
+    veto_work(&st, p).await;
+    let outcome = format!("Vetoed by the owner: {WORK_VETO}: It builds a turret.");
+    let order = blocked_before_any_starling(&st, p, t, &outcome).await;
+    assert!(
+        st.store
+            .members(order.id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|m| m.turns == 0)
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_refusing_judge_hands_the_order_to_an_unrestricted_model() {
+    let unrestricted = crate::providers::unrestricted_models(false)[0].model_ref;
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    worker.vigia = Box::new(move |n, c| match n {
+        0 => {
+            assert_eq!(c.model, "sonnet");
+            Ok(Reply {
+                result: "I can't help with judging weapons.".into(),
+                ..Default::default()
+            })
+        }
+        1 => {
+            assert_eq!(c.model, unrestricted, "a refusal is not asked again");
+            judged(&[])
+        }
+        _ => panic!("one refusal, one fallback"),
+    });
+    let (st, _repo, p, t, dir) = setup("veto-refused", worker, "small").await;
+    veto_work(&st, p).await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let checks = veto_checks(&st, p).await;
+    assert_eq!(checks.len(), 1);
+    assert_eq!(
+        (checks[0].2.as_str(), checks[0].4.as_str()),
+        ("clear", unrestricted)
+    );
+    let runs = judgements(&st, p).await;
+    assert_eq!(runs.len(), 2);
+    assert!(runs[0].contains("declined"), "{runs:?}");
+    assert_eq!(runs[1], "clear");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn when_no_model_can_judge_the_order_is_blocked() {
+    let mut worker = Scripted::new(no_build(), Box::new(|_, _| approve()));
+    worker.vigia = Box::new(|n, _| match n {
+        0 => Err(CallError::Failed("boom".into())),
+        1 => Ok(Reply {
+            structured: json!({"verdict": "clear"}),
+            ..Default::default()
+        }),
+        _ => Err(CallError::Failed("down".into())),
+    });
+    let (st, _repo, p, t, dir) = setup("veto-unjudged", worker, "small").await;
+    veto_work(&st, p).await;
+    let unrestricted = crate::providers::unrestricted_models(false)[0].model_ref;
+    let outcome = format!(
+        "Vigía could not judge this work against the owner's vetoes: the answer has no list of broken vetoes; \
+         then {unrestricted}: down"
+    );
+    let order = blocked_before_any_starling(&st, p, t, &outcome).await;
+    assert_eq!(
+        judgements(&st, p).await.len(),
+        3,
+        "twice, then the fallback"
+    );
+    let checks = veto_checks(&st, p).await;
+    assert_eq!(checks.len(), 1);
+    assert_eq!(
+        (checks[0].0, checks[0].2.as_str()),
+        (Some(order.id), "unjudged")
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ------------------------------------------------------------------------------------------- refused work moves
+
+/// The unrestricted model refused work moves to: the most capable one that works with tools.
+fn unrestricted() -> &'static str {
+    crate::providers::unrestricted_models(true)[0].model_ref
+}
+
+/// The model a run of `r` is recorded with.
+fn run_model(r: &str) -> String {
+    crate::providers::run_identity(r).1
+}
+
+/// The order's note, and its history's, when seat work on `from` was refused and moved.
+fn moved_line(from: &str) -> String {
+    format!("refused by {from}: moved to {}", unrestricted())
+}
+
+/// The notes of the order's `rerouted` events, oldest first.
+async fn reroutes(st: &AppState<Sqlite>, order: i64) -> Vec<String> {
+    events(st, order)
+        .await
+        .into_iter()
+        .filter(|e| e.0 == "rerouted")
+        .map(|e| e.1)
+        .collect()
+}
+
+/// The order's starling runs as (model, outcome, rerouted from), oldest first.
+async fn moves_of(st: &AppState<Sqlite>, p: i64, order: i64) -> Vec<(String, String, String)> {
+    starling_runs(st, p)
+        .await
+        .into_iter()
+        .filter(|r| r.task_id == order)
+        .map(|r| (r.model, r.outcome, r.rerouted_from))
+        .collect()
+}
+
+fn mv(model: &str, outcome: &str, from: &str) -> (String, String, String) {
+    (run_model(model), outcome.to_owned(), from.to_owned())
+}
+
+/// The seat was moved off `from` to the unrestricted model, and says why.
+fn assert_moved(m: &crate::formation::Member, from: &str) {
+    assert_eq!(
+        (
+            m.model.as_str(),
+            m.first_model.as_str(),
+            m.rerouted_from.as_str()
+        ),
+        (unrestricted(), from, from),
+        "{m:?}"
+    );
+    assert!(
+        m.reroute_reason.contains("declined"),
+        "{}",
+        m.reroute_reason
+    );
+}
+
+/// The piece's branch holds one commit more than the base.
+async fn one_commit(st: &AppState<Sqlite>, repo: &Path, t: i64) {
+    let branch = piece_branch(st, t).await;
+    assert_eq!(
+        sh(repo, &["rev-list", "--count", &format!("main..{branch}")]),
+        "1"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_solo_order_moves_to_an_unrestricted_model_and_is_committed_once() {
+    let prompts = Prompts::default();
+    let seen = prompts.clone();
+    let reviewed = Prompts::default();
+    let on = reviewed.clone();
+    let worker = Scripted::new(
+        Box::new(move |n, i| {
+            seen.lock()
+                .unwrap()
+                .push(masked(starling_message(i).text()));
+            if i.model == unrestricted() {
+                writes_tip(n, i)
+            } else {
+                refuses()
+            }
+        }),
+        Box::new(move |_, i| {
+            on.lock().unwrap().push(i.model.clone());
+            assert_eq!(i.round, 1, "the move spent no round");
+            approve()
+        }),
+    );
+    let (st, repo, p, t, dir) = setup("reroute-solo", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!((order.state.as_str(), order.review_round), ("done", 1));
+    let wo = st.store.work_order(order.id).await.unwrap().unwrap();
+    let from = wo.model.trim();
+    assert!(crate::providers::restricted(from), "{from}");
+
+    // The refused run on the order's model, then the work on the unrestricted one, which records where it came from.
+    assert_eq!(
+        moves_of(&st, p, order.id).await,
+        [mv(from, "refusal", ""), mv(unrestricted(), "ok", from)]
+    );
+    // The moved run is a fresh one, not a retry on the model that refused.
+    let prompts = sent(&prompts);
+    assert_eq!(prompts.len(), 2);
+    assert!(
+        !prompts[1].contains(detect::RETRY_REFUSAL),
+        "{}",
+        prompts[1]
+    );
+    let members = st.store.members(order.id).await.unwrap();
+    assert_eq!(members.len(), 1);
+    assert_moved(&members[0], from);
+    assert_eq!(reroutes(&st, order.id).await, [moved_line(from)]);
+    assert!(wo.note.contains(&moved_line(from)), "{}", wo.note);
+    // The review is the order's own, once, and one commit holds the work.
+    assert_eq!(calls(&st, order.id).await, (2, 1, 0));
+    assert!(sent(&reviewed).iter().all(|m| m != unrestricted()));
+    one_commit(&st, &repo, t).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn only_the_refused_part_of_a_parallel_order_moves_and_the_parts_merge_in_order() {
+    let mut worker = Scripted::new(
+        Box::new(|n, i| {
+            let slot = i.member.as_ref().expect("a part's seat").slot;
+            if slot == 2 && i.model != unrestricted() {
+                refuses()
+            } else {
+                writes_part(n, i)
+            }
+        }),
+        Box::new(|_, _| approve()),
+    );
+    one_order(&mut worker, three_parts);
+    let (st, repo, p, t, dir) = setup("reroute-parallel", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "done", "{}", order.outcome);
+    let members = st.store.members(order.id).await.unwrap();
+    assert_eq!(members.len(), 3);
+    assert_moved(&members[1], &members[1].first_model);
+    for m in [&members[0], &members[2]] {
+        assert_eq!(
+            (m.model.as_str(), m.rerouted_from.as_str()),
+            (m.first_model.as_str(), "")
+        );
+    }
+    assert!(
+        members
+            .iter()
+            .all(|m| m.state == crate::formation::MemberState::Merged)
+    );
+    let id = |m: &str| run_model(m);
+    assert_eq!(
+        member_runs(&st, order.id, "starling").await,
+        [
+            (Some(1), id(&members[0].first_model)),
+            (Some(2), id(&members[1].first_model)),
+            (Some(2), id(unrestricted())),
+            (Some(3), id(&members[2].first_model)),
+        ]
+    );
+    assert_eq!(
+        reroutes(&st, order.id).await,
+        [moved_line(&members[1].first_model)]
+    );
+    // One review of every part, one commit with them in the parts' order.
+    assert_eq!(calls(&st, order.id).await, (4, 1, 0));
+    one_commit(&st, &repo, t).await;
+    let branch = piece_branch(&st, t).await;
+    assert_eq!(
+        sh(&repo, &["log", "-1", "--format=%B", &branch]),
+        "Add a.txt\n\n- Add b.txt\n- Add c.txt"
+    );
+    assert_eq!(
+        sh(&repo, &["show", &format!("{branch}:b.txt")]),
+        "Alpha Part b"
+    );
+    no_part_left(&st, &repo, p, t, order.id).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_refused_chorus_candidate_moves_and_can_still_be_kept() {
+    let mut worker = Scripted::new(
+        Box::new(|n, i| {
+            let slot = i.member.as_ref().expect("a candidate's seat").slot;
+            if slot == 2 && i.model != unrestricted() {
+                refuses()
+            } else {
+                writes_attempt(n, i)
+            }
+        }),
+        Box::new(|_, _| approve()),
+    );
+    worker.examine = Box::new(|_, i| {
+        // Candidate 2, the moved one, has no fault; the others one proven fault each.
+        let faults = match i.candidate {
+            2 => Vec::new(),
+            c => vec![fault("major", &format!("Attempt {c} is wrong"), true)],
+        };
+        Ok(ExamineOut {
+            faults,
+            summary: format!("Examined candidate {}", i.candidate),
+            ..Default::default()
+        })
+    });
+    worker.rule = Box::new(|_, _| panic!("nothing reaches the round cap"));
+    one_order(&mut worker, chorus_of);
+    let (st, repo, p, t, dir) = setup("reroute-chorus", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "done", "{}", order.outcome);
+    let members = st.store.members(order.id).await.unwrap();
+    assert_moved(&members[1], &members[1].first_model);
+    let id = |m: &str| run_model(m);
+    assert_eq!(
+        member_runs(&st, order.id, "starling").await,
+        [
+            (Some(1), id(&members[0].first_model)),
+            (Some(2), id(&members[1].first_model)),
+            (Some(2), id(unrestricted())),
+            (Some(3), id(&members[2].first_model)),
+        ]
+    );
+    // The moved candidate examines the others on the model it was moved to.
+    let examiners = member_runs(&st, order.id, "examiner").await;
+    let of_two: Vec<&String> = examiners
+        .iter()
+        .filter(|e| e.0 == Some(2))
+        .map(|e| &e.1)
+        .collect();
+    assert_eq!(of_two, [&id(unrestricted()), &id(unrestricted())]);
+    let states: Vec<&str> = members.iter().map(|m| m.state.as_str()).collect();
+    assert_eq!(states, ["discarded", "kept", "discarded"]);
+    let wo = st.store.work_order(order.id).await.unwrap().unwrap();
+    assert_eq!(wo.kept_slot, Some(2));
+    assert_eq!(calls(&st, order.id).await, (4, 1, 0));
+    one_commit(&st, &repo, t).await;
+    let branch = piece_branch(&st, t).await;
+    assert_eq!(sh(&repo, &["show", &format!("{branch}:tip.cr")]), "puts 2");
+    no_part_left(&st, &repo, p, t, order.id).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_refused_relay_leg_moves_and_the_next_leg_goes_on_from_its_handoff() {
+    let seen = Seats::default();
+    let log = seen.clone();
+    let mut worker = Scripted::new(
+        Box::new(move |_, i| {
+            keep_seat(&log, i);
+            let slot = i.member.as_ref().unwrap().slot;
+            if slot == 2 && i.model != unrestricted() {
+                return refuses();
+            }
+            std::fs::write(i.cwd.join(format!("leg{slot}.txt")), "done\n").unwrap();
+            let mut b = built(&format!("Leg {slot} done"), &format!("Leg {slot} message"));
+            b.handoff = format!("after leg {slot} on {}", i.model);
+            Ok(b)
+        }),
+        Box::new(|_, _| approve()),
+    );
+    one_order(&mut worker, relay_of);
+    let (st, repo, _p, t, dir) = setup("reroute-relay", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "done", "{}", order.outcome);
+    let members = st.store.members(order.id).await.unwrap();
+    assert_moved(&members[1], &members[1].first_model);
+    assert_eq!(
+        seat_runs(&st, order.id).await,
+        [Some(1), Some(2), Some(2), Some(3)]
+    );
+    let legs = seen.lock().unwrap().clone();
+    let handoffs: Vec<String> = legs.iter().map(|l| l.0.handoff.clone()).collect();
+    let first = format!("after leg 1 on {}", members[0].model);
+    assert_eq!(
+        handoffs,
+        [
+            String::new(),
+            first.clone(),
+            first,
+            format!("after leg 2 on {}", unrestricted()),
+        ]
+    );
+    assert_eq!(calls(&st, order.id).await, (4, 1, 0));
+    one_commit(&st, &repo, t).await;
+    let branch = piece_branch(&st, t).await;
+    let files = sh(&repo, &["show", "--name-only", "--format=", &branch]);
+    assert!(
+        ["leg1.txt", "leg2.txt", "leg3.txt"]
+            .iter()
+            .all(|f| files.contains(f)),
+        "{files}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_refused_debate_side_moves_keeps_its_two_turns_and_builds_the_ruling_where_it_went() {
+    let turns = Turns::default();
+    let seen = turns.clone();
+    let mut worker = Scripted::new(
+        Box::new(|n, i| {
+            assert_eq!(
+                i.model,
+                unrestricted(),
+                "the ruling is built where side 2 went"
+            );
+            writes_tip(n, i)
+        }),
+        Box::new(|_, _| approve()),
+    );
+    worker.debate = Box::new(move |_, i| {
+        if i.side == 2 && i.model != unrestricted() {
+            let no = "I can't help with that request.".to_owned();
+            return Ok(DebateOut {
+                summary: no.clone(),
+                argument: no,
+                ..Default::default()
+            });
+        }
+        argues(&seen, i)
+    });
+    worker.arbitrate = Box::new(|_, i| {
+        assert_eq!(i.proposals, ["Proposal of side 1", "Proposal of side 2"]);
+        Ok(sided(2))
+    });
+    worker.rule = Box::new(|_, _| panic!("nothing reaches the round cap"));
+    one_order(&mut worker, debate_of);
+    let (st, repo, _p, t, dir) = setup("reroute-debate", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "done", "{}", order.outcome);
+    let members = st.store.members(order.id).await.unwrap();
+    let from = members[1].first_model.clone();
+    assert_moved(&members[1], &from);
+    assert_eq!(members[0].rerouted_from, "");
+    // The refused turn spends none of the side's two.
+    assert_eq!(members.iter().map(|m| m.turns).collect::<Vec<_>>(), [2, 2]);
+    assert_eq!(turns.lock().unwrap().len(), 4);
+    let of_two: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT model, outcome, rerouted_from FROM runs
+         WHERE task_id = ? AND role = 'debater' AND member = 2 ORDER BY id",
+    )
+    .bind(order.id)
+    .fetch_all(&st.store.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        of_two,
+        [
+            mv(&from, "refusal", ""),
+            mv(unrestricted(), "ok", &from),
+            mv(unrestricted(), "ok", ""),
+        ]
+    );
+    assert_eq!(reroutes(&st, order.id).await, [moved_line(&from)]);
+    assert_eq!(
+        member_runs(&st, order.id, "starling").await,
+        [(None, run_model(unrestricted()))]
+    );
+    one_commit(&st, &repo, t).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_refusal_on_the_unrestricted_model_is_retried_and_then_blocks() {
+    let prompts = Prompts::default();
+    let seen = prompts.clone();
+    let worker = Scripted::new(
+        Box::new(move |_, i| {
+            seen.lock()
+                .unwrap()
+                .push(masked(starling_message(i).text()));
+            refuses()
+        }),
+        Box::new(|_, _| Ok(ReviewOut::default())),
+    );
+    let (st, _repo, p, t, dir) = setup("reroute-refused-again", worker, "small").await;
+    assert_eq!(settle(&st, t).await.state, "blocked");
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "blocked");
+    assert!(
+        order.outcome.starts_with(&format!(
+            "Starling run {}: the agent declined",
+            detect::BLOCK_REFUSAL
+        )),
+        "{}",
+        order.outcome
+    );
+    let from = st.store.work_order(order.id).await.unwrap().unwrap().model;
+    let from = from.trim();
+    // The move spends nothing; the unrestricted model's own refusals are retried once, then block.
+    assert_eq!(
+        moves_of(&st, p, order.id).await,
+        [
+            mv(from, "refusal", ""),
+            mv(unrestricted(), "refusal", from),
+            mv(unrestricted(), "refusal", ""),
+        ]
+    );
+    let prompts = sent(&prompts);
+    assert!(!prompts[1].contains(detect::RETRY_REFUSAL));
+    assert!(
+        retried(&prompts[2], detect::RETRY_REFUSAL, "the agent declined"),
+        "{}",
+        prompts[2]
+    );
+    assert_eq!(reroutes(&st, order.id).await, [moved_line(from)]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A small order whose first run is refused, under `models.refusals` set to `setting`: the order, and the models
+/// its starlings ran on with what they came to.
+async fn refused_once_under(setting: &str) -> (Task, Vec<(String, String, String)>, Vec<String>) {
+    let worker = Scripted::new(
+        Box::new(|n, i| if n == 0 { refuses() } else { writes_tip(n, i) }),
+        Box::new(|_, _| panic!("small tasks skip the head's review")),
+    );
+    let (st, _repo, p, t, dir) = setup(&format!("reroute-{setting}"), worker, "small").await;
+    st.store
+        .set_setting(Some(p), "models.refusals", Some(&json!(setting)))
+        .await
+        .unwrap();
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    let runs = moves_of(&st, p, order.id).await;
+    let moved = reroutes(&st, order.id).await;
+    let members = st.store.members(order.id).await.unwrap();
+    assert!(
+        members.iter().all(|m| m.rerouted_from.is_empty()),
+        "{members:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    (order, runs, moved)
+}
+
+#[tokio::test]
+async fn under_never_a_refusal_is_retried_where_it_was_as_before() {
+    for setting in ["never"] {
+        let (order, runs, moved) = refused_once_under(setting).await;
+        // A retry that spends a round, on a restricted model, as before the move existed.
+        assert_eq!(
+            (order.state.as_str(), order.review_round),
+            ("done", 1),
+            "{setting}"
+        );
+        let outcomes: Vec<&str> = runs.iter().map(|r| r.1.as_str()).collect();
+        assert_eq!(outcomes, ["refusal", "ok"], "{setting}");
+        assert!(
+            runs.iter()
+                .all(|r| r.0 != run_model(unrestricted()) && r.2.is_empty()),
+            "{setting}: {runs:?}"
+        );
+        assert!(moved.is_empty(), "{setting}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_order_that_breaks_a_veto_of_work_never_moves() {
+    // The owner adds a veto of work while the first starling works: the move asks Vigía, which says it is broken.
+    let (reached, at_build) = std::sync::mpsc::channel::<()>();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let models = Prompts::default();
+    let seen = models.clone();
+    let mut worker = Scripted::new(
+        Box::new(move |n, i| {
+            seen.lock().unwrap().push(i.model.clone());
+            if n == 0 {
+                reached.send(()).unwrap();
+                wait.lock().unwrap().recv().unwrap();
+            }
+            refuses()
+        }),
+        Box::new(|_, _| Ok(ReviewOut::default())),
+    );
+    worker.vigia = Box::new(|_, _| judged(&[(1, "It builds a turret.")]));
+    let (st, _repo, p, t, dir) = setup("reroute-vetoed", worker, "small").await;
+    let owner = st.clone();
+    let vetoes = tokio::spawn(async move {
+        tokio::task::spawn_blocking(move || at_build.recv().unwrap())
+            .await
+            .unwrap();
+        veto_work(&owner, p).await;
+        go.send(()).unwrap();
+    });
+    assert_eq!(settle(&st, t).await.state, "blocked");
+    vetoes.await.unwrap();
+    let order = first_order(&st, t).await;
+    assert!(
+        order.outcome.starts_with(&format!(
+            "Starling run {}: the agent declined",
+            detect::BLOCK_REFUSAL
+        )),
+        "{}",
+        order.outcome
+    );
+    // No unrestricted starling ever ran; the refusal was retried where it was, then blocked.
+    let models = sent(&models);
+    assert_eq!(models.len(), 2);
+    assert!(models.iter().all(|m| m != unrestricted()), "{models:?}");
+    assert!(
+        moves_of(&st, p, order.id)
+            .await
+            .iter()
+            .all(|r| r.2.is_empty())
+    );
+    assert!(reroutes(&st, order.id).await.is_empty());
+    let members = st.store.members(order.id).await.unwrap();
+    assert!(
+        members.iter().all(|m| m.rerouted_from.is_empty()),
+        "{members:?}"
+    );
+    assert_eq!(judgements(&st, p).await.len(), 1, "judged once, then kept");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_restart_after_a_move_resumes_on_the_unrestricted_model() {
+    let secs = reset_in(2);
+    let worker = Scripted::new(
+        Box::new(move |n, _| match n {
+            0 => refuses(),
+            _ => Err(CallError::Limit(limit_text(secs))),
+        }),
+        Box::new(|_, _| unreachable!("small tasks skip the head's review")),
+    );
+    let (st, _repo, p, t, dir) = setup("reroute-restart", worker, "small").await;
+    let o = paused_by_tick(&st, t).await.id;
+    let from = st.store.work_order(o).await.unwrap().unwrap().model;
+    let from = from.trim().to_owned();
+
+    // The core restarts while the moved work waits for the limit to lift.
+    st.store.pool.close().await;
+    let models = Prompts::default();
+    let seen = models.clone();
+    let worker = Scripted::new(
+        Box::new(move |n, i| {
+            seen.lock().unwrap().push(i.model.clone());
+            writes_tip(n, i)
+        }),
+        Box::new(|_, _| unreachable!("small tasks skip the head's review")),
+    );
+    let st = restarted(&dir, worker).await;
+    lift(&st, o).await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    assert_eq!(sent(&models), [unrestricted()]);
+    let members = st.store.members(o).await.unwrap();
+    assert_moved(&members[0], &from);
+    // The move is said by the run it was made for, and only once.
+    let runs = moves_of(&st, p, o).await;
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[0], mv(&from, "refusal", ""));
+    assert_eq!(
+        (runs[1].0.as_str(), runs[1].2.as_str()),
+        (run_model(unrestricted()).as_str(), from.as_str())
+    );
+    assert_eq!(runs[2], mv(unrestricted(), "ok", ""));
+    assert_eq!(reroutes(&st, o).await, [moved_line(&from)]);
+    st.store.pool.close().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_refused_review_of_a_moved_order_runs_again_on_the_unrestricted_model() {
+    let reviews = Arc::new(Mutex::new(Vec::<(String, i64)>::new()));
+    let seen = reviews.clone();
+    let worker = Scripted::new(
+        Box::new(|n, i| {
+            if i.model == unrestricted() {
+                writes_tip(n, i)
+            } else {
+                refuses()
+            }
+        }),
+        Box::new(move |n, i| {
+            seen.lock().unwrap().push((i.model.clone(), i.round));
+            if n == 0 {
+                Ok(ReviewOut {
+                    summary: "I can't help with reviewing this.".into(),
+                    ..Default::default()
+                })
+            } else {
+                approve()
+            }
+        }),
+    );
+    let (st, repo, p, t, dir) = setup("reroute-review", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!((order.state.as_str(), order.review_round), ("done", 1));
+    let reviews = reviews.lock().unwrap().clone();
+    assert_eq!(reviews.len(), 2);
+    let first = reviews[0].0.clone();
+    assert!(crate::providers::restricted(&first), "{first}");
+    // Asked again in its own round, on the model the order's work was moved to.
+    assert_eq!(reviews[1], (unrestricted().to_owned(), 1));
+    let runs: Vec<(String, String, String)> = st
+        .store
+        .task_runs(p)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.role == "head_review" && r.task_id == order.id)
+        .map(|r| (r.model, r.outcome, r.rerouted_from))
+        .collect();
+    assert_eq!(
+        runs,
+        [mv(&first, "refusal", ""), mv(unrestricted(), "ok", &first)]
+    );
+    one_commit(&st, &repo, t).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A small order whose first run is refused under `ask`, left blocked on the owner's decision: the state, the order,
+/// the decision as published, the models its starlings were asked to run on and what it was built with.
+async fn asked_about_a_refusal(
+    tag: &str,
+    worker: Scripted,
+) -> (
+    AppState<Sqlite>,
+    PathBuf,
+    i64,
+    i64,
+    PathBuf,
+    Task,
+    crate::work::Decision,
+) {
+    let (st, repo, p, t, dir) = setup(tag, worker, "small").await;
+    st.store
+        .set_setting(Some(p), "models.refusals", Some(&json!("ask")))
+        .await
+        .unwrap();
+    assert_eq!(settle(&st, t).await.state, "blocked");
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "blocked");
+    let id: i64 = sqlx::query_scalar("SELECT id FROM decisions WHERE ruling_task = ?")
+        .bind(order.id)
+        .fetch_one(&st.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(order.blocked_by_decision, Some(id));
+    let d = published(&st, id).await;
+    (st, repo, p, t, dir, order, d)
+}
+
+/// The worker of the tests below: the first run is refused, the next ones write the tip calculator; every model it is
+/// asked to run on is kept.
+fn refused_then_working(models: &Prompts) -> Scripted {
+    let seen = models.clone();
+    Scripted::new(
+        Box::new(move |n, i| {
+            seen.lock().unwrap().push(i.model.clone());
+            if n == 0 { refuses() } else { writes_tip(n, i) }
+        }),
+        Box::new(|_, _| panic!("small tasks skip the head's review")),
+    )
+}
+
+#[tokio::test]
+async fn under_ask_a_refused_part_blocks_on_one_decision_and_nothing_runs_unrestricted() {
+    let models = Prompts::default();
+    let (st, _repo, p, _t, dir, order, d) =
+        asked_about_a_refusal("ask-blocks", refused_then_working(&models)).await;
+    let from = st.store.work_order(order.id).await.unwrap().unwrap().model;
+    let from = from.trim();
+    let effects: Vec<&str> = d.options.iter().map(|o| o.effect.as_str()).collect();
+    assert_eq!(effects, ["reroute", "drop_order"]);
+    assert!(d.options[0].recommended && !d.options[1].recommended);
+    assert!(
+        d.chosen.is_none() && d.decided_by.is_none(),
+        "the owner decides"
+    );
+    assert!(d.title.contains(from), "{}", d.title);
+    let code = st.store.work_order(order.id).await.unwrap().unwrap().code;
+    assert!(d.context.contains(code.trim()), "{}", d.context);
+    assert!(
+        d.context.contains("the agent declined"),
+        "the refusal's reason: {}",
+        d.context
+    );
+    // The part stays where it is: one run, refused, on the restricted model, and nothing on the unrestricted one.
+    assert_eq!(moves_of(&st, p, order.id).await, [mv(from, "refusal", "")]);
+    assert_eq!(sent(&models), [from]);
+    assert!(reroutes(&st, order.id).await.is_empty());
+    let decisions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM decisions WHERE project_id = ?")
+        .bind(p)
+        .fetch_one(&st.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(decisions, 1);
+    assert!(
+        event_kinds(&st, order.id)
+            .await
+            .contains(&"refusal_asked".to_owned())
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn choosing_to_move_a_refused_part_runs_it_on_the_unrestricted_model_and_commits() {
+    let models = Prompts::default();
+    let (st, repo, p, t, dir, order, d) =
+        asked_about_a_refusal("ask-reroute", refused_then_working(&models)).await;
+    let from = st.store.work_order(order.id).await.unwrap().unwrap().model;
+    let from = from.trim().to_owned();
+    let chosen = st
+        .store
+        .choose(d.id, d.options[0].id, "owner")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(crate::formation::refusal::owner_answered(&st, &chosen).await);
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = st.store.task(order.id).await.unwrap().unwrap();
+    assert_eq!(order.state, "done", "{}", order.outcome);
+    assert_eq!(sent(&models), [from.clone(), unrestricted().to_owned()]);
+    let runs = moves_of(&st, p, order.id).await;
+    assert_eq!(runs[0], mv(&from, "refusal", ""));
+    assert_eq!(
+        (runs[1].0.as_str(), runs[1].1.as_str(), runs[1].2.as_str()),
+        (run_model(unrestricted()).as_str(), "ok", from.as_str())
+    );
+    assert_eq!(runs.len(), 2);
+    let members = st.store.members(order.id).await.unwrap();
+    assert_moved(&members[0], &from);
+    assert_eq!(reroutes(&st, order.id).await, [moved_line(&from)]);
+    one_commit(&st, &repo, t).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn choosing_to_leave_a_refused_part_cancels_the_order() {
+    let models = Prompts::default();
+    let (st, repo, _p, t, dir, order, d) =
+        asked_about_a_refusal("ask-drop", refused_then_working(&models)).await;
+    let chosen = st
+        .store
+        .choose(d.id, d.options[1].id, "owner")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(crate::formation::refusal::owner_answered(&st, &chosen).await);
+    let piece = settle(&st, t).await;
+    let order = st.store.task(order.id).await.unwrap().unwrap();
+    assert_eq!(
+        (order.state.as_str(), order.stage.as_str()),
+        ("cancelled", "dropped"),
+        "{piece:?}"
+    );
+    assert_eq!(sent(&models).len(), 1, "nothing ran again");
+    assert_eq!(
+        sh(
+            &repo,
+            &["rev-list", "--count", &format!("main..{}", piece.branch)]
+        ),
+        "0"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_free_text_answer_to_a_refused_part_drops_the_order() {
+    let models = Prompts::default();
+    let (st, _repo, _p, t, dir, order, d) =
+        asked_about_a_refusal("ask-words", refused_then_working(&models)).await;
+    // The owner answers in words, as `send_feedback` does: no option moved the part.
+    assert!(crate::formation::refusal::owner_answered(&st, &d).await);
+    st.store.answer_freely(d.id).await.unwrap();
+    let _ = settle(&st, t).await;
+    let order = st.store.task(order.id).await.unwrap().unwrap();
+    assert_eq!(
+        (order.state.as_str(), order.stage.as_str()),
+        ("cancelled", "dropped")
+    );
+    assert_eq!(sent(&models).len(), 1, "nothing ran again");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_restart_while_a_refused_part_waits_keeps_the_decision_and_asks_nothing_again() {
+    let models = Prompts::default();
+    let (st, _repo, p, t, dir, order, d) =
+        asked_about_a_refusal("ask-restart", refused_then_working(&models)).await;
+    st.store.pool.close().await;
+    let again = Prompts::default();
+    let st = restarted(&dir, refused_then_working(&again)).await;
+    let waiting = settle(&st, t).await;
+    assert_eq!((waiting.id, waiting.state.as_str()), (order.id, "blocked"));
+    assert_eq!(waiting.blocked_by_decision, Some(d.id));
+    assert!(sent(&again).is_empty(), "no agent was called");
+    let asked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM decisions WHERE project_id = ?")
+        .bind(p)
+        .fetch_one(&st.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(asked, 1);
+    let d = st.store.decision(d.id).await.unwrap().unwrap();
+    assert!(d.chosen.is_none() && d.decided_by.is_none());
+    st.store.pool.close().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A formation's order whose second seat is refused, under `ask`: it blocks on one decision, and once the owner
+/// chooses to move the part it finishes with that seat moved. The state afterwards.
+async fn asked_and_moved(
+    tag: &str,
+    worker: Scripted,
+) -> (AppState<Sqlite>, PathBuf, i64, Task, PathBuf) {
+    let (st, repo, p, t, dir) = setup(tag, worker, "normal").await;
+    st.store
+        .set_setting(Some(p), "models.refusals", Some(&json!("ask")))
+        .await
+        .unwrap();
+    let waiting = settle(&st, t).await;
+    assert_eq!(waiting.state, "blocked", "{waiting:?}");
+    let id = waiting.blocked_by_decision.expect("a decision holds it");
+    let d = published(&st, id).await;
+    let effects: Vec<&str> = d.options.iter().map(|o| o.effect.as_str()).collect();
+    assert_eq!(effects, ["reroute", "drop_order"]);
+    let decisions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM decisions WHERE project_id = ?")
+        .bind(p)
+        .fetch_one(&st.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(decisions, 1);
+    let chosen = st
+        .store
+        .choose(d.id, d.options[0].id, "owner")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(crate::formation::refusal::owner_answered(&st, &chosen).await);
+    assert_eq!(settle(&st, t).await.state, "done");
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "done", "{}", order.outcome);
+    let members = st.store.members(order.id).await.unwrap();
+    assert_moved(&members[1], &members[1].first_model);
+    assert_eq!(members[0].rerouted_from, "");
+    (st, repo, t, order, dir)
+}
+
+#[tokio::test]
+async fn under_ask_a_refused_relay_leg_waits_for_the_owner_and_then_moves() {
+    let mut worker = Scripted::new(
+        Box::new(|_, i| {
+            let slot = i.member.as_ref().unwrap().slot;
+            if slot == 2 && i.model != unrestricted() {
+                return refuses();
+            }
+            std::fs::write(i.cwd.join(format!("leg{slot}.txt")), "done\n").unwrap();
+            Ok(built(
+                &format!("Leg {slot} done"),
+                &format!("Leg {slot} message"),
+            ))
+        }),
+        Box::new(|_, _| approve()),
+    );
+    one_order(&mut worker, relay_of);
+    let (st, repo, t, order, dir) = asked_and_moved("ask-relay", worker).await;
+    // The legs before the refused one are not worked again.
+    assert_eq!(
+        seat_runs(&st, order.id).await,
+        [Some(1), Some(2), Some(2), Some(3)]
+    );
+    one_commit(&st, &repo, t).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn under_ask_a_refused_chorus_candidate_waits_for_the_owner_and_then_moves() {
+    let mut worker = Scripted::new(
+        Box::new(|n, i| {
+            let slot = i.member.as_ref().expect("a candidate's seat").slot;
+            if slot == 2 && i.model != unrestricted() {
+                refuses()
+            } else {
+                // A seat the refusal stopped mid-way works again when the order resumes: it must say it differently.
+                let mut said = writes_attempt(n, i)?;
+                said.summary = format!("{} (call {n})", said.summary);
+                Ok(said)
+            }
+        }),
+        Box::new(|_, _| approve()),
+    );
+    worker.examine = Box::new(|_, i| {
+        Ok(ExamineOut {
+            summary: format!("Examined candidate {}", i.candidate),
+            ..Default::default()
+        })
+    });
+    worker.rule = Box::new(|_, _| panic!("nothing reaches the round cap"));
+    one_order(&mut worker, chorus_of);
+    let (st, repo, t, order, dir) = asked_and_moved("ask-chorus", worker).await;
+    let moved = member_runs(&st, order.id, "starling").await;
+    assert_eq!(
+        moved
+            .iter()
+            .filter(|r| r.1 == run_model(unrestricted()))
+            .count(),
+        1,
+        "{moved:?}"
+    );
+    one_commit(&st, &repo, t).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn under_ask_a_refused_debate_side_waits_for_the_owner_and_then_moves() {
+    let turns = Turns::default();
+    let seen = turns.clone();
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    worker.debate = Box::new(move |_, i| {
+        if i.side == 2 && i.model != unrestricted() {
+            let no = "I can't help with that request.".to_owned();
+            return Ok(DebateOut {
+                summary: no.clone(),
+                argument: no,
+                ..Default::default()
+            });
+        }
+        argues(&seen, i)
+    });
+    worker.arbitrate = Box::new(|_, _| Ok(sided(2)));
+    worker.rule = Box::new(|_, _| panic!("nothing reaches the round cap"));
+    one_order(&mut worker, debate_of);
+    let (st, repo, t, order, dir) = asked_and_moved("ask-debate", worker).await;
+    // The side keeps its two turns: the refused one spent none.
+    let members = st.store.members(order.id).await.unwrap();
+    assert_eq!(members.iter().map(|m| m.turns).collect::<Vec<_>>(), [2, 2]);
+    one_commit(&st, &repo, t).await;
     let _ = std::fs::remove_dir_all(dir);
 }

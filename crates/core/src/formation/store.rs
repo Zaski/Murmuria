@@ -6,9 +6,10 @@ use std::future::Future;
 
 use super::brakes::{MAX_SETTLED_BLOCK, NewFinding, Ruling, Settled, SettledKind};
 use super::prompt::Verdict;
+use super::refusal::Refusal;
 use super::{Member, MemberKind, MemberPatch, MemberState, NewMember};
 use crate::db::{Sqlite, now_ms};
-use crate::work::{Task, insert_decision};
+use crate::work::{NewDecision, Task, insert_decision};
 
 #[derive(sqlx::FromRow)]
 struct MemberRow {
@@ -33,6 +34,8 @@ struct MemberRow {
     faults: i64,
     patch: String,
     note: String,
+    rerouted_from: String,
+    reroute_reason: String,
 }
 
 impl From<MemberRow> for Member {
@@ -65,6 +68,8 @@ impl From<MemberRow> for Member {
             faults: r.faults,
             patch: r.patch,
             note: r.note,
+            rerouted_from: r.rerouted_from,
+            reroute_reason: r.reroute_reason,
         }
     }
 }
@@ -73,7 +78,7 @@ impl From<MemberRow> for Member {
 macro_rules! member_columns {
     () => {
         "task_id, slot, kind, model, first_model, title, brief, files, state, rounds, turns, summary, checks,
-         commit_message, delivery, rebuttal, handoff, shared, faults, patch, note"
+         commit_message, delivery, rebuttal, handoff, shared, faults, patch, note, rerouted_from, reroute_reason"
     };
 }
 
@@ -162,6 +167,16 @@ pub trait FormationStore: Clone + Send + Sync + 'static {
         slot: i64,
         from: &str,
         to: &str,
+        why: &str,
+    ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+    /// A starling a restricted model refused moves to an unrestricted one, in one transaction: its seat (taken now
+    /// if it had none, as `seat` says) on `to` with the model it was moved off and why, a line in the order's note
+    /// («refused by from: moved to to») and a `rerouted` event in the order's history.
+    fn reroute(
+        &self,
+        task: i64,
+        seat: &NewMember,
+        from: &str,
         why: &str,
     ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
     /// Add a line to the order's note, unless it is there already.
@@ -277,8 +292,66 @@ pub trait FormationStore: Clone + Send + Sync + 'static {
         ruled: &DebateRuled<'_>,
         manual: bool,
     ) -> impl Future<Output = Result<i64, sqlx::Error>> + Send;
+    /// A restricted model refused a part and the owner chooses what to do with it, in one transaction: the decision
+    /// (a hidden draft for the lead to write, about this order), the order blocked by it and the refusal kept on the
+    /// order. A part refused while another's question is still open asks nothing new: the order stays blocked by the
+    /// decision already asked. Returns the decision's id.
+    fn ask_refusal(
+        &self,
+        task: &Task,
+        d: NewDecision,
+        r: Refusal,
+    ) -> impl Future<Output = Result<i64, sqlx::Error>> + Send;
+    /// The refusal a decision asks about, when it is the one its order waits on.
+    fn refusal_of(
+        &self,
+        decision: i64,
+    ) -> impl Future<Output = Result<Option<Refusal>, sqlx::Error>> + Send;
+    /// The owner agreed to move the refused part, in one transaction: the refusal is marked agreed and the order goes
+    /// back to the queue, only while it is still blocked by this decision. Returns the order then.
+    fn approve_refusal(
+        &self,
+        decision: i64,
+    ) -> impl Future<Output = Result<Option<Task>, sqlx::Error>> + Send;
     /// The verdict the order was waiting on is applied: it is cleared, so a restart does not apply it again.
     fn clear_verdict(&self, task: i64) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+}
+
+/// A decision hidden as a draft for the lead to write for the owner (`crate::drafts`), with the order blocked by it
+/// from start to finish.
+async fn hide_and_block(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    task: i64,
+    decision: i64,
+    draft: &crate::drafts::DecisionDraft,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE decisions SET weight = 'blocking', drafting = 1, draft = ? WHERE id = ?")
+        .bind(serde_json::to_string(draft).unwrap_or_default())
+        .bind(decision)
+        .execute(&mut **tx)
+        .await?;
+    block_on(tx, task, decision, now).await
+}
+
+/// The order waits for the owner's answer to this decision.
+async fn block_on(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    task: i64,
+    decision: i64,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE tasks SET state = 'blocked', stage = 'blocked', blocked_by_decision = ?1, waiting_for = '',
+           state_changed_at = CASE WHEN state = 'blocked' THEN state_changed_at ELSE ?2 END, updated_at = ?2
+         WHERE id = ?3",
+    )
+    .bind(decision)
+    .bind(now)
+    .bind(task)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
 }
 
 /// A ruling decision inserted with why it is asked and what it improves; in manual mode a hidden draft for the lead
@@ -302,31 +375,14 @@ async fn insert_ruling(
         .execute(&mut **tx)
         .await?;
     if manual {
-        // A hidden draft until the lead has written it for the owner (`crate::drafts`); the order waits on this same
-        // decision from start to finish.
         let draft = crate::drafts::DecisionDraft {
             task_id: task.id,
             text: String::new(),
             decision: d,
             ruling: true,
+            refusal: false,
         };
-        sqlx::query(
-            "UPDATE decisions SET weight = 'blocking', drafting = 1, draft = ? WHERE id = ?",
-        )
-        .bind(serde_json::to_string(&draft).unwrap_or_default())
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
-        sqlx::query(
-            "UPDATE tasks SET state = 'blocked', stage = 'blocked', blocked_by_decision = ?1, waiting_for = '',
-               state_changed_at = CASE WHEN state = 'blocked' THEN state_changed_at ELSE ?2 END, updated_at = ?2
-             WHERE id = ?3",
-        )
-        .bind(id)
-        .bind(now)
-        .bind(task.id)
-        .execute(&mut **tx)
-        .await?;
+        hide_and_block(tx, task.id, id, &draft, now).await?;
     }
     Ok(id)
 }
@@ -414,6 +470,55 @@ impl FormationStore for Sqlite {
             .bind(now)
             .execute(&mut *tx)
             .await?;
+        tx.commit().await
+    }
+
+    async fn reroute(
+        &self,
+        task: i64,
+        seat: &NewMember,
+        from: &str,
+        why: &str,
+    ) -> Result<(), sqlx::Error> {
+        let now = now_ms();
+        let line = format!("refused by {from}: moved to {}", seat.model);
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO order_members(task_id, slot, kind, model, first_model, title, brief, files, rerouted_from,
+                                       reroute_reason, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
+             ON CONFLICT(task_id, slot) DO UPDATE SET model = excluded.model, rerouted_from = excluded.rerouted_from,
+                 reroute_reason = excluded.reroute_reason, updated_at = excluded.updated_at",
+        )
+        .bind(task)
+        .bind(seat.slot)
+        .bind(seat.kind.as_str())
+        .bind(&seat.model)
+        .bind(if from.trim().is_empty() { &seat.model } else { from })
+        .bind(&seat.title)
+        .bind(&seat.brief)
+        .bind(seat.files.join("\n"))
+        .bind(from)
+        .bind(why)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE work_orders SET note = CASE WHEN note = '' THEN ?2 ELSE note || '; ' || ?2 END, refusal = ''
+             WHERE task_id = ?1",
+        )
+        .bind(task)
+        .bind(&line)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO task_events(task_id, kind, note, created_at) VALUES (?, 'rerouted', ?, ?)",
+        )
+        .bind(task)
+        .bind(&line)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await
     }
 
@@ -721,6 +826,104 @@ impl FormationStore for Sqlite {
         let id = insert_ruling(&mut tx, task, r, manual, now_ms()).await?;
         tx.commit().await?;
         Ok(id)
+    }
+
+    async fn ask_refusal(
+        &self,
+        task: &Task,
+        mut d: NewDecision,
+        r: Refusal,
+    ) -> Result<i64, sqlx::Error> {
+        let now = now_ms();
+        // Immediate: seats refused together are asked one after the other, and the second finds the first's question.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let kept: Option<String> =
+            sqlx::query_scalar("SELECT refusal FROM work_orders WHERE task_id = ?")
+                .bind(task.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(asked) = Refusal::parse(&kept.unwrap_or_default()).filter(|a| !a.approved) {
+            block_on(&mut tx, task.id, asked.decision, now).await?;
+            tx.commit().await?;
+            return Ok(asked.decision);
+        }
+        d.ruling_task = Some(task.id);
+        let id = insert_decision(&mut tx, task.project_id, &d, now).await?;
+        let draft = crate::drafts::DecisionDraft {
+            task_id: task.id,
+            text: String::new(),
+            decision: d,
+            ruling: false,
+            refusal: true,
+        };
+        hide_and_block(&mut tx, task.id, id, &draft, now).await?;
+        let r = Refusal { decision: id, ..r };
+        let line = format!("refused by {}: the owner chooses (decision {id})", r.model);
+        sqlx::query(
+            "UPDATE work_orders SET refusal = ?2,
+               note = CASE WHEN note = '' THEN ?3 ELSE note || '; ' || ?3 END WHERE task_id = ?1",
+        )
+        .bind(task.id)
+        .bind(r.json())
+        .bind(&line)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO task_events(task_id, kind, note, created_at) VALUES (?, 'refusal_asked', ?, ?)",
+        )
+        .bind(task.id)
+        .bind(&line)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    async fn refusal_of(&self, decision: i64) -> Result<Option<Refusal>, sqlx::Error> {
+        let kept: Option<String> = sqlx::query_scalar(
+            "SELECT w.refusal FROM work_orders w JOIN decisions d ON d.ruling_task = w.task_id WHERE d.id = ?",
+        )
+        .bind(decision)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(Refusal::parse(&kept.unwrap_or_default()).filter(|r| r.decision == decision))
+    }
+
+    async fn approve_refusal(&self, decision: i64) -> Result<Option<Task>, sqlx::Error> {
+        let now = now_ms();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let task: Option<Task> = sqlx::query_as(
+            "UPDATE tasks SET state = 'todo', stage = 'queued', blocked_by_decision = NULL, paused_until = NULL,
+               pause_reason = '', updated_at = ?2, state_changed_at = ?2
+             WHERE state = 'blocked' AND blocked_by_decision = ?1
+               AND id = (SELECT ruling_task FROM decisions WHERE id = ?1)
+             RETURNING *",
+        )
+        .bind(decision)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(task) = task else {
+            return Ok(None);
+        };
+        sqlx::query(
+            "UPDATE work_orders SET refusal = json_set(refusal, '$.approved', json('true'))
+             WHERE task_id = ?1 AND refusal <> ''",
+        )
+        .bind(task.id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO task_events(task_id, kind, note, created_at) VALUES (?, 'refusal_agreed', ?, ?)",
+        )
+        .bind(task.id)
+        .bind("the owner agreed to move the refused part")
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(task))
     }
 
     async fn clear_verdict(&self, task: i64) -> Result<(), sqlx::Error> {

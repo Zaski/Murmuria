@@ -19,7 +19,9 @@ use std::path::PathBuf;
 
 use serde_json::json;
 
-pub use store::{AskTrail, Cascaded, HeadBoard, NewAsks, NewOrders, OrderStore, WorkOrderView};
+pub use store::{
+    AskTrail, AuditRun, Cascaded, HeadBoard, NewAsks, NewOrders, OrderStore, WorkOrderView,
+};
 
 use crate::api::{AppState, Store};
 use crate::claude::Reply;
@@ -107,6 +109,7 @@ async fn ask_head<S: Store>(
                     summary: &o.answer.summary,
                     gist: head_gist(&o.answer),
                     diff: None,
+                    untouched: false,
                     asked: !o.answer.needs_user.trim().is_empty(),
                 };
                 let found = judge(st, &launch, &o.reply, answer).await;
@@ -264,9 +267,18 @@ async fn head_stage<S: Store>(
     let starling_model = text("starling.model", "sonnet");
     let starling_effort = text("starling.effort", "auto");
     let models = fit::offered_for(eff);
+    let vetoes = crate::vigia::vetoes(&setting(eff, "vigia.vetoes"));
     let songs = fit::songs_of(&all);
     let specialties = fit::starling_specialties(&dept);
-    let language = st.store.piece_language(piece.id).await.ok().flatten();
+    let request = st
+        .store
+        .piece_request(piece.id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    // A request Rumbo refused to coordinate is directed by the unrestricted model that took it over: so are its orders.
+    let fallback = request.fallback_model;
     let board = st
         .store
         .head_board(piece.id, &dept.key)
@@ -301,7 +313,7 @@ async fn head_stage<S: Store>(
     let mut input = prompt::HeadInput {
         piece: piece.clone(),
         you_are: crate::departments::prompt_line(&dept),
-        owner_language: owner_language(language, eff),
+        owner_language: owner_language(request.language, eff),
         board,
         lessons: pipeline::active_lessons(st, p.id, &dept.key).await,
         rules: crate::work::owner_rules(&st.store, p.id).await,
@@ -324,17 +336,31 @@ async fn head_stage<S: Store>(
         may_choose: setting(eff, "tools.heads_may_choose")
             .as_bool()
             .unwrap_or(false),
+        veto: crate::vigia::work_vetoes(&vetoes)
+            .into_iter()
+            .map(|v| match v.note.trim() {
+                "" => v.value.clone(),
+                note => format!("{} (owner's note: {note})", v.value),
+            })
+            .collect(),
         findings,
         unusable: Vec::new(),
         retry: None,
         cwd,
-        model: text("head.model", "opus"),
-        effort: crate::settings::effort_flag(&setting(eff, "head.effort")),
+        effort: {
+            let effort = crate::settings::effort_flag(&setting(eff, "head.effort"));
+            match &fallback {
+                Some(m) => crate::providers::effort_for(m, &effort),
+                None => effort,
+            }
+        },
+        model: fallback.unwrap_or_else(|| text("head.model", "opus")),
     };
     let ctx = fit::FitContext {
         department: &dept,
         songs: &songs,
         models: &models,
+        vetoes: &vetoes,
         fallback_model: &starling_model,
         fallback_effort: &starling_effort,
         piece_size: &piece.size,

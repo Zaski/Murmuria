@@ -29,7 +29,8 @@ pub struct Job {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct DirectionBrief {
     pub version: i64,
-    /// The plan's state: kickoff, filed, done, dropped or fallback.
+    /// The plan's state: kickoff, filed, done, dropped or fallback (a request a veto stopped has no plan: its state
+    /// is `vetoed`).
     pub state: String,
     pub size: String,
     pub types: Vec<String>,
@@ -286,6 +287,23 @@ pub trait DirectionStore: Clone + Send + Sync + 'static {
         request_id: i64,
         last: i64,
     ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+    /// A request's English brief breaks a veto of work, or cannot be judged: its waiting jobs up to `last` are
+    /// closed with no new plan and, when it has no plan yet, it is marked `vetoed`, in one transaction. A request
+    /// with a plan keeps its plan's state: its tasks are not stopped.
+    fn veto_request(
+        &self,
+        request_id: i64,
+        last: i64,
+    ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+    /// Who coordinates the request in Rumbo's place (`rumbo`, or `trina`): the model that does and why, stored in one
+    /// transaction. False when the request has a fallback already, which stays as it is.
+    fn set_fallback(
+        &self,
+        request_id: i64,
+        kind: &str,
+        model: &str,
+        reason: &str,
+    ) -> impl Future<Output = Result<bool, sqlx::Error>> + Send;
     fn direction_input(
         &self,
         project: i64,
@@ -577,6 +595,47 @@ impl DirectionStore for Sqlite {
             .map(|_| ())
     }
 
+    async fn veto_request(&self, request_id: i64, last: i64) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "UPDATE requests SET vetoed = 1
+             WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM direction_plans p WHERE p.request_id = ?1)",
+        )
+        .bind(request_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE direction_jobs SET done_at = ? WHERE request_id = ? AND done_at IS NULL AND id <= ?")
+            .bind(now_ms())
+            .bind(request_id)
+            .bind(last)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await
+    }
+
+    async fn set_fallback(
+        &self,
+        request_id: i64,
+        kind: &str,
+        model: &str,
+        reason: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let set = sqlx::query(
+            "UPDATE requests SET fallback = ?, fallback_model = ?, fallback_reason = ? WHERE id = ? AND fallback = ''",
+        )
+        .bind(kind)
+        .bind(model)
+        .bind(reason)
+        .bind(request_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        tx.commit().await?;
+        Ok(set)
+    }
+
     async fn direction_input(
         &self,
         project: i64,
@@ -770,6 +829,11 @@ impl DirectionStore for Sqlite {
         .bind(now)
         .fetch_one(&mut *tx)
         .await?;
+        // A saved plan means the request passed the gate of vetoes.
+        sqlx::query("UPDATE requests SET vetoed = 0 WHERE id = ? AND vetoed = 1")
+            .bind(request_id)
+            .execute(&mut *tx)
+            .await?;
         for (i, m) in p.team.iter().enumerate() {
             sqlx::query(
                 "INSERT INTO direction_team(plan_id, department, position, state, from_template, why, owner_why, points,
@@ -1221,6 +1285,7 @@ impl DirectionStore for Sqlite {
                     CASE
                       WHEN EXISTS (SELECT 1 FROM direction_jobs j WHERE j.request_id = r.id AND j.done_at IS NULL)
                         THEN CASE WHEN p.id IS NULL THEN 'planning' ELSE 'replanning' END
+                      WHEN r.vetoed = 1 THEN 'vetoed'
                       ELSE coalesce(p.state, r.state)
                     END,
                     coalesce(p.summary, '')

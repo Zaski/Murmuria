@@ -1031,6 +1031,181 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// What migration 0030 adds, checked on a database that has the project 1 and the order 1 of `SEED_0030`.
+    async fn check_0030_schema(pool: &SqlitePool) {
+        // The fallback of a request is one of three values.
+        let request = |fallback: &'static str, number: i64| {
+            sqlx::query(
+                "INSERT INTO requests(project_id, number, title, owner_title, original, created_at, fallback)
+                 VALUES (1, ?, 't', 't', 'o', 0, ?)",
+            )
+            .bind(number)
+            .bind(fallback)
+            .execute(pool)
+        };
+        for (number, fallback) in [(10, ""), (11, "trina"), (12, "rumbo")] {
+            request(fallback, number).await.unwrap();
+        }
+        assert!(request("other", 13).await.is_err());
+        // Without a fallback the request has none.
+        sqlx::query(
+            "INSERT INTO requests(project_id, number, title, owner_title, original, created_at)
+             VALUES (1, 14, 't', 't', 'o', 0)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let none: (String, String, String) = sqlx::query_as(
+            "SELECT fallback, fallback_model, fallback_reason FROM requests WHERE number = 14",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(none, (String::new(), String::new(), String::new()));
+        // A veto check takes a known subject and verdict and a list for what it broke.
+        let check = |subject: &'static str, verdict: &'static str, broken: &'static str| {
+            sqlx::query(
+                "INSERT INTO veto_checks(project_id, task_id, subject, digest, verdict, broken, created_at)
+                 VALUES (1, 1, ?, 'abc', ?, ?, 0)",
+            )
+            .bind(subject)
+            .bind(verdict)
+            .bind(broken)
+            .execute(pool)
+        };
+        check("order", "vetoed", r#"["scraping"]"#).await.unwrap();
+        check("request", "clear", "[]").await.unwrap();
+        check("order", "unjudged", "[]").await.unwrap();
+        assert!(check("task", "clear", "[]").await.is_err());
+        assert!(check("order", "maybe", "[]").await.is_err());
+        assert!(check("order", "clear", "not json").await.is_err());
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM veto_checks")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 3);
+        // The checks go with their order.
+        sqlx::query("DELETE FROM tasks WHERE id = 1")
+            .execute(pool)
+            .await
+            .unwrap();
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM veto_checks")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+        // An option may reroute; an effect that is none of the known ones is still refused.
+        sqlx::query("INSERT INTO decisions(id, project_id, title, created_at, updated_at) VALUES (9, 1, 'd', 0, 0)")
+            .execute(pool)
+            .await
+            .unwrap();
+        let option = |effect: &'static str| {
+            sqlx::query(
+                "INSERT INTO decision_options(decision_id, label, effect) VALUES (9, 'o', ?)",
+            )
+            .bind(effect)
+            .execute(pool)
+        };
+        for effect in ["reroute", "planned", "drop_order", ""] {
+            option(effect).await.unwrap();
+        }
+        assert!(option("elsewhere").await.is_err());
+    }
+
+    /// The rows `migration_0030` finds already there.
+    const SEED_0030: &str =
+        "INSERT INTO projects(id, name, created_at, updated_at) VALUES (1, 'A', 0, 0);
+         INSERT INTO tasks(id, project_id, title, created_at, updated_at, state_changed_at)
+           VALUES (1, 1, 'order', 0, 0, 0);
+         INSERT INTO requests(id, project_id, number, title, owner_title, original, created_at)
+           VALUES (1, 1, 1, 't', 't', 'o', 0);";
+
+    /// Migration 0030 on a database at 0029: what was there keeps its values and gets the new columns empty, and the
+    /// options table keeps its rows and its index.
+    #[tokio::test]
+    async fn migration_0030_applies_on_a_database_at_0029_and_keeps_what_was_there() {
+        let dir = temp_dir("migrate-0030");
+        let options = SqliteConnectOptions::new()
+            .filename(dir.join("old.db"))
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        for m in MIGRATOR.iter().filter(|m| m.version < 30) {
+            sqlx::raw_sql(m.sql.as_ref()).execute(&pool).await.unwrap();
+        }
+        sqlx::raw_sql(SEED_0030).execute(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO order_members(task_id, slot, kind, model, first_model, created_at, updated_at)
+               VALUES (1, 1, 'solo', 'm', 'm', 0, 0);
+             INSERT INTO runs(project_id, role, provider, model, ok, started_at) VALUES (1, 'builder', 'claude', 'm', 1, 0);
+             INSERT INTO decisions(id, project_id, title, created_at, updated_at) VALUES (1, 1, 'd', 0, 0);
+             INSERT INTO decision_options(decision_id, label, pros, effect) VALUES
+               (1, 'keep', 'fast', 'keep_work'), (1, 'plan', '', 'planned');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let migration = MIGRATOR
+            .iter()
+            .find(|m| m.version == 30)
+            .expect("migration 0030");
+        sqlx::raw_sql(migration.sql.as_ref())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let member: (String, String) =
+            sqlx::query_as("SELECT rerouted_from, reroute_reason FROM order_members")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(member, (String::new(), String::new()));
+        let run: String = sqlx::query_scalar("SELECT rerouted_from FROM runs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(run, "");
+        let request: (String, String, String) = sqlx::query_as(
+            "SELECT fallback, fallback_model, fallback_reason FROM requests WHERE number = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(request, (String::new(), String::new(), String::new()));
+        let kept: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT label, pros, effect FROM decision_options WHERE decision_id = 1 ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            kept,
+            [
+                ("keep".into(), "fast".into(), "keep_work".into()),
+                ("plan".into(), String::new(), "planned".into())
+            ]
+        );
+        let index: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'decision_options_by_decision'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(index, 1);
+        check_0030_schema(&pool).await;
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Migration 0030 on a new database, where every migration runs in order.
+    #[tokio::test]
+    async fn migration_0030_is_part_of_a_new_database() {
+        let (db, dir) = store("fresh-0030").await;
+        sqlx::raw_sql(SEED_0030).execute(&db.pool).await.unwrap();
+        check_0030_schema(&db.pool).await;
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn projects_are_created_listed_and_names_are_unique() {
         let (db, dir) = store("projects").await;

@@ -60,6 +60,10 @@ pub struct WorkOrderView {
     /// accept or drop at the round cap, empty until then.
     pub verdict: String,
     pub verdict_note: String,
+    /// The part a restricted model refused while the owner chooses what to do with it, as JSON (see
+    /// `formation::refusal`); empty when none waits.
+    #[serde(skip)]
+    pub refusal: String,
 }
 
 /// A JSON list column; one the code cannot read is empty.
@@ -104,6 +108,7 @@ struct Row {
     kept_slot: Option<i64>,
     verdict: String,
     verdict_note: String,
+    refusal: String,
 }
 
 impl From<Row> for WorkOrderView {
@@ -147,6 +152,7 @@ impl From<Row> for WorkOrderView {
             kept_slot: r.kept_slot,
             verdict: r.verdict,
             verdict_note: r.verdict_note,
+            refusal: r.refusal,
         }
     }
 }
@@ -159,8 +165,74 @@ macro_rules! select_order {
        w.note, coalesce((SELECT d.head FROM departments d WHERE d.key = t.department
                           AND (d.project_id IS NULL OR d.project_id = t.project_id) LIMIT 1), '') AS head,
        w.bar, w.parts, w.models, w.positions, w.legs, w.phase, w.start_sha, w.ruling, w.dissent, w.kept_slot,
-       w.verdict, w.verdict_note
+       w.verdict, w.verdict_note, w.refusal
      FROM work_orders w JOIN tasks t ON t.id = w.task_id"
+    };
+}
+
+/// The request a piece was filed for and who planned it, as the audit shows it.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct AuditRequest {
+    pub number: i64,
+    /// Who planned it when its planner could not (`trina` or `rumbo`); empty when nobody stood in.
+    pub fallback: String,
+    pub fallback_model: String,
+    pub fallback_reason: String,
+}
+
+/// One order of the audited batch, without its seats and runs.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct AuditOrder {
+    pub task_id: i64,
+    pub title: String,
+    pub formation: String,
+    pub unrestricted: bool,
+    pub state: String,
+}
+
+/// The latest judgment of whether an order breaks a veto of work.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditVeto {
+    #[serde(skip)]
+    pub task_id: i64,
+    /// `clear`, `vetoed` or `unjudged`.
+    pub verdict: String,
+    /// The veto values it broke.
+    pub broken: Vec<String>,
+    pub reason: String,
+    pub model: String,
+}
+
+/// One run of an order, or of its piece's head.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct AuditRun {
+    #[serde(skip)]
+    pub task_id: i64,
+    pub role: String,
+    /// The seat the run worked in; None for the order's own calls.
+    pub member: Option<i64>,
+    pub model: String,
+    pub effort: String,
+    pub outcome: String,
+    pub rerouted_from: String,
+    pub escalated_from: String,
+    pub started_at: i64,
+}
+
+/// The orders an audit of this task covers (`?1`): the task itself when it is an order, else the orders of its latest
+/// batch. A literal, for `concat!`.
+macro_rules! audited_orders {
+    () => {
+        "SELECT w.task_id FROM work_orders w
+         WHERE w.task_id = ?1
+            OR (w.piece_id = ?1 AND w.batch = (SELECT max(batch) FROM work_orders WHERE piece_id = ?1))"
+    };
+}
+
+/// The columns of [`AuditRun`] (a literal, for `concat!`).
+macro_rules! audit_run_columns {
+    () => {
+        "r.task_id, r.role, r.member, r.model, r.effort, r.outcome, r.rerouted_from, r.escalated_from, r.started_at"
     };
 }
 
@@ -409,16 +481,59 @@ pub trait OrderStore: Clone + Send + Sync + 'static {
         piece_id: i64,
         state: &str,
     ) -> impl Future<Output = Result<Cascaded, sqlx::Error>> + Send;
+    /// The request the task was filed for, when it has one.
+    fn audit_request(
+        &self,
+        task_id: i64,
+    ) -> impl Future<Output = Result<Option<AuditRequest>, sqlx::Error>> + Send;
+    /// The orders an audit of the task covers, in order: the task itself when it is an order, else the orders of the
+    /// piece's latest batch.
+    fn audit_orders(
+        &self,
+        task_id: i64,
+    ) -> impl Future<Output = Result<Vec<AuditOrder>, sqlx::Error>> + Send;
+    /// The latest veto check of each order the audit covers.
+    fn audit_vetoes(
+        &self,
+        task_id: i64,
+    ) -> impl Future<Output = Result<Vec<AuditVeto>, sqlx::Error>> + Send;
+    /// Every run of the orders the audit covers, oldest first.
+    fn audit_runs(
+        &self,
+        task_id: i64,
+    ) -> impl Future<Output = Result<Vec<AuditRun>, sqlx::Error>> + Send;
+    /// The head's own runs on a piece (ordering, review) and Vigía's, oldest first; none for an order, whose runs
+    /// are its own.
+    fn audit_head_runs(
+        &self,
+        piece_id: i64,
+    ) -> impl Future<Output = Result<Vec<AuditRun>, sqlx::Error>> + Send;
     /// The latest head summary of each piece of a plan, by piece id.
     fn head_summaries(
         &self,
         plan_id: i64,
     ) -> impl Future<Output = Result<HashMap<i64, String>, sqlx::Error>> + Send;
+    /// What the head of a piece needs from the request it was filed for; `None` for a piece with no request.
+    fn piece_request(
+        &self,
+        piece_id: i64,
+    ) -> impl Future<Output = Result<Option<PieceRequest>, sqlx::Error>> + Send;
     /// The language of the request the piece was filed for, when it has one.
     fn piece_language(
         &self,
         piece_id: i64,
-    ) -> impl Future<Output = Result<Option<String>, sqlx::Error>> + Send;
+    ) -> impl Future<Output = Result<Option<String>, sqlx::Error>> + Send {
+        async move { Ok(self.piece_request(piece_id).await?.and_then(|r| r.language)) }
+    }
+}
+
+/// The request a piece was filed for, as its head reads it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PieceRequest {
+    /// Its language, when it has one.
+    pub language: Option<String>,
+    /// The model that coordinates it in Rumbo's place, when it has a fallback.
+    pub fallback_model: Option<String>,
 }
 
 impl OrderStore for Sqlite {
@@ -567,14 +682,19 @@ impl OrderStore for Sqlite {
         Ok(trail)
     }
 
-    async fn piece_language(&self, piece_id: i64) -> Result<Option<String>, sqlx::Error> {
-        sqlx::query_scalar(
-            "SELECT r.language FROM requests r JOIN tasks t ON t.request_id = r.id
-             WHERE t.id = ? AND trim(r.language) <> ''",
+    async fn piece_request(&self, piece_id: i64) -> Result<Option<PieceRequest>, sqlx::Error> {
+        let row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT r.language, r.fallback, r.fallback_model FROM requests r JOIN tasks t ON t.request_id = r.id
+             WHERE t.id = ?",
         )
         .bind(piece_id)
         .fetch_optional(&self.pool)
-        .await
+        .await?;
+        let filled = |s: &str| Some(s.trim().to_owned()).filter(|s| !s.is_empty());
+        Ok(row.map(|(language, fallback, model)| PieceRequest {
+            language: filled(&language),
+            fallback_model: filled(&fallback).and(filled(&model)),
+        }))
     }
 
     async fn save_orders(&self, new: NewOrders<'_>) -> Result<Option<Vec<i64>>, sqlx::Error> {
@@ -887,5 +1007,76 @@ impl OrderStore for Sqlite {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().collect())
+    }
+
+    async fn audit_request(&self, task_id: i64) -> Result<Option<AuditRequest>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT r.number, r.fallback, r.fallback_model, r.fallback_reason
+             FROM tasks t JOIN requests r ON r.id = t.request_id WHERE t.id = ?",
+        )
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    async fn audit_orders(&self, task_id: i64) -> Result<Vec<AuditOrder>, sqlx::Error> {
+        sqlx::query_as(concat!(
+            "SELECT t.id AS task_id, t.title, w.formation, w.unrestricted, t.state
+             FROM work_orders w JOIN tasks t ON t.id = w.task_id
+             WHERE w.task_id IN (",
+            audited_orders!(),
+            ") ORDER BY w.position"
+        ))
+        .bind(task_id)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    async fn audit_vetoes(&self, task_id: i64) -> Result<Vec<AuditVeto>, sqlx::Error> {
+        let rows: Vec<(i64, String, String, String, String)> = sqlx::query_as(concat!(
+            "SELECT v.task_id, v.verdict, v.broken, v.reason, v.model FROM veto_checks v
+             WHERE v.id IN (SELECT max(id) FROM veto_checks WHERE task_id IN (",
+            audited_orders!(),
+            ") GROUP BY task_id)"
+        ))
+        .bind(task_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(task_id, verdict, broken, reason, model)| AuditVeto {
+                task_id,
+                verdict,
+                broken: list(&broken),
+                reason,
+                model,
+            })
+            .collect())
+    }
+
+    async fn audit_runs(&self, task_id: i64) -> Result<Vec<AuditRun>, sqlx::Error> {
+        sqlx::query_as(concat!(
+            "SELECT ",
+            audit_run_columns!(),
+            " FROM runs r WHERE r.task_id IN (",
+            audited_orders!(),
+            ") ORDER BY r.started_at, r.id"
+        ))
+        .bind(task_id)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    async fn audit_head_runs(&self, piece_id: i64) -> Result<Vec<AuditRun>, sqlx::Error> {
+        sqlx::query_as(concat!(
+            "SELECT ",
+            audit_run_columns!(),
+            " FROM runs r WHERE r.task_id = ?1 AND r.role IN ('head', 'head_review', 'vigia')
+               AND NOT EXISTS (SELECT 1 FROM work_orders WHERE task_id = ?1)
+             ORDER BY r.started_at, r.id"
+        ))
+        .bind(piece_id)
+        .fetch_all(&self.pool)
+        .await
     }
 }

@@ -281,6 +281,11 @@ pub trait Worker: Send + Sync + 'static {
     fn arbitrate(&self, _input: ArbitrateInput) -> WorkFuture<'_, ArbitrateOut> {
         Box::pin(async { Err(CallError::NotInstalled) })
     }
+    /// Vigía judges a piece of work against the owner's vetoes of work ([`crate::vigia_judge`]): no tools, in an
+    /// empty folder, on the model the call names. A worker without one says the CLI is missing, which blocks.
+    fn vigia(&self, _input: crate::vigia_judge::JudgeCall) -> WorkFuture<'_, Reply> {
+        Box::pin(async { Err(CallError::NotInstalled) })
+    }
 }
 
 /// A worker for when there is none: every call says the CLI is missing.
@@ -644,6 +649,7 @@ impl ClaudeWorker {
         crate::runner::run_agent(
             &self.models,
             crate::runner::AgentCall {
+                scope: crate::runner::Scope::Task(task),
                 exe: self.exe.as_deref(),
                 cwd,
                 model,
@@ -693,6 +699,7 @@ impl ClaudeWorker {
         crate::runner::run_agent(
             &self.models,
             crate::runner::AgentCall {
+                scope: crate::runner::Scope::Project(project),
                 exe: self.exe.as_deref(),
                 cwd,
                 model,
@@ -853,6 +860,7 @@ impl Worker for ClaudeWorker {
             let env = crate::runner::run_agent(
                 &self.models,
                 crate::runner::AgentCall {
+                    scope: crate::runner::Scope::Project(i.project_id),
                     exe: self.exe.as_deref(),
                     cwd: &i.cwd,
                     model: &i.model,
@@ -905,6 +913,7 @@ impl Worker for ClaudeWorker {
             let env = crate::runner::run_agent(
                 &self.models,
                 crate::runner::AgentCall {
+                    scope: crate::runner::Scope::Project(i.task.project_id),
                     exe: self.exe.as_deref(),
                     cwd: &i.cwd,
                     model: &i.model,
@@ -1038,6 +1047,56 @@ impl Worker for ClaudeWorker {
                 )
                 .await?;
             Ok(crate::formation::prompt::parse_arbitrate(env))
+        })
+    }
+
+    fn vigia(&self, c: crate::vigia_judge::JudgeCall) -> WorkFuture<'_, Reply> {
+        Box::pin(async move {
+            // No tool at all: Vigía judges the text it is given and nothing else.
+            let mut deny: Vec<&str> = NEVER.to_vec();
+            deny.extend(INSTALLERS);
+            deny.extend([
+                "Edit",
+                "Write",
+                "MultiEdit",
+                "NotebookEdit",
+                "Bash",
+                "Read",
+                "Glob",
+                "Grep",
+            ]);
+            let args = vec![
+                "--tools".into(),
+                String::new(),
+                "--disallowedTools".into(),
+                deny.join(","),
+            ];
+            let _ = std::fs::create_dir_all(&c.cwd);
+            crate::runner::run_agent(
+                &self.models,
+                crate::runner::AgentCall {
+                    scope: crate::runner::Scope::Project(c.project),
+                    exe: self.exe.as_deref(),
+                    cwd: &c.cwd,
+                    model: &c.model,
+                    effort: &c.effort,
+                    schema: Some(crate::vigia_judge::schema()),
+                    args,
+                    message: crate::vigia_judge::message(&c.input),
+                    what: match c.task {
+                        Some(t) => format!("vigia for task {t}"),
+                        None => "vigia".into(),
+                    },
+                    timeout: self.review_timeout,
+                    trace: true,
+                    idle_timeout: Some(self.idle_timeout),
+                    track: c.task.map(|t| (&self.procs, t)),
+                    env: vec![],
+                    log: c.task.map(crate::runner::task_log),
+                    text_only: true,
+                },
+            )
+            .await
         })
     }
 
@@ -1255,12 +1314,14 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         role: &str,
         member: Option<i64>,
     ) -> impl Future<Output = Result<Option<(String, String)>, sqlx::Error>> + Send;
-    /// How many runs of the task, in any role, came to this outcome, counted per seat as [`Self::last_digest`].
+    /// How many runs of the task, in any role, came to this outcome, counted per seat as [`Self::last_digest`]; only
+    /// those on one model, a (provider, model) as a run records it, when `model` says which.
     fn count_outcome(
         &self,
         task: i64,
         outcome: &str,
         member: Option<i64>,
+        model: Option<(&str, &str)>,
     ) -> impl Future<Output = Result<i64, sqlx::Error>> + Send;
     /// Every finding of a task, whatever its state: (round, severity, text, state), oldest first.
     fn findings_history(
@@ -1331,6 +1392,8 @@ pub struct TaskRun {
     pub escalated_from: String,
     /// The seat of the order's formation it worked in (1 is the first); None for the order's own calls.
     pub member: Option<i64>,
+    /// The model the seat was moved off after a refusal; empty when it was not.
+    pub rerouted_from: String,
 }
 
 /// Something that happened to a task outside its agent runs, such as `resumed` (after a restart).
@@ -1430,6 +1493,7 @@ impl PipelineStore for Sqlite {
             text: String::new(),
             decision: d,
             ruling: false,
+            refusal: false,
         };
         sqlx::query(
             "UPDATE decisions SET weight = 'normal', drafting = 1, draft = ?, kept_task = ? WHERE id = ?",
@@ -1831,7 +1895,7 @@ impl PipelineStore for Sqlite {
     async fn task_runs(&self, project: i64) -> Result<Vec<TaskRun>, sqlx::Error> {
         sqlx::query_as(
             "SELECT task_id, role, provider, model, effort, ok, cost_usd, tokens_in, tokens_out, tokens_cache,
-               duration_ms, started_at, note, outcome, escalated_from, member FROM runs
+               duration_ms, started_at, note, outcome, escalated_from, member, rerouted_from FROM runs
              WHERE project_id = ? AND task_id IS NOT NULL ORDER BY id",
         )
         .bind(project)
@@ -1861,13 +1925,17 @@ impl PipelineStore for Sqlite {
         task: i64,
         outcome: &str,
         member: Option<i64>,
+        model: Option<(&str, &str)>,
     ) -> Result<i64, sqlx::Error> {
         sqlx::query_scalar(
-            "SELECT COUNT(*) FROM runs WHERE task_id = ? AND outcome = ? AND member IS ?",
+            "SELECT COUNT(*) FROM runs WHERE task_id = ?1 AND outcome = ?2 AND member IS ?3
+               AND (?4 IS NULL OR (provider = ?4 AND model = ?5))",
         )
         .bind(task)
         .bind(outcome)
         .bind(member)
+        .bind(model.map(|(provider, _)| provider))
+        .bind(model.map(|(_, model)| model))
         .fetch_one(&self.pool)
         .await
     }
@@ -1967,6 +2035,7 @@ impl PipelineStore for Sqlite {
             text: q.text.clone(),
             decision: d,
             ruling: false,
+            refusal: false,
         };
         sqlx::query(
             "UPDATE decisions SET weight = 'blocking', drafting = 1, draft = ? WHERE id = ?",
@@ -2713,7 +2782,8 @@ pub(crate) enum Stop {
     /// The order spent its rounds with serious findings still open: why, in English. Its head rules on it
     /// (`formation::ruling::at_cap`); it never leaves `work`.
     AtCap(String),
-    /// At the round cap the head ruled and the owner decides (manual mode): the decision that blocks the order.
+    /// The owner decides and the decision is stored and blocks the order: the head's ruling at the round cap (manual
+    /// mode), or what to do with a part a restricted model refused (`models.refusals` = `ask`).
     Ruled(i64),
     /// The order was dropped at the round cap: why, in English. The task ends cancelled.
     Dropped(String),
@@ -2848,6 +2918,8 @@ pub(crate) struct Launch {
     pub(crate) started: i64,
     /// The model the order's starling had before it went up a tier for this call; empty when it did not.
     pub(crate) escalated_from: String,
+    /// The restricted model that refused this work and that the call was moved off; empty when it was not.
+    pub(crate) rerouted_from: String,
     /// The seat of the order's formation the call works in; None for the order's own calls. A seat's retries spend
     /// its own rounds, and its runs are judged on their own.
     pub(crate) member: Option<i64>,
@@ -2872,6 +2944,7 @@ impl Launch {
             effort: crate::providers::effort_for(model, effort),
             started: now_ms(),
             escalated_from: String::new(),
+            rerouted_from: String::new(),
             member: None,
             key: task,
         }
@@ -2940,6 +3013,7 @@ pub(crate) async fn record<S: crate::api::Store>(
         digest: end.digest,
         escalated_from: l.escalated_from.clone(),
         member: l.member,
+        rerouted_from: l.rerouted_from.clone(),
     };
     st.record_run(run).await;
 }
@@ -2957,6 +3031,8 @@ pub(crate) struct Answer<'a> {
     pub(crate) gist: String,
     /// A starling's change in Git.
     pub(crate) diff: Option<&'a str>,
+    /// The run left the worktree as it found it ([`worktree_state`] the same before and after it).
+    pub(crate) untouched: bool,
     pub(crate) asked: bool,
 }
 
@@ -2992,6 +3068,7 @@ pub(crate) async fn judge<S: crate::api::Store>(
         result: &env.result,
         structured: !env.structured.is_null(),
         diff: a.diff,
+        untouched: a.untouched,
         asked: a.asked,
         tools: &env.tools,
         digest: &digest,
@@ -3037,9 +3114,18 @@ pub(crate) async fn reroute<S: crate::api::Store>(
     if f.outcome == detect::Outcome::Ok {
         return Ok(None);
     }
+    // A refusal on an unrestricted model counts only that model's: the restricted one it was moved off refused
+    // first, and that was no attempt of its own.
+    let on = (f.outcome == detect::Outcome::Refusal && !crate::providers::restricted(&l.model))
+        .then(|| crate::providers::run_identity(&l.model));
     let seen = st
         .store
-        .count_outcome(task, f.outcome.as_str(), l.member)
+        .count_outcome(
+            task,
+            f.outcome.as_str(),
+            l.member,
+            on.as_ref().map(|(p, m)| (p.as_str(), m.as_str())),
+        )
         .await
         .unwrap_or(1);
     let earlier = usize::try_from(seen - 1).unwrap_or(0);
@@ -3340,11 +3426,11 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
                 }
             }
         }
-        // The head ruled at the round cap and the owner decides: the decision is stored and blocks the order; the
-        // owner sees it once the lead has written it.
+        // The owner decides (a ruling at the round cap, or a refused part): the decision is stored and blocks the
+        // order; the owner sees it once the lead has written it.
         Err(Stop::Ruled(decision)) => {
             crate::steps::note(format!(
-                "task {id}: at the round cap, ruling {decision} waits for the owner"
+                "task {id}: decision {decision} waits for the owner"
             ));
             for kind in ["tasks", "projects"] {
                 st.emit(kind, p.id, json!({}));
@@ -3849,6 +3935,18 @@ async fn work<S: crate::api::Store>(
     let Some(piece) = st.store.task(piece_id).await.ok().flatten() else {
         return Err(Stop::Blocked("the piece of this work order is gone".into()));
     };
+    // The owner's vetoes of work hold for every model, before any starling of any formation: a broken veto, or a
+    // judgement no model could make, blocks the order.
+    let verdict = crate::vigia_judge::order_verdict(st, task.id)
+        .await
+        .unwrap_or_else(|reason| crate::vigia_judge::Verdict::Unjudged { reason });
+    if let Some(why) = verdict.outcome() {
+        if let Some(stop) = halt(st, p.id, task.id).await {
+            return Err(stop);
+        }
+        let _ = st.store.add_task_event(task.id, "vetoed", &why).await;
+        return Err(Stop::Blocked(why));
+    }
     // Every order of a piece works in the piece's worktree, on its branch, so each sees what the ones before did.
     let (cwd, branch) = if git {
         place(st, p, &folder, &links, &integ.base, &piece, &mut task).await?
@@ -3913,9 +4011,12 @@ async fn work<S: crate::api::Store>(
         limit,
         rules: base.rules.clone(),
         lessons: base.lessons.clone(),
+        moved: Default::default(),
     };
     // Every starling of the order has its seat from the start; a seat already taken keeps what it has.
     crate::formation::seat_all(st, &cx).await;
+    // A part the owner agreed to move after a refusal moves before anything runs.
+    crate::formation::refusal::apply_approved(st, &cx).await?;
     let worked = match Verdict::parse(&order.verdict) {
         // The owner's choice on the head's ruling of a debate (manual mode): the ruling is built, or the order dropped.
         Some(verdict) if order.phase == "arbitrating" => {
@@ -4010,6 +4111,23 @@ pub(crate) async fn judged_change(
         }
     }
     Some(diff)
+}
+
+/// Where the worktree and its linked repositories' copies stand, staged, as their trees: a run with the same state
+/// before and after it changed nothing, whatever the change since the order began holds. None when Git fails.
+pub(crate) async fn worktree_state(cwd: &Path, folder: &Path, links: &[String]) -> Option<String> {
+    git(cwd, &["add", "-A"]).await.ok()?;
+    let mut state = git(cwd, &["write-tree"]).await.ok()?;
+    for rel in shared_repos(folder, links) {
+        let copy = cwd.join(rel);
+        if !copy.join(".git").exists() {
+            continue;
+        }
+        git(&copy, &["add", "-A"]).await.ok()?;
+        state.push('\n');
+        state.push_str(&git(&copy, &["write-tree"]).await.ok()?);
+    }
+    Some(state)
 }
 
 /// The findings a review raised again on settled points, which were dropped, in the core's log and the order's
@@ -4193,8 +4311,49 @@ pub(crate) async fn commit_change<S: crate::api::Store>(
     Ok(())
 }
 
-/// A judged review call: on with its answer, or the note to ask again with in the same review round (a retry spends
-/// one of the order's rounds). `said` gives the answer's summary, what tells a repeat and the call's reply.
+/// Why a review is asked again in the same review round.
+enum Again {
+    /// A flagged run, with the note to ask again with; it spends one of the order's rounds.
+    Retry(detect::Retry),
+    /// A refused run of an order whose refused work moved to this unrestricted model: it runs there, at no cost.
+    Moved(String),
+}
+
+/// The model a review runs on, and the restricted one it was just moved off after a refusal, said once.
+struct ReviewSeat {
+    model: String,
+    off: String,
+}
+
+impl ReviewSeat {
+    fn new(model: &str) -> Self {
+        Self {
+            model: model.to_owned(),
+            off: String::new(),
+        }
+    }
+
+    /// The launch of the review's next run, which records the model it was moved off.
+    fn launch(&mut self, project: i64, task: i64, role: &'static str, effort: &str) -> Launch {
+        let mut launch = Launch::new(project, task, role, &self.model, effort);
+        launch.rerouted_from = std::mem::take(&mut self.off);
+        launch
+    }
+
+    /// Ask again, with the note it returns: none after a move to an unrestricted model.
+    fn again(&mut self, again: Again) -> Option<detect::Retry> {
+        match again {
+            Again::Retry(note) => Some(note),
+            Again::Moved(to) => {
+                self.off = std::mem::replace(&mut self.model, to);
+                None
+            }
+        }
+    }
+}
+
+/// A judged review call: on with its answer, or why to ask again in the same review round. `said` gives the
+/// answer's summary, what tells a repeat and the call's reply.
 async fn judged<S: crate::api::Store, T>(
     st: &crate::api::AppState<S>,
     cx: &OrderCtx,
@@ -4202,24 +4361,38 @@ async fn judged<S: crate::api::Store, T>(
     round: &mut i64,
     out: Result<T, CallError>,
     said: fn(&T) -> (&str, String, &Reply),
-) -> Result<Result<T, detect::Retry>, Stop> {
+) -> Result<Result<T, Again>, Stop> {
     let out = match out {
         Ok(out) => out,
-        Err(e) => return failure(st, launch, Some(round), cx.limit, e).await.map(Err),
+        Err(e) => {
+            return failure(st, launch, Some(round), cx.limit, e)
+                .await
+                .map(|note| Err(Again::Retry(note)));
+        }
     };
     let (summary, gist, reply) = said(&out);
     let answer = Answer {
         summary,
         gist,
         diff: None,
+        untouched: false,
         asked: false,
     };
     let found = judge(st, launch, reply, answer).await;
     if let Some(stop) = halt(st, cx.p.id, cx.task.id).await {
         return Err(stop);
     }
+    if let Some(to) = crate::formation::review_rerouted(st, cx, &launch.model, &found).await {
+        crate::steps::note(format!(
+            "task {}: {} refused by {}: runs again on {to}",
+            cx.task.id,
+            launch.role.replace('_', " "),
+            launch.model
+        ));
+        return Ok(Err(Again::Moved(to)));
+    }
     Ok(match reroute(st, launch, round, cx.limit, &found).await? {
-        Some(note) => Err(note),
+        Some(note) => Err(Again::Retry(note)),
         None => Ok(out),
     })
 }
@@ -4236,14 +4409,9 @@ async fn review_once<S: crate::api::Store>(
     round: &mut i64,
 ) -> Result<ReviewOut, Stop> {
     let mut retry = None;
+    let mut seat = ReviewSeat::new(&input.model);
     loop {
-        let launch = Launch::new(
-            cx.p.id,
-            cx.task.id,
-            "head_review",
-            &input.model,
-            &input.effort,
-        );
+        let launch = seat.launch(cx.p.id, cx.task.id, "head_review", &input.effort);
         let call = HeadReviewInput {
             model: launch.model.clone(),
             effort: launch.effort.clone(),
@@ -4253,7 +4421,7 @@ async fn review_once<S: crate::api::Store>(
         let out = st.pipeline.worker.head_review(call).await;
         match judged(st, cx, &launch, round, out, review_said).await? {
             Ok(review) => return Ok(review),
-            Err(note) => retry = Some(note),
+            Err(again) => retry = seat.again(again),
         }
     }
 }
@@ -4283,14 +4451,9 @@ async fn lens_once<S: crate::api::Store>(
     round: &mut i64,
 ) -> Result<(Lens, VistoOut), Stop> {
     let mut retry = None;
+    let mut seat = ReviewSeat::new(&input.model);
     loop {
-        let mut launch = Launch::new(
-            cx.p.id,
-            cx.task.id,
-            crate::visto::SOURCE,
-            &input.model,
-            &input.effort,
-        );
+        let mut launch = seat.launch(cx.p.id, cx.task.id, crate::visto::SOURCE, &input.effort);
         launch.key = claude::member_key(cx.task.id, input.lens.slot());
         let call = VistoInput {
             model: launch.model.clone(),
@@ -4302,7 +4465,7 @@ async fn lens_once<S: crate::api::Store>(
         let out = out.map(|o| (input.lens, o));
         match judged(st, cx, &launch, round, out, lens_said).await? {
             Ok(answer) => return Ok(answer),
-            Err(note) => retry = Some(note),
+            Err(again) => retry = seat.again(again),
         }
     }
 }
@@ -4561,6 +4724,12 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
         let resumed = st.store.resumed_since_build(task.id).await.unwrap_or(false);
         let mut launch = Launch::new(p.id, task.id, "starling", &seat.model, &effort);
         launch.escalated_from = seat.escalated_from();
+        launch.rerouted_from = seat.rerouted_from();
+        let before = if cx.git {
+            worktree_state(&cx.cwd, &cx.folder, &cx.links).await
+        } else {
+            None
+        };
         let built = st
             .pipeline
             .worker
@@ -4581,10 +4750,13 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
                 } else {
                     None
                 };
+                let untouched = before.is_some()
+                    && before == worktree_state(&cx.cwd, &cx.folder, &cx.links).await;
                 let answer = Answer {
                     summary: &b.summary,
                     gist: format!("{}\n{}", b.summary, b.needs_user),
                     diff: change.as_deref(),
+                    untouched,
                     asked: !b.needs_user.is_empty(),
                 };
                 let found = judge(st, &launch, &b.reply, answer).await;
@@ -4602,7 +4774,11 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
         if !finished && let Some(stop) = stop.take() {
             return Err(stop);
         }
-        // A flagged run goes again once with its reason, before any check or review, or blocks the task.
+        // Refused work moves to an unrestricted model at no cost of a round. Any other flagged run goes again once
+        // with its reason, before any check or review, or blocks the task.
+        if seat.reroute(st, cx, &found).await? {
+            continue;
+        }
         if let Some(note) = reroute(st, &launch, &mut round, limit, &found).await? {
             retry = Some(note);
             let why = format!("its run was flagged as {}", found.outcome.as_str());
@@ -4852,6 +5028,7 @@ async fn write_report<S: crate::api::Store>(
     let out = loop {
         let mut launch = Launch::new(p.id, task.id, "starling", &seat.model, &effort);
         launch.escalated_from = seat.escalated_from();
+        launch.rerouted_from = seat.rerouted_from();
         input.model = launch.model.clone();
         input.effort = launch.effort.clone();
         let out = st.pipeline.worker.report(input.clone()).await;
@@ -4861,6 +5038,7 @@ async fn write_report<S: crate::api::Store>(
                     summary: &o.summary,
                     gist: format!("{}\n{}\n{}", o.summary, o.delivery, o.needs_user),
                     diff: None,
+                    untouched: false,
                     asked: !o.needs_user.is_empty(),
                 };
                 let found = judge(st, &launch, &o.reply, answer).await;
@@ -4874,6 +5052,10 @@ async fn write_report<S: crate::api::Store>(
         };
         if let Some(stop) = halt(st, p.id, task.id).await {
             return Err(stop);
+        }
+        if seat.reroute(st, cx, &found).await? {
+            input.retry = None;
+            continue;
         }
         match reroute(st, &launch, round, limit, &found).await? {
             Some(note) => {

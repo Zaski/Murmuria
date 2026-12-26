@@ -266,6 +266,22 @@ pub fn models_of(provider: &str) -> impl Iterator<Item = &'static ModelInfo> + '
     MODELS.iter().filter(move |m| m.provider == provider)
 }
 
+/// The models that refuse nothing, most capable tier first and then in registry order; only those that run with
+/// tools when `tools` is true. The caller leaves out the ones the owner vetoed.
+pub fn unrestricted_models(tools: bool) -> Vec<&'static ModelInfo> {
+    unrestricted_in(MODELS, tools)
+}
+
+fn unrestricted_in(models: &[ModelInfo], tools: bool) -> Vec<&ModelInfo> {
+    let mut found: Vec<&ModelInfo> = models
+        .iter()
+        .filter(|m| !m.restricted && (m.tools || !tools))
+        .collect();
+    // A stable sort keeps the registry order within a tier.
+    found.sort_by_key(|m| std::cmp::Reverse(m.tier));
+    found
+}
+
 /// A model ref as its provider and model id: no colon is a Claude model; otherwise split at the first colon.
 /// None for an empty ref, or a Claude id with spaces.
 pub fn parse_ref(r: &str) -> Option<(&str, &str)> {
@@ -291,6 +307,11 @@ pub fn resolve(r: &str) -> Option<(&'static ProviderInfo, Option<&'static ModelI
         ProviderKind::ClaudeCli => Some((info, model)),
         _ => model.map(|x| (info, Some(x))),
     }
+}
+
+/// Whether a model may refuse work its maker's rules forbid. A ref the registry does not know counts as restricted.
+pub fn restricted(r: &str) -> bool {
+    resolve(r).is_none_or(|(_, m)| m.is_none_or(|m| m.restricted))
 }
 
 /// The provider and model id a run is recorded with: `claude` and `sonnet`, `ollama` and `qwen3.8:27b`. An unknown
@@ -429,6 +450,47 @@ mod tests {
             (a.location, a.restricted, a.tier, a.cost, a.tools),
             (Location::Local, false, 1, Cost::Free, true)
         );
+    }
+
+    #[test]
+    fn unrestricted_models_come_most_capable_tier_first_then_in_registry_order() {
+        let refs = |tools| -> Vec<&str> {
+            unrestricted_models(tools)
+                .iter()
+                .map(|m| m.model_ref)
+                .collect()
+        };
+        assert_eq!(
+            refs(true),
+            ["ollama:huihui_ai/qwen3.8-abliterated:27b"],
+            "the registry's unrestricted model with tools"
+        );
+        assert_eq!(refs(false), refs(true));
+        assert!(unrestricted_models(false).iter().all(|m| !m.restricted));
+
+        let model = |model_ref, tier, tools, restricted| ModelInfo {
+            model_ref,
+            tier,
+            tools,
+            restricted,
+            ..*MODELS.iter().find(|m| m.model_ref == "sonnet").unwrap()
+        };
+        let list = [
+            model("a", 1, true, false),
+            model("b", 3, false, false),
+            model("c", 3, true, false),
+            model("d", 5, true, true),
+            model("e", 3, true, false),
+            model("f", 2, true, false),
+        ];
+        let order = |tools| -> Vec<&str> {
+            unrestricted_in(&list, tools)
+                .iter()
+                .map(|m| m.model_ref)
+                .collect()
+        };
+        assert_eq!(order(false), ["b", "c", "e", "f", "a"]);
+        assert_eq!(order(true), ["c", "e", "f", "a"]);
     }
 
     #[test]

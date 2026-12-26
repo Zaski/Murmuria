@@ -68,11 +68,12 @@ fn checks(v: &Value) -> bool {
     })
 }
 
-/// The owner's vetoes: objects with a `kind` (path, package or text), a non-empty `value` and an optional `note`.
+/// The owner's vetoes: objects with a `kind` (path, package, text, work or model), a non-empty `value` and an
+/// optional `note`.
 fn vetoes(v: &Value) -> bool {
     v.as_array().is_some_and(|a| {
         a.iter().all(|e| {
-            one_of(&e["kind"], &["path", "package", "text"])
+            one_of(&e["kind"], &["path", "package", "text", "work", "model"])
                 && e["value"].as_str().is_some_and(|s| !s.trim().is_empty())
                 && e.get("note").is_none_or(Value::is_string)
         })
@@ -302,6 +303,13 @@ pub const KNOWN: &[Known] = &[
         },
     },
     Known {
+        // What happens to a part a restricted model refused. `reroute`: it goes to the best unrestricted model that
+        // accepts it. `ask`: the owner is asked for each refused part. `never`: a refusal is retried and then blocks.
+        key: "models.refusals",
+        default: || json!("reroute"),
+        valid: |v| one_of(v, &["reroute", "ask", "never"]),
+    },
+    Known {
         // The licences a new dependency may have before a task is integrated; any other, or none, stops it.
         key: "vigia.licences",
         default: || json!(PERMISSIVE_LICENCES),
@@ -309,10 +317,24 @@ pub const KNOWN: &[Known] = &[
     },
     Known {
         // What the owner never allows in a change: a path, a dependency or a text, each with an optional note.
-        // Vigía checks them before every commit reaches the base branch and before every push.
+        // Vigía checks them before every commit reaches the base branch and before every push. A work is kept from the
+        // heads and judged before it starts; a model is left out of what a head may pick, replaced when one picks it
+        // and refused by every agent call.
         key: "vigia.vetoes",
         default: || json!([]),
         valid: vetoes,
+    },
+    Known {
+        // Vigía's veto judge: reads a request or an order and says whether it asks for work the owner vetoed. It
+        // works from the text it is given, so any model will do.
+        key: "vigia.model",
+        default: || json!("sonnet"),
+        valid: |v| providers::valid_for(v, Needs::Text),
+    },
+    Known {
+        key: "vigia.effort",
+        default: || json!("medium"),
+        valid: effort,
     },
 ];
 
@@ -523,6 +545,45 @@ mod tests {
             get(&effective(&global, &[]), "vigia.vetoes").source,
             Source::Default
         );
+    }
+
+    #[test]
+    fn vetoes_also_take_work_and_models() {
+        let k = known("vigia.vetoes").unwrap();
+        assert!((k.valid)(&json!([
+            {"kind": "work", "value": "scraping a site that forbids it", "note": "terms"},
+            {"kind": "model", "value": "ollama:qwen3.8:27b"}
+        ])));
+        assert!(!(k.valid)(&json!([{"kind": "model", "value": " "}])));
+    }
+
+    #[test]
+    fn refusals_are_rerouted_asked_about_or_never_moved() {
+        let k = known("models.refusals").unwrap();
+        assert_eq!((k.default)(), json!("reroute"));
+        for ok in ["reroute", "ask", "never"] {
+            assert!((k.valid)(&json!(ok)), "{ok}");
+        }
+        for bad in ["always", "", "Reroute"] {
+            assert!(!(k.valid)(&json!(bad)), "{bad}");
+        }
+        assert!(!(k.valid)(&json!(true)));
+        let global = vec![("models.refusals".to_owned(), json!("ask"))];
+        let project = vec![("models.refusals".to_owned(), json!("never"))];
+        let all = effective(&global, &project);
+        let e = get(&all, "models.refusals");
+        assert_eq!((&e.value, e.source), (&json!("never"), Source::Project));
+        assert_eq!(e.inherited, json!("ask"));
+    }
+
+    #[test]
+    fn the_veto_judge_defaults_to_sonnet_at_medium_effort() {
+        let all = effective(&[], &[]);
+        assert_eq!(get(&all, "vigia.model").value, json!("sonnet"));
+        assert_eq!(get(&all, "vigia.effort").value, json!("medium"));
+        let model = known("vigia.model").unwrap();
+        assert!((model.valid)(&json!("openai:gpt-5")));
+        assert!(!(model.valid)(&json!("")));
     }
 
     #[test]

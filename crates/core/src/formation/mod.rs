@@ -18,12 +18,14 @@ pub(crate) mod git;
 pub(crate) mod member;
 pub(crate) mod parallel;
 pub mod prompt;
+pub(crate) mod refusal;
 pub(crate) mod relay;
 pub(crate) mod ruling;
 pub mod store;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 pub use store::FormationStore;
 
@@ -500,6 +502,10 @@ pub struct Member {
     pub faults: i64,
     pub patch: String,
     pub note: String,
+    /// The model the seat was moved off after a refusal; empty when it was not.
+    pub rerouted_from: String,
+    /// Why the seat was moved; empty when it was not.
+    pub reroute_reason: String,
 }
 
 /// A seat to take.
@@ -553,9 +559,22 @@ pub(crate) struct OrderCtx {
     pub manual: bool,
     pub rules: Vec<String>,
     pub lessons: Vec<String>,
+    /// The seats moved off a restricted model the owner agreed to leave, with the model each left: the first run of
+    /// each records it, once ([`refusal::apply_approved`]).
+    pub moved: Arc<Mutex<Vec<(i64, String)>>>,
 }
 
 impl OrderCtx {
+    /// The restricted model a seat was moved off with the owner's agreement, once: the run that follows records it.
+    pub fn take_moved(&self, slot: i64) -> Option<String> {
+        let mut moved = self
+            .moved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = moved.iter().position(|(s, _)| *s == slot)?;
+        Some(moved.remove(at).1)
+    }
+
     /// What the order is judged against: its bar, or its done_when for an order written before there was one.
     pub fn bar(&self) -> &str {
         if self.order.bar.trim().is_empty() {
@@ -571,7 +590,151 @@ fn top_note(location: &str, model: &str) -> String {
     format!("no more capable {location} model of the same kind on offer: stays on {model}")
 }
 
-/// One starling's seat: the model it runs on, moved up a tier after each failed round (brake 4).
+/// What the owner's `models.refusals` says to do with work a restricted model refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnRefusal {
+    /// It moves to an unrestricted model at once.
+    Reroute,
+    /// The owner chooses for each refused part ([`refusal`]).
+    Ask,
+    /// It stays where it is: retried, then blocked.
+    Never,
+}
+
+/// What the order's effective settings say to do with refused work; anything but `reroute` and `ask` is `never`.
+pub(crate) fn on_refusal(cx: &OrderCtx) -> OnRefusal {
+    match crate::pipeline::setting(&cx.eff, "models.refusals").as_str() {
+        Some("reroute") => OnRefusal::Reroute,
+        Some("ask") => OnRefusal::Ask,
+        _ => OnRefusal::Never,
+    }
+}
+
+/// The unrestricted model work goes to when it moves: the most capable one that works with tools and is not vetoed.
+/// It runs where that model runs, which is on this machine, even when the order was to run remotely. None when no
+/// such model is on offer; the core's log says so.
+pub(crate) fn unrestricted_target(cx: &OrderCtx, model: &str) -> Option<String> {
+    let task = cx.task.id;
+    let vetoes = crate::vigia::vetoes(&crate::pipeline::setting(&cx.eff, "vigia.vetoes"));
+    let to = crate::vigia::first_unrestricted(&vetoes).map(|m| m.model_ref);
+    if to.is_none() {
+        crate::steps::note(format!(
+            "task {task}: refused by {model}: not moved, no unrestricted model is on offer"
+        ));
+    }
+    to.map(str::to_owned)
+}
+
+/// The unrestricted model a run on `model` that `f` judged goes to instead, when it goes to one: the run was refused,
+/// its model is restricted, the owner's `models.refusals` says `reroute`, the order breaks no veto of work, and an
+/// unrestricted model that works with tools is not vetoed ([`unrestricted_target`]). Any doubt keeps the work where
+/// it is: it is retried and then blocks, as a refusal always was.
+pub(crate) async fn unrestricted_for<S: Store>(
+    st: &AppState<S>,
+    cx: &OrderCtx,
+    model: &str,
+    f: &crate::detect::Finding,
+) -> Option<String> {
+    if on_refusal(cx) != OnRefusal::Reroute || !may_move(st, cx, model, f).await {
+        return None;
+    }
+    unrestricted_target(cx, model)
+}
+
+/// Where a review of the order that `f` judged refused runs again: on the unrestricted model a seat of the order was
+/// moved to after a refusal (by the setting or with the owner's agreement), when one was and the review ran on a
+/// restricted model ([`may_move`] says when work may move). `never` keeps it where it is.
+pub(crate) async fn review_rerouted<S: Store>(
+    st: &AppState<S>,
+    cx: &OrderCtx,
+    model: &str,
+    f: &crate::detect::Finding,
+) -> Option<String> {
+    if f.outcome != crate::detect::Outcome::Refusal || on_refusal(cx) == OnRefusal::Never {
+        return None;
+    }
+    let to = st
+        .store
+        .members(cx.task.id)
+        .await
+        .ok()?
+        .into_iter()
+        .find(|m| !m.rerouted_from.trim().is_empty())
+        .map(|m| m.model)?;
+    may_move(st, cx, model, f).await.then_some(to)
+}
+
+/// Whether refused work on `model` may leave it, whatever the owner's setting says about how: the run was refused,
+/// its model is restricted and the order breaks no veto of work. The core's log says why not; a veto that cannot be
+/// judged keeps the work where it is.
+pub(crate) async fn may_move<S: Store>(
+    st: &AppState<S>,
+    cx: &OrderCtx,
+    model: &str,
+    f: &crate::detect::Finding,
+) -> bool {
+    if f.outcome != crate::detect::Outcome::Refusal || !crate::providers::restricted(model) {
+        return false;
+    }
+    let task = cx.task.id;
+    match crate::vigia_judge::order_clear(st, task).await {
+        Ok(clear) => {
+            if !clear {
+                crate::steps::note(format!(
+                    "task {task}: refused by {model}: not moved, the order breaks a veto of work"
+                ));
+            }
+            clear
+        }
+        Err(e) => {
+            crate::steps::note(format!(
+                "task {task}: refused by {model}: not moved, the order's vetoes cannot be judged: {e}"
+            ));
+            false
+        }
+    }
+}
+
+/// A seat of the order on another model: the seat as the order lays it out, or a solo one when it has none.
+fn seat_on(cx: &OrderCtx, slot: i64, model: &str) -> NewMember {
+    let seat = seats(&cx.order)
+        .into_iter()
+        .find(|s| s.slot == slot)
+        .unwrap_or_else(|| NewMember {
+            slot,
+            kind: MemberKind::Solo,
+            ..Default::default()
+        });
+    NewMember {
+        model: model.to_owned(),
+        ..seat
+    }
+}
+
+/// A seat moves off the restricted model `from` that refused it to the unrestricted `to`: the seat, the order's note
+/// and its history say so in one go, or nothing changes. A move that is not on record is not made: a restart would
+/// put the work back on the model that refused it.
+pub(crate) async fn move_seat<S: Store>(
+    st: &AppState<S>,
+    cx: &OrderCtx,
+    slot: i64,
+    from: &str,
+    to: &str,
+    why: &str,
+) -> Result<(), sqlx::Error> {
+    st.store
+        .reroute(cx.task.id, &seat_on(cx, slot, to), from, why)
+        .await?;
+    crate::steps::note(format!(
+        "task {}: seat {slot} refused by {from}: moved to {to}",
+        cx.task.id
+    ));
+    st.emit("tasks", cx.p.id, serde_json::json!({}));
+    Ok(())
+}
+
+/// One starling's seat: the model it runs on, moved up a tier after each failed round (brake 4), or to an
+/// unrestricted model when a restricted one refused its work.
 pub(crate) struct Seat {
     pub slot: i64,
     pub model: String,
@@ -579,6 +742,8 @@ pub(crate) struct Seat {
     from: Option<String>,
     /// Visto's lenses that asked for the fixes it is making: they alone look at them.
     pub look_again: Vec<crate::visto::Lens>,
+    /// The restricted model it was just moved off after a refusal: the next run records it, once.
+    off: Option<String>,
 }
 
 impl Seat {
@@ -594,10 +759,11 @@ impl Seat {
             model: model.trim().to_owned(),
             from: None,
             look_again: Vec::new(),
+            off: None,
         }
     }
 
-    /// The order's seat `slot` as stored ([`seat_all`] took it), so a restart keeps a move up.
+    /// The order's seat `slot` as stored ([`seat_all`] took it), so a restart keeps a move up or off a model.
     pub(crate) async fn of<S: Store>(st: &AppState<S>, cx: &OrderCtx, slot: i64) -> Self {
         let model = st
             .store
@@ -608,7 +774,13 @@ impl Seat {
             .find(|m| m.slot == slot)
             .map(|m| m.model)
             .unwrap_or_default();
-        Self::new(slot, &model, &cx.order.model)
+        Self::new(slot, &model, &cx.order.model).marked(cx)
+    }
+
+    /// The seat as the order left it after a move the owner agreed to: its next run records the model it left.
+    pub(crate) fn marked(mut self, cx: &OrderCtx) -> Self {
+        self.off = cx.take_moved(self.slot);
+        self
     }
 
     /// The model the next run was moved up from, if it was; said once.
@@ -616,11 +788,51 @@ impl Seat {
         self.from.take().unwrap_or_default()
     }
 
+    /// The restricted model the next run was moved off after a refusal, if it was; said once.
+    pub(crate) fn rerouted_from(&mut self) -> String {
+        self.off.take().unwrap_or_default()
+    }
+
+    /// After a refusal the seat's work moves to an unrestricted model, when [`unrestricted_for`] finds one: the
+    /// seat, the order's note and its history say so in one go, and the next run records the model it left. The move
+    /// spends no round. False when the work stays where it is. Under `ask` the order stops instead, blocked by the
+    /// owner's decision on this part ([`refusal::ask`]).
+    pub(crate) async fn reroute<S: Store>(
+        &mut self,
+        st: &AppState<S>,
+        cx: &OrderCtx,
+        f: &crate::detect::Finding,
+    ) -> Result<bool, Stop> {
+        let to = match on_refusal(cx) {
+            OnRefusal::Never => return Ok(false),
+            OnRefusal::Ask => return refusal::ask(st, cx, self, f).await.map(|()| false),
+            OnRefusal::Reroute => match unrestricted_for(st, cx, &self.model, f).await {
+                Some(to) => to,
+                None => return Ok(false),
+            },
+        };
+        if let Err(e) = move_seat(st, cx, self.slot, &self.model, &to, &f.reason).await {
+            crate::steps::note(format!(
+                "task {}: refused by {}: not moved, the move cannot be stored: {e}",
+                cx.task.id, self.model
+            ));
+            return Ok(false);
+        }
+        self.off = Some(std::mem::replace(&mut self.model, to));
+        Ok(true)
+    }
+
     /// After a failed round the next attempt runs on the next tier up among the models on offer, of the same kind
     /// and where the order runs; at the top it stays, and the order's note says so once.
     pub(crate) async fn escalate<S: Store>(&mut self, st: &AppState<S>, cx: &OrderCtx, why: &str) {
         let task = cx.task.id;
-        match brakes::next_tier(&cx.offered, &self.model, &cx.order.location) {
+        // A seat moved to an unrestricted model after a refusal runs where that model runs, not where the order said.
+        let location = if crate::providers::restricted(&self.model) {
+            cx.order.location.trim()
+        } else {
+            crate::orders::fit::location_of(&cx.offered, &self.model).unwrap_or_default()
+        };
+        match brakes::next_tier(&cx.offered, &self.model, location) {
             Some(next) => {
                 let to = next.model_ref.clone();
                 if let Err(e) = st
@@ -638,10 +850,10 @@ impl Seat {
                 st.emit("tasks", cx.p.id, serde_json::json!({}));
             }
             None => {
-                let location = if cx.order.location.trim().is_empty() {
+                let location = if location.is_empty() {
                     "remote"
                 } else {
-                    cx.order.location.trim()
+                    location
                 };
                 let line = top_note(location, &self.model);
                 if let Err(e) = st.store.note_order(task, &line).await {

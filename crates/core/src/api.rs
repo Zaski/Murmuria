@@ -30,8 +30,8 @@ use crate::usage::UsageTotals;
 use crate::work::{
     BACKLOG_EFFECTS, BACKLOG_KINDS, BACKLOG_STATES, BacklogComment, BacklogDecisionError,
     BacklogEntry, BacklogPatch, ContextLabels, Decision, DecisionOption, DecisionStore, DocStore,
-    LeadTurn, Message, NewBacklog, NewComment, NewDecision, NewOption, ProjectSummary, Reopened,
-    Run, StateChange, TASK_STATES, Task, WorkStore,
+    LeadFallback, LeadTurn, Message, NewBacklog, NewComment, NewDecision, NewOption,
+    ProjectSummary, Reopened, Run, StateChange, TASK_STATES, Task, WorkStore,
 };
 
 /// Everything a request handler can reach.
@@ -49,6 +49,7 @@ pub trait Store:
     + crate::orders::OrderStore
     + crate::board::BoardStore
     + crate::formation::FormationStore
+    + crate::vigia_judge::VetoStore
 {
 }
 impl<
@@ -64,7 +65,8 @@ impl<
         + DraftStore
         + crate::orders::OrderStore
         + crate::board::BoardStore
-        + crate::formation::FormationStore,
+        + crate::formation::FormationStore
+        + crate::vigia_judge::VetoStore,
 > Store for T
 {
 }
@@ -234,6 +236,7 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
         )
         .route("/api/tasks/{id}/run", post(run_task_now::<S>))
         .route("/api/tasks/{id}/findings", get(task_findings::<S>))
+        .route("/api/tasks/{id}/audit", get(task_audit::<S>))
         .route("/api/panic", post(panic::<S>))
         .route(
             "/api/projects/{id}/backlog",
@@ -1233,9 +1236,13 @@ async fn lead_turn<S: Store>(
     let (provider, launched_model) = crate::providers::run_identity(&model);
     let launched_effort = effort;
     let started = now_ms();
+    // A restricted model that refuses the turn may be replaced by an unrestricted one for that turn alone.
+    let retry = (pipeline::setting(&all, "models.refusals").as_str() != Some("never")
+        && crate::providers::restricted(&model))
+    .then(|| input.clone());
     match st.lead.answer(input).await {
         Ok(out) => {
-            let run = Run {
+            let mut run = Run {
                 project_id: project,
                 role: "lead".into(),
                 provider,
@@ -1250,6 +1257,22 @@ async fn lead_turn<S: Store>(
                 ok: true,
                 started_at: started,
                 ..Run::default()
+            };
+            // Trina declined to pass the request on: an unrestricted model takes the turn.
+            let moved = match retry {
+                Some(retry) => {
+                    let vetoes = crate::vigia::vetoes(&pipeline::setting(&all, "vigia.vetoes"));
+                    lead_fallback(st, project, &retry, &out, &vetoes, &model).await
+                }
+                None => None,
+            };
+            let (out, fallback) = match moved {
+                Some((out, fallback)) => {
+                    run.outcome = crate::detect::Outcome::Refusal.as_str().into();
+                    run.note = fallback.reason.chars().take(300).collect();
+                    (out, Some(fallback))
+                }
+                None => (out, None),
             };
             let reply = if out.reply.trim().is_empty() {
                 "…".to_owned()
@@ -1275,7 +1298,9 @@ async fn lead_turn<S: Store>(
                 owner_words,
                 backlog: out.backlog,
                 decisions: out.decisions,
+                // The fallback runs outside Trina's session, so it has none to store: hers goes on as it was.
                 session_id: out.session_id,
+                fallback,
             };
             let Ok((_, handed)) = st.store.record_lead_turn(turn).await else {
                 let _ = st
@@ -1359,6 +1384,74 @@ async fn lead_turn<S: Store>(
             Err(wait)
         }
     }
+}
+
+/// Trina's turn came back as a refusal to pass the request on: the same turn runs once more, one-shot, on the first
+/// unrestricted model the owner's vetoes leave. Its run is recorded with the model it left. None when the answer is
+/// no refusal, when no model is on offer, or when the second try fails or refuses too: Trina's own reply then stands.
+async fn lead_fallback<S: Store>(
+    st: &AppState<S>,
+    project: i64,
+    retry: &LeadInput,
+    said: &crate::lead::LeadOutput,
+    vetoes: &[crate::vigia::Veto],
+    from: &str,
+) -> Option<(crate::lead::LeadOutput, LeadFallback)> {
+    let reason = said.refusal()?;
+    let to = crate::vigia::first_unrestricted(vetoes)?;
+    let input = retry.one_shot_on(to.model_ref);
+    let (provider, used) = crate::providers::run_identity(to.model_ref);
+    let (effort, started) = (input.effort.clone(), now_ms());
+    let result = st.lead.answer(input).await;
+    let mut run = Run {
+        project_id: project,
+        role: "lead".into(),
+        provider,
+        model: used,
+        effort,
+        started_at: started,
+        note: "fallback".into(),
+        rerouted_from: from.to_owned(),
+        ..Run::default()
+    };
+    let out = match result {
+        Ok(out) => {
+            run.tokens_in = out.tokens_in;
+            run.tokens_out = out.tokens_out;
+            run.tokens_cache = out.tokens_cache;
+            run.cost_usd = out.cost_usd;
+            run.duration_ms = out.duration_ms;
+            run.ok = true;
+            Some(out)
+        }
+        Err(e) => {
+            run.duration_ms = (now_ms() - started).max(0);
+            run.note = format!("fallback: {}", e.text())
+                .chars()
+                .take(300)
+                .collect();
+            None
+        }
+    };
+    // A second refusal is no answer either.
+    let out = out.filter(|o| {
+        let again = o.refusal();
+        if again.is_some() {
+            run.outcome = crate::detect::Outcome::Refusal.as_str().into();
+            run.note = "fallback: refused".into();
+        }
+        again.is_none()
+    });
+    st.record_run(run).await;
+    let mut out = out?;
+    // It ran outside Trina's session: it leaves hers as it was.
+    out.session_id = None;
+    let fallback = LeadFallback {
+        model: to.model_ref.to_owned(),
+        label: to.label.to_owned(),
+        reason,
+    };
+    Some((out, fallback))
 }
 
 // ---- Tasks ----------------------------------------------------------------------------------------------------
@@ -1803,6 +1896,83 @@ async fn task_findings<S: Store>(
     )))
 }
 
+/// What a seat of an order did, for the audit: the part it worked on, the model it started on and the one it ended
+/// on, and how it got there (a reroute off a restricted model, or an escalation).
+fn audited_seat(m: &crate::formation::Member) -> Value {
+    use crate::formation::MemberKind;
+    let part = match m.kind {
+        MemberKind::Part => m.title.as_str(),
+        MemberKind::Leg | MemberKind::Position => m.brief.as_str(),
+        MemberKind::Solo | MemberKind::Candidate => "",
+    };
+    json!({
+        "slot": m.slot,
+        "kind": m.kind.as_str(),
+        "part": part,
+        "model": m.model,
+        "first_model": m.first_model,
+        "restricted": crate::providers::restricted(&m.model),
+        "rerouted_from": m.rerouted_from,
+        "reroute_reason": m.reroute_reason,
+        "escalated": m.model != m.first_model && m.rerouted_from.is_empty(),
+        "state": m.state.as_str(),
+    })
+}
+
+/// Which model did which part: for a piece, the orders of its latest batch; for an order, that order. Each with its
+/// veto verdict, its seats and every run, plus the request's fallback and the piece's own head and Vigía runs.
+async fn task_audit<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, Failure> {
+    st.store
+        .task(id)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    let request = st.store.audit_request(id).await.map_err(database)?;
+    let orders = st.store.audit_orders(id).await.map_err(database)?;
+    let mut vetoes: HashMap<i64, _> = st
+        .store
+        .audit_vetoes(id)
+        .await
+        .map_err(database)?
+        .into_iter()
+        .map(|v| (v.task_id, v))
+        .collect();
+    let mut runs: HashMap<i64, Vec<crate::orders::AuditRun>> = HashMap::new();
+    for run in st.store.audit_runs(id).await.map_err(database)? {
+        runs.entry(run.task_id).or_default().push(run);
+    }
+    let head_runs = st.store.audit_head_runs(id).await.map_err(database)?;
+    let mut out = Vec::with_capacity(orders.len());
+    for o in orders {
+        let seats: Vec<Value> = st
+            .store
+            .members(o.task_id)
+            .await
+            .map_err(database)?
+            .iter()
+            .map(audited_seat)
+            .collect();
+        out.push(json!({
+            "task_id": o.task_id,
+            "title": o.title,
+            "formation": o.formation,
+            "unrestricted": o.unrestricted,
+            "state": o.state,
+            "veto": vetoes.remove(&o.task_id),
+            "seats": seats,
+            "runs": runs.remove(&o.task_id).unwrap_or_default(),
+        }));
+    }
+    Ok(Json(json!({
+        "request": request,
+        "orders": out,
+        "head_runs": head_runs,
+    })))
+}
+
 /// The panic button: every project stops taking work and every running agent is stopped now.
 async fn panic<S: Store>(State(st): State<AppState<S>>) -> Result<Json<Value>, Failure> {
     let killed = pipeline::panic(&st).await;
@@ -2172,18 +2342,22 @@ async fn choose<S: Store>(
         .await
         .map_err(database)?
         .ok_or_else(not_found)?;
-    // A ruling's order takes the verdict before anything could release it with the answer as words.
-    let ruled = crate::formation::ruling::owner_chose(&st, &d).await;
-    let released = st
-        .store
-        .release_blocked(d.id, &decided_text(&d))
-        .await
-        .map_err(database)?;
+    // A refused part or a ruling's order takes the answer before anything could release it with the answer as words.
+    let refused = crate::formation::refusal::owner_answered(&st, &d).await;
+    let ruled = refused || crate::formation::ruling::owner_chose(&st, &d).await;
+    let released = if refused {
+        Vec::new()
+    } else {
+        st.store
+            .release_blocked(d.id, &decided_text(&d))
+            .await
+            .map_err(database)?
+    };
     if d.kind == crate::work::PARITY {
         // Gathered for the recovery plan: nobody is called for each answer.
     } else if ruled {
-        // A head's ruling on a work order at its round cap: the order applies the owner's verdict; Trina is not
-        // called.
+        // A head's ruling on a work order at its round cap, or a part a restricted model refused: the order applies
+        // the owner's answer; Trina is not called.
     } else if direction::owner_chose(&st, &d).await {
         // Project direction's own: it goes ahead, stops or plans again; Trina is not called.
     } else if crate::integrate::owner_chose(&st, &d).await {
@@ -2328,11 +2502,16 @@ async fn send_feedback<S: Store>(
     if !d.blocks.is_empty() {
         // A starling's question answered in words, with or without the options: the answer goes straight back to
         // the tasks it holds up, which ask again if they must. The decision is settled as answered.
-        let released = st
-            .store
-            .release_blocked(d.id, &decided_text(&d))
-            .await
-            .map_err(database)?;
+        // A part a restricted model refused is dropped by words, as no option moved it: the order takes it from here.
+        let refused = crate::formation::refusal::owner_answered(&st, &d).await;
+        let released = if refused {
+            Vec::new()
+        } else {
+            st.store
+                .release_blocked(d.id, &decided_text(&d))
+                .await
+                .map_err(database)?
+        };
         let _ = st.store.answer_freely(id).await;
         crate::steps::note(format!(
             "decision {id}: answered in words, released {} tasks",
@@ -2768,7 +2947,7 @@ async fn get_request<S: Store>(
     Ok(Json(r))
 }
 
-/// What Project direction made of R-n: its state (planning, replanning, kickoff, filed, done, dropped or fallback)
+/// What Project direction made of R-n: its state (planning, replanning, vetoed, kickoff, filed, done, dropped or fallback)
 /// and its latest plan, null while the first is being made.
 async fn get_plan<S: Store>(
     State(st): State<AppState<S>>,
@@ -2925,6 +3104,7 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    use crate::formation::MemberKind;
     use crate::formation::brakes::NewFinding;
     use crate::lead::{LeadFuture, LeadOutput};
     use crate::work::{NewBacklog, NewTask};
@@ -6314,6 +6494,467 @@ mod tests {
             ),
             (Some(2), Some(16.0))
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A project with one piece the head has just planned: the piece's id, its orders' ids and the project.
+    async fn planned_piece(
+        db: &crate::db::Sqlite,
+        app: &Router,
+        orders: &[crate::orders::fit::Order],
+    ) -> (i64, Vec<i64>) {
+        use crate::orders::{NewOrders, OrderStore};
+        let (_, p) = call(app, "POST", "/api/projects", Some(json!({"name": "Audit"}))).await;
+        let pid = p["id"].as_i64().unwrap();
+        db.file_tasks(
+            pid,
+            "",
+            &[NewTask {
+                title: "Piece".into(),
+                objective: "Do the piece".into(),
+                ..Default::default()
+            }],
+            false,
+        )
+        .await
+        .unwrap();
+        let piece = db.tasks(pid).await.unwrap().remove(0);
+        db.patch_task(
+            piece.id,
+            pipeline::TaskPatch {
+                state: Some("working".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let ids = db
+            .save_orders(NewOrders {
+                piece_id: piece.id,
+                department: "engineering",
+                summary: "Plan",
+                settled: &[],
+                plan_text: "Plan",
+                orders,
+            })
+            .await
+            .unwrap()
+            .expect("the piece is working");
+        (piece.id, ids)
+    }
+
+    fn audit_order(position: i64, title: &str, model: &str) -> crate::orders::fit::Order {
+        crate::orders::fit::Order {
+            position,
+            title: title.into(),
+            specialty: "implementation".into(),
+            starlings: 1,
+            formation: "solo".into(),
+            rounds: 3,
+            model: model.into(),
+            models: vec![model.into()],
+            effort: "auto".into(),
+            location: "remote".into(),
+            what: "Do it".into(),
+            done_when: "Done".into(),
+            bar: "Done".into(),
+            delivers: "change".into(),
+            size: "small".into(),
+            ..Default::default()
+        }
+    }
+
+    fn seat(slot: i64, kind: MemberKind, model: &str, title: &str) -> crate::formation::NewMember {
+        crate::formation::NewMember {
+            slot,
+            kind,
+            model: model.into(),
+            title: title.into(),
+            brief: String::new(),
+            files: Vec::new(),
+        }
+    }
+
+    async fn audit_run(db: &crate::db::Sqlite, task: i64, role: &str, model: &str) -> Run {
+        let project_id: i64 = sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = ?")
+            .bind(task)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        Run {
+            project_id,
+            task_id: Some(task),
+            role: role.into(),
+            model: model.into(),
+            effort: "high".into(),
+            ok: true,
+            started_at: now_ms(),
+            ..Run::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_audit_shows_both_models_of_a_rerouted_seat_and_the_run_it_moved() {
+        use crate::formation::FormationStore;
+        let unrestricted = crate::providers::unrestricted_models(true)[0].model_ref;
+        let (db, dir) = store("api-audit-reroute").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let (piece, ids) = planned_piece(&db, &app, &[audit_order(1, "Build it", "sonnet")]).await;
+        let order = ids[0];
+        db.seat_members(order, &[seat(1, MemberKind::Solo, "sonnet", "")])
+            .await
+            .unwrap();
+        db.reroute(
+            order,
+            &seat(1, MemberKind::Solo, unrestricted, ""),
+            "sonnet",
+            "declined",
+        )
+        .await
+        .unwrap();
+        db.add_run(Run {
+            rerouted_from: "sonnet".into(),
+            member: Some(1),
+            ..audit_run(&db, order, "starling", unrestricted).await
+        })
+        .await
+        .unwrap();
+        db.add_run(Run {
+            escalated_from: "sonnet".into(),
+            ..audit_run(&db, order, "visto", "opus").await
+        })
+        .await
+        .unwrap();
+        db.add_run(audit_run(&db, piece, "head", "opus").await)
+            .await
+            .unwrap();
+        db.add_run(audit_run(&db, piece, pipeline::VIGIA, "haiku").await)
+            .await
+            .unwrap();
+        db.add_run(audit_run(&db, piece, "starling", "sonnet").await)
+            .await
+            .unwrap();
+
+        let (status, body) = call(&app, "GET", &format!("/api/tasks/{piece}/audit"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let orders = body["orders"].as_array().unwrap();
+        assert_eq!(orders.len(), 1);
+        let o = &orders[0];
+        assert_eq!(o["task_id"], order);
+        assert_eq!(o["title"], "Build it");
+        assert_eq!(o["formation"], "solo");
+        let seats = o["seats"].as_array().unwrap();
+        assert_eq!(seats.len(), 1);
+        assert_eq!(seats[0]["model"], unrestricted);
+        assert_eq!(seats[0]["first_model"], "sonnet");
+        assert_eq!(seats[0]["restricted"], false);
+        assert_eq!(seats[0]["rerouted_from"], "sonnet");
+        assert_eq!(seats[0]["reroute_reason"], "declined");
+        assert_eq!(
+            seats[0]["escalated"], false,
+            "a reroute is not an escalation"
+        );
+        let runs = o["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0]["role"], "starling");
+        assert_eq!(runs[0]["model"], unrestricted);
+        assert_eq!(runs[0]["rerouted_from"], "sonnet");
+        assert_eq!(runs[1]["escalated_from"], "sonnet");
+        let head: Vec<&str> = body["head_runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(head, ["head", pipeline::VIGIA]);
+
+        // Asking for the order alone gives that order and no head runs.
+        let (status, one) = call(&app, "GET", &format!("/api/tasks/{order}/audit"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(one["orders"].as_array().unwrap().len(), 1);
+        assert_eq!(one["orders"][0]["task_id"], order);
+        assert!(one["head_runs"].as_array().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_audit_lists_each_part_of_a_parallel_order_with_its_model() {
+        use crate::formation::FormationStore;
+        let (db, dir) = store("api-audit-parallel").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let mut order = audit_order(1, "Two halves", "sonnet");
+        order.formation = "parallel".into();
+        order.starlings = 2;
+        order.models = vec!["sonnet".into(), "opus".into()];
+        order.parts = ["Front", "Back"]
+            .map(|title| crate::orders::fit::Part {
+                title: title.into(),
+                what: format!("Do the {title}"),
+                files: Vec::new(),
+            })
+            .to_vec();
+        let (piece, ids) = planned_piece(&db, &app, &[order]).await;
+        db.seat_members(
+            ids[0],
+            &[
+                seat(1, MemberKind::Part, "sonnet", "Front"),
+                seat(2, MemberKind::Part, "opus", "Back"),
+            ],
+        )
+        .await
+        .unwrap();
+        // The second seat's model was moved up after a failed round.
+        sqlx::query("UPDATE order_members SET model = 'opus', first_model = 'sonnet' WHERE task_id = ? AND slot = 2")
+            .bind(ids[0])
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        let (status, body) = call(&app, "GET", &format!("/api/tasks/{piece}/audit"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let seats = body["orders"][0]["seats"].as_array().unwrap();
+        let parts: Vec<(&str, &str)> = seats
+            .iter()
+            .map(|s| (s["part"].as_str().unwrap(), s["model"].as_str().unwrap()))
+            .collect();
+        assert_eq!(parts, [("Front", "sonnet"), ("Back", "opus")]);
+        assert_eq!(seats[0]["kind"], "part");
+        assert_eq!(seats[0]["escalated"], false);
+        assert_eq!(seats[1]["escalated"], true);
+        assert_eq!(seats[1]["first_model"], "sonnet");
+        assert_eq!(seats[0]["restricted"], true);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_audit_shows_the_fallback_of_the_request_and_the_veto_of_an_order() {
+        use crate::vigia_judge::{Subject, Verdict, VetoCheck, VetoStore};
+        let unrestricted = crate::providers::unrestricted_models(true)[0].model_ref;
+        let (db, dir) = store("api-audit-veto").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let (piece, ids) = planned_piece(
+            &db,
+            &app,
+            &[
+                audit_order(1, "Vetoed one", "sonnet"),
+                audit_order(2, "Clear one", "sonnet"),
+            ],
+        )
+        .await;
+        let project: i64 = sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = ?")
+            .bind(piece)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let request: i64 = sqlx::query_scalar(
+            "INSERT INTO requests(project_id, number, title, owner_title, language, original, state, created_at,
+                                  fallback, fallback_model, fallback_reason)
+             VALUES (?, 7, 'Do it', 'Hazlo', 'es', 'Hazlo', 'received', 1, 'trina', ?, 'declined') RETURNING id",
+        )
+        .bind(project)
+        .bind(unrestricted)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE tasks SET request_id = ? WHERE id = ?")
+            .bind(request)
+            .bind(piece)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let check = |task: i64, verdict: Verdict, model: &str| VetoCheck {
+            project_id: project,
+            task_id: Some(task),
+            request_id: None,
+            subject: Subject::Order,
+            digest: format!("d{task}"),
+            verdict,
+            model: model.into(),
+        };
+        db.add_veto_check(
+            &check(
+                ids[0],
+                Verdict::Unjudged {
+                    reason: "no model".into(),
+                },
+                "haiku",
+            ),
+            1,
+        )
+        .await
+        .unwrap();
+        db.add_veto_check(
+            &check(
+                ids[0],
+                Verdict::Vetoed {
+                    broken: vec!["no weapons".into()],
+                    reason: "It builds a weapon".into(),
+                },
+                "opus",
+            ),
+            2,
+        )
+        .await
+        .unwrap();
+        db.add_veto_check(&check(ids[1], Verdict::Clear, "haiku"), 3)
+            .await
+            .unwrap();
+
+        let (status, body) = call(&app, "GET", &format!("/api/tasks/{piece}/audit"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["request"]["number"], 7);
+        assert_eq!(body["request"]["fallback"], "trina");
+        assert_eq!(body["request"]["fallback_model"], unrestricted);
+        assert_eq!(body["request"]["fallback_reason"], "declined");
+        let orders = body["orders"].as_array().unwrap();
+        assert_eq!(orders.len(), 2);
+        let veto = &orders[0]["veto"];
+        assert_eq!(veto["verdict"], "vetoed", "the latest check wins");
+        assert_eq!(veto["broken"], json!(["no weapons"]));
+        assert_eq!(veto["reason"], "It builds a weapon");
+        assert_eq!(veto["model"], "opus");
+        assert_eq!(orders[1]["veto"]["verdict"], "clear");
+        assert_eq!(orders[1]["veto"]["broken"], json!([]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn every_block_of_the_audit_arrives_with_its_content() {
+        use crate::formation::FormationStore;
+        use crate::vigia_judge::{Subject, Verdict, VetoCheck, VetoStore};
+        let (db, dir) = store("api-audit-shape").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let (piece, ids) = planned_piece(&db, &app, &[audit_order(1, "Only", "ghost-model")]).await;
+        let order = ids[0];
+        let project: i64 = sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = ?")
+            .bind(piece)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let request: i64 = sqlx::query_scalar(
+            "INSERT INTO requests(project_id, number, title, owner_title, language, original, state, created_at)
+             VALUES (?, 1, 'Do it', 'Hazlo', 'es', 'Hazlo', 'received', 1) RETURNING id",
+        )
+        .bind(project)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE tasks SET request_id = ? WHERE id IN (?, ?)")
+            .bind(request)
+            .bind(piece)
+            .bind(order)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.seat_members(order, &[seat(1, MemberKind::Solo, "ghost-model", "")])
+            .await
+            .unwrap();
+        db.add_veto_check(
+            &VetoCheck {
+                project_id: project,
+                task_id: Some(order),
+                request_id: None,
+                subject: Subject::Order,
+                digest: "d".into(),
+                verdict: Verdict::Clear,
+                model: "haiku".into(),
+            },
+            1,
+        )
+        .await
+        .unwrap();
+        db.add_run(Run {
+            escalated_from: "a".into(),
+            rerouted_from: "b".into(),
+            member: Some(1),
+            outcome: "progress".into(),
+            ..audit_run(&db, order, "starling", "sonnet").await
+        })
+        .await
+        .unwrap();
+        db.add_run(audit_run(&db, piece, "head_review", "opus").await)
+            .await
+            .unwrap();
+
+        let (_, body) = call(&app, "GET", &format!("/api/tasks/{piece}/audit"), None).await;
+        let has = |v: &Value, keys: &[&str]| {
+            let o = v.as_object().expect("an object");
+            keys.iter().all(|k| o.contains_key(*k)) && o.len() == keys.len()
+        };
+        assert!(has(&body, &["request", "orders", "head_runs"]));
+        assert!(has(
+            &body["request"],
+            &["number", "fallback", "fallback_model", "fallback_reason"]
+        ));
+        let o = &body["orders"][0];
+        assert!(has(
+            o,
+            &[
+                "task_id",
+                "title",
+                "formation",
+                "unrestricted",
+                "state",
+                "veto",
+                "seats",
+                "runs"
+            ]
+        ));
+        assert!(has(&o["veto"], &["verdict", "broken", "reason", "model"]));
+        assert!(has(
+            &o["seats"][0],
+            &[
+                "slot",
+                "kind",
+                "part",
+                "model",
+                "first_model",
+                "restricted",
+                "rerouted_from",
+                "reroute_reason",
+                "escalated",
+                "state"
+            ]
+        ));
+        assert_eq!(
+            o["seats"][0]["restricted"], true,
+            "an unknown model counts as restricted"
+        );
+        assert!(has(
+            &o["runs"][0],
+            &[
+                "role",
+                "member",
+                "model",
+                "effort",
+                "outcome",
+                "rerouted_from",
+                "escalated_from",
+                "started_at"
+            ]
+        ));
+        assert_eq!(o["runs"][0]["member"], 1);
+        assert_eq!(o["runs"][0]["outcome"], "progress");
+        assert_eq!(o["runs"][0]["effort"], "high");
+        assert_eq!(o["runs"][0]["escalated_from"], "a");
+        assert_eq!(o["runs"][0]["rerouted_from"], "b");
+        assert!(o["runs"][0]["started_at"].as_i64().unwrap() > 0);
+        assert_eq!(o["state"], "todo");
+        assert_eq!(body["head_runs"][0]["role"], "head_review");
+        assert_eq!(body["head_runs"][0]["model"], "opus");
+
+        // The order's own audit carries the request it inherited from its piece.
+        let (_, one) = call(&app, "GET", &format!("/api/tasks/{order}/audit"), None).await;
+        assert_eq!(one["request"]["number"], 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_audit_of_an_unknown_task_is_not_found() {
+        let (db, dir) = store("api-audit-404").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let (status, _) = call(&app, "GET", "/api/tasks/4242/audit", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

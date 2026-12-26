@@ -37,9 +37,9 @@ export function pct(v: number): string {
   return v >= 1 || v === 0 ? String(Math.round(v)) : v.toFixed(1);
 }
 
-/** The tone of a plan's state: waiting for the owner, under way, finished, or stopped. */
+/** The tone of a plan's state: waiting for the owner (or stopped until they act), under way, finished, or stopped. */
 export function stateTone(s: RequestState): "warn" | "busy" | "ok" | "info" {
-  if (s === "kickoff") return "warn";
+  if (s === "kickoff" || s === "vetoed") return "warn";
   if (s === "planning" || s === "replanning" || s === "filed" || s === "fallback") return "busy";
   if (s === "done") return "ok";
   return "info";
@@ -84,14 +84,36 @@ export function PlanPage({ project, number }: { project: number; number: number 
         {plan?.owner_summary && <p className="lead-line">{plan.owner_summary}</p>}
         <div className="hero-facts">
           <span className={`chip ${stateTone(state)}`} role="status">
-            <Icon name={state === "kickoff" ? "pause" : state === "done" ? "check" : "info"} /> {tx(`plan.state.${state}`)}
+            <Icon name={state === "kickoff" || state === "vetoed" ? "pause" : state === "done" ? "check" : "info"} /> {tx(`plan.state.${state}`)}
           </span>
           {plan && plan.version > 1 && <span className="chip">{fmt("plan.version", { n: plan.version })}</span>}
         </div>
       </header>
+      {state === "vetoed" && <Stopped project={project} />}
       {plan && state === "kickoff" && plan.decision_id && <Kickoff project={project} plan={plan} decision={plan.decision_id} />}
       {plan && <PlanBody project={project} plan={plan} />}
     </article>
+  );
+}
+
+/**
+ * A request Vigía stopped, by a veto it breaks or because it could not be judged (the plan does not say which; the
+ * chat notice does): what that means and the way on, to the vetoes.
+ */
+function Stopped({ project }: { project: number }) {
+  return (
+    <section className="card plan-stopped" aria-label={t("plan.stopped.title")}>
+      <div className="verdict">
+        <Icon name="pause" size={18} />
+        <div>
+          <strong>{t("plan.stopped.title")}</strong>
+          <p>{t("plan.stopped.why")}</p>
+        </div>
+      </div>
+      <Link className="link-btn" to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "settings" }} hash="vetoes">
+        {t("plan.stopped.toVetoes")} <Icon name="arrow" size={15} />
+      </Link>
+    </section>
   );
 }
 

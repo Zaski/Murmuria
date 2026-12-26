@@ -8,6 +8,7 @@ use crate::departments::{DepartmentView, SpecialtyView};
 use crate::pipeline::{MAX_ROUNDS, setting};
 use crate::providers::{self, Cost, Location};
 use crate::settings::Effective;
+use crate::vigia::{self, Veto};
 use crate::work::{NewDecision, Task};
 
 /// How the starlings of an order work together.
@@ -235,7 +236,8 @@ pub fn offered_models(starling_model: &str, outside_plan: &[String]) -> Vec<Offe
     out
 }
 
-/// The models on offer under the project's settings: `starling.model` and `models.outside_plan`.
+/// The models on offer under the project's settings: `starling.model` and `models.outside_plan`, without the
+/// models the effective `vigia.vetoes` veto.
 pub fn offered_for(eff: &[Effective]) -> Vec<Offered> {
     let starling = setting(eff, "starling.model")
         .as_str()
@@ -249,7 +251,10 @@ pub fn offered_for(eff: &[Effective]) -> Vec<Offered> {
                 .collect()
         })
         .unwrap_or_default();
-    offered_models(&starling, &outside)
+    let vetoes = vigia::vetoes(&setting(eff, "vigia.vetoes"));
+    let mut offered = offered_models(&starling, &outside);
+    offered.retain(|m| !vigia::model_vetoed(&m.model_ref, &vetoes));
+    offered
 }
 
 /// A song a starling may carry: its ref and its name.
@@ -290,6 +295,8 @@ pub struct FitContext<'a> {
     pub department: &'a DepartmentView,
     pub songs: &'a [Song],
     pub models: &'a [Offered],
+    /// The owner's effective vetoes: a vetoed model is never given to an order, whatever `models` holds.
+    pub vetoes: &'a [Veto],
     /// The starling model and effort settings: what the code's own order uses.
     pub fallback_model: &'a str,
     pub fallback_effort: &'a str,
@@ -323,7 +330,7 @@ pub(crate) fn clean_file(f: &str) -> Option<String> {
 }
 
 /// The location a model runs in, when the ref is known.
-fn location_of(models: &[Offered], r: &str) -> Option<&'static str> {
+pub(crate) fn location_of(models: &[Offered], r: &str) -> Option<&'static str> {
     if let Some(m) = models.iter().find(|m| m.model_ref == r) {
         return Some(m.location_key());
     }
@@ -353,6 +360,27 @@ fn pick_model<'m>(
         return Some(m);
     }
     models.iter().filter(fits).max_by_key(|m| m.tier)
+}
+
+/// The offered models the owner's vetoes leave.
+fn allowed(ctx: &FitContext) -> Vec<Offered> {
+    ctx.models
+        .iter()
+        .filter(|m| !vigia::model_vetoed(&m.model_ref, ctx.vetoes))
+        .cloned()
+        .collect()
+}
+
+/// Say, in `note`, that the owner vetoes `wanted`, when it does.
+fn vetoed(wanted: &str, vetoes: &[Veto], note: &mut Vec<String>) -> bool {
+    let is = vigia::model_vetoed(wanted.trim(), vetoes);
+    if is {
+        note.push(format!(
+            "model {} is vetoed by the owner: replaced",
+            one_line(wanted)
+        ));
+    }
+    is
 }
 
 /// The models that may stand in for `main` in another seat: offered where the order runs, and refusing the same work
@@ -506,6 +534,7 @@ fn crew_models(
     c: &Crew,
     main: &Offered,
     models: &[Offered],
+    vetoes: &[Veto],
     location: &str,
     note: &mut Vec<String>,
 ) -> Vec<String> {
@@ -539,6 +568,9 @@ fn crew_models(
             .map(|m| m.trim())
             .filter(|m| !m.is_empty());
         let asked = wanted.and_then(|w| {
+            if vetoed(w, vetoes, note) {
+                return None;
+            }
             let m = pick_model(models, w, location, o.unrestricted)?;
             if m.model_ref != w {
                 note.push(format!(
@@ -675,6 +707,7 @@ pub fn fit(a: &HeadAnswer, ctx: &FitContext) -> Result<Vec<Order>, Vec<String>> 
     // The head's position of each kept order, to map `after`.
     let mut from: Vec<(i64, i64)> = Vec::new();
     let specialties = starling_specialties(ctx.department);
+    let models = allowed(ctx);
     if a.orders.is_empty() {
         reasons.push("the answer has no work orders".to_owned());
     }
@@ -746,7 +779,7 @@ pub fn fit(a: &HeadAnswer, ctx: &FitContext) -> Result<Vec<Order>, Vec<String>> 
         }
         // Where it runs, and a model that runs there and accepts the work.
         let asked = o.location.trim().to_ascii_lowercase();
-        let location = if asked == "local" || asked == "remote" {
+        let mut location = if asked == "local" || asked == "remote" {
             asked
         } else {
             let derived = location_of(ctx.models, &o.model).unwrap_or("remote");
@@ -755,14 +788,25 @@ pub fn fit(a: &HeadAnswer, ctx: &FitContext) -> Result<Vec<Order>, Vec<String>> 
             }
             derived.to_owned()
         };
-        let Some(model) = pick_model(ctx.models, &o.model, &location, o.unrestricted) else {
+        // No remote model accepts every kind of work: an unrestricted order runs locally.
+        if location == "remote"
+            && o.unrestricted
+            && !models
+                .iter()
+                .any(|m| m.location_key() == "remote" && !m.restricted)
+        {
+            note.push("no remote model accepts unrestricted work: moved to local".to_owned());
+            location = "local".to_owned();
+        }
+        let model_vetoed = vetoed(&o.model, ctx.vetoes, &mut note);
+        let Some(model) = pick_model(&models, &o.model, &location, o.unrestricted) else {
             reasons.push(format!(
                 "order {theirs} needs a {location}{} model and there is none",
                 if o.unrestricted { " unrestricted" } else { "" }
             ));
             continue;
         };
-        if model.model_ref != o.model.trim() {
+        if model.model_ref != o.model.trim() && !model_vetoed {
             note.push(format!(
                 "model «{}» does not fit a {location}{} order: {}",
                 one_line(&o.model),
@@ -792,7 +836,7 @@ pub fn fit(a: &HeadAnswer, ctx: &FitContext) -> Result<Vec<Order>, Vec<String>> 
                 }
             }
         }
-        let models = crew_models(o, &crew, model, ctx.models, &location, &mut note);
+        let seats = crew_models(o, &crew, model, &models, ctx.vetoes, &location, &mut note);
         let files = clean_files(&o.files, &mut note);
         let asked = o.delivers.trim().to_ascii_lowercase();
         let delivers = if DELIVERS.contains(&asked.as_str()) {
@@ -843,7 +887,7 @@ pub fn fit(a: &HeadAnswer, ctx: &FitContext) -> Result<Vec<Order>, Vec<String>> 
             size,
             after,
             parts: crew.parts,
-            models,
+            models: seats,
             positions: crew.positions,
             legs: crew.legs,
             note: note.join("; "),
@@ -871,7 +915,20 @@ pub fn fallback_order(piece: &Task, ctx: &FitContext) -> Order {
         .first()
         .map(|s| s.key.clone())
         .unwrap_or_else(|| ctx.department.key.clone());
-    let model = ctx.fallback_model.trim();
+    let mut note =
+        "the head gave no usable work order: Murmuria wrote one for the whole piece".to_owned();
+    let mut model = ctx.fallback_model.trim();
+    // The owner's vetoes outrank the settings: a vetoed starling model is replaced by the most capable one left.
+    let left = allowed(ctx);
+    if vigia::model_vetoed(model, ctx.vetoes)
+        && let Some(m) = left.iter().max_by_key(|m| m.tier)
+    {
+        note.push_str(&format!(
+            "; model {model} is vetoed by the owner: {}",
+            m.model_ref
+        ));
+        model = &m.model_ref;
+    }
     let location = location_of(ctx.models, model).unwrap_or("remote");
     let effort = if crate::settings::EFFORTS.contains(&ctx.fallback_effort) {
         ctx.fallback_effort
@@ -912,7 +969,7 @@ pub fn fallback_order(piece: &Task, ctx: &FitContext) -> Order {
         parts: Vec::new(),
         positions: Vec::new(),
         legs: Vec::new(),
-        note: "the head gave no usable work order: Murmuria wrote one for the whole piece".into(),
+        note,
     }
 }
 
@@ -1092,6 +1149,14 @@ mod tests {
     }
 
     fn run(orders: Vec<OrderAnswer>, starling: &str) -> Result<Vec<Order>, Vec<String>> {
+        run_under(orders, starling, &[])
+    }
+
+    fn run_under(
+        orders: Vec<OrderAnswer>,
+        starling: &str,
+        vetoes: &[Veto],
+    ) -> Result<Vec<Order>, Vec<String>> {
         let d = dept();
         let s = songs();
         let m = offered_models(starling, &outside());
@@ -1099,6 +1164,7 @@ mod tests {
             department: &d,
             songs: &s,
             models: &m,
+            vetoes,
             fallback_model: "sonnet",
             fallback_effort: "auto",
             piece_size: "normal",
@@ -1138,6 +1204,7 @@ mod tests {
             department: &d,
             songs: &s,
             models: &m,
+            vetoes: &[],
             fallback_model: "sonnet",
             fallback_effort: "auto",
             piece_size: "normal",
@@ -1280,6 +1347,7 @@ mod tests {
             department: &d,
             songs: &s,
             models: &m,
+            vetoes: &[],
             fallback_model: "sonnet",
             fallback_effort: "auto",
             piece_size: "normal",
@@ -1763,15 +1831,129 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_unrestricted_order_cannot_be_used() {
+    fn a_remote_unrestricted_order_is_moved_to_local() {
         let mut a = order("x");
         a.unrestricted = true;
-        let e = run(vec![a.clone()], "sonnet").unwrap_err();
-        assert!(e[0].contains("remote unrestricted"), "{e:?}");
-        // Another order of the list still goes.
-        let kept = run(vec![a, order("y")], "sonnet").unwrap();
-        assert_eq!(kept.len(), 1);
-        assert_eq!((kept[0].what.as_str(), kept[0].position), ("y", 1));
+        let o = run(vec![a.clone()], "sonnet").unwrap().remove(0);
+        assert_eq!(o.location, "local");
+        assert!(o.unrestricted);
+        assert_eq!(o.model, "ollama:huihui_ai/qwen3.8-abliterated:27b");
+        assert!(
+            o.note
+                .contains("no remote model accepts unrestricted work: moved to local"),
+            "{}",
+            o.note
+        );
+        // Asked for local from the start, nothing is moved.
+        a.location = "local".into();
+        a.model = "ollama:huihui_ai/qwen3.8-abliterated:27b".into();
+        let o = one(a);
+        assert_eq!(o.location, "local");
+        assert!(o.note.is_empty(), "{}", o.note);
+    }
+
+    fn model_veto(value: &str) -> Veto {
+        Veto {
+            kind: vigia::VetoKind::Model,
+            value: value.into(),
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_vetoed_model_is_replaced_in_the_first_seat_by_the_most_capable_allowed_one() {
+        let vetoes = [model_veto("opus")];
+        let mut a = order("x");
+        a.model = "opus".into();
+        let o = run_under(vec![a], "sonnet", &vetoes).unwrap().remove(0);
+        assert_ne!(o.model, "opus");
+        assert!(!o.models.contains(&"opus".to_owned()), "{:?}", o.models);
+        assert!(
+            o.note
+                .contains("model opus is vetoed by the owner: replaced"),
+            "{}",
+            o.note
+        );
+        // The most capable model of those left, not just any.
+        let best = offered_models("sonnet", &outside())
+            .into_iter()
+            .filter(|m| m.location_key() == "remote" && m.model_ref != "opus")
+            .max_by_key(|m| m.tier)
+            .unwrap();
+        assert_eq!(o.model, best.model_ref);
+    }
+
+    #[test]
+    fn a_vetoed_model_is_replaced_in_the_other_seats() {
+        let vetoes = [model_veto("haiku")];
+        // Outside a chorus, by the order's own model.
+        let mut a = formed("relay", 3);
+        a.models = vec!["sonnet".into(), "haiku".into(), "haiku".into()];
+        let o = run_under(vec![a], "sonnet", &vetoes).unwrap().remove(0);
+        assert_eq!(o.models, ["sonnet", "sonnet", "sonnet"]);
+        assert_eq!(
+            o.note
+                .matches("model haiku is vetoed by the owner: replaced")
+                .count(),
+            2,
+            "{}",
+            o.note
+        );
+        // In a chorus, by a distinct model of the same kind.
+        let mut a = formed("chorus", 2);
+        a.models = vec!["sonnet".into(), "haiku".into()];
+        let o = run_under(vec![a], "sonnet", &vetoes).unwrap().remove(0);
+        assert_eq!(o.models, ["sonnet", "opus"]);
+        assert!(
+            o.note
+                .contains("model haiku is vetoed by the owner: replaced"),
+            "{}",
+            o.note
+        );
+    }
+
+    #[test]
+    fn the_models_on_offer_leave_out_the_vetoed_ones() {
+        let all = |eff: &[Effective]| -> Vec<String> {
+            offered_for(eff).into_iter().map(|m| m.model_ref).collect()
+        };
+        let none = crate::settings::effective(&[], &[]);
+        assert!(all(&none).contains(&"opus".to_owned()));
+        let global = vec![(
+            "vigia.vetoes".to_owned(),
+            serde_json::json!([{"kind": "model", "value": "opus"}]),
+        )];
+        let eff = crate::settings::effective(&global, &[]);
+        let left = all(&eff);
+        assert!(!left.contains(&"opus".to_owned()), "{left:?}");
+        assert!(left.contains(&"sonnet".to_owned()), "{left:?}");
+    }
+
+    #[test]
+    fn the_orders_own_fallback_model_is_not_a_vetoed_one() {
+        let (d, s) = (dept(), songs());
+        let m = offered_models("sonnet", &outside());
+        let vetoes = [model_veto("sonnet")];
+        let ctx = FitContext {
+            department: &d,
+            songs: &s,
+            models: &m,
+            vetoes: &vetoes,
+            fallback_model: "sonnet",
+            fallback_effort: "auto",
+            piece_size: "normal",
+            askable: &[],
+            ask_chain: &[],
+        };
+        let piece = Task::default();
+        let o = fallback_order(&piece, &ctx);
+        assert_ne!(o.model, "sonnet");
+        assert_eq!(o.models, std::slice::from_ref(&o.model));
+        assert!(
+            o.note.contains("model sonnet is vetoed by the owner"),
+            "{}",
+            o.note
+        );
     }
 
     #[test]
@@ -1803,6 +1985,7 @@ mod tests {
             department: &d,
             songs: &s,
             models: &m,
+            vetoes: &[],
             fallback_model: "sonnet",
             fallback_effort: "auto",
             piece_size: "normal",
@@ -1891,6 +2074,7 @@ mod tests {
             department: &d,
             songs: &s,
             models: &m,
+            vetoes: &[],
             fallback_model: "ollama:qwen3.8:27b",
             fallback_effort: "high",
             piece_size: "large",

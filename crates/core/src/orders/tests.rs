@@ -1172,6 +1172,29 @@ fn a_head_reads_when_to_use_each_formation_that_runs() {
 }
 
 #[test]
+fn a_head_reads_the_split_rule_and_the_works_the_owner_vetoes() {
+    let sealed = head_message(&super::prompt::HeadInput::default());
+    let plain = open(sealed.text()).unwrap();
+    let system = sealed.system();
+    assert!(system.contains("best model that accepts it"), "{system}");
+    assert!(system.contains("`unrestricted` true"));
+    assert!(
+        plain.block("veto").is_none(),
+        "no veto, no block: {:?}",
+        plain.labels()
+    );
+    let input = super::prompt::HeadInput {
+        veto: vec!["weapons design (owner's note: never here)".into()],
+        ..Default::default()
+    };
+    let opened = open(head_message(&input).text()).unwrap();
+    let block = opened.block("veto").expect("a block of vetoes");
+    assert!(block.contains("weapons design"), "{block}");
+    assert!(block.contains("never here"), "{block}");
+    assert!(opened.instructions.contains("Never plan that work"));
+}
+
+#[test]
 fn a_starling_of_a_formation_reads_only_its_own_seat() {
     use super::prompt::{MemberBrief, StarlingInput};
     use crate::formation::MemberKind;
@@ -2666,5 +2689,58 @@ async fn a_piece_another_department_waits_for_delivers_through_the_board() {
     let read = theirs[0].blocks("board_delivery");
     assert_eq!(read.len(), 1, "{read:?}");
     assert!(read[0].starts_with("From Engineering (Bit), delivery: Calculadora de propinas"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A worker that approves everything and records the model of every head call.
+fn recording_heads() -> (Scripted, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let heads = seen.clone();
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    worker.head = Box::new(move |_, i| {
+        heads.lock().unwrap().push(i.model.clone());
+        Ok(answer(
+            "Build it",
+            vec![change("Build it", "Write the tip")],
+        ))
+    });
+    (worker, seen)
+}
+
+#[tokio::test]
+async fn the_head_of_a_request_that_fell_back_writes_its_orders_on_the_unrestricted_model() {
+    let unrestricted = crate::providers::unrestricted_models(true)[0].model_ref;
+    let (worker, seen) = recording_heads();
+    let (st, _repo, p, t, dir) = setup("orders-fallback-head", worker, "small").await;
+    // Stray spaces around the stored model are not part of it.
+    let request: i64 = sqlx::query_scalar(
+        "INSERT INTO requests(project_id, number, title, owner_title, original, fallback, fallback_model,
+                              fallback_reason, created_at)
+         VALUES (?, 1, 'Tip calculator', 'Calculadora', 'words', 'rumbo', ?, 'the agent declined', 0)
+         RETURNING id",
+    )
+    .bind(p)
+    .bind(format!(" {unrestricted} "))
+    .fetch_one(&st.store.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE tasks SET request_id = ? WHERE id = ?")
+        .bind(request)
+        .bind(t)
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+    let done = settle(&st, t).await;
+    assert_eq!(done.state, "done", "{}", done.outcome);
+    assert_eq!(seen.lock().unwrap().as_slice(), [unrestricted]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_head_of_an_ordinary_request_keeps_its_own_model() {
+    let (worker, seen) = recording_heads();
+    let (st, _repo, _p, t, dir) = setup("orders-plain-head", worker, "small").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    assert_eq!(seen.lock().unwrap().as_slice(), ["opus"]);
     let _ = std::fs::remove_dir_all(dir);
 }

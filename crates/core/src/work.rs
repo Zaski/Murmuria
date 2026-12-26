@@ -175,6 +175,9 @@ pub const KEPT_ASKER: &str = "integrator";
 /// What an option of a head's ruling on a work order at its round cap does: commit the order's change as it is, or
 /// drop the order. The order is the draft's, as for kept work.
 pub const RULING_EFFECTS: &[&str] = &["accept_order", "drop_order"];
+/// What an option of the decision about a part a restricted model refused does: move it to an unrestricted model, or
+/// drop the order. The order is the draft's, as for kept work.
+pub const REFUSAL_EFFECTS: &[&str] = &["reroute", "drop_order"];
 /// The purposes a decision may have (see `Decision::purpose`).
 pub const DECISION_PURPOSES: &[&str] = &["", "kickoff", "behalf"];
 
@@ -460,6 +463,19 @@ pub struct Run {
     pub escalated_from: String,
     /// The seat of a work order's formation the run worked in; None for the order's own calls.
     pub member: Option<i64>,
+    /// The restricted model that refused the seat's work and that the run was moved off; empty when it was not.
+    pub rerouted_from: String,
+}
+
+/// The unrestricted model that took Trina's turn because she refused to pass the request on.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LeadFallback {
+    /// The model's ref, which coordinates the request from then on.
+    pub model: String,
+    /// The model's name as the chat's notice says it.
+    pub label: String,
+    /// Why her turn was moved (what she declined).
+    pub reason: String,
 }
 
 /// Everything one turn of Trina's produced, written in one transaction.
@@ -478,6 +494,8 @@ pub struct LeadTurn {
     pub backlog: Vec<NewBacklog>,
     pub decisions: Vec<NewDecision>,
     pub session_id: Option<String>,
+    /// Set when an unrestricted model took the turn in Trina's place: the request it wrote is stored with it.
+    pub fallback: Option<LeadFallback>,
 }
 
 /// A decision with its group's title and whether a later round revises it (a literal, for `concat!`).
@@ -533,9 +551,12 @@ pub(crate) async fn insert_decision(
     let kickoff = d.purpose == "kickoff";
     let kept = d.asked_by == KEPT_ASKER;
     let effect_of = |o: &NewOption| -> String {
-        // A head's ruling at the round cap: set by the core only, like the decision about kept work.
+        // A head's ruling at the round cap, or the part a restricted model refused: set by the core only, like the
+        // decision about kept work.
         if d.ruling_task.is_some() {
-            return if RULING_EFFECTS.contains(&o.effect.as_str()) {
+            return if RULING_EFFECTS.contains(&o.effect.as_str())
+                || REFUSAL_EFFECTS.contains(&o.effect.as_str())
+            {
                 o.effect.clone()
             } else {
                 String::new()
@@ -1920,6 +1941,32 @@ impl WorkStore for Sqlite {
                 )
                 .await?;
                 crate::direction::store::enqueue_in(&mut tx, id, "plan", "", None).await?;
+                if let Some(f) = &t.fallback {
+                    sqlx::query(
+                        "UPDATE requests SET fallback = 'trina', fallback_model = ?, fallback_reason = ? WHERE id = ?",
+                    )
+                    .bind(&f.model)
+                    .bind(&f.reason)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                    // The owner sees which model coordinates the request, once: it is a new request, so no
+                    // earlier notice can be the same.
+                    sqlx::query(
+                        "INSERT INTO messages(project_id, author, kind, body, created_at, fingerprint)
+                         VALUES (?, 'lead', 'notice', ?, ?, ?)",
+                    )
+                    .bind(t.project_id)
+                    .bind(format!(
+                        "fallback|{number}|trina|{}|{}",
+                        notice_part(&f.label),
+                        crate::requests::notice_title(&r.owner_title, &r.title)
+                    ))
+                    .bind(now)
+                    .bind(number.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 Some(number)
             }
             None => None,
@@ -1943,8 +1990,9 @@ impl WorkStore for Sqlite {
     async fn add_run(&self, r: Run) -> Result<i64, sqlx::Error> {
         sqlx::query(
             "INSERT INTO runs(project_id, task_id, role, provider, model, effort, tokens_in, tokens_out, tokens_cache,
-               cost_usd, duration_ms, ok, note, started_at, outcome, digest, request_id, escalated_from, member)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               cost_usd, duration_ms, ok, note, started_at, outcome, digest, request_id, escalated_from, member,
+               rerouted_from)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(r.project_id)
         .bind(r.task_id)
@@ -1965,6 +2013,7 @@ impl WorkStore for Sqlite {
         .bind(r.request_id)
         .bind(r.escalated_from)
         .bind(r.member)
+        .bind(r.rerouted_from)
         .execute(&self.pool)
         .await
         .map(|done| done.last_insert_rowid())

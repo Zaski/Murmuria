@@ -31,5 +31,6 @@ pub mod settings;
 pub mod steps;
 pub mod usage;
 pub mod vigia;
+pub mod vigia_judge;
 pub mod visto;
 pub mod work;

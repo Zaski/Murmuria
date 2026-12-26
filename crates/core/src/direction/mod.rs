@@ -65,6 +65,8 @@ impl Seat {
 #[derive(Debug, Clone)]
 pub struct DirectorCall {
     pub seat: Seat,
+    /// The project whose vetoes bind the call.
+    pub project: i64,
     pub message: Sealed,
     pub schema: Value,
     pub model: String,
@@ -80,6 +82,8 @@ pub struct DirectorCall {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DirectorReply {
     pub structured: Value,
+    /// What the model said as text: with no structured answer, it may be a refusal.
+    pub result: String,
     pub model: String,
     pub effort: String,
     pub tokens_in: i64,
@@ -125,6 +129,7 @@ impl Director for ClaudeDirector {
             let r = crate::runner::run_agent(
                 &self.models,
                 crate::runner::AgentCall {
+                    scope: crate::runner::Scope::Project(call.project),
                     exe: self.exe.as_deref(),
                     cwd: &cwd,
                     model: &call.model,
@@ -145,6 +150,7 @@ impl Director for ClaudeDirector {
             .await?;
             Ok(DirectorReply {
                 structured: r.structured,
+                result: r.result,
                 model: r.model,
                 effort: r.effort,
                 tokens_in: r.tokens_in,
@@ -296,6 +302,9 @@ struct Conf {
     rumbo: (String, String),
     head: (String, String),
     specialist: (String, String),
+    /// Whether work a restricted model refuses may move to an unrestricted one (`models.refusals` is not `never`).
+    reroute: bool,
+    vetoes: Vec<crate::vigia::Veto>,
 }
 
 async fn conf<S: Store>(st: &AppState<S>, project: i64) -> Conf {
@@ -323,6 +332,8 @@ async fn conf<S: Store>(st: &AppState<S>, project: i64) -> Conf {
             text("specialist.model", "sonnet"),
             effort("specialist.effort"),
         ),
+        reroute: text("models.refusals", "reroute") != "never",
+        vetoes: crate::vigia::vetoes(&crate::pipeline::setting(&all, "vigia.vetoes")),
     }
 }
 
@@ -335,11 +346,24 @@ struct Ctx<S> {
     request_id: i64,
     code: String,
     cwd: Option<PathBuf>,
+    /// The request's number and its title as a notice carries it.
+    number: i64,
+    title: String,
+    /// Whether Rumbo's refusal moves the request to an unrestricted model.
+    reroute: bool,
+    vetoes: Arc<Vec<crate::vigia::Veto>>,
+    /// The model that coordinates the request in Rumbo's place: set from the start when the request has a fallback
+    /// already, or by the first refusal. Every call of the request then runs on it.
+    fallback: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl<S: Store> Ctx<S> {
-    /// One call, its run recorded. While it runs the project is watched: stopped, the call is killed (again on every
-    /// check, in case it registered after the first kill) and the job waits.
+    fn fallback_model(&self) -> Option<String> {
+        self.fallback.lock().ok().and_then(|f| f.clone())
+    }
+
+    /// One call, its run recorded. A request with a fallback model runs every call on it. When Rumbo himself
+    /// refuses, the request moves to the first unrestricted model no veto bars and the same call is made again there.
     async fn ask(
         &self,
         seat: Seat,
@@ -349,6 +373,91 @@ impl<S: Store> Ctx<S> {
         schema: Value,
         note: String,
     ) -> Result<Value, Stop> {
+        let fallback = self.fallback_model();
+        // Only Rumbo's own call may move the request: only it keeps a copy of the call for a second try.
+        let retry = (fallback.is_none() && seat == Seat::Rumbo && self.reroute)
+            .then(|| (message.clone(), schema.clone()));
+        let (model, effort) = match fallback {
+            Some(m) => {
+                let effort = crate::providers::effort_for(&m, effort);
+                (m, effort)
+            }
+            None => (model.clone(), effort.clone()),
+        };
+        let (structured, said) = self
+            .call_once(&seat, slot, &model, &effort, message, schema, &note)
+            .await?;
+        let Some((message, schema)) = retry else {
+            return Ok(structured);
+        };
+        let Some(reason) = crate::detect::refusal("", &said, None, !structured.is_null()) else {
+            return Ok(structured);
+        };
+        let Some(to) = crate::vigia::first_unrestricted(&self.vetoes) else {
+            crate::steps::note(format!(
+                "{}: refused by {model}: not moved, no unrestricted model is on offer",
+                self.code
+            ));
+            return Ok(structured);
+        };
+        // A move that is not on record is not made: a restart would call the model that refused again.
+        match self
+            .st
+            .store
+            .set_fallback(self.request_id, "rumbo", to.model_ref, &reason)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return Ok(structured),
+            Err(e) => {
+                crate::steps::note(format!(
+                    "{}: refused by {model}: not moved, the move cannot be stored: {e}",
+                    self.code
+                ));
+                return Ok(structured);
+            }
+        }
+        let to_ref = to.model_ref;
+        crate::steps::note(format!(
+            "{}: Rumbo's {model} refused: coordinated by {to_ref}",
+            self.code
+        ));
+        if let Ok(mut f) = self.fallback.lock() {
+            *f = Some(to_ref.to_owned());
+        }
+        let n = self.number;
+        // `fallback|n|<who>|<model>|title`: the owner sees which model now coordinates the request.
+        let body = format!(
+            "fallback|{n}|rumbo|{}|{}",
+            notice_part(to.label),
+            self.title
+        );
+        let _ = self
+            .st
+            .store
+            .add_project_notice(self.project, "fallback", &body, &n.to_string())
+            .await;
+        announce(&self.st, self.project, n);
+        let effort = crate::providers::effort_for(to_ref, &effort);
+        self.call_once(&seat, slot, to_ref, &effort, message, schema, &note)
+            .await
+            .map(|(structured, _)| structured)
+    }
+
+    /// One call on `model`, its run recorded: the answer and the text the model said. While it runs the project is
+    /// watched: stopped, the call is killed (again on every check, in case it registered after the first kill) and
+    /// the job waits.
+    #[allow(clippy::too_many_arguments)]
+    async fn call_once(
+        &self,
+        seat: &Seat,
+        slot: i64,
+        model: &str,
+        effort: &str,
+        message: Sealed,
+        schema: Value,
+        note: &str,
+    ) -> Result<(Value, String), Stop> {
         if !running(&self.st, self.project).await {
             return Err(Stop::Stopped);
         }
@@ -356,12 +465,13 @@ impl<S: Store> Ctx<S> {
         let role = seat.role();
         let started = now_ms();
         let call = self.director.call(DirectorCall {
+            project: self.project,
             what: format!("{note} (project {})", self.project),
-            seat,
+            seat: seat.clone(),
             message,
             schema,
-            model: model.clone(),
-            effort: effort.clone(),
+            model: model.to_owned(),
+            effort: effort.to_owned(),
             cwd: self.cwd.clone(),
             key,
         });
@@ -382,12 +492,13 @@ impl<S: Store> Ctx<S> {
             stopped = true;
             claude::kill_one(&self.st.pipeline.procs, key);
         }
+        let (provider, used) = crate::providers::run_identity(model);
         let mut run = Run {
             project_id: self.project,
             role: role.into(),
-            provider: "claude".into(),
-            model: model.clone(),
-            effort: effort.clone(),
+            provider: provider.clone(),
+            model: used,
+            effort: effort.to_owned(),
             started_at: started,
             request_id: Some(self.request_id),
             ..Run::default()
@@ -404,7 +515,7 @@ impl<S: Store> Ctx<S> {
                 if stopped {
                     Err(Stop::Stopped)
                 } else {
-                    Ok(r.structured)
+                    Ok((r.structured, r.result))
                 }
             }
             Err(e) => {
@@ -421,7 +532,7 @@ impl<S: Store> Ctx<S> {
                     _ if stopped => Err(Stop::Stopped),
                     CallError::Limit(t) => {
                         let now = now_ms();
-                        let (limit, _) = crate::usage::hit(&self.st.limits, "claude", &t, now);
+                        let (limit, _) = crate::usage::hit(&self.st.limits, &provider, &t, now);
                         self.st.emit("usage", self.project, json!({}));
                         Err(Stop::Limit(Duration::from_millis(
                             (limit.until + crate::usage::LIFT_MARGIN - now).max(0) as u64,
@@ -562,7 +673,31 @@ async fn run_job<S: Store>(
         request_id: r.summary.id,
         code: r.summary.code.clone(),
         cwd: p.folder.as_deref().map(PathBuf::from),
+        number: r.summary.number,
+        title: notice_title(&r.summary),
+        reroute: conf.reroute,
+        vetoes: Arc::new(conf.vetoes.clone()),
+        fallback: Arc::new(std::sync::Mutex::new(stored_fallback(
+            &r.summary,
+            &conf.vetoes,
+        ))),
     };
+    // The gate comes before every coordinator: a request that breaks a veto of work, or cannot be judged, reaches
+    // none, whoever would coordinate it.
+    let verdict = crate::vigia_judge::judge(
+        st,
+        crate::vigia_judge::Work {
+            project,
+            task: None,
+            request: Some(r.summary.id),
+            subject: crate::vigia_judge::Subject::Request,
+            text: &r.brief,
+        },
+    )
+    .await;
+    if !verdict.clear() {
+        return stop_vetoed(&ctx, last, &verdict, input.current.is_some()).await;
+    }
     let rules = crate::work::owner_rules(&st.store, project).await;
     let lines: Vec<String> = input
         .departments
@@ -982,6 +1117,46 @@ async fn run_job<S: Store>(
     .map_err(db)
 }
 
+/// The request breaks a veto of work, or Vigía could not judge it: its waiting jobs close and no coordinator is
+/// called. With no plan yet it shows as `vetoed`; with one, that plan and its tasks stay as they are and only this
+/// replan is not made. The owner is told once which of the two happened and why (`veto` or `unjudged`):
+/// `vetoed|n|<cause>|title`, or `replan_vetoed|n|<cause>|title`. When the stop cannot be stored the jobs wait and
+/// try again, never going on to a plan of the code's own.
+async fn stop_vetoed<S: Store>(
+    ctx: &Ctx<S>,
+    last: i64,
+    verdict: &crate::vigia_judge::Verdict,
+    planned: bool,
+) -> Result<(), Stop> {
+    if let Err(e) = ctx.st.store.veto_request(ctx.request_id, last).await {
+        crate::steps::note(format!(
+            "{}: stopped by Vigía, which cannot be stored: {e}",
+            ctx.code
+        ));
+        return Err(Stop::Limit(Duration::from_secs(60)));
+    }
+    let why = verdict.outcome().unwrap_or_default();
+    crate::steps::note(format!("{}: {why}", ctx.code));
+    let cause = match verdict {
+        crate::vigia_judge::Verdict::Vetoed { .. } => "veto",
+        _ => "unjudged",
+    };
+    let n = ctx.number;
+    let (kind, fingerprint) = if planned {
+        ("replan_vetoed", format!("{n}|{last}"))
+    } else {
+        ("vetoed", n.to_string())
+    };
+    let body = format!("{kind}|{n}|{cause}|{}", ctx.title);
+    let _ = ctx
+        .st
+        .store
+        .add_project_notice(ctx.project, kind, &body, &fingerprint)
+        .await;
+    announce(&ctx.st, ctx.project, n);
+    Ok(())
+}
+
 fn unusable_text(u: Unusable) -> String {
     format!("unusable plan: {}", u.reason())
 }
@@ -1090,11 +1265,7 @@ async fn save<S: Store>(
             .await;
     }
     let n = r.summary.number;
-    let title = notice_part(if r.summary.owner_title.trim().is_empty() {
-        &r.summary.title
-    } else {
-        &r.summary.owner_title
-    });
+    let title = notice_title(&r.summary);
     let fp = format!("{n}|{}", saved.version);
     if let Some(decision) = saved.decision_id {
         let (kind, body) = if estimate.fits {
@@ -1132,6 +1303,27 @@ async fn save<S: Store>(
     announce(st, project, n);
     st.pipeline.kick();
     Ok(())
+}
+
+/// The model a request was moved to when it was stored, checked again against the vetoes now: a model the owner has
+/// vetoed since is replaced by the first unrestricted one no veto bars, and none is left when there is no such model.
+fn stored_fallback(
+    r: &crate::requests::RequestSummary,
+    vetoes: &[crate::vigia::Veto],
+) -> Option<String> {
+    let stored = r.fallback_model.trim();
+    if r.fallback.is_empty() || stored.is_empty() {
+        return None;
+    }
+    if !crate::vigia::model_vetoed(stored, vetoes) {
+        return Some(stored.to_owned());
+    }
+    crate::vigia::first_unrestricted(vetoes).map(|m| m.model_ref.to_owned())
+}
+
+/// The request's title as a notice carries it: the owner's own, else the team's.
+fn notice_title(r: &crate::requests::RequestSummary) -> String {
+    crate::requests::notice_title(&r.owner_title, &r.title)
 }
 
 /// Tell the interfaces a request's plan changed.

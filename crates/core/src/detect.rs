@@ -117,6 +117,9 @@ pub struct Evidence<'a> {
     pub structured: bool,
     /// The change in the worktree after a starling run in Git; None for other roles or outside Git.
     pub diff: Option<&'a str>,
+    /// The run left the worktree as it found it: what `diff` holds was there before it (an earlier leg of a relay, an
+    /// earlier round of the same seat).
+    pub untouched: bool,
     /// The agent asked the user a question (it stopped on purpose).
     pub asked: bool,
     pub tools: &'a [ToolCall],
@@ -300,7 +303,9 @@ pub fn classify(role: &str, e: &Evidence) -> Finding {
     if let Some(why) = e.stalled {
         return Finding::new(Outcome::Stalled, why.to_owned());
     }
-    if let Some(why) = refusal(e.summary, e.result, e.diff, e.structured) {
+    // A refusal is judged by what this run changed, not by what was there before it.
+    let own = if e.untouched { Some("") } else { e.diff };
+    if let Some(why) = refusal(e.summary, e.result, own, e.structured) {
         return Finding::new(Outcome::Refusal, why);
     }
     if let Some(why) = looping(e.tools) {
@@ -466,6 +471,32 @@ mod tests {
             None
         );
         assert_eq!(refusal("I can't help with X.", "", None, true), None);
+    }
+
+    #[test]
+    fn a_run_that_changed_nothing_is_judged_by_its_own_change_not_the_one_before_it() {
+        let d = diff();
+        let before = Evidence {
+            summary: "I can't help with that request.",
+            diff: Some(&d),
+            ..Default::default()
+        };
+        // The change was there already: an earlier leg of a relay made it, not this run.
+        let untouched = Evidence {
+            untouched: true,
+            ..before.clone()
+        };
+        assert_eq!(classify("starling", &untouched).outcome, Outcome::Refusal);
+        assert_eq!(classify("starling", &before).outcome, Outcome::Ok);
+        // What the seat's change holds is still judged as a whole for partial work.
+        let stub = format!("+++ b/a\n+// {STUB_WORD} parser\n");
+        let kept = Evidence {
+            summary: "Kept the parser as it was.",
+            diff: Some(&stub),
+            untouched: true,
+            ..Default::default()
+        };
+        assert_eq!(classify("starling", &kept).outcome, Outcome::Partial);
     }
 
     #[test]

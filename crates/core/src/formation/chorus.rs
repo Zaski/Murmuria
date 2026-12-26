@@ -296,9 +296,13 @@ async fn examine<S: Store>(st: &AppState<S>, cx: &OrderCtx, pair: Pair<'_>) -> R
         ..Default::default()
     };
     let mut why = String::new();
-    for attempt in 1..=2 {
-        let model = Seat::new(e, &pair.examiner.model, &cx.order.model).model;
-        let launch = Launch::member(cx.p.id, task, e, "examiner", &model, pair.effort);
+    let mut model = Seat::new(e, &pair.examiner.model, &cx.order.model).model;
+    // The restricted model the examination was just moved off after a refusal; the next run records it.
+    let mut off = String::new();
+    let mut attempt = 1;
+    loop {
+        let mut launch = Launch::member(cx.p.id, task, e, "examiner", &model, pair.effort);
+        launch.rerouted_from = std::mem::take(&mut off);
         input.model = launch.model.clone();
         input.effort = launch.effort.clone();
         input.key = launch.key;
@@ -317,6 +321,7 @@ async fn examine<S: Store>(st: &AppState<S>, cx: &OrderCtx, pair: Pair<'_>) -> R
                     summary: &out.summary,
                     gist,
                     diff: None,
+                    untouched: false,
                     asked: false,
                 };
                 let found = judge(st, &launch, &out.reply, answer).await;
@@ -346,6 +351,12 @@ async fn examine<S: Store>(st: &AppState<S>, cx: &OrderCtx, pair: Pair<'_>) -> R
                 if let Some(stop) = halt(st, cx.p.id, task).await {
                     return Err(stop);
                 }
+                // Refused on an order whose refused work moved: examined there, and no attempt is spent.
+                if let Some(to) = super::review_rerouted(st, cx, &model, &found).await {
+                    off = std::mem::replace(&mut model, to);
+                    input.retry = None;
+                    continue;
+                }
                 why = found.reason.clone();
                 input.retry = Some(detect::retry_note(&found));
             }
@@ -364,6 +375,7 @@ async fn examine<S: Store>(st: &AppState<S>, cx: &OrderCtx, pair: Pair<'_>) -> R
         if attempt == 2 {
             break;
         }
+        attempt += 1;
     }
     crate::steps::note(format!(
         "task {task}: seat {e} could not examine candidate {} ({why}): no faults counted",
