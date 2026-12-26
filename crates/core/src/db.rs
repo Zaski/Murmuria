@@ -1175,6 +1175,42 @@ pub mod tests {
          INSERT INTO requests(id, project_id, number, title, owner_title, original, created_at)
            VALUES (1, 1, 1, 't', 't', 'o', 0);";
 
+    /// What runs were charged before it was kept: only a provider paid by use was, whatever name the plan had then.
+    #[tokio::test]
+    async fn old_runs_on_the_plan_or_local_were_never_charged() {
+        let dir = temp_dir("migrate-paid");
+        let options = SqliteConnectOptions::new()
+            .filename(dir.join("old.db"))
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        for m in MIGRATOR.iter().filter(|m| m.version < 33) {
+            sqlx::raw_sql(m.sql.as_ref()).execute(&pool).await.unwrap();
+        }
+        sqlx::raw_sql(SEED_0030).execute(&pool).await.unwrap();
+        for provider in ["", "claude", "claude-code", "ollama", "openai"] {
+            sqlx::query(
+                "INSERT INTO runs(project_id, role, provider, model, ok, started_at, cost_usd)
+                 VALUES (1, 'starling', ?, 'm', 1, 0, 2.5)",
+            )
+            .bind(provider)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        for m in MIGRATOR.iter().filter(|m| m.version >= 33) {
+            sqlx::raw_sql(m.sql.as_ref()).execute(&pool).await.unwrap();
+        }
+        let charged: Vec<(String, f64)> =
+            sqlx::query_as("SELECT provider, paid_usd FROM runs WHERE paid_usd > 0")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(charged, [("openai".to_owned(), 2.5)]);
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Migration 0030 on a database at 0029: what was there keeps its values and gets the new columns empty, and the
     /// options table keeps its rows and its index.
     #[tokio::test]
