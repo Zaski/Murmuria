@@ -740,8 +740,6 @@ pub(crate) struct Seat {
     pub model: String,
     /// The model it was just moved up from: the next run records it, once.
     from: Option<String>,
-    /// Visto's lenses that asked for the fixes it is making: they alone look at them.
-    pub look_again: Vec<crate::visto::Lens>,
     /// The restricted model it was just moved off after a refusal: the next run records it, once.
     off: Option<String>,
 }
@@ -758,7 +756,6 @@ impl Seat {
             slot,
             model: model.trim().to_owned(),
             from: None,
-            look_again: Vec::new(),
             off: None,
         }
     }
