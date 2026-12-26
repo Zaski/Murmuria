@@ -4596,7 +4596,10 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
                 continue;
             }
         };
-        if let Some(stop) = halt(st, p.id, task.id).await {
+        let mut stop = halt(st, p.id, task.id).await;
+        // A stop never throws away a finished answer: it is kept below first, and the order goes on from its checks.
+        let finished = found.outcome == detect::Outcome::Ok && built.needs_user.is_empty();
+        if !finished && let Some(stop) = stop.take() {
             return Err(stop);
         }
         // A flagged run goes again once with its reason, before any check or review, or blocks the task.
@@ -4626,6 +4629,9 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
             let _ = st.store.patch_member(task.id, seat.slot, said).await;
         }
         let _ = st.store.close_findings(task.id, "fixed").await;
+        if let Some(stop) = stop {
+            return Err(stop);
+        }
         if let Some(done) =
             review_and_commit(st, cx, seat, &mut round, built, whole.as_ref()).await?
         {

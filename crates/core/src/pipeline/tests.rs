@@ -3011,6 +3011,44 @@ async fn nothing_is_claimed_once_the_project_is_stopped() {
 }
 
 #[tokio::test]
+async fn a_change_finished_while_the_project_is_stopped_is_kept() {
+    let builds = Arc::new(AtomicUsize::new(0));
+    let built_n = builds.clone();
+    let mut worker = Scripted::new(
+        Box::new(move |n, i| {
+            built_n.fetch_add(1, Ordering::SeqCst);
+            writes_tip(n, i)
+        }),
+        Box::new(|_, _| approve()),
+    );
+    // Long enough to stop the project while the starling is at work.
+    worker.slow = true;
+    let (st, _repo, p, t, dir) = setup("stopped-build", worker, "small").await;
+    let by = Instant::now() + PATIENCE;
+    let order = loop {
+        assert!(Instant::now() < by, "no order began");
+        tick(&st).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let all = st.store.tasks(p).await.unwrap();
+        if let Some(o) = all.iter().find(|o| o.stage == "building") {
+            break o.id;
+        }
+    };
+    st.store.set_autorun(Some(p), false).await.unwrap();
+    while st.store.task(order).await.unwrap().unwrap().state == "working" {
+        assert!(Instant::now() < by, "never stopped");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stopped = st.store.task(order).await.unwrap().unwrap();
+    assert_eq!(stopped.state, "todo", "{stopped:?}");
+    st.store.set_autorun(Some(p), true).await.unwrap();
+    let done = settle(&st, t).await;
+    assert_eq!(done.state, "done", "{}", done.outcome);
+    assert_eq!(builds.load(Ordering::SeqCst), 1, "built once");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn a_finished_change_is_not_built_again_after_its_review_broke() {
     let (builds, looks) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let (built_n, looked_n) = (builds.clone(), looks.clone());
