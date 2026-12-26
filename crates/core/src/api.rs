@@ -6233,7 +6233,11 @@ mod tests {
         assert!(refused.contains("1.50 of 1.00 USD"), "{refused}");
         let own = json!({"project_id": pid, "key": "money.month_cap_usd", "value": 50});
         let (status, _) = call(&app, "PUT", "/api/settings", Some(own)).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "one limit for everything");
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "one limit for all"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

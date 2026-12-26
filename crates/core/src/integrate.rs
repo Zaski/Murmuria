@@ -612,6 +612,8 @@ async fn pass<S: Store>(
             .await
             .map_err(conflict)?;
         event(st, task.id, "the work is already in the base branch").await;
+        // Closed like any other: left pending, it would hold back every task that touches the same files.
+        mark_integrated(st, task.id, &main, None).await;
         return Ok(Some(Pass::Done(Integrated {
             sha: main,
             pushed: false,
@@ -697,18 +699,8 @@ async fn pass<S: Store>(
     .await
     .unwrap_or_default();
     let list: Vec<&str> = touches.split('\0').filter(|p| !p.is_empty()).collect();
-    patch(
-        st,
-        task.id,
-        TaskPatch {
-            integration: Some("integrated".into()),
-            main_sha: Some(new.clone()),
-            integrated_at: Some(now_ms()),
-            touches: Some(serde_json::to_string(&list).unwrap_or_else(|_| "[]".into())),
-            ..Default::default()
-        },
-    )
-    .await;
+    let touches = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+    mark_integrated(st, task.id, &new, Some(touches)).await;
     let short: String = new.chars().take(7).collect();
     let _ = st
         .store
@@ -723,6 +715,27 @@ async fn pass<S: Store>(
         )
         .await;
     Ok(Some(Pass::Done(Integrated { sha: new, pushed })))
+}
+
+/// The task's work is on the base branch, at this commit; `touches` lists the files it moved there.
+async fn mark_integrated<S: Store>(
+    st: &AppState<S>,
+    task: i64,
+    sha: &str,
+    touches: Option<String>,
+) {
+    patch(
+        st,
+        task,
+        TaskPatch {
+            integration: Some("integrated".into()),
+            main_sha: Some(sha.to_owned()),
+            integrated_at: Some(now_ms()),
+            touches,
+            ..Default::default()
+        },
+    )
+    .await;
 }
 
 /// `reset --soft` to where the task began and one commit with the first commit's message, which also names what each

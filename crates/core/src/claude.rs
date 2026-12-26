@@ -154,7 +154,8 @@ pub fn rate_signals(stdout: &str) -> Vec<RateSignal> {
         utilization: w["utilization"]
             .as_f64()
             .filter(|u| u.is_finite() && *u >= 0.0)
-            .map(|u| if u <= 1.0 { u * 100.0 } else { u }),
+            // A share of the window, a little over 1 when more than all of it is used; anything larger is a percentage.
+            .map(|u| if u <= 2.0 { u * 100.0 } else { u }),
         overage,
     };
     stdout
@@ -1002,6 +1003,7 @@ mod tests {
         };
         assert_eq!(of(json!(0.5)), Some(50.0));
         assert_eq!(of(json!(1)), Some(100.0));
+        assert_eq!(of(json!(1.5)), Some(150.0));
         assert_eq!(of(json!(0)), Some(0.0));
         assert_eq!(of(json!(81.5)), Some(81.5));
         assert_eq!(of(json!(-1)), None);

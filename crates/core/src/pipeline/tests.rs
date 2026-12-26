@@ -6104,7 +6104,11 @@ async fn a_resolution_that_leaves_nothing_keeps_the_dropped_commit() {
         st, repo, t, dir, ..
     } = integ_setup("integ-conflict-nothing", worker, false).await;
     let done = settle(&st, t).await;
-    assert_eq!(done.state, "done", "{done:?}");
+    assert_eq!(
+        (done.state.as_str(), done.integration.as_str()),
+        ("done", "integrated"),
+        "left pending it would hold back the tasks after it: {done:?}"
+    );
     assert_eq!(task_branches(&repo), "");
     let kept = format!("refs/murmuria/dropped/{t}");
     assert_eq!(
