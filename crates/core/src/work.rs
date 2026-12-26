@@ -654,20 +654,36 @@ pub(crate) async fn insert_decision(
     Ok(id)
 }
 
-/// File tasks inside a transaction and return their ids, in order: the one way tasks are filed. Each goes in a
-/// department the project has (else none), after the existing tasks and the earlier new ones it names; manual mode
-/// files them as proposals the owner approves. `created_by` says who filed them and `request_id` the request they
-/// are for.
+/// How a batch of tasks is filed by [`insert_tasks`].
+pub(crate) struct Filing<'a> {
+    pub project: i64,
+    /// The owner's words the tasks came from, kept as their `request`.
+    pub owner_words: &'a str,
+    /// Manual mode: the tasks are proposals the owner approves.
+    pub manual: bool,
+    /// Who filed them: `lead`, `direction` or `head`.
+    pub created_by: &'a str,
+    /// The request they are for.
+    pub request_id: Option<i64>,
+    pub now: i64,
+}
+
+/// File tasks inside a transaction and return their ids, in order: the one way tasks are filed. A task without a
+/// title is skipped. Each goes in a department the project has (else none), after the existing tasks and the earlier
+/// new ones it names; manual mode files them as proposals the owner approves.
 pub(crate) async fn insert_tasks(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    project: i64,
-    owner_words: &str,
+    filing: &Filing<'_>,
     tasks: &[NewTask],
-    manual: bool,
-    created_by: &str,
-    request_id: Option<i64>,
 ) -> Result<Vec<i64>, sqlx::Error> {
-    let now = now_ms();
+    let &Filing {
+        project,
+        owner_words,
+        manual,
+        created_by,
+        request_id,
+        now,
+    } = filing;
     let mut created: Vec<i64> = Vec::new();
     for task in tasks.iter().filter(|t| !t.title.trim().is_empty()) {
         // Only a department the project has: the house's or one of its own.
@@ -1539,6 +1555,7 @@ impl WorkStore for Sqlite {
 
     async fn set_task_state(&self, id: i64, state: &str) -> Result<StateChange, sqlx::Error> {
         let now = now_ms();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let task: Option<Task> = sqlx::query_as(
             "UPDATE tasks SET state = ?1, updated_at = ?2,
                state_changed_at = CASE WHEN state = ?1 THEN state_changed_at ELSE ?2 END,
@@ -1548,11 +1565,14 @@ impl WorkStore for Sqlite {
         .bind(state)
         .bind(now)
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
         if let Some(task) = task {
+            crate::board::deliver_when_done(&mut tx, &task, now).await?;
+            tx.commit().await?;
             return Ok(StateChange::Set(Box::new(task)));
         }
+        tx.commit().await?;
         let found: Option<(String,)> = sqlx::query_as("SELECT state FROM tasks WHERE id = ?")
             .bind(id)
             .fetch_optional(&self.pool)
@@ -1827,8 +1847,15 @@ impl WorkStore for Sqlite {
     ) -> Result<Vec<i64>, sqlx::Error> {
         // It reads before it writes: take the write lock first, or a writer that commits in between fails it as busy.
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let created =
-            insert_tasks(&mut tx, project, owner_words, tasks, manual, "lead", None).await?;
+        let filing = Filing {
+            project,
+            owner_words,
+            manual,
+            created_by: "lead",
+            request_id: None,
+            now: now_ms(),
+        };
+        let created = insert_tasks(&mut tx, &filing, tasks).await?;
         tx.commit().await?;
         Ok(created)
     }

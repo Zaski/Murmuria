@@ -805,6 +805,43 @@
     .orgchart-head button { width: 100%; justify-content: center; }
   }
 
+  /* ---- Team: between departments ------------------------------------------------------------------------------ */
+  .deptboard { display: grid; gap: 0.8rem; align-content: start; }
+  .deptboard-head { display: grid; gap: 0.2rem; }
+  .deptboard-head h3 { font-size: 0.95rem; font-weight: 650; margin: 0; }
+  .deptboard-head .hint { margin: 0; max-width: 72ch; }
+  .deptboard-group {
+    display: grid; gap: 0.3rem; padding: 0.7rem 0.8rem 0.5rem; background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--r); box-shadow: var(--shadow-1); min-width: 0;
+  }
+  .deptboard-request { justify-self: start; font-size: 0.84rem; font-weight: 650; padding: 0 0.3rem; }
+  .deptboard-rows { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.15rem; min-width: 0; }
+  .deptboard-nested { margin-left: 1.4rem; padding-left: 0.5rem; }
+  .deptboard-item { min-width: 0; display: grid; gap: 0.15rem; }
+  .deptboard-post { border-radius: var(--r-sm); min-width: 0; }
+  .deptboard-post.open { background: var(--surface-2); }
+  .deptboard-open {
+    width: 100%; display: flex; gap: 0.7rem; align-items: center; text-align: left; padding: 0.45rem 0.6rem; min-height: 48px;
+    background: transparent; border-color: transparent; box-shadow: none; border-radius: var(--r-sm); white-space: normal; font-weight: 400;
+    justify-content: flex-start;
+  }
+  .deptboard-open:active:not(:disabled) { scale: 1; }
+  .deptboard-open:hover:not(:disabled) { background: var(--surface-2); }
+  .deptboard-post.open .deptboard-open:hover:not(:disabled) { background: var(--surface-3); }
+  .deptboard-open > .chip { flex: none; }
+  .deptboard-open > .icon-svg { flex: none; color: var(--text-3); transition: rotate 160ms var(--ease-out); }
+  .deptboard-open[aria-expanded="true"] > .icon-svg { rotate: 180deg; }
+  .deptboard-line { display: grid; gap: 0.1rem; min-width: 0; line-height: 1.35; flex: 1; }
+  .deptboard-who { overflow-wrap: anywhere; font-size: 0.86rem; }
+  .deptboard-who .muted { font-weight: 400; }
+  .deptboard-title { overflow-wrap: anywhere; }
+  .deptboard-details { display: grid; gap: 0.5rem; padding: 0.1rem 0.9rem 0.8rem 0.6rem; min-width: 0; }
+  .deptboard-details p { margin: 0; }
+  @media (max-width: 700px) {
+    .deptboard-nested { margin-left: 0.6rem; padding-left: 0.2rem; }
+    .deptboard-group { padding: 0.6rem 0.4rem 0.4rem; }
+  }
+
   /* ---- Settings ---------------------------------------------------------------------------------------------- */
   .settings { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 540px), 1fr)); align-items: start; }
   .settings > .team-wrap { grid-column: 1 / -1; }

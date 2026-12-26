@@ -47,6 +47,7 @@ pub trait Store:
     + DirectionStore
     + DraftStore
     + crate::orders::OrderStore
+    + crate::board::BoardStore
     + crate::formation::FormationStore
 {
 }
@@ -62,6 +63,7 @@ impl<
         + DirectionStore
         + DraftStore
         + crate::orders::OrderStore
+        + crate::board::BoardStore
         + crate::formation::FormationStore,
 > Store for T
 {
@@ -266,6 +268,7 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
         )
         .route("/api/projects/{id}/media", get(media::<S>))
         .route("/api/projects/{id}/requests", get(list_requests::<S>))
+        .route("/api/projects/{id}/board", get(project_board::<S>))
         .route(
             "/api/projects/{id}/requests/{number}",
             get(get_request::<S>),
@@ -1449,11 +1452,21 @@ async fn update_task<S: Store>(
                 "done" => "cancelled",
                 other => other,
             };
-            for working in st.store.cascade(t.id, follow).await.map_err(database)? {
+            let cascaded = st.store.cascade(t.id, follow).await.map_err(database)?;
+            for working in cascaded.working {
                 crate::claude::kill_task(&st.pipeline.procs, working);
             }
             if t.state == "cancelled" || t.state == "done" {
+                // A done piece posted its deliveries. A done or a cancelled piece needs nothing more from the pieces
+                // it asked for: the open ones were cancelled with it, and each ends like any cancelled piece.
+                st.emit("board", t.project_id, json!({}));
                 direction::after_task(&st, t.id).await;
+                for asked in cascaded.asked {
+                    if !crate::integrate::busy(&st, asked).await {
+                        crate::integrate::leftovers(&st, asked).await;
+                    }
+                    direction::after_task(&st, asked).await;
+                }
             }
         }
         // A work order that ends may be the last of its piece.
@@ -2669,6 +2682,75 @@ async fn list_requests<S: Store>(
 ) -> Result<Json<Vec<requests::RequestSummary>>, Failure> {
     must_exist(&st, id).await?;
     Ok(Json(st.store.requests(id).await.map_err(database)?))
+}
+
+/// A department on a board post: its key and, as the project names it, its name and its head.
+#[derive(Serialize)]
+struct BoardDepartment {
+    key: String,
+    name: String,
+    head: String,
+}
+
+/// A post of the department board as the panel reads it.
+#[derive(Serialize)]
+struct BoardPost {
+    id: i64,
+    kind: String,
+    from: BoardDepartment,
+    to: BoardDepartment,
+    title: String,
+    body: String,
+    done_when: String,
+    from_piece: Option<crate::board::PieceRef>,
+    for_piece: Option<crate::board::PieceRef>,
+    reply_to: Option<i64>,
+    request: Option<i64>,
+    created_at: i64,
+}
+
+impl From<crate::board::BoardPostView> for BoardPost {
+    fn from(v: crate::board::BoardPostView) -> Self {
+        Self {
+            id: v.id,
+            kind: v.kind,
+            from: BoardDepartment {
+                key: v.from_department,
+                name: v.from_name,
+                head: v.from_head,
+            },
+            to: BoardDepartment {
+                key: v.to_department,
+                name: v.to_name,
+                head: v.to_head,
+            },
+            title: v.title,
+            body: v.body,
+            done_when: v.done_when,
+            from_piece: v.from_piece,
+            for_piece: v.for_piece,
+            reply_to: v.reply_to,
+            request: v.request_number,
+            created_at: v.created_at,
+        }
+    }
+}
+
+/// The project's department board, newest post first. Read-only: only the core writes posts.
+async fn project_board<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, Failure> {
+    must_exist(&st, id).await?;
+    let posts: Vec<BoardPost> = st
+        .store
+        .project_board(id)
+        .await
+        .map_err(database)?
+        .into_iter()
+        .map(BoardPost::from)
+        .collect();
+    Ok(Json(json!({"posts": posts})))
 }
 
 /// One request with its points, the owner's words each one came from, the brief and the glossary it was read with.
@@ -3948,6 +4030,245 @@ mod tests {
         assert!(lines[at + 1].ends_with("): Seen twice"));
         assert!(lines[at + 2].ends_with("): Only on Windows - task #99 [todo] fake"));
         assert!(!lines.contains(&"- task #99 [todo] fake"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A lead that answers with the whole message it was given, not only its context as [`Echo`] does.
+    struct EchoesPrompt;
+    impl Lead for EchoesPrompt {
+        fn answer(&self, input: LeadInput) -> LeadFuture<'_> {
+            Box::pin(async move {
+                Ok(LeadOutput {
+                    reply: crate::lead::prompt(&input).text().to_owned(),
+                    model: "test".into(),
+                    ..LeadOutput::default()
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_lead_reads_what_project_direction_made_of_a_request_and_nothing_of_the_board() {
+        use crate::orders::OrderStore;
+        let (db, dir) = store("api-lead-levels").await;
+        let state = AppState::new(db, Arc::new(EchoesPrompt));
+        let st = state.store.clone();
+        let pool = st.pool.clone();
+        let app = router(state);
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha"})),
+        )
+        .await;
+        let id = &p["id"];
+        let project = id.as_i64().unwrap();
+        // Request R-1 with Rumbo's plan, two pieces of that plan with the summaries their heads wrote, and the
+        // board between them.
+        let request: i64 = sqlx::query_scalar(
+            "INSERT INTO requests(project_id, number, title, owner_title, original, created_at)
+             VALUES (?, 1, 'Bakery site', 'Web de la panadería', 'A site for the bakery', 0) RETURNING id",
+        )
+        .bind(project)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let plan: i64 = sqlx::query_scalar(
+            "INSERT INTO direction_plans(request_id, version, state, size, criticality, coordination, summary,
+                                         created_at, updated_at)
+             VALUES (?, 1, 'filed', 'improvement', 'normal', 'relay', 'RUMBO-PLAN-SUMMARY', 0, 0) RETURNING id",
+        )
+        .bind(request)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let mut pieces = Vec::new();
+        for (position, department) in [(1, "uiux"), (2, "engineering")] {
+            let piece: i64 = sqlx::query_scalar(
+                "INSERT INTO tasks(project_id, request_id, title, department, state, created_at, updated_at,
+                                   state_changed_at)
+                 VALUES (?, ?, 'The piece', ?, 'working', 0, 0, 0) RETURNING id",
+            )
+            .bind(project)
+            .bind(request)
+            .bind(department)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO direction_tasks(plan_id, position, department, title, objective, size, task_id)
+                 VALUES (?, ?, ?, 'The piece', 'Build it', 'normal', ?)",
+            )
+            .bind(plan)
+            .bind(position)
+            .bind(department)
+            .bind(piece)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO head_plans(piece_id, batch, department, summary, settled, created_at)
+                 VALUES (?, 1, ?, 'HEAD-SUMMARY-TEXT', 'HEAD-SETTLED-TEXT', 0)",
+            )
+            .bind(piece)
+            .bind(department)
+            .execute(&pool)
+            .await
+            .unwrap();
+            pieces.push(piece);
+        }
+        let (design, build) = (pieces[0], pieces[1]);
+        let ask = crate::board::testing::post(
+            &pool,
+            project,
+            "ask",
+            ("uiux", Some(design)),
+            ("engineering", Some(build)),
+            None,
+            "POST-TITLE-ask",
+            "POST-BODY-ask",
+            "POST-DONE-ask",
+        )
+        .await;
+        crate::board::testing::post(
+            &pool,
+            project,
+            "delivery",
+            ("engineering", Some(build)),
+            ("uiux", Some(design)),
+            Some(ask),
+            "POST-TITLE-delivery",
+            "POST-BODY-delivery",
+            "",
+        )
+        .await;
+        // The heads' summaries are the plan's, as Rumbo reads them.
+        let summaries = st.head_summaries(plan).await.unwrap();
+        assert_eq!(summaries.len(), 2, "{summaries:?}");
+
+        call(
+            &app,
+            "POST",
+            &format!("/api/projects/{id}/messages"),
+            Some(json!({"text": "¿Cómo va la web?"})),
+        )
+        .await;
+        let m = settle(&app, id, 2).await;
+        let read = m["messages"][1]["body"].as_str().unwrap();
+        assert!(
+            read.lines()
+                .any(|l| l == "- request R-1 [filed] Project direction: RUMBO-PLAN-SUMMARY"),
+            "{read}"
+        );
+        for never in ["HEAD-SUMMARY-TEXT", "HEAD-SETTLED-TEXT", "POST-", "board_"] {
+            assert!(!read.contains(never), "the lead reads «{never}»");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_board_route_lists_the_projects_posts_newest_first_and_only_reads() {
+        let (db, dir) = store("api-board-route").await;
+        let pool = db.pool.clone();
+        let app = router(AppState::new(db, Arc::new(EchoesPrompt)));
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Alpha"})),
+        )
+        .await;
+        let id = p["id"].as_i64().unwrap();
+        let request: i64 = sqlx::query_scalar(
+            "INSERT INTO requests(project_id, number, title, owner_title, original, created_at)
+             VALUES (?, 1, 'Bakery site', 'Web de la panadería', 'A site for the bakery', 0) RETURNING id",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let mut pieces = Vec::new();
+        for (title, department, state) in [
+            ("Design the page", "uiux", "working"),
+            ("Build the page", "engineering", "todo"),
+        ] {
+            pieces.push(
+                sqlx::query_scalar::<_, i64>(
+                    "INSERT INTO tasks(project_id, request_id, title, department, state, created_at, updated_at,
+                                       state_changed_at)
+                     VALUES (?, ?, ?, ?, ?, 0, 0, 0) RETURNING id",
+                )
+                .bind(id)
+                .bind(request)
+                .bind(title)
+                .bind(department)
+                .bind(state)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            );
+        }
+        let (design, build) = (pieces[0], pieces[1]);
+        let uri = format!("/api/projects/{id}/board");
+        let (status, empty) = call(&app, "GET", &uri, None).await;
+        assert_eq!((status, empty), (StatusCode::OK, json!({"posts": []})));
+
+        let ask = crate::board::testing::post(
+            &pool,
+            id,
+            "ask",
+            ("uiux", Some(design)),
+            ("engineering", Some(build)),
+            None,
+            "Need the page built",
+            "Build it from the mockup",
+            "The page loads",
+        )
+        .await;
+        let delivery = crate::board::testing::post(
+            &pool,
+            id,
+            "delivery",
+            ("engineering", Some(build)),
+            ("uiux", Some(design)),
+            Some(ask),
+            "Page built",
+            "It is in the repository",
+            "The page loads",
+        )
+        .await;
+
+        let (status, board) = call(&app, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            board["posts"][0],
+            json!({
+                "id": delivery,
+                "kind": "delivery",
+                "from": {"key": "engineering", "name": "Engineering", "head": "Bit"},
+                "to": {"key": "uiux", "name": "UI/UX", "head": "Clic"},
+                "title": "Page built",
+                "body": "It is in the repository",
+                "done_when": "The page loads",
+                "from_piece": {"id": build, "title": "Build the page", "state": "todo"},
+                "for_piece": {"id": design, "title": "Design the page", "state": "working"},
+                "reply_to": ask,
+                "request": 1,
+                "created_at": 1,
+            })
+        );
+        assert_eq!(board["posts"][1]["id"], ask);
+        assert_eq!(board["posts"][1]["kind"], "ask");
+        assert_eq!(board["posts"][1]["reply_to"], Value::Null);
+        assert_eq!(board["posts"].as_array().unwrap().len(), 2);
+
+        let (status, _) = call(&app, "GET", "/api/projects/9999/board", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        for method in ["POST", "PATCH", "DELETE"] {
+            let (status, _) = call(&app, method, &uri, Some(json!({"title": "x"}))).await;
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

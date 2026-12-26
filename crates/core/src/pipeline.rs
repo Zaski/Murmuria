@@ -723,8 +723,12 @@ fn field(v: &Value, k: &str) -> String {
 impl Worker for ClaudeWorker {
     fn head(&self, i: HeadInput) -> WorkFuture<'_, HeadOut> {
         Box::pin(async move {
-            let schema =
-                crate::orders::prompt::head_schema(&i.specialty_keys, &i.song_refs, &i.model_refs);
+            let schema = crate::orders::prompt::head_schema(
+                &i.specialty_keys,
+                &i.song_refs,
+                &i.model_refs,
+                &i.ask_keys,
+            );
             let env = self
                 .read_only_call(
                     "head",
@@ -1611,7 +1615,9 @@ impl PipelineStore for Sqlite {
             Some(v) => (true, v),
             None => (false, None),
         };
-        sqlx::query_as(
+        let settles = p.state.is_some();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let task: Option<Task> = sqlx::query_as(
             "UPDATE tasks SET
                state_changed_at = CASE WHEN ?1 IS NOT NULL AND ?1 <> state THEN ?10 ELSE state_changed_at END,
                state = coalesce(?1, state), stage = coalesce(?2, stage), outcome = coalesce(?3, outcome),
@@ -1641,8 +1647,13 @@ impl PipelineStore for Sqlite {
         .bind(p.main_sha)
         .bind(p.integrated_at)
         .bind(p.touches)
-        .fetch_optional(&self.pool)
-        .await
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(task) = task.as_ref().filter(|_| settles) {
+            crate::board::deliver_when_done(&mut tx, task, now).await?;
+        }
+        tx.commit().await?;
+        Ok(task)
     }
 
     async fn add_findings(
@@ -1740,7 +1751,7 @@ impl PipelineStore for Sqlite {
         let done = match reason {
             Some(r) => {
                 sqlx::query(
-                    "UPDATE tasks SET pause_reason = ?2 WHERE project_id = ?1 AND state = 'todo' AND stage <> 'ordered' AND pause_reason <> ?2",
+                    "UPDATE tasks SET pause_reason = ?2 WHERE project_id = ?1 AND state = 'todo' AND stage NOT IN ('ordered', 'asked') AND pause_reason <> ?2",
                 )
                 .bind(project)
                 .bind(r)
@@ -2695,6 +2706,8 @@ pub(crate) enum Stop {
     Withdrawn,
     /// A piece's head wrote its work orders: the piece waits for them.
     Ordered,
+    /// A piece's head asked other departments for work: the piece waits at stage `asked` for their deliveries.
+    Asked,
     /// The order spent its rounds with serious findings still open: why, in English. Its head rules on it
     /// (`formation::ruling::at_cap`); it never leaves `work`.
     AtCap(String),
@@ -3161,10 +3174,15 @@ pub(crate) async fn patch<S: crate::api::Store>(
             p.stage.as_deref().unwrap_or("-")
         ));
     }
+    let settles = p.state.as_deref() == Some("done");
     let t = st.store.patch_task(id, p).await.ok().flatten();
     if let Some(t) = &t {
         st.emit("tasks", t.project_id, json!({"task": t}));
         st.emit("projects", t.project_id, json!({}));
+        // A piece that ended done posted its deliveries as it was set.
+        if settles && t.state == "done" && t.parent_id.is_none() {
+            st.emit("board", t.project_id, json!({}));
+        }
     }
     t
 }
@@ -3247,6 +3265,13 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
         // The piece's head wrote its work orders: they go to the queue now.
         Err(Stop::Ordered) => {
             for kind in ["tasks", "projects"] {
+                st.emit(kind, p.id, json!({}));
+            }
+            st.pipeline.kick();
+        }
+        // The piece's head asked other departments: their pieces go to the queue, and it waits for them.
+        Err(Stop::Asked) => {
+            for kind in ["tasks", "projects", "board"] {
                 st.emit(kind, p.id, json!({}));
             }
             st.pipeline.kick();

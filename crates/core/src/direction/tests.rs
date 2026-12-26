@@ -1162,6 +1162,98 @@ async fn the_owner_switching_a_department_on_a_planned_request_plans_it_again() 
     );
 }
 
+/// A board post between two pieces whose title, body and bar all carry `POST-`.
+async fn board_post(
+    s: &Setup,
+    kind: &str,
+    from: (&str, i64),
+    to: (&str, i64),
+    reply_to: Option<i64>,
+) -> i64 {
+    crate::board::testing::post(
+        &s.db.pool,
+        s.project,
+        kind,
+        (from.0, Some(from.1)),
+        (to.0, Some(to.1)),
+        reply_to,
+        &format!("POST-TITLE-{kind}"),
+        &format!("POST-BODY-{kind}"),
+        &format!("POST-DONE-{kind}"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn rumbo_reads_what_a_head_made_of_a_piece_and_never_the_board() {
+    let fake = Fake::new(|_, _| Ok(answer("improvement", "relay")));
+    let s = setup("dir-board-levels", fake.clone()).await;
+    let n = hand_over(&s).await;
+    run_pending(&s.st, s.project).await;
+    let tasks = s.db.tasks(s.project).await.unwrap();
+    let design = tasks.iter().find(|t| t.department == "uiux").unwrap().id;
+    let build = tasks
+        .iter()
+        .find(|t| t.department == "engineering")
+        .unwrap()
+        .id;
+    s.db.set_task_state(design, "done").await.unwrap();
+    sqlx::query(
+        "INSERT INTO head_plans(piece_id, batch, department, summary, settled, created_at)
+         VALUES (?, 1, 'uiux', 'HEAD-SUMMARY-KEPT', '', 0)",
+    )
+    .bind(design)
+    .execute(&s.db.pool)
+    .await
+    .unwrap();
+    // The board between the two pieces of the request: an ask, and the delivery that answers it.
+    let ask = board_post(&s, "ask", ("uiux", design), ("engineering", build), None).await;
+    board_post(
+        &s,
+        "delivery",
+        ("engineering", build),
+        ("uiux", design),
+        Some(ask),
+    )
+    .await;
+    let request: Option<i64> = sqlx::query_scalar("SELECT request_id FROM tasks WHERE id = ?")
+        .bind(design)
+        .fetch_one(&s.db.pool)
+        .await
+        .unwrap();
+    let posted: Vec<Option<i64>> = sqlx::query_scalar("SELECT request_id FROM board_posts")
+        .fetch_all(&s.db.pool)
+        .await
+        .unwrap();
+    assert!(request.is_some());
+    assert!(
+        posted.len() >= 2 && posted.iter().all(|r| *r == request),
+        "{posted:?}"
+    );
+
+    let app = crate::api::router(s.api.clone());
+    let (status, _) = call(
+        &app,
+        "PUT",
+        &format!("/api/projects/{}/departments/art", s.project),
+        Some(json!({"active": true, "request": n})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    run_pending(&s.st, s.project).await;
+    let replan = fake.calls().last().unwrap().clone();
+    let text = replan.message.text();
+    let o = open(text).expect("sealed");
+    assert_eq!(
+        o.all("done_work"),
+        ["Pantallas sencillas [done] (uiux): HEAD-SUMMARY-KEPT"]
+    );
+    assert!(!text.contains("POST-"), "Rumbo reads no board post");
+    for label in o.labels() {
+        assert!(!label.starts_with("board_"), "Rumbo reads «{label}»");
+    }
+}
+
 #[test]
 fn call_keys_never_meet_a_lead_or_a_task() {
     assert!(direction_key(1, 0) < -1_000_000_000);

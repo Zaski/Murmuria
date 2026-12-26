@@ -367,6 +367,28 @@ export type Department = {
 
 export type DepartmentList = { exposed: boolean; request: number; departments: Department[] };
 
+/** A department as a board post names it: its key, its English name and its head. */
+export type BoardParty = { key: string; name: string; head: string };
+/** A piece a post is about, with the state it has now. */
+export type BoardPiece = { id: number; title: string; state: TaskState };
+/** One post of the department board: a head asks another department for something, or delivers what was asked. */
+export type BoardPost = {
+  id: number;
+  kind: "ask" | "delivery";
+  from: BoardParty;
+  to: BoardParty;
+  title: string;
+  body: string;
+  done_when: string;
+  from_piece: BoardPiece | null;
+  for_piece: BoardPiece | null;
+  /** The ask a delivery answers. */
+  reply_to: number | null;
+  /** The number of the request (R-n) it belongs to. */
+  request: number | null;
+  created_at: number;
+};
+
 export type NewDepartment = {
   name: string;
   head: string;
@@ -710,6 +732,8 @@ export const api = {
   /** Only the project's own; 409 `house` for the house's. */
   deleteDepartment: (project: number, key: string) =>
     call<void>("DELETE", `/api/projects/${project}/departments/${encodeURIComponent(key)}`),
+  /** The project's department board, newest posts first (read only). */
+  getBoard: (project: number) => call<{ posts: BoardPost[] }>("GET", `/api/projects/${project}/board`),
   requests: (project: number) => call<RequestSummary[]>("GET", `/api/projects/${project}/requests`),
   request: (project: number, n: number) => call<RequestView>("GET", `/api/projects/${project}/requests/${n}`),
   /** Project direction's latest plan of R-n (null while the first is being made). 404 for no such request. */

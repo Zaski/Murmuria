@@ -20,6 +20,7 @@ describe("i18n", () => {
     for (const k of [
       "stage.ordering",
       "stage.ordered",
+      "stage.asked",
       "stage.reporting",
       "stage.visto",
       "stage.ruling",
@@ -84,7 +85,7 @@ describe("the organisation's words", () => {
     "analytics",
   ];
   it("exist in Spanish and in English, with no shouting or decorative dots", () => {
-    for (const prefix of ["dept.", "area.", "spec.", "activation.", "org."]) {
+    for (const prefix of ["dept.", "area.", "spec.", "activation.", "org.", "deptboard."]) {
       const es = keysIn("es", prefix).sort();
       expect(es.length).toBeGreaterThan(0);
       expect(keysIn("en", prefix).sort()).toEqual(es);
@@ -101,7 +102,7 @@ describe("the organisation's words", () => {
     for (const k of keysIn("es", "spec.")) expect(HOUSE).toContain(k.split(".")[1]);
     expect(keysIn("es", "area.").sort()).toEqual(["area.care", "area.coordinate", "area.create", "area.operate"]);
     expect(keysIn("es", "activation.")).toHaveLength(5);
-    for (const k of ["tab.team", "team.byDepartment"]) for (const l of ["es", "en"] as const) expect(txIn(l, k)).not.toBe(k);
+    for (const k of ["tab.team", "team.byDepartment", "deptboard.title", "deptboard.empty"]) for (const l of ["es", "en"] as const) expect(txIn(l, k)).not.toBe(k);
   });
   it("name departments differently in each language where the languages differ", () => {
     const same = new Set(["uiux", "audiovisual", "gamedesign"]);

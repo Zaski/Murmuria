@@ -19,7 +19,7 @@ use std::path::PathBuf;
 
 use serde_json::json;
 
-pub use store::{HeadBoard, NewOrders, OrderStore, WorkOrderView};
+pub use store::{AskTrail, Cascaded, HeadBoard, NewAsks, NewOrders, OrderStore, WorkOrderView};
 
 use crate::api::{AppState, Store};
 use crate::claude::Reply;
@@ -78,6 +78,14 @@ fn head_gist(a: &fit::HeadAnswer) -> String {
             o.model.trim()
         ));
     }
+    for ask in &a.asks {
+        gist.push_str(&format!(
+            "\nask {} | {} | {}",
+            ask.to.trim(),
+            ask.title.trim(),
+            ask.what.trim()
+        ));
+    }
     gist.push_str(&format!("\n{}", a.needs_user.trim()));
     gist
 }
@@ -133,8 +141,98 @@ fn department_of<'a>(all: &'a [DepartmentView], key: &str) -> Option<&'a Departm
         .or_else(|| all.iter().find(|d| d.key == DEFAULT_DEPARTMENT))
 }
 
-/// The head stage of a piece: its head writes the work orders and the piece waits for them. It always ends in a
-/// stop: [`Stop::Ordered`] when the orders are stored, or why they are not.
+/// The piece whose head may ask other departments, and what keeping and storing its asks needs.
+struct Asking<'a> {
+    piece: &'a Task,
+    department: &'a DepartmentView,
+    manual: bool,
+    /// The rounds of asks the piece made already.
+    rounds: i64,
+}
+
+/// The asks of an answer that may be stored, with a note for each one dropped: all of them once the piece asked its
+/// [`fit::MAX_ASK_ROUNDS`] rounds, else what [`fit::fit_asks`] keeps.
+fn kept_asks(
+    a: &fit::HeadAnswer,
+    ctx: &fit::FitContext,
+    rounds: i64,
+) -> (Vec<fit::Ask>, Vec<String>) {
+    if a.asks.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    if rounds >= fit::MAX_ASK_ROUNDS {
+        return (
+            Vec::new(),
+            vec![format!(
+                "this piece already asked {rounds} times: every ask dropped"
+            )],
+        );
+    }
+    fit::fit_asks(a, ctx)
+}
+
+/// Keep and store the asks of an answer. Err with how the head stage ends when some are kept (the piece waits for
+/// them, or why it cannot); Ok with a note for each ask dropped when none is, and the answer's orders go on. Orders
+/// that come with asks are dropped: the head writes them once the deliveries are in.
+async fn take_asks<S: Store>(
+    st: &AppState<S>,
+    asking: &Asking<'_>,
+    ctx: &fit::FitContext<'_>,
+    answer: &fit::HeadAnswer,
+    settled: &[String],
+) -> Result<Vec<String>, Stop> {
+    let piece = asking.piece.id;
+    let (asks, notes) = kept_asks(answer, ctx, asking.rounds);
+    for note in &notes {
+        crate::steps::note(format!("task {piece}: {note}"));
+    }
+    if asks.is_empty() {
+        return Ok(notes);
+    }
+    if !answer.orders.is_empty() {
+        crate::steps::note(format!(
+            "task {piece}: the head asked other departments: its {} work order{} dropped until they deliver",
+            answer.orders.len(),
+            if answer.orders.len() == 1 { "" } else { "s" }
+        ));
+    }
+    let summary = fit::summary(&answer.summary);
+    let saved = st
+        .store
+        .save_asks(
+            NewAsks {
+                piece_id: piece,
+                department: &asking.department.key,
+                summary: &summary,
+                settled,
+                asks: &asks,
+                manual: asking.manual,
+            },
+            crate::db::now_ms(),
+        )
+        .await;
+    Err(match saved {
+        Ok(Some(ids)) => {
+            let asked: Vec<String> = asks
+                .iter()
+                .zip(&ids)
+                .map(|(a, id)| format!("{} (task {id})", a.to))
+                .collect();
+            crate::steps::note(format!(
+                "task {piece}: {} asked {}",
+                asking.department.head,
+                asked.join(", ")
+            ));
+            Stop::Asked
+        }
+        Ok(None) => Stop::Withdrawn,
+        Err(e) => Stop::Blocked(format!("The asks could not be stored: {e}")),
+    })
+}
+
+/// The head stage of a piece: its head writes the work orders, or asks other departments first, and the piece waits
+/// for them. It always ends in a stop: [`Stop::Ordered`] when the orders are stored, [`Stop::Asked`] when the asks
+/// are, or why neither is.
 pub(crate) async fn order_piece<S: Store>(
     st: &AppState<S>,
     p: &Project,
@@ -183,6 +281,23 @@ async fn head_stage<S: Store>(
         .map(|f| f.text)
         .collect();
     let manual = setting(eff, "project.mode").as_str() == Some("manual");
+    let trail = st.store.ask_trail(piece.id).await.unwrap_or_default();
+    // A head deep in a chain of asks, or that asked its rounds already, is offered no department to ask; nor ever
+    // one up its chain, nor a coordinating one (service, direction), which writes no work orders.
+    let ask_keys: Vec<String> =
+        if trail.chain.len() < fit::MAX_ASK_DEPTH && trail.rounds < fit::MAX_ASK_ROUNDS {
+            all.iter()
+                .filter(|d| {
+                    d.active
+                        && d.key != dept.key
+                        && d.area != "coordinate"
+                        && !trail.chain.contains(&d.key)
+                })
+                .map(|d| d.key.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
     let mut input = prompt::HeadInput {
         piece: piece.clone(),
         you_are: crate::departments::prompt_line(&dept),
@@ -204,6 +319,7 @@ async fn head_stage<S: Store>(
         specialty_keys: specialties.iter().map(|s| s.key.clone()).collect(),
         song_refs: songs.iter().map(|s| s.reference.clone()).collect(),
         model_refs: models.iter().map(|m| m.model_ref.clone()).collect(),
+        ask_keys: ask_keys.clone(),
         manual,
         may_choose: setting(eff, "tools.heads_may_choose")
             .as_bool()
@@ -222,6 +338,14 @@ async fn head_stage<S: Store>(
         fallback_model: &starling_model,
         fallback_effort: &starling_effort,
         piece_size: &piece.size,
+        askable: &ask_keys,
+        ask_chain: &trail.chain,
+    };
+    let asking = Asking {
+        piece: &piece,
+        department: &dept,
+        manual,
+        rounds: trail.rounds,
     };
     let mut round = piece.review_round;
     let mut answer = ask_head(st, p.id, piece.id, &mut input, &mut round).await?;
@@ -237,19 +361,25 @@ async fn head_stage<S: Store>(
         }
         return Err(Stop::Waiting("head", Box::new(q)));
     }
+    let ask_notes = take_asks(st, &asking, &ctx, &answer, &call.settled).await?;
     let mut settled = call.settled;
     let orders = match fit::fit(&answer, &ctx) {
         Ok(orders) => orders,
-        Err(why) => {
+        Err(mut why) => {
             crate::steps::note(format!(
                 "task {}: the head's work orders cannot be used: {}",
                 piece.id,
                 why.join("; ")
             ));
+            // The head hears why its asks went too, when they did.
+            why.extend(ask_notes);
             input.unusable = why;
             input.retry = None;
             let again = ask_head(st, p.id, piece.id, &mut input, &mut round).await?;
             let call = fit::head_call(&again.settled, &again.needs_user, manual);
+            if call.ask.is_empty() {
+                take_asks(st, &asking, &ctx, &again, &call.settled).await?;
+            }
             match fit::fit(&again, &ctx) {
                 Ok(orders) if call.ask.is_empty() => {
                     settled = call.settled;
@@ -325,6 +455,11 @@ pub(crate) async fn after_order<S: Store>(st: &AppState<S>, piece_id: i64) {
     ));
     st.emit("tasks", piece.project_id, json!({"task": piece}));
     st.emit("projects", piece.project_id, json!({}));
+    if piece.state == "done" {
+        // Its deliveries were posted as it ended, and the pieces that waited for it may go on.
+        st.emit("board", piece.project_id, json!({}));
+        st.pipeline.kick();
+    }
     if piece.state == "todo" {
         // What its orders did, for the notice of its integration: a stopped integration replaces the outcome.
         let _ = st

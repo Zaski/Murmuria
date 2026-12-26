@@ -614,14 +614,15 @@ async fn run_job<S: Store>(
         .flat_map(|c| c.tasks.iter())
         .filter(|t| {
             let state = t.task_state.as_deref().unwrap_or_default();
-            let ordered = t.task_stage.as_deref() == Some("ordered");
+            // A piece waiting for its orders or for the pieces its head asked for has started.
+            let started = matches!(t.task_stage.as_deref(), Some("ordered" | "asked"));
             !state.is_empty()
                 && state != "cancelled"
-                && (ordered || !["todo", "paused"].contains(&state))
+                && (started || !["todo", "paused"].contains(&state))
         })
         .map(|t| {
             let state = match (t.task_state.as_deref(), t.task_stage.as_deref()) {
-                (Some("todo"), Some("ordered")) => "working",
+                (Some("todo"), Some("ordered" | "asked")) => "working",
                 (s, _) => s.unwrap_or_default(),
             };
             let line = format!("{} [{state}] ({})", t.title, t.department);
@@ -1061,6 +1062,10 @@ async fn save<S: Store>(
             last_job: Some(s.last),
         })
         .await?;
+    // The orders of the asked pieces the new plan cancelled stop with them.
+    for working in &saved.stopped {
+        crate::claude::kill_task(&st.pipeline.procs, *working);
+    }
     // The departments follow the plan for this request; the owner's own switches and locked ones stay as they are.
     for m in &s.plan.team {
         let d = input.departments.iter().find(|d| d.key == m.department);

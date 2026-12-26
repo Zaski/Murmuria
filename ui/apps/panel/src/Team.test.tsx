@@ -5,7 +5,7 @@ import type { Department, DepartmentList } from "./api";
 import { fmt, t, tx } from "./i18n";
 
 const { api } = vi.hoisted(() => ({
-  api: { departments: vi.fn(), setDepartment: vi.fn(), addDepartment: vi.fn(), deleteDepartment: vi.fn() },
+  api: { departments: vi.fn(), setDepartment: vi.fn(), addDepartment: vi.fn(), deleteDepartment: vi.fn(), getBoard: vi.fn() },
 }));
 vi.mock("./api", () => ({
   api,
@@ -120,6 +120,7 @@ beforeEach(() => {
   Object.assign(quality, { active: false, source: "owner", owner: false, rumbo: true, changed_at: Date.now() - 60_000 });
   list = { exposed: false, request: 0, departments: [...all.slice(0, 14), legal, ...all.slice(14)] };
   api.departments.mockImplementation(async () => list);
+  api.getBoard.mockResolvedValue({ posts: [] });
   api.setDepartment.mockImplementation(async (_p: number, key: string, active: boolean | null) => {
     const d = list.departments.find((x) => x.key === key)!;
     return { ...d, active: active ?? true, owner: active, source: active === null ? "rumbo" : "owner" };
@@ -282,5 +283,18 @@ describe("the Team view", () => {
     fireEvent.click(within(row(container, "legal")).getByRole("button", { name: t("org.delete") }));
     fireEvent.click(within(row(container, "legal")).getByRole("button", { name: fmt("org.deleteConfirm", { name: "Legal" }) }));
     await waitFor(() => expect(api.deleteDepartment).toHaveBeenCalledWith(1, "legal"));
+  });
+
+  it("shows what the departments ask of each other below the org chart", async () => {
+    api.getBoard.mockResolvedValue({ posts: [] });
+    const { container } = show();
+    await waitFor(() => expect(rows(container)).toHaveLength(17));
+    const section = container.querySelector("section.deptboard")!;
+    expect(within(section as HTMLElement).getByRole("heading", { name: t("deptboard.title") })).toBeTruthy();
+    await waitFor(() => expect(section.textContent).toContain(t("deptboard.empty")));
+    expect(api.getBoard).toHaveBeenCalledWith(1);
+    // It comes after the last area, and the areas' count is not changed by it.
+    expect(container.querySelectorAll("section.card h3")).toHaveLength(4);
+    expect(section.compareDocumentPosition(container.querySelector(".orgchart-foot")!) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
   });
 });

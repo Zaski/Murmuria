@@ -36,9 +36,12 @@ const COLUMNS: Column[] = ["proposed", "todo", "working", "blocked", "paused", "
 const SOMETIMES: Column[] = ["proposed", "blocked", "paused", "cancelled"];
 
 const isProposed = (x: Task) => x.state === "todo" && x.stage === "proposed";
-/** A piece whose head has written its work orders waits in the working column until they are done. */
-const isOrdered = (x: Task) => x.state === "todo" && x.stage === "ordered";
-const columnOf = (x: Task): Column => (isProposed(x) ? "proposed" : isOrdered(x) ? "working" : x.state);
+/**
+ * A piece whose head has written its work orders, or asked other departments, has started: it waits in the working
+ * column until they are done.
+ */
+const isWaiting = (x: Task) => x.state === "todo" && (x.stage === "ordered" || x.stage === "asked");
+const columnOf = (x: Task): Column => (isProposed(x) ? "proposed" : isWaiting(x) ? "working" : x.state);
 
 /** Who waits for whom, and who was born from whom, as lookups. */
 type Links = { waitsFor: Map<number, number[]>; unblocks: Map<number, number[]>; runs: Map<number, TaskRun[]> };
@@ -324,7 +327,7 @@ export function TaskCard(props: {
         <span className="title">{task.title}</span>
         <span className="task-people">
           <LaneRow task={task} runs={runs} on={on} />
-          {(task.state === "working" || isOrdered(task)) && (
+          {(task.state === "working" || isWaiting(task)) && (
             <span className="chip busy">
               <span className="murmur" aria-hidden="true">
                 <i />

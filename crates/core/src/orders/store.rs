@@ -7,11 +7,14 @@ use std::future::Future;
 use serde::Serialize;
 
 use super::fit::{self, Order, Part};
+use crate::board::{BoardPostView, BoardStore, PieceRef};
 use crate::db::{Sqlite, now_ms};
-use crate::work::Task;
+use crate::work::{Filing, NewTask, Task, insert_tasks};
 
-/// How much of a delivery or an outcome a head reads on its board, per entry.
+/// How much of a board post's body a head reads, per entry.
 const BOARD_CHARS: usize = 2000;
+/// How many of the newest asks, deliveries and own asks a head reads, per list.
+const BOARD_POSTS: usize = 20;
 /// How many open pieces of its department a head sees.
 const BOARD_OPEN: i64 = 20;
 /// How much of an order's summary a finished piece keeps, per order.
@@ -161,13 +164,77 @@ macro_rules! select_order {
     };
 }
 
-/// What a head reads on its department board.
+/// What a head reads on its department board: the posts that concern its piece, one entry each, and the department's
+/// other open pieces.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HeadBoard {
-    /// What the pieces this one waits for delivered: one entry per piece, and one per report of theirs.
+    /// Asks other departments made of this piece.
+    pub asks: Vec<String>,
+    /// Deliveries addressed to this piece.
     pub delivery: Vec<String>,
+    /// The asks this piece made, each with whether a delivery replied to it.
+    pub asked: Vec<String>,
     /// The department's other open pieces in the project.
     pub open: Vec<String>,
+}
+
+/// Which side of a post the reading piece is on: what others posted to it comes «From» their department, its own asks
+/// go «To» the department asked.
+#[derive(Clone, Copy)]
+enum Side {
+    From,
+    To,
+}
+
+/// The id of a piece a post names.
+fn piece_of(piece: &Option<PieceRef>) -> Option<i64> {
+    piece.as_ref().map(|p| p.id)
+}
+
+/// A department as a head reads it: «Name (Head)», the name alone without a head, the key when it has no name.
+fn department_label(key: &str, name: &str, head: &str) -> String {
+    match (name.trim(), head.trim()) {
+        ("", _) => key.to_owned(),
+        (name, "") => name.to_owned(),
+        (name, head) => format!("{name} ({head})"),
+    }
+}
+
+/// One post as a head reads it: a one-line header the code writes (`From` or `To` the other department, the kind and
+/// the title), the body, and for an ask what it is done when and, when it is the reader's own, whether a delivery
+/// replied to it.
+fn post_entry(post: &BoardPostView, side: Side, state: Option<&str>) -> String {
+    let (word, who) = match side {
+        Side::From => (
+            "From",
+            department_label(&post.from_department, &post.from_name, &post.from_head),
+        ),
+        Side::To => (
+            "To",
+            department_label(&post.to_department, &post.to_name, &post.to_head),
+        ),
+    };
+    let title = fit::clip(&fit::one_line(&post.title), fit::TITLE_CHARS);
+    let mut entry = format!(
+        "{word} {}, {}: {title}\n\n{}",
+        fit::one_line(&who),
+        post.kind,
+        fit::clip(&post.body, BOARD_CHARS)
+    );
+    let done_when = fit::clip(&post.done_when, fit::DONE_CHARS);
+    if post.kind == "ask" && !done_when.is_empty() {
+        entry.push_str(&format!("\n\nDone when: {done_when}"));
+    }
+    if let Some(state) = state {
+        entry.push_str(&format!("\n\n{state}"));
+    }
+    entry
+}
+
+/// Keep only the newest `max` entries of a list in id order.
+fn newest(list: &mut Vec<String>, max: usize) {
+    let extra = list.len().saturating_sub(max);
+    list.drain(..extra);
 }
 
 /// The work orders a head wrote, to store.
@@ -180,7 +247,122 @@ pub struct NewOrders<'a> {
     pub orders: &'a [Order],
 }
 
+/// The asks a head made of other departments, to store.
+pub struct NewAsks<'a> {
+    pub piece_id: i64,
+    pub department: &'a str,
+    pub summary: &'a str,
+    pub settled: &'a [String],
+    pub asks: &'a [fit::Ask],
+    /// Manual mode: the asked pieces are filed as proposals the owner approves.
+    pub manual: bool,
+}
+
+/// Where a piece stands in the asks: the departments up the chain of asks that created it, nearest first, and how
+/// many times its own head has asked already.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AskTrail {
+    pub chain: Vec<String>,
+    pub rounds: i64,
+}
+
+/// How far up the chain of asks [`OrderStore::ask_trail`] looks: one step past the deepest chain a head may ask from.
+const CHAIN_STEPS: usize = fit::MAX_ASK_DEPTH + 1;
+
+/// The next batch of a piece: one more than the highest of its orders and of its head's summaries, so a batch of
+/// asks (a summary without orders) and a batch of orders never share a number.
+async fn next_batch(conn: &mut sqlx::SqliteConnection, piece_id: i64) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT max(coalesce((SELECT max(batch) FROM work_orders WHERE piece_id = ?1), 0),
+                    coalesce((SELECT max(batch) FROM head_plans WHERE piece_id = ?1), 0)) + 1",
+    )
+    .bind(piece_id)
+    .fetch_one(conn)
+    .await
+}
+
+/// What [`OrderStore::cascade`] did.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Cascaded {
+    /// The work orders that were working (the piece's own and those of the asked pieces cancelled), so their agents
+    /// can be stopped. Empty on a resume.
+    pub working: Vec<i64>,
+    /// The asked pieces cancelled with the piece, at every depth.
+    pub asked: Vec<i64>,
+}
+
+/// The states a piece's open orders leave when the piece is paused, resumed (`todo`) or cancelled; None for any
+/// other state, which they do not follow.
+fn followed_from(state: &str) -> Option<&'static [&'static str]> {
+    match state {
+        "paused" => Some(&["todo", "working", "blocked"]),
+        "todo" => Some(&["paused"]),
+        "cancelled" => Some(&["todo", "working", "blocked", "paused", "waiting_user"]),
+        _ => None,
+    }
+}
+
+/// A piece's open orders follow it to `state` (paused, todo or cancelled; any other state moves nothing). Returns
+/// those that were working, so their agents can be stopped. Call it inside the transaction that moves the piece.
+pub(crate) async fn orders_follow(
+    conn: &mut sqlx::SqliteConnection,
+    piece_id: i64,
+    state: &str,
+    now: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let Some(from) = followed_from(state) else {
+        return Ok(Vec::new());
+    };
+    let working: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM tasks WHERE parent_id = ? AND state = 'working' ORDER BY id",
+    )
+    .bind(piece_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE tasks SET state = ?2, updated_at = ?3, state_changed_at = ?3,
+           blocked_by_decision = CASE WHEN ?2 = 'cancelled' THEN NULL ELSE blocked_by_decision END
+         WHERE parent_id = ?1 AND state IN (SELECT value FROM json_each(?4))",
+    )
+    .bind(piece_id)
+    .bind(state)
+    .bind(now)
+    .bind(serde_json::to_string(from).unwrap_or_else(|_| "[]".into()))
+    .execute(&mut *conn)
+    .await?;
+    Ok(working)
+}
+
+/// What an asked piece is to do: the ask, what it delivers, and who asked it for which piece.
+fn asked_objective(ask: &fit::Ask, asker: &str, piece_title: &str) -> String {
+    let delivers = if ask.delivers == "report" {
+        "It delivers a report: a text the asking head builds on."
+    } else {
+        "It delivers a change to the project."
+    };
+    format!(
+        "{}\n\n{delivers}\nAsked by {asker} for its piece «{}».",
+        ask.what.trim(),
+        fit::clip(&fit::one_line(piece_title), fit::TITLE_CHARS)
+    )
+}
+
 pub trait OrderStore: Clone + Send + Sync + 'static {
+    /// Store a head's asks in one transaction: per ask a new piece of the asked department (filed by the head, for
+    /// the same request; a proposal in manual mode), its ask post and the asker's dependency on it; the head's
+    /// summary as a batch without orders; the asker waiting at stage `asked` and an `asked` event. None, and nothing
+    /// stored, unless the piece is still working. Returns the new pieces' ids.
+    fn save_asks(
+        &self,
+        new: NewAsks<'_>,
+        now: i64,
+    ) -> impl Future<Output = Result<Option<Vec<i64>>, sqlx::Error>> + Send;
+    /// The chain of asks above a piece (at most [`CHAIN_STEPS`] departments) and how many rounds of asks its head
+    /// made.
+    fn ask_trail(
+        &self,
+        piece_id: i64,
+    ) -> impl Future<Output = Result<AskTrail, sqlx::Error>> + Send;
     /// Store a head's orders in one transaction: one child task and one `work_orders` row each, their dependencies,
     /// the head's summary, and the piece waiting at stage `ordered` with its plan. None, and nothing stored, unless
     /// the piece is still working (the owner may have moved it while its head wrote). Returns the orders' task ids.
@@ -220,13 +402,13 @@ pub trait OrderStore: Clone + Send + Sync + 'static {
         piece_id: i64,
         touches: Option<&str>,
     ) -> impl Future<Output = Result<Option<(Task, String)>, sqlx::Error>> + Send;
-    /// The owner paused (`paused`), resumed (`todo`) or cancelled (`cancelled`) a piece: its open orders follow.
-    /// Returns the ids of those that were working, so their agents can be stopped.
+    /// The owner paused (`paused`), resumed (`todo`) or cancelled (`cancelled`) a piece: its open orders follow, and
+    /// a cancelled piece takes with it the open pieces it asked for (see [`crate::board::cancel_asked`]).
     fn cascade(
         &self,
         piece_id: i64,
         state: &str,
-    ) -> impl Future<Output = Result<Vec<i64>, sqlx::Error>> + Send;
+    ) -> impl Future<Output = Result<Cascaded, sqlx::Error>> + Send;
     /// The latest head summary of each piece of a plan, by piece id.
     fn head_summaries(
         &self,
@@ -240,6 +422,151 @@ pub trait OrderStore: Clone + Send + Sync + 'static {
 }
 
 impl OrderStore for Sqlite {
+    async fn save_asks(&self, new: NewAsks<'_>, now: i64) -> Result<Option<Vec<i64>>, sqlx::Error> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let piece: Option<Task> =
+            sqlx::query_as("SELECT * FROM tasks WHERE id = ? AND state = 'working'")
+                .bind(new.piece_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(piece) = piece else {
+            return Ok(None);
+        };
+        let (name, head): (String, String) = sqlx::query_as(concat!(
+            "SELECT ",
+            crate::board::store::department_field!("?2", "name"),
+            ", ",
+            crate::board::store::department_field!("?2", "head"),
+            " FROM tasks p WHERE p.id = ?1"
+        ))
+        .bind(piece.id)
+        .bind(new.department)
+        .fetch_one(&mut *tx)
+        .await?;
+        let asker = department_label(new.department, &name, &head);
+        let batch = next_batch(&mut tx, piece.id).await?;
+        let filing = Filing {
+            project: piece.project_id,
+            owner_words: "",
+            manual: new.manual,
+            created_by: "head",
+            request_id: piece.request_id,
+            now,
+        };
+        let mut ids: Vec<i64> = Vec::new();
+        for ask in new.asks {
+            let task = NewTask {
+                title: ask.title.clone(),
+                objective: asked_objective(ask, &asker, &piece.title),
+                done_when: ask.done_when.clone(),
+                size: "normal".into(),
+                department: ask.to.clone(),
+                after_tasks: Vec::new(),
+                after_new: Vec::new(),
+            };
+            // One at a time, so each id stays with its ask.
+            let Some(&id) = insert_tasks(&mut tx, &filing, std::slice::from_ref(&task))
+                .await?
+                .first()
+            else {
+                continue;
+            };
+            crate::board::insert_post(
+                &mut tx,
+                &crate::board::NewPost {
+                    project_id: piece.project_id,
+                    request_id: piece.request_id,
+                    kind: "ask",
+                    from_department: new.department,
+                    to_department: &ask.to,
+                    from_piece: Some(piece.id),
+                    for_piece: Some(id),
+                    reply_to: None,
+                    title: &ask.title,
+                    body: &ask.what,
+                    done_when: &ask.done_when,
+                    created_at: now,
+                },
+            )
+            .await?;
+            sqlx::query(
+                "INSERT OR IGNORE INTO task_dependencies(task_id, depends_on) VALUES (?, ?)",
+            )
+            .bind(piece.id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            ids.push(id);
+        }
+        sqlx::query(
+            "INSERT INTO head_plans(piece_id, batch, department, summary, settled, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(piece.id)
+        .bind(batch)
+        .bind(new.department)
+        .bind(new.summary)
+        .bind(new.settled.join("\n"))
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE tasks SET state = 'todo', stage = 'asked', department = ?2, updated_at = ?3, state_changed_at = ?3
+             WHERE id = ?1",
+        )
+        .bind(piece.id)
+        .bind(new.department)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        let mut asked: Vec<&str> = Vec::new();
+        for ask in new.asks {
+            if !asked.contains(&ask.to.as_str()) {
+                asked.push(&ask.to);
+            }
+        }
+        sqlx::query(
+            "INSERT INTO task_events(task_id, kind, note, created_at) VALUES (?, 'asked', ?, ?)",
+        )
+        .bind(piece.id)
+        .bind(format!("asked {}", asked.join(", ")))
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(ids))
+    }
+
+    async fn ask_trail(&self, piece_id: i64) -> Result<AskTrail, sqlx::Error> {
+        let mut trail = AskTrail::default();
+        let mut piece = piece_id;
+        for _ in 0..CHAIN_STEPS {
+            let up: Option<(Option<i64>, String)> = sqlx::query_as(
+                "SELECT from_piece, from_department FROM board_posts
+                 WHERE kind = 'ask' AND for_piece = ? ORDER BY id DESC LIMIT 1",
+            )
+            .bind(piece)
+            .fetch_optional(&self.pool)
+            .await?;
+            let Some((from, department)) = up else {
+                break;
+            };
+            trail.chain.push(department);
+            match from {
+                Some(from) if from != piece => piece = from,
+                _ => break,
+            }
+        }
+        // A summary with no orders in its batch is a round of asks.
+        trail.rounds = sqlx::query_scalar(
+            "SELECT count(*) FROM head_plans h WHERE h.piece_id = ?
+               AND NOT EXISTS (SELECT 1 FROM work_orders w WHERE w.piece_id = h.piece_id AND w.batch = h.batch)",
+        )
+        .bind(piece_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(trail)
+    }
+
     async fn piece_language(&self, piece_id: i64) -> Result<Option<String>, sqlx::Error> {
         sqlx::query_scalar(
             "SELECT r.language FROM requests r JOIN tasks t ON t.request_id = r.id
@@ -261,8 +588,9 @@ impl OrderStore for Sqlite {
         let Some(piece) = piece else {
             return Ok(None);
         };
-        let (batch, base): (i64, i64) = sqlx::query_as(
-            "SELECT coalesce(max(batch), 0) + 1, coalesce(max(position), 0) FROM work_orders WHERE piece_id = ?",
+        let batch = next_batch(&mut tx, piece.id).await?;
+        let base: i64 = sqlx::query_scalar(
+            "SELECT coalesce(max(position), 0) FROM work_orders WHERE piece_id = ?",
         )
         .bind(piece.id)
         .fetch_one(&mut *tx)
@@ -407,38 +735,29 @@ impl OrderStore for Sqlite {
     }
 
     async fn head_board(&self, piece_id: i64, department: &str) -> Result<HeadBoard, sqlx::Error> {
-        #[allow(clippy::type_complexity)]
-        let delivered: Vec<(i64, String, String, String, String, Option<i64>, Option<String>, Option<String>)> =
-            sqlx::query_as(
-                "SELECT d.id, d.title, d.department, d.state, d.outcome, w.position, o.title, w.delivery
-                 FROM task_dependencies x JOIN tasks d ON d.id = x.depends_on
-                 LEFT JOIN work_orders w ON w.piece_id = d.id AND w.delivers = 'report' AND w.delivery <> ''
-                 LEFT JOIN tasks o ON o.id = w.task_id AND o.state = 'done'
-                 WHERE x.task_id = ? ORDER BY d.id, w.position",
-            )
-            .bind(piece_id)
-            .fetch_all(&self.pool)
-            .await?;
         let mut board = HeadBoard::default();
-        let mut last = None;
-        for (id, title, dept, state, outcome, position, order_title, delivery) in delivered {
-            if last != Some(id) {
-                last = Some(id);
-                let mut line = format!("{title} ({dept}, {state})");
-                if !outcome.trim().is_empty() {
-                    line.push_str(&format!(": {}", fit::clip(&outcome, BOARD_CHARS)));
-                }
-                board.delivery.push(line);
+        let posts = self.posts_for_piece(piece_id).await?;
+        let answered: Vec<i64> = posts
+            .iter()
+            .filter(|p| p.kind == "delivery" && piece_of(&p.for_piece) == Some(piece_id))
+            .filter_map(|p| p.reply_to)
+            .collect();
+        for post in &posts {
+            if piece_of(&post.from_piece) == Some(piece_id) {
+                let state = if answered.contains(&post.id) {
+                    "A delivery replied to this ask."
+                } else {
+                    "No delivery has replied to this ask yet."
+                };
+                board.asked.push(post_entry(post, Side::To, Some(state)));
+            } else if post.kind == "ask" {
+                board.asks.push(post_entry(post, Side::From, None));
+            } else {
+                board.delivery.push(post_entry(post, Side::From, None));
             }
-            if let (Some(position), Some(order_title), Some(delivery)) =
-                (position, order_title, delivery)
-            {
-                board.delivery.push(format!(
-                    "{} {order_title} (a report for {title}): {}",
-                    fit::code(id, position),
-                    fit::clip(&delivery, BOARD_CHARS)
-                ));
-            }
+        }
+        for list in [&mut board.asks, &mut board.delivery, &mut board.asked] {
+            newest(list, BOARD_POSTS);
         }
         let open: Vec<(String, String)> = sqlx::query_as(
             "SELECT p.title, p.state FROM tasks p JOIN tasks me ON me.id = ?1
@@ -530,40 +849,33 @@ impl OrderStore for Sqlite {
         .bind(touches)
         .fetch_one(&mut *tx)
         .await?;
+        crate::board::deliver_when_done(&mut tx, &task, now).await?;
         tx.commit().await?;
         let branch = task.branch.clone();
         Ok(Some((task, branch)))
     }
 
-    async fn cascade(&self, piece_id: i64, state: &str) -> Result<Vec<i64>, sqlx::Error> {
+    async fn cascade(&self, piece_id: i64, state: &str) -> Result<Cascaded, sqlx::Error> {
+        if followed_from(state).is_none() {
+            return Ok(Cascaded::default());
+        }
         let now = now_ms();
-        let from: &[&str] = match state {
-            "paused" => &["todo", "working", "blocked"],
-            "todo" => &["paused"],
-            "cancelled" => &["todo", "working", "blocked", "paused", "waiting_user"],
-            _ => return Ok(Vec::new()),
-        };
-        let from = serde_json::to_string(from).unwrap_or_else(|_| "[]".into());
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let working: Vec<i64> = sqlx::query_scalar(
-            "SELECT id FROM tasks WHERE parent_id = ? AND state = 'working' ORDER BY id",
-        )
-        .bind(piece_id)
-        .fetch_all(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE tasks SET state = ?2, updated_at = ?3, state_changed_at = ?3,
-               blocked_by_decision = CASE WHEN ?2 = 'cancelled' THEN NULL ELSE blocked_by_decision END
-             WHERE parent_id = ?1 AND state IN (SELECT value FROM json_each(?4))",
-        )
-        .bind(piece_id)
-        .bind(state)
-        .bind(now)
-        .bind(&from)
-        .execute(&mut *tx)
-        .await?;
+        let mut out = Cascaded {
+            working: orders_follow(&mut tx, piece_id, state, now).await?,
+            asked: Vec::new(),
+        };
+        if state == "cancelled" {
+            // The pieces it asked for have no one left to deliver to.
+            let asked = crate::board::cancel_asked(&mut tx, &[piece_id], now).await?;
+            out.working.extend(asked.working);
+            out.asked = asked.pieces;
+        }
         tx.commit().await?;
-        Ok(if state == "todo" { Vec::new() } else { working })
+        if state == "todo" {
+            out.working.clear();
+        }
+        Ok(out)
     }
 
     async fn head_summaries(&self, plan_id: i64) -> Result<HashMap<i64, String>, sqlx::Error> {

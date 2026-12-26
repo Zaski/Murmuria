@@ -2,6 +2,7 @@
 //! the database. So far: the database, usage caps and projects.
 
 pub mod api;
+pub mod board;
 pub mod caps;
 pub mod checks;
 pub mod claude;

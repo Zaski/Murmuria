@@ -26,9 +26,9 @@ pub const MAX_SONGS: usize = 5;
 pub const MAX_FILES: usize = 30;
 pub const MAX_SETTLED: usize = 10;
 
-const TITLE_CHARS: usize = 120;
+pub(crate) const TITLE_CHARS: usize = 120;
 const WHAT_CHARS: usize = 4000;
-const DONE_CHARS: usize = 2000;
+pub(crate) const DONE_CHARS: usize = 2000;
 const WHY_CHARS: usize = 1000;
 const FILE_CHARS: usize = 300;
 const SUMMARY_CHARS: usize = 1500;
@@ -90,6 +90,21 @@ pub struct HeadAnswer {
     #[serde(skip)]
     pub question: Option<NewDecision>,
     pub orders: Vec<OrderAnswer>,
+    /// The work it asks other departments for.
+    pub asks: Vec<Ask>,
+}
+
+/// A request for work the head makes of another department, as the head wrote it and as it is kept.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Ask {
+    /// The key of the department asked.
+    pub to: String,
+    pub title: String,
+    pub what: String,
+    pub done_when: String,
+    /// `report` or `change`.
+    pub delivers: String,
 }
 
 /// A checked work order, ready to be stored.
@@ -279,6 +294,11 @@ pub struct FitContext<'a> {
     pub fallback_model: &'a str,
     pub fallback_effort: &'a str,
     pub piece_size: &'a str,
+    /// The keys of the departments the head may ask: the other ones of the project that are on.
+    pub askable: &'a [String],
+    /// The departments up the chain of asks that created this piece, nearest first; empty when the owner's request
+    /// created it.
+    pub ask_chain: &'a [String],
 }
 
 pub(crate) fn clip(s: &str, max: usize) -> String {
@@ -289,7 +309,7 @@ pub(crate) fn clip(s: &str, max: usize) -> String {
     }
 }
 
-fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -571,6 +591,80 @@ fn crew_models(
         ));
     }
     out
+}
+
+/// The most asks one answer may make.
+pub const MAX_ASKS: usize = 3;
+/// How long a chain of asks may grow: a piece that already sits two asks deep asks nobody.
+pub const MAX_ASK_DEPTH: usize = 2;
+/// How many rounds of asks one piece's head may make: from the next round on, its asks are dropped.
+pub const MAX_ASK_ROUNDS: i64 = 2;
+
+/// Check the head's asks. The asks kept, each with a title and a `delivers` that fit, and a note for each one dropped.
+/// An ask is dropped when it goes to the head's own department, to one that is unknown or off, to one up the chain
+/// of asks that created this piece, or when it says nothing to do or is past the limit; all of them are dropped when
+/// the chain is already at its depth.
+pub fn fit_asks(a: &HeadAnswer, ctx: &FitContext) -> (Vec<Ask>, Vec<String>) {
+    let mut kept: Vec<Ask> = Vec::new();
+    let mut notes = Vec::new();
+    if a.asks.is_empty() {
+        return (kept, notes);
+    }
+    if ctx.ask_chain.len() >= MAX_ASK_DEPTH {
+        notes.push(format!(
+            "this piece is already {MAX_ASK_DEPTH} asks deep: every ask dropped"
+        ));
+        return (kept, notes);
+    }
+    for (i, ask) in a.asks.iter().enumerate() {
+        let theirs = i + 1;
+        let to = ask.to.trim().to_ascii_lowercase();
+        let what = clip(&ask.what, WHAT_CHARS);
+        if what.is_empty() {
+            notes.push(format!("ask {theirs} says nothing to do: dropped"));
+        } else if to == ctx.department.key {
+            notes.push(format!(
+                "ask {theirs} is for the head's own department: dropped"
+            ));
+        } else if !ctx.askable.contains(&to) {
+            notes.push(format!(
+                "ask {theirs} is for «{}», which is not a department that is on: dropped",
+                one_line(&ask.to)
+            ));
+        } else if ctx.ask_chain.contains(&to) {
+            notes.push(format!(
+                "ask {theirs} is for {to}, which already asked up this chain: dropped"
+            ));
+        } else if kept.len() >= MAX_ASKS {
+            notes.push(format!(
+                "ask {theirs} is past the limit of {MAX_ASKS} asks: dropped"
+            ));
+        } else {
+            let title = clip(&one_line(&ask.title), TITLE_CHARS);
+            let delivers = ask.delivers.trim().to_ascii_lowercase();
+            kept.push(Ask {
+                to,
+                title: if title.is_empty() {
+                    clip(&one_line(&what), TITLE_CHARS)
+                } else {
+                    title
+                },
+                what,
+                done_when: clip(&ask.done_when, DONE_CHARS),
+                delivers: if DELIVERS.contains(&delivers.as_str()) {
+                    delivers
+                } else {
+                    "report".to_owned()
+                },
+            });
+        }
+    }
+    (kept, notes)
+}
+
+/// Whether an answer can go on: it has at least one order or one ask that fit.
+pub fn usable(orders: &[Order], asks: &[Ask]) -> bool {
+    !orders.is_empty() || !asks.is_empty()
 }
 
 /// Check the head's orders. Ok with the orders kept, each with a note of what was changed; Err with the reasons when
@@ -1008,6 +1102,8 @@ mod tests {
             fallback_model: "sonnet",
             fallback_effort: "auto",
             piece_size: "normal",
+            askable: &[],
+            ask_chain: &[],
         };
         fit(
             &HeadAnswer {
@@ -1020,6 +1116,105 @@ mod tests {
 
     fn one(o: OrderAnswer) -> Order {
         run(vec![o], "sonnet").unwrap().remove(0)
+    }
+
+    fn ask(to: &str, what: &str) -> Ask {
+        Ask {
+            to: to.into(),
+            title: "A mockup".into(),
+            what: what.into(),
+            done_when: "A mockup exists".into(),
+            delivers: "report".into(),
+        }
+    }
+
+    fn asked(asks: Vec<Ask>, chain: &[&str]) -> (Vec<Ask>, Vec<String>) {
+        let d = dept();
+        let s = songs();
+        let m = offered_models("sonnet", &outside());
+        let askable: Vec<String> = vec!["uiux".into(), "marketing".into()];
+        let chain: Vec<String> = chain.iter().map(|k| (*k).to_owned()).collect();
+        let ctx = FitContext {
+            department: &d,
+            songs: &s,
+            models: &m,
+            fallback_model: "sonnet",
+            fallback_effort: "auto",
+            piece_size: "normal",
+            askable: &askable,
+            ask_chain: &chain,
+        };
+        fit_asks(
+            &HeadAnswer {
+                asks,
+                ..Default::default()
+            },
+            &ctx,
+        )
+    }
+
+    #[test]
+    fn a_good_ask_is_kept_and_each_wrong_one_is_dropped_with_a_note() {
+        let (kept, notes) = asked(vec![ask("uiux", "Draw the screen")], &[]);
+        assert_eq!(kept, [ask("uiux", "Draw the screen")]);
+        assert!(notes.is_empty(), "{notes:?}");
+        // The key is read without case or spaces, and a `delivers` that is no kind becomes a report.
+        let mut loose = ask(" UIUX ", "Draw it");
+        loose.delivers = "whatever".into();
+        let (kept, _) = asked(vec![loose], &[]);
+        assert_eq!(
+            (kept[0].to.as_str(), kept[0].delivers.as_str()),
+            ("uiux", "report")
+        );
+        for (wrong, why) in [
+            (ask("engineering", "Do it"), "own department"),
+            (ask("legal", "Do it"), "not a department that is on"),
+            (ask("uiux", "   "), "says nothing to do"),
+        ] {
+            let (kept, notes) = asked(vec![wrong, ask("marketing", "Write the copy")], &[]);
+            assert_eq!(kept.len(), 1, "{why}");
+            assert_eq!(kept[0].to, "marketing");
+            assert!(notes.len() == 1 && notes[0].contains(why), "{notes:?}");
+        }
+    }
+
+    #[test]
+    fn no_more_than_three_asks_are_kept() {
+        let four = vec![
+            ask("uiux", "One"),
+            ask("marketing", "Two"),
+            ask("uiux", "Three"),
+            ask("marketing", "Four"),
+        ];
+        let (kept, notes) = asked(four, &[]);
+        assert_eq!(kept.len(), MAX_ASKS);
+        assert!(
+            notes.len() == 1 && notes[0].contains("past the limit"),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn a_department_up_the_chain_is_not_asked_and_a_deep_chain_asks_nobody() {
+        let both = vec![ask("uiux", "Back up"), ask("marketing", "Sideways")];
+        let (kept, notes) = asked(both.clone(), &["uiux"]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].to, "marketing");
+        assert!(notes.len() == 1 && notes[0].contains("already asked up this chain"));
+        let (kept, notes) = asked(both, &["uiux", "marketing"]);
+        assert!(kept.is_empty());
+        assert!(
+            notes.len() == 1 && notes[0].contains("every ask dropped"),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn an_answer_is_usable_with_an_order_or_an_ask() {
+        let order = one(order("Write the parser"));
+        assert!(!usable(&[], &[]));
+        assert!(usable(std::slice::from_ref(&order), &[]));
+        assert!(usable(&[], &[ask("uiux", "Draw")]));
     }
 
     #[test]
@@ -1088,6 +1283,8 @@ mod tests {
             fallback_model: "sonnet",
             fallback_effort: "auto",
             piece_size: "normal",
+            askable: &[],
+            ask_chain: &[],
         };
         let a = HeadAnswer {
             orders: vec![order("x")],
@@ -1609,6 +1806,8 @@ mod tests {
             fallback_model: "sonnet",
             fallback_effort: "auto",
             piece_size: "normal",
+            askable: &[],
+            ask_chain: &[],
         };
         let mut a = order("x");
         a.songs = s.iter().map(|k| k.reference.clone()).collect();
@@ -1695,6 +1894,8 @@ mod tests {
             fallback_model: "ollama:qwen3.8:27b",
             fallback_effort: "high",
             piece_size: "large",
+            askable: &[],
+            ask_chain: &[],
         };
         let piece = Task {
             id: 4,

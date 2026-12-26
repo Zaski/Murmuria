@@ -99,6 +99,9 @@ export function connect(client: QueryClient): () => void {
           client.invalidateQueries({ queryKey: ["request", p] });
           client.invalidateQueries({ queryKey: ["plan", p] });
           break;
+        case "board":
+          client.invalidateQueries({ queryKey: ["board", p] });
+          break;
         case "glossary":
           client.invalidateQueries({ queryKey: ["glossary", p] });
           break;

@@ -5,6 +5,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useRef, useState } from "react";
 import { ApiFailure, api, AREAS, type Area, type Department, type DepartmentList, type NewDepartment } from "./api";
 import { Face } from "./Avatar";
+import { DepartmentBoard } from "./DepartmentBoard";
 import { ago, fmt, t, tx } from "./i18n";
 import { Icon } from "./icons";
 import { deptHue, deptLabel, deptName, specialtyName, useDepartments } from "./people";
@@ -120,6 +121,7 @@ export function Team({ id }: { id: number }) {
           </p>
         </>
       )}
+      <DepartmentBoard id={id} />
       {adding && <AddDepartment project={id} close={() => setAdding(false)} />}
     </section>
   );

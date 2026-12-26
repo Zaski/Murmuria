@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use super::prompt::{assigned, keep_to, with_retry};
+use super::prompt::{BOARD_SAY, assigned, keep_to, with_retry};
 use super::store::{HeadBoard, WorkOrderView};
 use crate::api::{AppState, Store};
 use crate::detect;
@@ -86,7 +86,9 @@ pub const HEAD_REVIEW_BLOCKS: &[&str] = &[
     "owner_language",
     "assignment",
     "owners_words",
+    "board_ask",
     "board_delivery",
+    "board_asked",
     "board_open",
     "owner_rule",
     "lesson",
@@ -120,10 +122,7 @@ pub fn head_review_message(i: &HeadReviewInput) -> Sealed {
              project's direction told you, and when it is done.",
         )
         .say("`owners_words`, when present, holds the user's own words for the request, for the nuance.")
-        .say(
-            "Your department board: each `board_delivery` is what a piece yours waits for delivered, and each \
-             `board_open` is another open piece of your department.",
-        )
+        .say(BOARD_SAY)
         .say(
             "`work_order` says which order is under review and who gave it, `do` what it asked and `done_when` \
              when it is done; each `file` is a project path it is about.",

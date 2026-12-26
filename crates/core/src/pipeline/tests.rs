@@ -998,7 +998,9 @@ fn every_role(
                 you_are: text(10),
                 owner_language: text(24),
                 board: crate::orders::store::HeadBoard {
+                    asks: vec![text(36)],
                     delivery: vec![text(25)],
+                    asked: vec![text(37)],
                     open: vec![text(26)],
                 },
                 preferences: text(11),
@@ -1031,7 +1033,9 @@ fn every_role(
                 you_are: text(10),
                 owner_language: text(24),
                 board: crate::orders::store::HeadBoard {
+                    asks: vec![text(36)],
                     delivery: vec![text(25)],
+                    asked: vec![text(37)],
                     open: vec![text(26)],
                 },
                 rules: rules.clone(),
@@ -2127,7 +2131,7 @@ fn a_question_becomes_a_decision_the_owner_can_read_at_a_glance() {
         ["O0", "O2", "O3", "O4"]
     );
     for schema in [
-        crate::orders::prompt::head_schema(&[], &[], &[]),
+        crate::orders::prompt::head_schema(&[], &[], &[], &[]),
         build_schema(false),
         crate::orders::prompt::report_schema(false),
     ] {
@@ -2150,6 +2154,13 @@ fn a_question_becomes_a_decision_the_owner_can_read_at_a_glance() {
             .iter()
             .all(|s| s.contains("question"))
     );
+}
+
+#[test]
+fn a_building_starling_has_no_field_to_ask_another_department_with() {
+    for handoff in [false, true] {
+        assert!(!build_schema(handoff).to_string().contains("asks"));
+    }
 }
 
 #[tokio::test]

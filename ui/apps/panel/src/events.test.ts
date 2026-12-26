@@ -46,6 +46,16 @@ describe("live updates", () => {
     expect(useLive.getState()).toMatchObject({ connected: true, resyncAt: 5_000 });
   });
 
+  it("refetches the department board when a post is added", () => {
+    const client = new QueryClient();
+    const refetch = vi.spyOn(client, "invalidateQueries");
+    stop = connect(client);
+    FakeSocket.last.onopen?.();
+    refetch.mockClear();
+    FakeSocket.last.onmessage?.({ data: JSON.stringify({ kind: "board", project_id: 3 }) });
+    expect(refetch).toHaveBeenCalledWith({ queryKey: ["board", 3] });
+  });
+
   it("records the version a usage push carries, so the next poll of it is not news", () => {
     const client = new QueryClient();
     const refetch = vi.spyOn(client, "invalidateQueries");

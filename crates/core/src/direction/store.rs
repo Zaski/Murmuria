@@ -9,7 +9,7 @@ use serde::Serialize;
 use crate::db::{Sqlite, now_ms};
 use crate::departments::{DepartmentStore, DepartmentView};
 use crate::requests::{RequestStore, RequestView, Term};
-use crate::work::{NewDecision, NewOption, NewTask, insert_decision, insert_tasks};
+use crate::work::{Filing, NewDecision, NewOption, NewTask, insert_decision, insert_tasks};
 
 use super::plan::{Estimate, Plan};
 
@@ -224,6 +224,8 @@ pub struct Saved {
     pub filed: Vec<i64>,
     /// Tasks of the earlier plan that had not started and were cancelled.
     pub cancelled: Vec<i64>,
+    /// Work orders of the cancelled pieces that were working, so their agents can be stopped.
+    pub stopped: Vec<i64>,
     /// Departments the earlier plan convened and this one does not.
     pub released: Vec<String>,
     pub behalf: Vec<i64>,
@@ -488,16 +490,15 @@ async fn file_plan_tasks(
             },
         )
         .collect();
-    let ids = insert_tasks(
-        tx,
+    let filing = Filing {
         project,
-        &owner_words,
-        &tasks,
+        owner_words: &owner_words,
         manual,
-        "direction",
-        Some(request_id),
-    )
-    .await?;
+        created_by: "direction",
+        request_id: Some(request_id),
+        now: now_ms(),
+    };
+    let ids = insert_tasks(tx, &filing, &tasks).await?;
     for ((position, ..), id) in rows.iter().zip(&ids) {
         sqlx::query("UPDATE direction_tasks SET task_id = ? WHERE plan_id = ? AND position = ?")
             .bind(id)
@@ -698,19 +699,27 @@ impl DirectionStore for Sqlite {
             .execute(&mut *tx)
             .await?;
             // Work that has not started is replaced; what runs or is done stays, and a piece whose head already wrote
-            // its work orders has started, with its orders. Same change as the owner's.
+            // its work orders, or asked other departments, has started, with its orders and the pieces it asked for.
+            // Same change as the owner's.
             saved.cancelled = sqlx::query_scalar(
                 "UPDATE tasks SET state = 'cancelled', updated_at = ?1, state_changed_at = ?1, blocked_by_decision = NULL
-                 WHERE request_id = ?2 AND state IN ('todo', 'paused') AND stage <> 'ordered'
+                 WHERE request_id = ?2 AND state IN ('todo', 'paused') AND stage NOT IN ('ordered', 'asked')
                    AND integration NOT IN ('pending', 'failed')
                    AND NOT EXISTS (SELECT 1 FROM tasks p WHERE p.id = tasks.parent_id AND p.stage = 'ordered'
                                    AND p.state NOT IN ('done', 'cancelled'))
+                   AND NOT EXISTS (SELECT 1 FROM board_posts a JOIN tasks k ON k.id = a.from_piece
+                                   WHERE a.kind = 'ask' AND a.for_piece = tasks.id
+                                     AND k.state NOT IN ('done', 'cancelled'))
                  RETURNING id",
             )
             .bind(now)
             .bind(request_id)
             .fetch_all(&mut *tx)
             .await?;
+            // The pieces a cancelled piece asked for go with it.
+            let asked = crate::board::cancel_asked(&mut tx, &saved.cancelled, now).await?;
+            saved.cancelled.extend(asked.pieces);
+            saved.stopped = asked.working;
             let before: Vec<String> = sqlx::query_scalar(
                 "SELECT department FROM direction_team WHERE plan_id = ? AND state = 'convened' ORDER BY position",
             )
