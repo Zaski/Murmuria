@@ -13,7 +13,8 @@ use crate::pipeline::ReviewOut;
 /// Visto's role in the runs and the source of its findings.
 pub const SOURCE: &str = "visto";
 
-/// What a reviewer looks for: each lens is a separate call that judges only its own matter.
+/// What a reviewer looks for: each lens is a separate call that judges only its own matter. [`Lens::Craft`] looks for
+/// what the last three do, in one call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Lens {
     #[default]
@@ -21,9 +22,11 @@ pub enum Lens {
     Performance,
     CleanCode,
     Security,
+    Craft,
 }
 
 impl Lens {
+    /// Every matter in a call of its own.
     pub const ALL: [Lens; 4] = [
         Lens::FreshEyes,
         Lens::Performance,
@@ -31,11 +34,34 @@ impl Lens {
         Lens::Security,
     ];
 
-    /// Its seat among the order's calls (1 to 4): the key its process is tracked under and its log.
+    /// The lenses a change of this size is first seen through: a large one through each on its own; any other through
+    /// fresh eyes and one look at its craft, since every call reads the whole change again.
+    pub fn for_size(size: &str) -> &'static [Lens] {
+        if size == "large" {
+            &Self::ALL
+        } else {
+            &[Lens::FreshEyes, Lens::Craft]
+        }
+    }
+
+    /// The lenses whose serious findings are among these, in seat order: the ones that look again at the fixes.
+    pub fn of_serious(findings: &[NewFinding]) -> Vec<Lens> {
+        let raised = |l: &Lens| {
+            let said = format!("{}: ", l.key());
+            findings
+                .iter()
+                .any(|f| f.severity != "minor" && f.text.starts_with(&said))
+        };
+        let every = Self::ALL.into_iter().chain([Lens::Craft]);
+        every.filter(raised).collect()
+    }
+
+    /// Its seat among the order's calls (1 to 4): the key its process is tracked under and its log. The look at the
+    /// craft never runs with the lenses it stands for, so it takes the first of their seats.
     pub fn slot(self) -> i64 {
         match self {
             Self::FreshEyes => 1,
-            Self::Performance => 2,
+            Self::Performance | Self::Craft => 2,
             Self::CleanCode => 3,
             Self::Security => 4,
         }
@@ -47,6 +73,7 @@ impl Lens {
             Self::Performance => "performance",
             Self::CleanCode => "clean_code",
             Self::Security => "security",
+            Self::Craft => "craft",
         }
     }
 
@@ -70,6 +97,12 @@ impl Lens {
             Self::Security => {
                 "Look for injection, unchecked input, secrets or personal data, and unsafe use of files or \
                  processes."
+            }
+            Self::Craft => {
+                "Look for three things. Performance: needless work, blocking calls on async threads, unbounded growth \
+                 and repeated I/O. Clean code: duplication, dead code, unclear names, and a pattern the project \
+                 already has that the change ignores. Security: injection, unchecked input, secrets or personal \
+                 data, and unsafe use of files or processes."
             }
         }
     }
@@ -321,6 +354,27 @@ mod tests {
         }
         assert!(o.block("delivery").is_none());
         assert!(m.system().contains("Visto"));
+    }
+
+    #[test]
+    fn only_a_large_change_is_seen_through_every_lens_on_its_own() {
+        assert_eq!(Lens::for_size("large"), Lens::ALL);
+        assert_eq!(Lens::for_size("normal"), [Lens::FreshEyes, Lens::Craft]);
+        for word in ["erformance", "lean code", "ecurity"] {
+            assert!(Lens::Craft.instruction().contains(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn the_lenses_that_found_something_serious_look_again() {
+        let f = |severity: &str, text: &str| NewFinding::plain(severity, text);
+        let found = [
+            f("minor", "fresh_eyes: a comment"),
+            f("blocking", "craft: the input is unchecked"),
+            f("major", "clean_code: the rule exists already"),
+        ];
+        assert_eq!(Lens::of_serious(&found), [Lens::CleanCode, Lens::Craft]);
+        assert!(Lens::of_serious(&found[..1]).is_empty());
     }
 
     #[test]

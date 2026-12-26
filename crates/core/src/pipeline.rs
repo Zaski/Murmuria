@@ -4,8 +4,8 @@
 //! Flow: Project direction files pieces (one per head's part of a request) -> the head of the piece's department
 //! reads its assignment, its board and its own department's lessons and writes work orders ([`crate::orders`]) ->
 //! a starling works each order, reading only its order: a change order goes on to the head's review (the head of the
-//! order's department, with everything it knows of the piece) -> Visto (Quality's fresh eyes, four lenses at once,
-//! [`crate::visto`], while Quality is on) -> Vigía ([`crate::vigia`], on what is staged) -> commit -> coach (keeps a
+//! order's department, with everything it knows of the piece) -> Visto (Quality's fresh eyes, through more lenses the
+//! larger the order, [`crate::visto`], while Quality is on) -> Vigía ([`crate::vigia`], on what is staged) -> commit -> coach (keeps a
 //! few short lessons for the order's department); a report order answers with a text the head and Visto's
 //! fresh-eyes lens review too and the later orders of the piece read, and commits nothing. When the last order is
 //! finished, the piece goes back to the queue for its integration, once for all its orders: rebase onto the base
@@ -1376,6 +1376,8 @@ impl PipelineStore for Sqlite {
              WHERE state = 'todo' AND id = (
                SELECT t.id FROM tasks t WHERE t.project_id = ?1 AND t.state = 'todo'
                  AND (?3 IS NULL OR t.id = ?3)
+                 -- Asked again here: the owner may have stopped the project since the scheduler listed it.
+                 AND (?3 IS NOT NULL OR EXISTS (SELECT 1 FROM projects p WHERE p.id = t.project_id AND p.autorun = 1))
                  AND t.stage NOT IN ('proposed', 'ordered')
                  AND (t.paused_until IS NULL OR t.paused_until <= ?2
                       OR (?3 IS NOT NULL AND t.pause_reason NOT LIKE 'limit|%'))
@@ -4366,8 +4368,8 @@ async fn run_lenses<S: crate::api::Store>(
 
 /// Visto, Quality's review, once the head approved: fresh eyes through `lenses` on the order, what the starling said
 /// and the change (`diff`) or the report (`delivery`). The lenses' verdicts are merged into one review; it keeps to
-/// settled points, and only proven serious findings take a round. Ok(true) when it takes another round of fixes; at
-/// the last round that is the round cap.
+/// settled points, and only proven serious findings take a round. After one, only the lenses that asked for it look
+/// again. Ok(true) when it takes another round of fixes; at the last round that is the round cap.
 async fn visto<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     cx: &OrderCtx,
@@ -4398,11 +4400,14 @@ async fn visto<S: crate::api::Store>(
         effort: crate::settings::effort_flag(&setting(&cx.eff, "visto.effort")),
         ..VistoInput::default()
     };
+    let again = std::mem::take(&mut seat.look_again);
+    let lenses = if again.is_empty() { lenses } else { &again };
     let outs = run_lenses(st, cx, base, lenses, round).await?;
     let review = crate::visto::merge(&outs);
     let settled = settled_for(st, task.id).await;
     let sifted = crate::visto::settle(&review, &settled);
     note_settled(st, task.id, &sifted.dropped).await;
+    seat.look_again = Lens::of_serious(&sifted.kept);
     let cap = format!(
         "Not approved by Visto after {} rounds. Last review: {}",
         *round, review.summary
@@ -4702,11 +4707,11 @@ async fn review_and_commit<S: crate::api::Store>(
         if head_review(st, cx, seat, round, said, &diff, "").await? {
             return Ok(None);
         }
-        // Visto looks with fresh eyes through all its lenses before the commit; switched off, the order closes
-        // unreviewed by Quality.
+        // Visto looks with fresh eyes before the commit, through more lenses the larger the order; switched off, the
+        // order closes unreviewed by Quality.
         if department_on(st, p.id, "quality").await {
             let said = (summary.as_str(), diff.as_str(), "");
-            if visto(st, cx, seat, round, said, &Lens::ALL).await? {
+            if visto(st, cx, seat, round, said, Lens::for_size(&task.size)).await? {
                 return Ok(None);
             }
         } else {

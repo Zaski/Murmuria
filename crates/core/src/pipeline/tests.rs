@@ -2320,7 +2320,8 @@ async fn visto_that_never_approves_stops_at_the_round_limit() {
         "Colours fail the contrast check",
     ];
     worker.visto = Box::new(|lens, n, _| {
-        let round = (n / Lens::ALL.len()).min(2);
+        // Two looks in the first round, then only the one that objected.
+        let round = n.saturating_sub(1).min(2);
         Ok(match lens {
             Lens::FreshEyes => VistoOut {
                 summary: format!("still wrong in round {round}"),
@@ -2355,14 +2356,14 @@ async fn visto_that_never_approves_stops_at_the_round_limit() {
     );
     assert_eq!(
         runs_of(&st, p, "visto").await.len(),
-        Lens::ALL.len() * MAX_ROUNDS as usize
+        Lens::for_size("normal").len() + MAX_ROUNDS as usize - 1
     );
     assert_eq!(runs_of(&st, p, "starling").await.len(), MAX_ROUNDS as usize);
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
-async fn with_quality_on_the_heads_review_comes_first_then_the_four_lenses_then_the_commit() {
+async fn with_quality_on_the_heads_review_comes_first_then_vistos_lenses_then_the_commit() {
     let seen: Prompts = Prompts::default();
     let got = seen.clone();
     let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
@@ -2377,7 +2378,7 @@ async fn with_quality_on_the_heads_review_comes_first_then_the_four_lenses_then_
         ));
         Ok(looked(true, &[]))
     });
-    let (st, repo, p, t, dir) = setup("visto-order", worker, "normal").await;
+    let (st, repo, p, t, dir) = setup("visto-order", worker, "large").await;
     assert_eq!(settle(&st, t).await.state, "done");
     let mut lenses = sent(&seen);
     lenses.sort();
@@ -2409,7 +2410,7 @@ async fn with_quality_on_the_heads_review_comes_first_then_the_four_lenses_then_
 }
 
 #[tokio::test]
-async fn a_proven_blocking_finding_of_one_lens_goes_back_to_the_starling_and_the_next_round_passes()
+async fn a_proven_blocking_finding_of_one_lens_goes_back_to_the_starling_and_that_lens_looks_again()
 {
     let fixes: Prompts = Prompts::default();
     let given = fixes.clone();
@@ -2433,7 +2434,7 @@ async fn a_proven_blocking_finding_of_one_lens_goes_back_to_the_starling_and_the
             _ => looked(true, &[]),
         })
     });
-    let (st, _repo, p, t, dir) = setup("visto-blocks", worker, "normal").await;
+    let (st, _repo, p, t, dir) = setup("visto-blocks", worker, "large").await;
     assert_eq!(settle(&st, t).await.state, "done");
     let order = first_order(&st, t).await;
     assert_eq!(
@@ -2454,7 +2455,7 @@ async fn a_proven_blocking_finding_of_one_lens_goes_back_to_the_starling_and_the
             "fixed".into()
         )]
     );
-    assert_eq!(runs_of(&st, p, "visto").await.len(), 2 * Lens::ALL.len());
+    assert_eq!(runs_of(&st, p, "visto").await.len(), Lens::ALL.len() + 1);
     assert_eq!(calls(&st, order.id).await, (2, 2, 0));
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -2464,7 +2465,7 @@ async fn an_unproven_major_finding_of_visto_does_not_block() {
     let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
     worker.visto = Box::new(|lens, _, _| {
         Ok(match lens {
-            Lens::Performance => looked(false, &[("major", "The total is computed twice", "  ")]),
+            Lens::Craft => looked(false, &[("major", "The total is computed twice", "  ")]),
             _ => looked(true, &[]),
         })
     });
@@ -2472,7 +2473,7 @@ async fn an_unproven_major_finding_of_visto_does_not_block() {
     assert_eq!(settle(&st, t).await.state, "done");
     let order = first_order(&st, t).await;
     assert_eq!(calls(&st, order.id).await.0, 1, "no second round");
-    assert_eq!(runs_of(&st, p, "visto").await.len(), Lens::ALL.len());
+    assert_eq!(runs_of(&st, p, "visto").await.len(), 2);
     let stored = stored_findings(&st, order.id).await;
     assert_eq!(
         stored,
@@ -2795,7 +2796,7 @@ async fn a_change_order_goes_through_its_head_visto_and_vigia_before_the_commit(
         .filter(|r| ["head_review", "visto", VIGIA].contains(&r.as_str()))
         .collect();
     let mut expected = vec!["head_review"];
-    expected.extend(Lens::ALL.iter().map(|_| "visto"));
+    expected.extend(Lens::for_size("normal").iter().map(|_| "visto"));
     expected.push(VIGIA);
     assert_eq!(chain, expected, "head, then Visto's lenses, then Vigía");
     assert_eq!(runs_of(&st, p, VIGIA).await, ["clean"]);
@@ -2993,6 +2994,19 @@ async fn a_change_vigia_stopped_goes_on_as_it_is_once_the_owner_allows_it() {
     assert!(files.lines().any(|l| l.trim() == "vendor.bin"), "{files}");
     let found = stored_findings(&st, order.id).await;
     assert!(!format!("{found:?}").contains("\"open\""), "{found:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn nothing_is_claimed_once_the_project_is_stopped() {
+    let worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    let (st, _repo, p, t, dir) = setup("claim-stopped", worker, "small").await;
+    st.store.set_autorun(Some(p), false).await.unwrap();
+    let claimed = st.store.claim_task(p, now_ms(), None, &[]).await.unwrap();
+    assert!(claimed.is_none(), "{claimed:?}");
+    st.store.set_autorun(Some(p), true).await.unwrap();
+    let claimed = st.store.claim_task(p, now_ms(), None, &[]).await.unwrap();
+    assert_eq!(claimed.map(|c| c.id), Some(t));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -5127,7 +5141,7 @@ async fn each_switched_off_department_skips_only_its_own_stage() {
         if key == "quality" {
             assert_eq!(visto, ["skipped"], "a skipped Visto is recorded");
         } else {
-            assert_eq!(visto, [""; 4], "{key}");
+            assert_eq!(visto, [""; 2], "{key}");
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -5146,7 +5160,7 @@ async fn a_failed_run_of_any_role_keeps_its_launch_model() {
             // One lens fails; the others answer, so exactly one run failed.
             "visto" => {
                 worker.visto = Box::new(|lens, _, _| match lens {
-                    Lens::Security => fail(),
+                    Lens::Craft => fail(),
                     _ => Ok(looked(true, &[])),
                 })
             }
