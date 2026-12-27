@@ -6,10 +6,10 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::{SqliteConnection, SqlitePool};
 
-use crate::caps::{CapRule, UsageEvent};
+use crate::caps::{CapRule, NewEvent, UsageEvent};
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
@@ -256,11 +256,11 @@ pub trait CapStore: Clone + Send + Sync + 'static {
     fn see_plan(&self, seen: &[PlanWindow])
     -> impl Future<Output = Result<(), sqlx::Error>> + Send;
     fn add_cap(&self, cap: NewCap) -> impl Future<Output = Result<i64, sqlx::Error>> + Send;
+    /// Keep an event; its id, or None when the same event (name, provider, window, time) is already kept.
     fn record_usage_event(
         &self,
-        name: &str,
-        at: i64,
-    ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+        event: NewEvent,
+    ) -> impl Future<Output = Result<Option<i64>, sqlx::Error>> + Send;
 }
 
 #[derive(Clone)]
@@ -308,7 +308,9 @@ impl CapStore for Sqlite {
     }
 
     async fn usage_events(&self) -> Result<Vec<UsageEvent>, sqlx::Error> {
-        sqlx::query_as("SELECT name, at FROM usage_events")
+        sqlx::query_as(
+            "SELECT name, at, provider, \"window\", source, evidence FROM usage_events ORDER BY at, id",
+        )
             .fetch_all(&self.pool)
             .await
     }
@@ -376,14 +378,29 @@ impl CapStore for Sqlite {
         .await
     }
 
-    async fn record_usage_event(&self, name: &str, at: i64) -> Result<(), sqlx::Error> {
-        sqlx::query("INSERT OR IGNORE INTO usage_events(name, at) VALUES (?, ?)")
-            .bind(name)
-            .bind(at)
-            .execute(&self.pool)
-            .await
-            .map(|_| ())
+    async fn record_usage_event(&self, event: NewEvent) -> Result<Option<i64>, sqlx::Error> {
+        insert_usage_event(&mut *self.pool.acquire().await?, event).await
     }
+}
+
+/// Store a usage event and return its id, or None when it was stored already. Takes a connection so a store can call
+/// it inside its own transaction.
+pub(crate) async fn insert_usage_event(
+    conn: &mut SqliteConnection,
+    event: NewEvent,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO usage_events(name, at, provider, \"window\", source, evidence) \
+         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id",
+    )
+    .bind(event.name)
+    .bind(event.at)
+    .bind(event.provider)
+    .bind(event.window)
+    .bind(event.source)
+    .bind(event.evidence)
+    .fetch_optional(conn)
+    .await
 }
 
 #[cfg(test)]
@@ -1488,5 +1505,86 @@ pub mod tests {
         // Made just now: no second copy today.
         assert_eq!(backup_daily(&pool, &backups).await.unwrap(), None);
         assert_eq!(copies(&backups, "-daily.db").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn migration_0035_keeps_old_usage_events_and_gives_them_the_manual_source() {
+        let dir = temp_dir("migrate-0035");
+        let options = SqliteConnectOptions::new()
+            .filename(dir.join("old.db"))
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        sqlx::raw_sql(include_str!("../migrations/0001_schema.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO usage_events(name, at) VALUES ('reset_used', 20), ('plan_change', 10);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!("../migrations/0035_usage_event_details.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let store = Sqlite { pool: pool.clone() };
+        let kept = store.usage_events().await.unwrap();
+        let kept: Vec<_> = kept
+            .iter()
+            .map(|e| {
+                (
+                    e.name.as_str(),
+                    e.at,
+                    e.provider.as_str(),
+                    e.window.as_str(),
+                    e.source.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("plan_change", 10, "", "", "manual"),
+                ("reset_used", 20, "", "", "manual")
+            ]
+        );
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_event_is_kept_with_its_source_and_once() {
+        let (db, dir) = store("usage-events").await;
+        let detected = NewEvent {
+            provider: "claude".into(),
+            window: "five_hour".into(),
+            source: "detected".into(),
+            evidence: "reset used".into(),
+            ..NewEvent::manual("reset_used", 100)
+        };
+        let id = db.record_usage_event(detected.clone()).await.unwrap();
+        assert!(id.is_some());
+        assert_eq!(db.record_usage_event(detected).await.unwrap(), None);
+        // The same name and time about the account as a whole is another event.
+        let manual = db
+            .record_usage_event(NewEvent::manual("reset_used", 100))
+            .await
+            .unwrap();
+        assert!(manual.is_some_and(|m| Some(m) != id));
+        let all = db.usage_events().await.unwrap();
+        assert_eq!(all.len(), 2);
+        let seen = all.iter().find(|e| e.source == "detected").unwrap();
+        assert_eq!(
+            (
+                seen.provider.as_str(),
+                seen.window.as_str(),
+                seen.evidence.as_str()
+            ),
+            ("claude", "five_hour", "reset used")
+        );
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

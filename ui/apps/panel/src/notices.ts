@@ -1,6 +1,6 @@
 import type { Message } from "./api";
-import { capText, parseCap } from "./caps";
-import { at, fmt, t, tx } from "./i18n";
+import { capText, parseCap, usageWindow } from "./caps";
+import { at, fmt, t, tx, whenShort } from "./i18n";
 import { roleName } from "./people";
 import { leadModelWaitText } from "./registry";
 
@@ -38,6 +38,9 @@ const requestCode = (s: string | undefined) => {
 };
 
 const until = (s: string | undefined) => (/^\d+$/.test(s ?? "") && Number(s) > 0 ? Number(s) : null);
+
+/** A reset this close to now needs no time in its notice ("a las 14:02" for something a minute old adds nothing). */
+const JUST_NOW_MS = 10 * 60_000;
 
 /** A notice as one line of Trina's. Free text after a limit's time (the provider's own words) is never shown. */
 export function noticeText(m: Pick<Message, "body">): string {
@@ -88,6 +91,17 @@ export function noticeText(m: Pick<Message, "body">): string {
     case "lead_limit": {
       const ms = until(rest[0]);
       return ms ? fmt("notice.lead_limit_at", { when: at(ms) }) : t("notice.lead_limit");
+    }
+    // `usage_reset|<reset_used|usage_promotion>|<window>|<at>|<tasks released>`.
+    case "usage_reset": {
+      const [kind, window, time, released] = rest;
+      const event = kind === "usage_promotion" ? "usage_promotion" : "usage_reset";
+      const ms = until(time);
+      // The time only goes in when it tells the owner something: not for a reset that just happened.
+      const when = ms && Math.abs(Date.now() - ms) > JUST_NOW_MS ? whenShort(ms) : "";
+      const n = Number(released);
+      const line = fmt(`notice.${event}.${usageWindow(window ?? "") ?? "other"}`, { when });
+      return n >= 1 ? `${line} ${fmt(`notice.usage_released.${n === 1 ? "one" : "many"}`, { n })}` : line;
     }
     case "task_cap":
     case "lead_cap": {
@@ -172,6 +186,7 @@ export function noticeTarget(m: Pick<Message, "body">): NoticeTarget {
     case "shared_left":
       return doc(rest[1], t("notice.seeChanges"));
     case "limit":
+    case "usage_reset":
       return { to: "tab", tab: "board", label: t("notice.toBoard") };
     case "task_cap":
     case "lead_cap":

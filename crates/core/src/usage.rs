@@ -11,7 +11,7 @@ use jiff::tz::TimeZone;
 use serde::Serialize;
 
 use crate::api::{AppState, Store};
-use crate::caps;
+use crate::caps::{self, UsageEvent};
 use crate::claude::RateSignal;
 use crate::db::{PlanWindow, Spend, Window};
 use crate::settings;
@@ -81,7 +81,7 @@ pub struct WindowUse {
 }
 
 /// The window a provider's name for it stands for; None for one the caps do not know.
-fn window_of(name: &str) -> Option<Window> {
+pub(crate) fn window_of(name: &str) -> Option<Window> {
     match name {
         "five_hour" => Some(Window::FiveHour),
         "seven_day" => Some(Window::Weekly),
@@ -123,19 +123,42 @@ pub fn of_plan(all: &[PlanWindow], window: Window, now: i64) -> Option<PlanWindo
     Some(w)
 }
 
+/// When a window started again because a free reset was used: the newest `reset_used` event about that window (or
+/// about every window) that has already happened.
+pub fn reset_cut(events: &[UsageEvent], window: Window, now: i64) -> Option<i64> {
+    events
+        .iter()
+        .filter(|e| e.name == crate::resets::Kind::ResetUsed.as_str() && e.at <= now)
+        .filter(|e| {
+            e.window.is_empty()
+                || e.window == window.as_str()
+                || window_of(&e.window) == Some(window)
+        })
+        .map(|e| e.at)
+        .max()
+}
+
+/// What the provider said of a window, unless it said it before a reset that started the window again: that reading
+/// no longer holds. A reading taken at the reset itself does.
+pub fn after_reset(plan: Option<PlanWindow>, cut: Option<i64>) -> Option<PlanWindow> {
+    plan.filter(|w| cut.is_none_or(|at| w.seen_at >= at))
+}
+
 /// Pure part: one window against its cap, by what the provider says of the plan, or else by the spending and a budget.
+/// `since` is where a used reset started the window again: the spending before it is left out.
 pub fn measure(
     window: Window,
     spends: &[Spend],
     budget: f64,
     plan: Option<&PlanWindow>,
     cap_pct: f64,
+    since: Option<i64>,
     now: i64,
 ) -> WindowUse {
     let span = span_ms(window);
     let mut inside: Vec<&Spend> = spends
         .iter()
-        .filter(|s| s.started_at > now - span)
+        .filter(|s| s.started_at > now - span && since.is_none_or(|at| s.started_at >= at))
         .collect();
     inside.sort_by_key(|s| s.started_at);
     let used = inside.iter().fold(0.0, |a, s| a + s.cost_usd);
@@ -195,6 +218,16 @@ pub async fn report<S: Store>(
     now: i64,
 ) -> Result<Vec<WindowUse>, sqlx::Error> {
     let events = st.store.usage_events().await?;
+    report_with(st, project, now, &events).await
+}
+
+/// The same, with these usage events instead of the stored ones.
+async fn report_with<S: Store>(
+    st: &AppState<S>,
+    project: i64,
+    now: i64,
+    events: &[UsageEvent],
+) -> Result<Vec<WindowUse>, sqlx::Error> {
     let global = st.store.settings(None).await?;
     let own = st.store.settings(Some(project)).await?;
     let all = settings::effective(&global, &own);
@@ -202,15 +235,16 @@ pub async fn report<S: Store>(
     let mut out = Vec::new();
     for window in [Window::FiveHour, Window::Weekly] {
         let rules = st.store.caps(window).await?;
-        let cap = caps::effective(&rules, &events, project, now);
+        let cap = caps::effective(&rules, events, project, now);
         let budget = all
             .iter()
             .find(|e| e.key == budget_key(window))
             .and_then(|e| e.value.as_f64())
             .unwrap_or(0.0);
         let spends = st.store.spend_since(now - span_ms(window)).await?;
-        let plan = of_plan(&plan, window, now);
-        let mut used = measure(window, &spends, budget, plan.as_ref(), cap.pct, now);
+        let since = reset_cut(events, window, now);
+        let plan = after_reset(of_plan(&plan, window, now), since);
+        let mut used = measure(window, &spends, budget, plan.as_ref(), cap.pct, since, now);
         used.project_paid_usd = spends
             .iter()
             .filter(|s| s.project_id == project)
@@ -228,7 +262,20 @@ pub async fn report<S: Store>(
 
 /// The window that stops this project now, if any. When several do, the one that lasts longest.
 pub async fn check<S: Store>(st: &AppState<S>, project: i64, now: i64) -> Option<Over> {
-    let report = report(st, project, now).await.ok()?;
+    longest(report(st, project, now).await.ok()?)
+}
+
+/// The same, as if these usage events were the stored ones.
+pub async fn check_with<S: Store>(
+    st: &AppState<S>,
+    project: i64,
+    now: i64,
+    events: &[UsageEvent],
+) -> Option<Over> {
+    longest(report_with(st, project, now, events).await.ok()?)
+}
+
+fn longest(report: Vec<WindowUse>) -> Option<Over> {
     report
         .into_iter()
         .filter_map(|w| w.over)
@@ -249,6 +296,32 @@ pub struct ProviderLimit {
 }
 
 pub type Limits = Arc<Mutex<HashMap<String, ProviderLimit>>>;
+
+impl ProviderLimit {
+    /// What a task the limit paused keeps as its reason: `limit|until|provider`.
+    pub fn reason(&self) -> String {
+        format!("limit|{}|{}", self.until, self.provider)
+    }
+}
+
+/// Claude's five-hour limit, hit a minute before `now` and lasting an hour more; `known` when Claude dated it.
+#[cfg(test)]
+pub(crate) fn claude_limit(now: i64, known: bool) -> ProviderLimit {
+    ProviderLimit {
+        provider: "claude".into(),
+        until: now + 3_600_000,
+        known,
+        text: "You've hit your 5-hour limit".into(),
+        since: now - 60_000,
+    }
+}
+
+/// Whether a task's pause reason is a limit of `provider`. A reason that names no provider counts for every one.
+pub fn limit_of(reason: &str, provider: &str) -> bool {
+    reason
+        .strip_prefix("limit|")
+        .is_some_and(|rest| rest.split_once('|').is_none_or(|(_, p)| p == provider))
+}
 
 /// Note a limit the provider reported. True when it is news: no limit of that provider was in force.
 pub fn hit(limits: &Limits, provider: &str, text: &str, now: i64) -> (ProviderLimit, bool) {
@@ -734,7 +807,15 @@ mod tests {
 
     #[test]
     fn under_the_cap_nothing_stops() {
-        let w = measure(Window::FiveHour, &[spend(1, 2.0)], 10.0, None, 50.0, NOW);
+        let w = measure(
+            Window::FiveHour,
+            &[spend(1, 2.0)],
+            10.0,
+            None,
+            50.0,
+            None,
+            NOW,
+        );
         assert_eq!(w.used_pct, Some(20.0));
         assert!(w.over.is_none());
     }
@@ -798,6 +879,7 @@ mod tests {
                 0.0,
                 Some(&at(NOW)),
                 cap,
+                None,
                 NOW,
             )
         };
@@ -810,7 +892,15 @@ mod tests {
         assert_eq!(w(100.0).used_pct, Some(81.0));
         // A window that started again has used nothing yet.
         let later = NOW + 10 * HOUR;
-        let again = measure(Window::Weekly, &[], 0.0, Some(&at(later)), 80.0, later);
+        let again = measure(
+            Window::Weekly,
+            &[],
+            0.0,
+            Some(&at(later)),
+            80.0,
+            None,
+            later,
+        );
         assert_eq!((again.used_pct, again.resets_at), (Some(0.0), None));
         assert!(again.over.is_none());
         assert!(of_plan(&plan, Window::FiveHour, NOW).is_none());
@@ -820,31 +910,172 @@ mod tests {
     fn reaching_the_cap_stops_and_names_when_old_usage_leaves() {
         // 10 $ budget, cap 50 %: 3 $ four hours ago and 3 $ one hour ago make 60 %.
         let spends = [spend(4, 3.0), spend(1, 3.0)];
-        let w = measure(Window::FiveHour, &spends, 10.0, None, 50.0, NOW);
+        let w = measure(Window::FiveHour, &spends, 10.0, None, 50.0, None, NOW);
         let over = w.over.expect("over the cap");
         assert_eq!(over.used_pct, 60.0);
         // The older run leaves the five-hour window one hour from now; 30 % is under the cap.
         assert_eq!(over.resumes_at, Some(NOW + HOUR));
         // Right at the cap counts as reached.
-        let exact = measure(Window::FiveHour, &[spend(1, 5.0)], 10.0, None, 50.0, NOW);
+        let exact = measure(
+            Window::FiveHour,
+            &[spend(1, 5.0)],
+            10.0,
+            None,
+            50.0,
+            None,
+            NOW,
+        );
         assert!(exact.over.is_some());
     }
 
     #[test]
     fn usage_older_than_the_window_does_not_count() {
-        let w = measure(Window::FiveHour, &[spend(6, 9.0)], 10.0, None, 50.0, NOW);
+        let w = measure(
+            Window::FiveHour,
+            &[spend(6, 9.0)],
+            10.0,
+            None,
+            50.0,
+            None,
+            NOW,
+        );
         assert_eq!(w.used_usd, 0.0);
         assert!(w.over.is_none());
-        let week = measure(Window::Weekly, &[spend(6, 9.0)], 10.0, None, 50.0, NOW);
+        let week = measure(
+            Window::Weekly,
+            &[spend(6, 9.0)],
+            10.0,
+            None,
+            50.0,
+            None,
+            NOW,
+        );
         assert!(week.over.is_some());
+    }
+
+    fn event(name: &str, window: &str, hours_ago: i64) -> UsageEvent {
+        UsageEvent {
+            name: name.into(),
+            at: NOW - hours_ago * HOUR,
+            provider: "claude".into(),
+            window: window.into(),
+            source: "detected".into(),
+            evidence: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_used_reset_leaves_out_the_spending_before_it() {
+        // 4 $ three hours ago, 2 $ half an hour ago; the reset was an hour ago.
+        let spends = [spend(3, 4.0), spend(0, 2.0)];
+        let reset = [event("reset_used", "", 1)];
+        for window in [Window::FiveHour, Window::Weekly] {
+            let before = measure(window, &spends, 10.0, None, 50.0, None, NOW);
+            assert_eq!(before.used_usd, 6.0);
+            let since = reset_cut(&reset, window, NOW);
+            assert_eq!(since, Some(NOW - HOUR));
+            let after = measure(window, &spends, 10.0, None, 50.0, since, NOW);
+            assert_eq!((after.used_usd, after.used_pct), (2.0, Some(20.0)));
+            assert!(before.over.is_some() && after.over.is_none());
+        }
+    }
+
+    #[test]
+    fn the_retry_after_a_reset_counts_only_what_came_after_it() {
+        // Cap 10 % of 10 $: the 2 $ after the reset are over it, and they leave the window five hours after they began.
+        let spends = [spend(3, 4.0), spend(0, 2.0)];
+        let w = measure(
+            Window::FiveHour,
+            &spends,
+            10.0,
+            None,
+            10.0,
+            Some(NOW - HOUR),
+            NOW,
+        );
+        assert_eq!(w.over.and_then(|o| o.resumes_at), Some(NOW + 5 * HOUR));
+    }
+
+    #[test]
+    fn a_reset_for_one_window_leaves_the_other_as_it_was() {
+        let spends = [spend(3, 4.0)];
+        let reset = [event("reset_used", "five_hour", 1)];
+        let five = reset_cut(&reset, Window::FiveHour, NOW);
+        let week = reset_cut(&reset, Window::Weekly, NOW);
+        assert_eq!(week, None);
+        assert_eq!(
+            measure(Window::FiveHour, &spends, 10.0, None, 50.0, five, NOW).used_usd,
+            0.0
+        );
+        assert_eq!(
+            measure(Window::Weekly, &spends, 10.0, None, 50.0, week, NOW).used_usd,
+            4.0
+        );
+    }
+
+    #[test]
+    fn only_a_used_reset_that_has_happened_moves_the_start() {
+        let events = [
+            event("usage_promotion", "", 1),
+            event("reset_used", "", 3),
+            event("reset_used", "", -2),
+        ];
+        assert_eq!(
+            reset_cut(&events, Window::Weekly, NOW),
+            Some(NOW - 3 * HOUR)
+        );
+        assert_eq!(reset_cut(&events[..1], Window::Weekly, NOW), None);
+    }
+
+    #[test]
+    fn a_reading_from_before_a_reset_is_dropped_and_a_later_one_kept() {
+        let plan = |seen_at| PlanWindow {
+            provider: "claude".into(),
+            usage_window: "weekly".into(),
+            used_pct: 90.0,
+            resets_at: NOW + HOUR,
+            seen_at,
+        };
+        let cut = Some(NOW - HOUR);
+        assert!(after_reset(Some(plan(NOW - 2 * HOUR)), cut).is_none());
+        assert!(after_reset(Some(plan(NOW)), cut).is_some());
+        assert!(after_reset(Some(plan(NOW - 2 * HOUR)), None).is_some());
+        assert!(after_reset(Some(plan(NOW - HOUR)), cut).is_some());
+    }
+
+    #[test]
+    fn a_detected_weekly_reset_cuts_the_weekly_window() {
+        let events = [event("reset_used", "seven_day", 2)];
+        assert_eq!(
+            reset_cut(&events, Window::Weekly, NOW),
+            Some(NOW - 2 * HOUR)
+        );
+        assert_eq!(reset_cut(&events, Window::FiveHour, NOW), None);
+    }
+
+    #[test]
+    fn a_limit_reason_names_its_provider() {
+        let limit = ProviderLimit {
+            provider: "claude".into(),
+            until: 42,
+            known: true,
+            text: String::new(),
+            since: 0,
+        };
+        assert_eq!(limit.reason(), "limit|42|claude");
+        assert!(limit_of(&limit.reason(), "claude"));
+        assert!(!limit_of(&limit.reason(), "openai"));
+        assert!(limit_of("limit|42", "openai"));
+        assert!(!limit_of("cap|weekly|60|50|", "claude"));
+        assert!(!limit_of("model|ollama:x|down", "ollama"));
     }
 
     #[test]
     fn without_a_budget_only_a_zero_cap_stops() {
         let spends = [spend(1, 100.0)];
-        let w = measure(Window::Weekly, &spends, 0.0, None, 10.0, NOW);
+        let w = measure(Window::Weekly, &spends, 0.0, None, 10.0, None, NOW);
         assert_eq!((w.used_pct, w.over), (None, None));
-        let zero = measure(Window::Weekly, &spends, 0.0, None, 0.0, NOW);
+        let zero = measure(Window::Weekly, &spends, 0.0, None, 0.0, None, NOW);
         let over = zero.over.expect("a 0 % cap always stops");
         assert_eq!(over.resumes_at, None);
     }

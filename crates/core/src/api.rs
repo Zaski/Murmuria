@@ -81,6 +81,10 @@ pub struct AppState<S> {
     pub pipeline: Pipeline,
     /// Limits the providers reported (record 0003): while one lasts, no agent of that provider starts.
     pub limits: crate::usage::Limits,
+    /// The providers' last readings of their windows, to notice a reset or a promotion (`crate::resets`).
+    pub readings: Arc<Mutex<crate::resets::Readings>>,
+    /// Woken when a provider's limit ends before its time, so whoever waits for it goes on.
+    pub limit_lifted: Arc<tokio::sync::Notify>,
     /// Project direction (Rumbo, the heads in council and the specialists); None leaves its jobs waiting.
     pub director: Option<Arc<dyn Director>>,
     /// Projects whose direction jobs are being worked on now.
@@ -102,6 +106,8 @@ impl<S> AppState<S> {
             busy: Arc::default(),
             pipeline: Pipeline::idle(),
             limits: Arc::default(),
+            readings: Arc::default(),
+            limit_lifted: Arc::default(),
             director: None,
             directing: Arc::default(),
             writing: Arc::default(),
@@ -149,20 +155,33 @@ impl<S> AppState<S> {
 }
 
 impl<S: Store> AppState<S> {
-    /// Keep what a call's signals say of the plan's windows: the caps are measured against it. When the plan charges
-    /// extra usage and the limit of real money refuses it, Claude is held.
-    pub async fn saw_plan(&self, signals: &[crate::claude::RateSignal]) {
+    /// What a call of `provider` for `project`, `started` at that time, said of the plan, after every call (`ok` when
+    /// it succeeded). Its windows are kept, since the caps are measured against them. When the plan charges extra
+    /// usage and the limit of real money refuses it, Claude is held. Then the signals and the call's success go
+    /// through [`crate::resets::observe`], which notices a reset or a promotion and acts on it.
+    pub async fn saw_plan(
+        &self,
+        project: i64,
+        provider: &str,
+        signals: &[crate::claude::RateSignal],
+        started: i64,
+        ok: bool,
+    ) {
+        let now = now_ms();
         let money = self.models.money.lock().map(|m| *m).unwrap_or_default();
-        if money.refuses().is_some() && crate::usage::stop_extra(&self.limits, signals, now_ms()) {
+        if provider == "claude"
+            && money.refuses().is_some()
+            && crate::usage::stop_extra(&self.limits, signals, now)
+        {
             self.emit("usage", 0, json!({}));
         }
-        let seen = crate::usage::seen("claude", signals, now_ms());
-        if seen.is_empty() {
-            return;
-        }
-        if let Err(e) = self.store.see_plan(&seen).await {
+        let seen = crate::usage::seen(provider, signals, now);
+        if !seen.is_empty()
+            && let Err(e) = self.store.see_plan(&seen).await
+        {
             crate::steps::note(format!("the plan's usage was not kept: {e}"));
         }
+        crate::resets::observe(self, project, provider, signals, started, ok, now).await;
     }
 
     /// Store a run and tell the interfaces once, with the project's new usage version (the run's id).
@@ -427,6 +446,7 @@ async fn usage_now<S: Store>(State(st): State<AppState<S>>) -> Result<Json<Value
     let global = st.store.settings(None).await.map_err(database)?;
     let all = settings::effective(&global, &[]);
     let plan = st.store.plan_windows().await.map_err(database)?;
+    let events = st.store.usage_events().await.map_err(database)?;
     let mut windows = serde_json::Map::new();
     for window in [crate::db::Window::FiveHour, crate::db::Window::Weekly] {
         let spends = st
@@ -439,8 +459,9 @@ async fn usage_now<S: Store>(State(st): State<AppState<S>>) -> Result<Json<Value
             .find(|e| e.key == crate::usage::budget_key(window))
             .and_then(|e| e.value.as_f64())
             .unwrap_or(0.0);
-        let plan = crate::usage::of_plan(&plan, window, now);
-        let w = crate::usage::measure(window, &spends, budget, plan.as_ref(), 100.0, now);
+        let since = crate::usage::reset_cut(&events, window, now);
+        let plan = crate::usage::after_reset(crate::usage::of_plan(&plan, window, now), since);
+        let w = crate::usage::measure(window, &spends, budget, plan.as_ref(), 100.0, since, now);
         windows.insert(
             window.as_str().to_owned(),
             json!({
@@ -692,7 +713,11 @@ async fn get_project<S: ProjectStore>(
         .ok_or_else(not_found)
 }
 
-/// The caps that apply to a project now, per usage window, with where each comes from.
+/// How many of the latest usage events the caps answer carries, for the panel to show the last one of each window.
+const LATEST_EVENTS: usize = 50;
+
+/// The caps that apply to a project now, per usage window, with where each comes from, and the latest usage events
+/// (reset used, promotion; manual or detected, with what showed them).
 async fn project_caps<S: Store>(
     State(st): State<AppState<S>>,
     Path(id): Path<i64>,
@@ -713,6 +738,11 @@ async fn project_caps<S: Store>(
             serde_json::to_value(cap).unwrap_or(Value::Null),
         );
     }
+    let latest = events.len().saturating_sub(LATEST_EVENTS);
+    out.insert(
+        "events".to_owned(),
+        serde_json::to_value(&events[latest..]).unwrap_or(Value::Null),
+    );
     Ok(Json(Value::Object(out)))
 }
 
@@ -856,7 +886,7 @@ async fn usage_event<S: CapStore>(
         ));
     }
     st.store
-        .record_usage_event(name, now_ms())
+        .record_usage_event(caps::NewEvent::manual(name, now_ms()))
         .await
         .map_err(database)?;
     Ok(StatusCode::NO_CONTENT)
@@ -950,6 +980,7 @@ pub fn spawn_lead<S: Store>(st: AppState<S>, project: i64) {
         st.emit("lead", project, json!({"busy": true}));
         let mut retry_in = None;
         let mut failed = false;
+        let mut limited = false;
         loop {
             let pending = st.store.unanswered(project).await.unwrap_or_default();
             if pending.is_empty() {
@@ -959,6 +990,7 @@ pub fn spawn_lead<S: Store>(st: AppState<S>, project: i64) {
             if let Some(limit) = crate::usage::active(&st.limits, "claude", now_ms()) {
                 say_limit(&st, project, &limit).await;
                 retry_in = Some(until_lift(&limit));
+                limited = true;
                 break;
             }
             match lead_turn(&st, project, &pending).await {
@@ -976,7 +1008,21 @@ pub fn spawn_lead<S: Store>(st: AppState<S>, project: i64) {
         st.emit("lead", project, json!({"busy": false}));
         drop(answering);
         if let Some(wait) = retry_in {
-            tokio::time::sleep(wait).await;
+            // A limit that ends early (a reset) cuts the wait short.
+            {
+                let lifted = st.limit_lifted.notified();
+                tokio::pin!(lifted);
+                lifted.as_mut().enable();
+                // A limit that ended between the check above and now needs no wait at all.
+                let lifted_already =
+                    limited && crate::usage::active(&st.limits, "claude", now_ms()).is_none();
+                if !lifted_already {
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = lifted => {}
+                    }
+                }
+            }
             spawn_lead(st, project);
         // A failure waits for the user to write again: retrying at once would repeat the same error forever.
         } else if !failed
@@ -1266,6 +1312,8 @@ async fn lead_turn<S: Store>(
     .then(|| input.clone());
     match st.lead.answer(input).await {
         Ok(out) => {
+            st.saw_plan(project, &provider, &out.rate, started, true)
+                .await;
             let mut run = Run {
                 project_id: project,
                 role: "lead".into(),
@@ -1428,6 +1476,10 @@ async fn lead_fallback<S: Store>(
     let (provider, used) = crate::providers::run_identity(to.model_ref);
     let (effort, started) = (input.effort.clone(), now_ms());
     let result = st.lead.answer(input).await;
+    if let Ok(out) = &result {
+        st.saw_plan(project, &provider, &out.rate, started, true)
+            .await;
+    }
     let mut run = Run {
         project_id: project,
         role: "lead".into(),
@@ -6034,7 +6086,7 @@ mod tests {
     #[tokio::test]
     async fn layered_caps_through_the_api() {
         let (db, dir) = store("api-caps").await;
-        let app = router(AppState::new(db, Arc::new(Silent)));
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
         let (_, m) = call(
             &app,
             "POST",
@@ -6099,6 +6151,7 @@ mod tests {
         )
         .await;
         assert_eq!(other["weekly"]["pct"], 60.0);
+        assert_eq!(other["events"], json!([]));
         assert_eq!(
             call(
                 &app,
@@ -6123,6 +6176,37 @@ mod tests {
                 after["weekly"]["source"]["kind"].clone()
             ),
             (json!(75.0), json!("project"))
+        );
+        // The panel reads the event with its provider, window, source and evidence.
+        assert_eq!(after["events"].as_array().map(Vec::len), Some(1));
+        let shown = &after["events"][0];
+        assert_eq!(
+            (
+                &shown["name"],
+                &shown["provider"],
+                &shown["window"],
+                &shown["source"],
+                &shown["evidence"]
+            ),
+            (
+                &json!("reset_used"),
+                &json!(""),
+                &json!(""),
+                &json!("manual"),
+                &json!("")
+            )
+        );
+        assert!(shown["at"].is_i64());
+        let kept = db.usage_events().await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            (
+                kept[0].name.as_str(),
+                kept[0].source.as_str(),
+                kept[0].provider.as_str(),
+                kept[0].window.as_str()
+            ),
+            ("reset_used", "manual", "", "")
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -6191,9 +6275,11 @@ mod tests {
             json!({"project_id": pid, "window": "weekly", "pct": 80, "may_exceed_global": true});
         call(&app, "POST", "/api/caps", Some(cap)).await;
 
-        st.saw_plan(&[said(79.0)]).await;
+        st.saw_plan(pid, "claude", &[said(79.0)], now_ms(), true)
+            .await;
         assert!(crate::usage::check(&st, pid, now_ms()).await.is_none());
-        st.saw_plan(&[said(80.0)]).await;
+        st.saw_plan(pid, "claude", &[said(80.0)], now_ms(), true)
+            .await;
         let over = crate::usage::check(&st, pid, now_ms()).await.expect("over");
         assert_eq!((over.used_pct, over.resumes_at), (80.0, Some(week)));
 

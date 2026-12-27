@@ -66,6 +66,8 @@ pub struct LeadOutput {
     /// What was really charged.
     pub paid_usd: f64,
     pub duration_ms: i64,
+    /// What the call said of the plan's usage windows.
+    pub rate: Vec<crate::claude::RateSignal>,
 }
 
 impl LeadInput {
@@ -95,6 +97,16 @@ pub use crate::claude::find_claude;
 
 pub type LeadFuture<'a> = Pin<Box<dyn Future<Output = Result<LeadOutput, LeadError>> + Send + 'a>>;
 
+/// What a check call came back with: the answer, or what the call had used when it ended without one.
+#[derive(Debug)]
+pub struct ProbeOut {
+    pub reply: crate::claude::Reply,
+    /// Why the call ended without an answer; none when it answered.
+    pub error: Option<LeadError>,
+}
+
+pub type ProbeFuture<'a> = Pin<Box<dyn Future<Output = ProbeOut> + Send + 'a>>;
+
 pub trait Lead: Send + Sync + 'static {
     fn answer(&self, input: LeadInput) -> LeadFuture<'_>;
 
@@ -104,6 +116,34 @@ pub trait Lead: Send + Sync + 'static {
         let _ = input;
         Box::pin(async { Err(LeadError::NotInstalled) })
     }
+
+    /// One small call that tells whether the provider answers again while its limit is in force
+    /// (`crate::resets::spawn_probe`). A lead that cannot has nothing to check with.
+    fn probe(&self, project: i64) -> ProbeFuture<'_> {
+        let _ = project;
+        Box::pin(async {
+            ProbeOut {
+                reply: crate::claude::Reply::default(),
+                error: Some(LeadError::NotInstalled),
+            }
+        })
+    }
+}
+
+/// The model, the effort and the longest wait of a check call.
+pub const PROBE_MODEL: &str = "haiku";
+pub const PROBE_EFFORT: &str = "low";
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+
+const PROBE_ROLE: &str = "You are a connection check in Murmuria, a studio where a team of AI agents builds what \
+the owner asks. Nobody reads your answer: it only shows that the provider answers.";
+
+/// The message of a check call: one word to answer.
+pub fn probe_prompt() -> Sealed {
+    Envelope::new(PROBE_ROLE)
+        .say("Answer with the single word in `word` and nothing else.")
+        .data("word", "ok")
+        .seal()
 }
 
 pub const SYSTEM: &str = "You are Trina, the head of Customer service in Murmuria, a studio where a team of AI agents \
@@ -350,6 +390,43 @@ impl ClaudeLead {
         Ok(reply_to_output(reply))
     }
 
+    /// One check call: no tools, no session, the scratch folder and a short wait. When it ends without an answer,
+    /// what it had used (the plan signals included) still comes back.
+    async fn check(&self, project: i64) -> ProbeOut {
+        let cwd = self.scratch.join("probe");
+        let _ = std::fs::create_dir_all(&cwd);
+        let key = crate::resets::PROBE_KEY;
+        let result = crate::runner::run_agent(
+            &self.models,
+            crate::runner::AgentCall {
+                scope: crate::runner::Scope::Project(project),
+                exe: self.exe.as_deref(),
+                cwd: &cwd,
+                model: PROBE_MODEL,
+                effort: &crate::providers::effort_for(PROBE_MODEL, PROBE_EFFORT),
+                schema: None,
+                args: vec!["--tools".into(), String::new()],
+                message: probe_prompt(),
+                timeout: PROBE_TIMEOUT,
+                trace: false,
+                idle_timeout: None,
+                track: Some((&self.procs, key)),
+                what: "connection check".into(),
+                env: vec![],
+                log: Some(crate::runner::lead_log(project)),
+                text_only: true,
+            },
+        )
+        .await;
+        match result {
+            Ok(reply) => ProbeOut { reply, error: None },
+            Err(e) => ProbeOut {
+                reply: crate::claude::take_spent(&self.procs, key),
+                error: Some(e),
+            },
+        }
+    }
+
     /// One call, no session: the drafts in, the owner's versions out. It runs in the empty scratch folder with
     /// read-only tools, so no project instructions are loaded.
     async fn write_drafts(
@@ -420,6 +497,7 @@ fn reply_to_output(e: crate::claude::Reply) -> LeadOutput {
         cost_usd: e.cost_usd,
         paid_usd: e.paid_usd,
         duration_ms: e.duration_ms,
+        rate: e.rate,
     }
 }
 
@@ -437,6 +515,10 @@ impl Lead for ClaudeLead {
 
     fn write(&self, input: crate::drafts::WriteInput) -> crate::drafts::WriteFuture<'_> {
         Box::pin(async move { self.write_drafts(&input).await })
+    }
+
+    fn probe(&self, project: i64) -> ProbeFuture<'_> {
+        Box::pin(self.check(project))
     }
 }
 

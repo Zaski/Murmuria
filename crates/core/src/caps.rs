@@ -26,6 +26,53 @@ pub struct CapRule {
 pub struct UsageEvent {
     pub name: String,
     pub at: i64,
+    /// The provider it was about; empty when it is about the account as a whole.
+    pub provider: String,
+    /// The window it was about (`five_hour`, `weekly`); empty: every window.
+    pub window: String,
+    /// `manual` when the owner said it, `detected` when Murmuria saw it.
+    pub source: String,
+    /// What showed it, for a detected event.
+    pub evidence: String,
+}
+
+/// An event to store ([`crate::db::CapStore::record_usage_event`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewEvent {
+    pub name: String,
+    pub at: i64,
+    pub provider: String,
+    pub window: String,
+    pub source: String,
+    pub evidence: String,
+}
+
+impl NewEvent {
+    /// What the owner reports by hand: about the account as a whole.
+    pub fn manual(name: &str, at: i64) -> Self {
+        Self {
+            name: name.to_owned(),
+            at,
+            provider: String::new(),
+            window: String::new(),
+            source: "manual".to_owned(),
+            evidence: String::new(),
+        }
+    }
+}
+
+impl From<&NewEvent> for UsageEvent {
+    /// The event as it reads once stored.
+    fn from(e: &NewEvent) -> Self {
+        Self {
+            name: e.name.clone(),
+            at: e.at,
+            provider: e.provider.clone(),
+            window: e.window.clone(),
+            source: e.source.clone(),
+            evidence: e.evidence.clone(),
+        }
+    }
 }
 
 impl CapRule {
@@ -144,6 +191,17 @@ mod tests {
     const ALPHA: i64 = 3;
     const OTHER: i64 = 2;
 
+    fn event(name: &str, at: i64, source: &str) -> UsageEvent {
+        UsageEvent {
+            name: name.into(),
+            at,
+            provider: String::new(),
+            window: String::new(),
+            source: source.into(),
+            evidence: String::new(),
+        }
+    }
+
     fn rule(id: i64, project_id: Option<i64>, pct: f64) -> CapRule {
         CapRule {
             id,
@@ -201,20 +259,27 @@ mod tests {
             (later.pct, later.source),
             (75.0, CapSource::Project { rule: 2 })
         );
-        let used = [UsageEvent {
-            name: "reset_used".into(),
-            at: NOW - 60_000,
-        }];
+        let used = [event("reset_used", NOW - 60_000, "manual")];
         assert_eq!(effective(&layered(), &used, ALPHA, NOW).pct, 75.0);
     }
 
     #[test]
     fn an_event_from_before_the_cap_started_does_not_end_it() {
-        let old = [UsageEvent {
-            name: "reset_used".into(),
-            at: NOW - 5 * HOUR,
-        }];
+        let old = [event("reset_used", NOW - 5 * HOUR, "manual")];
         assert_eq!(effective(&layered(), &old, ALPHA, NOW).pct, 100.0);
+    }
+
+    #[test]
+    fn a_detected_reset_ends_the_same_caps_as_a_manual_one() {
+        let seen = [UsageEvent {
+            provider: "claude".into(),
+            window: "five_hour".into(),
+            evidence: "reset used".into(),
+            ..event("reset_used", NOW - 60_000, "detected")
+        }];
+        assert_eq!(effective(&layered(), &seen, ALPHA, NOW).pct, 75.0);
+        let other = [event("usage_promotion", NOW - 60_000, "detected")];
+        assert_eq!(effective(&layered(), &other, ALPHA, NOW).pct, 100.0);
     }
 
     #[test]

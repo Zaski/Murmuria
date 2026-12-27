@@ -1,9 +1,9 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useRef, useState } from "react";
-import { api, type UsageSummary, type UsageTotals, type WindowUse } from "./api";
+import { api, type UsageEvent, type UsageSummary, type UsageTotals, type WindowUse } from "./api";
 import { Avatar } from "./Avatar";
-import { capText } from "./caps";
+import { capText, eventText, lastEvents } from "./caps";
 import { at, count, est, fmt, lang, t, tx, usd } from "./i18n";
 import { ROLES, type Role, roleName } from "./people";
 import {
@@ -47,6 +47,7 @@ export function Usage({ id }: { id: number }) {
     setMinHeight(body.current?.offsetHeight || undefined);
     setRange({ range: r, from: rangeFrom(r, Date.now()) });
   };
+  const events = lastEvents(caps.data?.events ?? []);
   const s = summary.data?.summary;
   const roleShares = shares(s?.by_role ?? []);
   const taskShares = shares(s?.by_task ?? []);
@@ -54,7 +55,9 @@ export function Usage({ id }: { id: number }) {
     <div className="usage">
       <section className="usage-windows" aria-label={t("usage.windows")}>
         {(["five_hour", "weekly"] as const).map((w) =>
-          usage.data ? <WindowMeter key={w} window={w} use={usage.data[w]} cap={caps.data?.[w].pct} /> : null,
+          usage.data ? (
+            <WindowMeter key={w} window={w} use={usage.data[w]} cap={caps.data?.[w].pct} event={events[w]} />
+          ) : null,
         )}
       </section>
       <div className="usage-bar">
@@ -128,7 +131,17 @@ export function Usage({ id }: { id: number }) {
 }
 
 /** One window now: the share of the plan used, the project's cap marked on the bar, and what this project's work is worth. */
-function WindowMeter({ window, use, cap }: { window: "five_hour" | "weekly"; use: WindowUse; cap?: number }) {
+function WindowMeter({
+  window,
+  use,
+  cap,
+  event,
+}: {
+  window: "five_hour" | "weekly";
+  use: WindowUse;
+  cap?: number;
+  event: UsageEvent | null;
+}) {
   const capPct = cap ?? use.cap_pct;
   const m = meter(use.used_pct, capPct);
   const label = tx(`usage.window.${window}`);
@@ -166,10 +179,22 @@ function WindowMeter({ window, use, cap }: { window: "five_hour" | "weekly"; use
         <p className="usage-big muted">{t("usage.noBudget")}</p>
       )}
       {use.resets_at && <p className="small muted">{fmt("usage.resets", { when: at(use.resets_at) })}</p>}
+      {event && <LastEvent event={event} />}
       <p className="small muted">
         {fmt("usage.project", { paid: usd(use.project_paid_usd), saved: est(use.project_usd - use.project_paid_usd) })}
       </p>
     </div>
+  );
+}
+
+/** The last reset or promotion of a window, as a quiet line; what showed it opens under the line. */
+function LastEvent({ event }: { event: UsageEvent }) {
+  if (!event.evidence) return <p className="small muted">{eventText(event)}</p>;
+  return (
+    <details className="usage-event small muted">
+      <summary>{eventText(event)}</summary>
+      <p lang="en">{event.evidence}</p>
+    </details>
   );
 }
 

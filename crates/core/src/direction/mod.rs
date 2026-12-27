@@ -93,6 +93,8 @@ pub struct DirectorReply {
     /// What was really charged.
     pub paid_usd: f64,
     pub duration_ms: i64,
+    /// What the call said of the plan's usage windows.
+    pub rate: Vec<crate::claude::RateSignal>,
 }
 
 pub type DirectorFuture<'a> =
@@ -161,6 +163,7 @@ impl Director for ClaudeDirector {
                 cost_usd: r.cost_usd,
                 paid_usd: r.paid_usd,
                 duration_ms: r.duration_ms,
+                rate: r.rate,
             })
         })
     }
@@ -508,6 +511,9 @@ impl<S: Store> Ctx<S> {
         };
         let out = match result {
             Ok(r) => {
+                self.st
+                    .saw_plan(self.project, &provider, &r.rate, started, true)
+                    .await;
                 run.tokens_in = r.tokens_in;
                 run.tokens_out = r.tokens_out;
                 run.tokens_cache = r.tokens_cache;

@@ -828,18 +828,19 @@ pub async fn write_drafts<S: Store>(st: &AppState<S>, project: i64, drafts: Vec<
     if left.is_empty() {
         return published;
     }
+    let global = st.store.settings(None).await.unwrap_or_default();
+    let own = st.store.settings(Some(project)).await.unwrap_or_default();
+    let all = settings::effective(&global, &own);
+    let (model, effort) = crate::api::lead_brain(&all);
+    let (provider, _) = crate::providers::run_identity(&model);
     let now = now_ms();
-    if crate::usage::active(&st.limits, "claude", now).is_some() {
+    if crate::usage::active(&st.limits, &provider, now).is_some() {
         return published + publish_as_is(st, project, &left, "the provider's limit is on").await;
     }
     if let Some(over) = crate::usage::check(st, project, now).await {
         let why = format!("the project is over its cap ({})", over.detail());
         return published + publish_as_is(st, project, &left, &why).await;
     }
-    let global = st.store.settings(None).await.unwrap_or_default();
-    let own = st.store.settings(Some(project)).await.unwrap_or_default();
-    let all = settings::effective(&global, &own);
-    let (model, effort) = crate::api::lead_brain(&all);
     let project_name = crate::db::ProjectStore::project(&st.store, project)
         .await
         .ok()
@@ -881,10 +882,12 @@ pub async fn write_drafts<S: Store>(st: &AppState<S>, project: i64, drafts: Vec<
         let started = now_ms();
         match st.lead.write(input).await {
             Ok(out) => {
+                st.saw_plan(project, &provider, &out.env.rate, started, true)
+                    .await;
                 st.record_run(Run {
                     project_id: project,
                     role: "lead".into(),
-                    provider: "claude".into(),
+                    provider: provider.clone(),
                     model: out.env.model.clone(),
                     effort: out.env.effort.clone(),
                     tokens_in: out.env.tokens_in,
@@ -931,13 +934,13 @@ pub async fn write_drafts<S: Store>(st: &AppState<S>, project: i64, drafts: Vec<
                 let text = error_text(&e);
                 let limited = matches!(e, CallError::Limit(_));
                 if let CallError::Limit(t) = &e {
-                    crate::usage::hit(&st.limits, "claude", t, now_ms());
+                    crate::usage::hit(&st.limits, &provider, t, now_ms());
                     st.emit("usage", project, json!({}));
                 }
                 st.record_run(Run {
                     project_id: project,
                     role: "lead".into(),
-                    provider: "claude".into(),
+                    provider: provider.clone(),
                     model: model.clone(),
                     ok: false,
                     note: text.chars().take(300).collect(),
@@ -1669,6 +1672,46 @@ mod tests {
         assert_eq!(write_drafts(&st, p, drafts).await, 1);
         assert_eq!(lead.calls.load(Ordering::SeqCst), 0);
         assert_eq!(published(&st, did).await.written_by, "draft");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_local_writer_is_not_held_by_claudes_limit_nor_lifts_it() {
+        let lead = Arc::new(Writer::new(Box::new(|_, _| Ok(vec![written(1)]))));
+        let (st, p, tasks, dir) = setup("drafts-local", lead.clone(), Duration::ZERO, 1).await;
+        st.store
+            .set_setting(
+                Some(p),
+                "lead.model",
+                Some(&serde_json::json!("ollama:qwen3.8:27b")),
+            )
+            .await
+            .unwrap();
+        let did = st
+            .store
+            .ask_for_task(&tasks[0], "starling", &asked())
+            .await
+            .unwrap();
+        let limit = crate::usage::claude_limit(now_ms(), true);
+        st.limits.lock().unwrap().insert("claude".into(), limit);
+        let drafts = st.store.pending_drafts(p).await.unwrap();
+        assert_eq!(write_drafts(&st, p, drafts).await, 1);
+        assert_eq!(lead.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(published(&st, did).await.written_by, "trina");
+        assert!(crate::usage::active(&st.limits, "claude", now_ms()).is_some());
+        let detected: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM usage_events WHERE source = 'detected'")
+                .fetch_one(&st.store.pool)
+                .await
+                .unwrap();
+        assert_eq!(detected, 0);
+        let provider: String =
+            sqlx::query_scalar("SELECT provider FROM runs WHERE project_id = ? AND role = 'lead'")
+                .bind(p)
+                .fetch_one(&st.store.pool)
+                .await
+                .unwrap();
+        assert_eq!(provider, "ollama");
         let _ = std::fs::remove_dir_all(dir);
     }
 

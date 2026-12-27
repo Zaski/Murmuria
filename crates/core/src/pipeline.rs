@@ -1122,6 +1122,13 @@ impl Worker for ClaudeWorker {
 
 // ------------------------------------------------------------------------------------------------- the store
 
+/// A detected usage event (a used reset or a promotion) as recorded, with the tasks it released.
+#[derive(Debug, Clone, Default)]
+pub struct RecordedEvent {
+    pub event: i64,
+    pub released: Vec<Task>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TaskPatch {
     pub state: Option<String>,
@@ -1154,6 +1161,12 @@ pub struct IntegrationRow {
 
 pub trait PipelineStore: Clone + Send + Sync + 'static {
     fn runnable_projects(&self) -> impl Future<Output = Result<Vec<Project>, sqlx::Error>> + Send;
+    /// The project of the task paused most recently and still paused at `now`, else the first project; none when
+    /// there is no project.
+    fn last_paused_project(
+        &self,
+        now: i64,
+    ) -> impl Future<Output = Result<Option<i64>, sqlx::Error>> + Send;
     /// Take the project's next task (or only the task `only`) in one atomic step: it becomes working, and no other
     /// caller can take it, or any task of the same project, until it leaves working. A task named in `only` is not
     /// held back by a short retry pause, but still by a provider limit's pause, its dependencies, a task already
@@ -1267,6 +1280,17 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         project: i64,
         reason: Option<&str>,
     ) -> impl Future<Output = Result<u64, sqlx::Error>> + Send;
+    /// Record a usage event the core detected and, in the same transaction, release the tasks to do that it ends:
+    /// those a cap paused and, with `limit_of`, those a limit of that provider paused. A task of a project in `held`
+    /// (a cap that still holds there, with its reason) stays paused with that reason. Every released task gets a
+    /// `resumed` event noting `usage_event|<id>`. None when the event was recorded already: then nothing changes.
+    fn record_detected(
+        &self,
+        event: crate::caps::NewEvent,
+        limit_of: Option<&str>,
+        held: &HashMap<i64, String>,
+        now: i64,
+    ) -> impl Future<Output = Result<Option<RecordedEvent>, sqlx::Error>> + Send;
     /// The project's queued tasks that build something on this computer: a finished piece to integrate, an order that
     /// changes files (its reviewers build it too) and whatever the guardian stopped before. New pieces count too once [`AHEAD`] wait for their orders, so heads do not
     /// plan far ahead on a base that will change.
@@ -1423,6 +1447,18 @@ impl PipelineStore for Sqlite {
         sqlx::query_as("SELECT * FROM projects WHERE autorun = 1 AND folder IS NOT NULL AND folder <> '' ORDER BY id")
             .fetch_all(&self.pool)
             .await
+    }
+
+    async fn last_paused_project(&self, now: i64) -> Result<Option<i64>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT coalesce(
+                 (SELECT project_id FROM tasks WHERE pause_reason <> '' AND paused_until > ?1
+                  ORDER BY updated_at DESC, id DESC LIMIT 1),
+                 (SELECT min(id) FROM projects))",
+        )
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await
     }
 
     async fn claim_task(
@@ -1834,6 +1870,65 @@ impl PipelineStore for Sqlite {
             }
         };
         Ok(done.rows_affected())
+    }
+
+    async fn record_detected(
+        &self,
+        event: crate::caps::NewEvent,
+        limit_of: Option<&str>,
+        held: &HashMap<i64, String>,
+        now: i64,
+    ) -> Result<Option<RecordedEvent>, sqlx::Error> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(id) = crate::db::insert_usage_event(&mut tx, event).await? else {
+            return Ok(None);
+        };
+        let paused: Vec<Task> = sqlx::query_as(
+            "SELECT * FROM tasks WHERE state = 'todo' AND (pause_reason LIKE 'cap|%' OR pause_reason LIKE 'limit|%')
+             ORDER BY id",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let note = format!("usage_event|{id}");
+        let mut released = Vec::new();
+        for task in paused {
+            let cap = task.pause_reason.starts_with("cap|");
+            if !cap && !limit_of.is_some_and(|p| usage::limit_of(&task.pause_reason, p)) {
+                continue;
+            }
+            if let Some(reason) = held.get(&task.project_id) {
+                if !cap {
+                    sqlx::query(
+                        "UPDATE tasks SET paused_until = ?2, pause_reason = ?3 WHERE id = ?1",
+                    )
+                    .bind(task.id)
+                    .bind(now)
+                    .bind(reason)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                continue;
+            }
+            let task: Task = sqlx::query_as(
+                "UPDATE tasks SET paused_until = ?2, pause_reason = '', updated_at = ?2 WHERE id = ?1 RETURNING *",
+            )
+            .bind(task.id)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+            sqlx::query("INSERT INTO task_events(task_id, kind, note, created_at) VALUES (?, 'resumed', ?, ?)")
+                .bind(task.id)
+                .bind(&note)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            released.push(task);
+        }
+        tx.commit().await?;
+        Ok(Some(RecordedEvent {
+            event: id,
+            released,
+        }))
     }
 
     async fn set_autorun(&self, project: Option<i64>, on: bool) -> Result<u64, sqlx::Error> {
@@ -2544,6 +2639,8 @@ pub struct Pipeline {
     pub deps: Option<crate::deps::Tools>,
     /// Says when there is no room for work that builds.
     pub memory: Arc<crate::memory::Watch>,
+    /// Set once the core is shutting down: no background call starts after it.
+    closing: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Pipeline {
@@ -2556,6 +2653,7 @@ impl Pipeline {
             worktrees,
             deps: None,
             memory: Arc::new(crate::memory::Watch::off()),
+            closing: Arc::default(),
         }
     }
 
@@ -2577,6 +2675,16 @@ impl Pipeline {
 
     pub fn kick(&self) {
         self.wake.notify_one();
+    }
+
+    /// Say the core is shutting down.
+    pub fn close(&self) {
+        self.closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn running_in(&self, project: i64) -> bool {
@@ -2711,8 +2819,21 @@ pub fn parallel_full(pipeline: &Pipeline) -> bool {
 
 /// Whether the project's usage cap stops its tasks now. Its waiting tasks carry the reason, so the panel shows it;
 /// when the cap allows work again (usage left the window, or the cap or the budget changed) they are released.
-async fn hold_for_caps<S: crate::api::Store>(st: &crate::api::AppState<S>, project: i64) -> bool {
-    let Some(over) = usage::check(st, project, now_ms()).await else {
+pub(crate) async fn hold_for_caps<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+) -> bool {
+    let over = usage::check(st, project, now_ms()).await;
+    hold_with(st, project, over).await
+}
+
+/// The same, with the project's cap already checked: `over` is what holds it, None when nothing does.
+pub(crate) async fn hold_with<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    over: Option<usage::Over>,
+) -> bool {
+    let Some(over) = over else {
         if let Ok(n) = st.store.set_cap_pause(project, None).await
             && n > 0
         {
@@ -2807,7 +2928,7 @@ const AHEAD: i64 = 4;
 
 /// A notice about the whole project, posted only if the project's last notice of `kind` has another fingerprint.
 /// Kept in the database, so a restart does not post it again.
-async fn project_notice<S: crate::api::Store>(
+pub(crate) async fn project_notice<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     project: i64,
     kind: &str,
@@ -2990,6 +3111,8 @@ pub(crate) async fn record<S: crate::api::Store>(
     } else {
         crate::providers::run_identity(&l.model)
     };
+    st.saw_plan(l.project, &provider, &env.rate, l.started, ok)
+        .await;
     let run = Run {
         project_id: l.project,
         task_id: Some(l.task),
@@ -3017,7 +3140,6 @@ pub(crate) async fn record<S: crate::api::Store>(
         member: l.member,
         rerouted_from: l.rerouted_from.clone(),
     };
-    st.saw_plan(&env.rate).await;
     st.record_run(run).await;
 }
 
@@ -3521,7 +3643,7 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
                 st,
                 id,
                 Some(limit.until + usage::LIFT_MARGIN),
-                &format!("limit|{}", limit.until),
+                &limit.reason(),
                 "limit",
                 &body,
             )

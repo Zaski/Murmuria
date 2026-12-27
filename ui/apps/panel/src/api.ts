@@ -357,6 +357,18 @@ export type CapSource =
 
 export type Cap = { pct: number; source: CapSource; above_global: boolean; clamped: boolean };
 
+/** Something that happened to the account (`provider` and `window` empty: all of it). */
+export type UsageEvent = {
+  name: string;
+  at: number;
+  provider: string;
+  window: string;
+  /** `manual` when the owner said it, `detected` when Murmuria saw it. */
+  source: string;
+  /** What showed a detected event, in short English. */
+  evidence: string;
+};
+
 export type UsageOver = { window: string; used_pct: number; cap_pct: number; resumes_at: number | null };
 export type WindowUse = {
   window: string;
@@ -789,7 +801,8 @@ export const api = {
   patchDoc: (doc: number, p: Partial<Pick<Doc, "kind" | "title" | "body" | "active">>) =>
     call<Doc>("PATCH", `/api/docs/${doc}`, p),
   deleteDoc: (doc: number) => call<void>("DELETE", `/api/docs/${doc}`),
-  caps: (id: number) => call<{ weekly: Cap; five_hour: Cap }>("GET", `/api/projects/${id}/caps`),
+  /** The caps per window and the latest usage events (oldest first). */
+  caps: (id: number) => call<{ weekly: Cap; five_hour: Cap; events: UsageEvent[] }>("GET", `/api/projects/${id}/caps`),
   /** The house's departments, as every project starts with them. */
   houseDepartments: () => call<Department[]>("GET", "/api/departments"),
   departments: (project: number) => call<DepartmentList>("GET", `/api/projects/${project}/departments`),

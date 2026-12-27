@@ -3681,7 +3681,7 @@ async fn a_temporary_cap_that_ends_on_an_event_lets_the_task_go() {
     assert_eq!(held.state, "todo");
     assert!(held.pause_reason.starts_with("cap|weekly|0|0|0"));
     st.store
-        .record_usage_event("reset_used", now_ms() + 1)
+        .record_usage_event(crate::caps::NewEvent::manual("reset_used", now_ms() + 1))
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -4684,7 +4684,7 @@ async fn a_limit_mid_build_pauses_the_task_with_its_history_and_blocks_nothing()
         (task.state.as_str(), task.stage.as_str()),
         ("todo", "queued")
     );
-    assert_eq!(task.pause_reason, format!("limit|{until}"));
+    assert_eq!(task.pause_reason, format!("limit|{until}|claude"));
     assert_eq!(task.paused_until, Some(until + crate::usage::LIFT_MARGIN));
     // Which limit and when it lifts stay in the task's history, also once the pause is gone.
     assert_eq!(
@@ -9954,5 +9954,531 @@ async fn under_ask_a_refused_debate_side_waits_for_the_owner_and_then_moves() {
     let members = st.store.members(order.id).await.unwrap();
     assert_eq!(members.iter().map(|m| m.turns).collect::<Vec<_>>(), [2, 2]);
     one_commit(&st, &repo, t).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+const HOUR_MS: i64 = 3_600_000;
+
+fn five_hour(resets_at: i64, used: f64) -> crate::claude::RateSignal {
+    window_signal("five_hour", resets_at, used)
+}
+
+fn window_signal(window: &str, resets_at: i64, used: f64) -> crate::claude::RateSignal {
+    crate::claude::RateSignal {
+        window: window.into(),
+        status: "allowed".into(),
+        resets_at: Some(resets_at),
+        utilization: Some(used),
+        overage: false,
+    }
+}
+
+async fn pause_for(st: &AppState<Sqlite>, t: i64, until: i64, reason: &str) {
+    st.store
+        .patch_task(
+            t,
+            TaskPatch {
+                paused_until: Some(Some(until)),
+                pause_reason: Some(reason.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// A project held by its weekly cap (60 % used of 50 %, ending on `event`), with its task paused by Claude's limit
+/// and a second task paused by the cap. Returns the state, the project, the limit's task, the cap's task and the
+/// folder.
+async fn held_by_cap_and_limit(
+    tag: &str,
+    event: Option<&str>,
+) -> (AppState<Sqlite>, i64, i64, i64, PathBuf) {
+    let (st, _repo, p, t, dir) = setup(tag, ok_build(), "small").await;
+    let capped = add_task(&st, p, "Tope", vec![]).await;
+    spent(&st, p, 6.0).await;
+    budget(&st, None, Some(10.0)).await;
+    cap(&st, Some(p), 50.0, event).await;
+    assert!(hold_for_caps(&st, p).await);
+    let (limit, _) = usage::hit(&st.limits, "claude", "rate limit", now_ms());
+    pause_for(&st, t, limit.until, &limit.reason()).await;
+    let held = st.store.task(capped).await.unwrap().unwrap();
+    assert!(
+        held.pause_reason.starts_with("cap|"),
+        "{}",
+        held.pause_reason
+    );
+    (st, p, t, capped, dir)
+}
+
+async fn detected(st: &AppState<Sqlite>) -> Vec<crate::caps::UsageEvent> {
+    st.store
+        .usage_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.source == "detected")
+        .collect()
+}
+
+fn released(task: &Task) -> bool {
+    task.pause_reason.is_empty() && task.paused_until.is_some_and(|u| u <= now_ms())
+}
+
+const OPEN_CAP_NOTICES: &str = "SELECT count(*) FROM messages WHERE project_id = ? AND kind = 'notice' \
+     AND body LIKE 'task_cap|%' AND fingerprint IS NOT NULL";
+
+#[tokio::test]
+async fn an_early_five_hour_reset_lifts_the_limit_releases_the_paused_tasks_and_says_so_once() {
+    let (st, p, t, capped, dir) = held_by_cap_and_limit("reset-early", Some("reset_used")).await;
+    assert_eq!(count(&st, OPEN_CAP_NOTICES, p).await, 1);
+    let now = now_ms();
+    st.saw_plan(
+        p,
+        "claude",
+        &[five_hour(now + 2 * HOUR_MS, 60.0)],
+        now_ms(),
+        true,
+    )
+    .await;
+    assert!(
+        detected(&st).await.is_empty(),
+        "a first reading is a baseline"
+    );
+    // The window that had two hours left now ends five hours ahead: it was reset.
+    let shifted = five_hour(now + 5 * HOUR_MS, 2.0);
+    st.saw_plan(p, "claude", std::slice::from_ref(&shifted), now_ms(), true)
+        .await;
+
+    let found = detected(&st).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    let e = &found[0];
+    assert_eq!(
+        (e.name.as_str(), e.provider.as_str(), e.window.as_str()),
+        ("reset_used", "claude", "five_hour")
+    );
+    assert!(usage::active(&st.limits, "claude", now_ms()).is_none());
+    let id: i64 = sqlx::query_scalar("SELECT id FROM usage_events WHERE source = 'detected'")
+        .fetch_one(&st.store.pool)
+        .await
+        .unwrap();
+    for task in [t, capped] {
+        let back = st.store.task(task).await.unwrap().unwrap();
+        assert!(released(&back), "task {task}: {back:?}");
+        assert!(
+            events(&st, task)
+                .await
+                .contains(&ev("resumed", &format!("usage_event|{id}"))),
+            "task {task}"
+        );
+    }
+    assert!(
+        usage::check(&st, p, now_ms()).await.is_none(),
+        "the cap ended on the reset"
+    );
+    assert_eq!(count(&st, OPEN_CAP_NOTICES, p).await, 0);
+    let said = notices_of(&st, p, "usage_reset|").await;
+    assert_eq!(
+        said,
+        [format!("usage_reset|reset_used|five_hour|{}|2", e.at)]
+    );
+
+    // The same reading again: nothing new.
+    pause_for(&st, t, now_ms() + HOUR_MS, "limit|1|claude").await;
+    st.saw_plan(p, "claude", &[shifted], now_ms(), true).await;
+    // The same event found again (a restart lost the readings): recorded once, so nothing is repeated.
+    let again = crate::resets::Detected {
+        kind: crate::resets::Kind::ResetUsed,
+        provider: e.provider.clone(),
+        window: e.window.clone(),
+        at: e.at,
+        evidence: e.evidence.clone(),
+    };
+    crate::resets::apply(&st, p, again, now_ms()).await;
+    assert_eq!(detected(&st).await.len(), 1);
+    assert_eq!(notices_of(&st, p, "usage_reset|").await.len(), 1);
+    let still = st.store.task(t).await.unwrap().unwrap();
+    assert_eq!(still.pause_reason, "limit|1|claude");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_window_that_rolls_over_on_time_is_no_reset() {
+    let (st, p, t, capped, dir) = held_by_cap_and_limit("reset-rollover", Some("reset_used")).await;
+    let now = now_ms();
+    // The window ended a minute from now, and the next one ends five hours ahead: a normal rollover.
+    st.saw_plan(
+        p,
+        "claude",
+        &[five_hour(now + 60_000, 90.0)],
+        now_ms(),
+        true,
+    )
+    .await;
+    st.saw_plan(
+        p,
+        "claude",
+        &[five_hour(now + 5 * HOUR_MS, 3.0)],
+        now_ms(),
+        true,
+    )
+    .await;
+    assert!(detected(&st).await.is_empty());
+    assert!(usage::active(&st.limits, "claude", now_ms()).is_some());
+    for task in [t, capped] {
+        assert!(!released(&st.store.task(task).await.unwrap().unwrap()));
+    }
+    assert!(notices_of(&st, p, "usage_reset|").await.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_success_well_before_a_dated_limit_ends_it_and_a_guessed_limit_never() {
+    let (st, _repo, p, t, dir) = setup("reset-lifted", ok_build(), "small").await;
+    let now = now_ms();
+    let limit = |known| usage::claude_limit(now, known);
+    let hit_at = limit(true).since;
+    let set = |l: usage::ProviderLimit| {
+        st.limits.lock().unwrap().insert("claude".into(), l);
+    };
+    pause_for(&st, t, now + HOUR_MS, &limit(true).reason()).await;
+
+    // A guessed end proves nothing.
+    set(limit(false));
+    st.saw_plan(p, "claude", &[], now, true).await;
+    // Nor does a call that failed.
+    set(limit(true));
+    st.saw_plan(p, "claude", &[], now, false).await;
+    // Nor one that was already running when the limit was hit and ended well after it.
+    st.saw_plan(p, "claude", &[], hit_at - 60_000, true).await;
+    st.saw_plan(p, "claude", &[], hit_at, true).await;
+    assert!(detected(&st).await.is_empty());
+    assert!(usage::active(&st.limits, "claude", now_ms()).is_some());
+    assert!(!released(&st.store.task(t).await.unwrap().unwrap()));
+    assert!(notices_of(&st, p, "usage_reset|").await.is_empty());
+
+    // A call that started after the limit and succeeded: the limit was lifted early.
+    st.saw_plan(p, "claude", &[], now, true).await;
+    let found = detected(&st).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        (found[0].name.as_str(), found[0].window.as_str()),
+        ("reset_used", "five_hour")
+    );
+    assert!(usage::active(&st.limits, "claude", now_ms()).is_none());
+    let back = st.store.task(t).await.unwrap().unwrap();
+    assert!(released(&back), "{back:?}");
+    assert_eq!(
+        notices_of(&st, p, "usage_reset|").await,
+        [format!(
+            "usage_reset|reset_used|five_hour|{}|1",
+            found[0].at
+        )]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+const MINUTE_MS: i64 = 60_000;
+
+/// A lead whose check call answers (or fails) as told, counting the calls.
+struct Probing {
+    calls: AtomicUsize,
+    error: Option<CallError>,
+}
+
+impl Lead for Probing {
+    fn answer(&self, _: LeadInput) -> LeadFuture<'_> {
+        Box::pin(async { Err(CallError::NotInstalled) })
+    }
+
+    fn probe(&self, _: i64) -> crate::lead::ProbeFuture<'_> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            crate::lead::ProbeOut {
+                reply: crate::claude::Reply {
+                    model: "haiku".into(),
+                    tokens_in: 12,
+                    tokens_out: 1,
+                    ..Default::default()
+                },
+                error: self.error.clone(),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_check_that_succeeds_while_a_dated_limit_is_an_hour_away_clears_it() {
+    let (mut st, _repo, p, t, dir) = setup("probe-clears", ok_build(), "small").await;
+    let lead = Arc::new(Probing {
+        calls: AtomicUsize::new(0),
+        error: None,
+    });
+    st.lead = lead.clone();
+    let now = now_ms();
+    let limit = usage::claude_limit(now, true);
+    st.limits
+        .lock()
+        .unwrap()
+        .insert("claude".into(), limit.clone());
+    pause_for(&st, t, limit.until, &limit.reason()).await;
+
+    let mut last = None;
+    assert!(crate::resets::probe_once(&st, &mut last, now).await);
+    assert_eq!(lead.calls.load(Ordering::SeqCst), 1);
+    let found = detected(&st).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].name, crate::resets::Kind::ResetUsed.as_str());
+    assert!(usage::active(&st.limits, "claude", now_ms()).is_none());
+    assert!(released(&st.store.task(t).await.unwrap().unwrap()));
+    assert_eq!(runs_of(&st, p, "lead").await, ["probe"]);
+    assert_eq!(last, Some(now));
+
+    // The limit is gone: nothing more to check.
+    assert!(!crate::resets::probe_once(&st, &mut last, now + 20 * MINUTE_MS).await);
+    assert_eq!(lead.calls.load(Ordering::SeqCst), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_check_waits_fifteen_minutes_and_a_refused_one_keeps_the_limit() {
+    let (mut st, _repo, p, t, dir) = setup("probe-refused", ok_build(), "small").await;
+    let lead = Arc::new(Probing {
+        calls: AtomicUsize::new(0),
+        error: Some(CallError::Limit("You've hit your 5-hour limit".into())),
+    });
+    st.lead = lead.clone();
+    let now = now_ms();
+    let limit = usage::claude_limit(now, true);
+    st.limits
+        .lock()
+        .unwrap()
+        .insert("claude".into(), limit.clone());
+    pause_for(&st, t, limit.until, &limit.reason()).await;
+
+    let mut last = None;
+    assert!(crate::resets::probe_once(&st, &mut last, now).await);
+    assert!(!crate::resets::probe_once(&st, &mut last, now + 14 * MINUTE_MS).await);
+    assert_eq!(lead.calls.load(Ordering::SeqCst), 1);
+    assert!(crate::resets::probe_once(&st, &mut last, now + 15 * MINUTE_MS).await);
+    assert_eq!(lead.calls.load(Ordering::SeqCst), 2);
+    assert!(detected(&st).await.is_empty());
+    assert!(usage::active(&st.limits, "claude", now_ms()).is_some());
+    assert!(!released(&st.store.task(t).await.unwrap().unwrap()));
+    assert_eq!(runs_of(&st, p, "lead").await.len(), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn no_check_starts_after_a_panic_or_while_the_core_shuts_down() {
+    let (mut st, _repo, _p, t, dir) = setup("probe-stopped", ok_build(), "small").await;
+    let lead = Arc::new(Probing {
+        calls: AtomicUsize::new(0),
+        error: None,
+    });
+    st.lead = lead.clone();
+    let now = now_ms();
+    let limit = usage::claude_limit(now, true);
+    st.limits
+        .lock()
+        .unwrap()
+        .insert("claude".into(), limit.clone());
+    pause_for(&st, t, limit.until, &limit.reason()).await;
+
+    let mut last = None;
+    panic(&st).await;
+    assert!(!crate::resets::probe_once(&st, &mut last, now).await);
+    let (mut st2, _repo2, _p2, _t2, dir2) = setup("probe-closing", ok_build(), "small").await;
+    st2.lead = lead.clone();
+    st2.limits
+        .lock()
+        .unwrap()
+        .insert("claude".into(), limit.clone());
+    st2.pipeline.close();
+    assert!(!crate::resets::probe_once(&st2, &mut last, now).await);
+    assert_eq!(lead.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(last, None);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir2);
+}
+
+#[tokio::test]
+async fn a_weekly_reset_leaves_a_five_hour_limit_and_its_tasks_alone() {
+    let (st, _repo, p, t, dir) = setup("reset-other-window", ok_build(), "small").await;
+    let now = now_ms();
+    let limit = usage::claude_limit(now, true);
+    st.limits
+        .lock()
+        .unwrap()
+        .insert("claude".into(), limit.clone());
+    pause_for(&st, t, limit.until, &limit.reason()).await;
+    let day = 24 * HOUR_MS;
+    st.saw_plan(
+        p,
+        "claude",
+        &[window_signal("seven_day", now + 2 * day, 70.0)],
+        now,
+        false,
+    )
+    .await;
+    st.saw_plan(
+        p,
+        "claude",
+        &[window_signal("seven_day", now + 7 * day, 1.0)],
+        now,
+        false,
+    )
+    .await;
+
+    let found = detected(&st).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].window, "seven_day");
+    assert_eq!(
+        usage::active(&st.limits, "claude", now_ms()),
+        Some(limit.clone())
+    );
+    let still = st.store.task(t).await.unwrap().unwrap();
+    assert_eq!(still.pause_reason, limit.reason());
+    assert_eq!(
+        notices_of(&st, p, "usage_reset|").await,
+        [format!(
+            "usage_reset|reset_used|seven_day|{}|0",
+            found[0].at
+        )]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_cap_that_still_holds_after_a_reset_keeps_its_tasks_paused() {
+    // A weekly cap that no reset ends: a five-hour reset leaves it over.
+    let (st, p, t, capped, dir) = held_by_cap_and_limit("reset-cap-holds", None).await;
+    let now = now_ms();
+    st.saw_plan(
+        p,
+        "claude",
+        &[five_hour(now + 2 * HOUR_MS, 60.0)],
+        now_ms(),
+        true,
+    )
+    .await;
+    st.saw_plan(
+        p,
+        "claude",
+        &[five_hour(now + 5 * HOUR_MS, 2.0)],
+        now_ms(),
+        true,
+    )
+    .await;
+    let found = detected(&st).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(usage::active(&st.limits, "claude", now_ms()).is_none());
+    let over = usage::check(&st, p, now_ms()).await.expect("still over");
+    for task in [t, capped] {
+        let back = st.store.task(task).await.unwrap().unwrap();
+        assert_eq!(back.pause_reason, over.reason(), "task {task}");
+        assert!(
+            !events(&st, task).await.iter().any(|(k, _)| k == "resumed"),
+            "task {task}"
+        );
+    }
+    assert_eq!(count(&st, OPEN_CAP_NOTICES, p).await, 1);
+    assert_eq!(
+        notices_of(&st, p, "usage_reset|").await,
+        [format!(
+            "usage_reset|reset_used|five_hour|{}|0",
+            found[0].at
+        )]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_judge_reply_that_is_no_verdict_lifts_no_limit_and_a_verdict_does() {
+    let mut worker = Scripted::new(no_build(), Box::new(|_, _| approve()));
+    // The first text gets only the limit's words back, from every model asked; the second gets a verdict.
+    worker.vigia = Box::new(|_, c| {
+        if c.input.subject.contains("first") {
+            Ok(Reply {
+                result: "You've hit your 5-hour limit".into(),
+                ..Default::default()
+            })
+        } else {
+            judged(&[])
+        }
+    });
+    let (st, _repo, p, t, dir) = setup("reset-judge", worker, "small").await;
+    veto_work(&st, p).await;
+    let limit = usage::claude_limit(now_ms(), true);
+    st.limits.lock().unwrap().insert("claude".into(), limit);
+    let work = |text| crate::vigia_judge::Work {
+        project: p,
+        task: Some(t),
+        request: None,
+        subject: crate::vigia_judge::Subject::Order,
+        text,
+    };
+
+    let verdict = crate::vigia_judge::judge(&st, work("the first text")).await;
+    assert!(
+        matches!(verdict, crate::vigia_judge::Verdict::Unjudged { .. }),
+        "{verdict:?}"
+    );
+    assert!(detected(&st).await.is_empty());
+    assert!(usage::active(&st.limits, "claude", now_ms()).is_some());
+
+    let verdict = crate::vigia_judge::judge(&st, work("the second text")).await;
+    assert_eq!(verdict, crate::vigia_judge::Verdict::Clear);
+    assert_eq!(detected(&st).await.len(), 1);
+    assert!(usage::active(&st.limits, "claude", now_ms()).is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_claude_reset_leaves_a_local_model_wait_alone_and_a_local_role_runs_through_the_limit() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let seen = ran.clone();
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    worker.remember = Box::new(move |_, _| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        Ok(RememberOut::default())
+    });
+    let (st, repo, p, t, dir) = setup("reset-local-model", worker, "normal").await;
+    let o = write_order(&st, p, t).await;
+    let order = st.store.task(o).await.unwrap().unwrap();
+    let project = st.store.project(p).await.unwrap().unwrap();
+    let now = now_ms();
+    let limit = usage::claude_limit(now, true);
+    st.limits
+        .lock()
+        .unwrap()
+        .insert("claude".into(), limit.clone());
+    let local = add_task(&st, p, "Local", vec![]).await;
+    let model = "model|qwen3.8:27b|downloading";
+    let wait = now + 5 * 60_000;
+    pause_for(&st, local, wait, model).await;
+    let limited = add_task(&st, p, "Claude", vec![]).await;
+    pause_for(&st, limited, limit.until, &limit.reason()).await;
+
+    // A role on a local model runs while Claude's limit lasts, and its success lifts no limit of Claude.
+    st.store
+        .set_setting(Some(p), "coach.model", Some(&json!("ollama:qwen3.8:27b")))
+        .await
+        .unwrap();
+    coach(&st, &project, order, "Done".into(), repo).await;
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    st.saw_plan(p, "ollama", &[], now_ms(), true).await;
+    assert!(detected(&st).await.is_empty());
+    assert!(usage::active(&st.limits, "claude", now_ms()).is_some());
+
+    // Claude's limit ends early: its task goes on, the local model's wait stays as it was.
+    st.saw_plan(p, "claude", &[], now_ms(), true).await;
+    assert_eq!(detected(&st).await.len(), 1);
+    assert!(released(&st.store.task(limited).await.unwrap().unwrap()));
+    let still = st.store.task(local).await.unwrap().unwrap();
+    assert_eq!(
+        (still.pause_reason.as_str(), still.paused_until),
+        (model, Some(wait))
+    );
     let _ = std::fs::remove_dir_all(dir);
 }

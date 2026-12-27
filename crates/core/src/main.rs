@@ -135,6 +135,9 @@ async fn main() -> ExitCode {
         .with_director(Arc::new(director))
         .with_models(models);
     pipeline::spawn(state.clone());
+    // While Claude's limit is in force nothing calls it: a small check looks for a reset used meanwhile.
+    murmuria_core::resets::spawn_probe(state.clone());
+    let pipeline = state.pipeline.clone();
     // Requests Project direction had not planned yet when Murmuria stopped.
     murmuria_core::direction::resume(&state).await;
     // Drafts the lead had not written yet when Murmuria stopped.
@@ -158,8 +161,9 @@ async fn main() -> ExitCode {
     let ui = ui_dir();
     let app = api::router(state)
         .fallback_service(ServeDir::new(&ui).fallback(ServeFile::new(ui.join("index.html"))));
-    let stop = async {
+    let stop = async move {
         let _ = tokio::signal::ctrl_c().await;
+        pipeline.close();
     };
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(stop)

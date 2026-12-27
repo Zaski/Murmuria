@@ -11,6 +11,8 @@ const DECISION = 912;
 const DOC = 581;
 const PROVIDER = "Claude AI usage limit reached";
 const until = Date.now() + 3 * 3_600_000;
+const justNow = Date.now() - 60_000;
+const earlier = Date.now() - 5 * 3_600_000;
 
 type Lang = "es" | "en";
 type Mods = { n: typeof import("./notices"); i: typeof import("./i18n") };
@@ -139,6 +141,31 @@ function samples({ i }: Mods) {
       target: { to: "tab", tab: "usage", label: i.t("notice.toUsage") },
     },
     { body: `lead_limit|${until}|${PROVIDER}`, line: i.fmt("notice.lead_limit_at", { when: at(until) }), target: null },
+    // A detected reset or promotion names its window and how many paused tasks it set back to work.
+    // The time shows only when it adds something: not for a reset that just happened.
+    ...[
+      ["reset_used|five_hour", "notice.usage_reset.five_hour"],
+      ["reset_used|seven_day", "notice.usage_reset.weekly"],
+      ["usage_promotion|seven_day_opus", "notice.usage_promotion.weekly"],
+      ["usage_promotion|five_hour", "notice.usage_promotion.five_hour"],
+      ["reset_used|limit", "notice.usage_reset.other"],
+      ["usage_promotion|something_new", "notice.usage_promotion.other"],
+    ].flatMap(([event, key]) =>
+      [
+        ["0", ""],
+        ["1", i.fmt("notice.usage_released.one", { n: 1 })],
+        ["3", i.fmt("notice.usage_released.many", { n: 3 })],
+      ].flatMap(([n, tail]) =>
+        [
+          [justNow, ""],
+          [earlier, i.whenShort(earlier)],
+        ].map(([ms, when]) => ({
+          body: `usage_reset|${event}|${ms}|${n}`,
+          line: i.fmt(key, { when }) + (tail ? ` ${tail}` : ""),
+          target: { to: "tab", tab: "board", label: i.t("notice.toBoard") },
+        })),
+      ),
+    ),
     // A request's plan is where a refused coordination and a veto are seen.
     ...["rumbo", "trina"].map((who) => ({
       body: `fallback|3|${who}|claude-sonnet-5-5|Web de la panadería`,
@@ -211,6 +238,38 @@ describe("chat notices in Trina's words", () => {
     expect(n.noticeTechnical(message("lead_failed|database", "error"))).toBe("");
   });
 
+  it("words a reset and a promotion the way the owner reads them", async () => {
+    const reset = (kind: string, window: string, released: number) =>
+      message(`usage_reset|${kind}|${window}|${justNow}|${released}`);
+    const es = await load("es");
+    expect(es.n.noticeText(reset("reset_used", "five_hour", 3))).toBe(
+      "He visto que tu uso de 5 horas se ha reiniciado (reset gratuito). He retomado 3 tareas en pausa.",
+    );
+    expect(es.n.noticeText(reset("usage_promotion", "seven_day", 1))).toBe(
+      "Tienes más uso disponible esta semana (promoción). He retomado 1 tarea.",
+    );
+    // With no task to resume the second sentence is left out; an unknown window gets a generic line.
+    expect(es.n.noticeText(reset("reset_used", "limit", 0))).toBe("He visto que tu uso se ha reiniciado (reset gratuito).");
+    const en = await load("en");
+    expect(en.n.noticeText(reset("reset_used", "five_hour", 3))).toBe(
+      "I saw your 5-hour usage reset (free reset). I resumed 3 paused tasks.",
+    );
+    expect(en.n.noticeText(reset("usage_promotion", "seven_day_opus", 1))).toBe(
+      "You have more usage available this week (promotion). I resumed 1 paused task.",
+    );
+    expect(en.n.noticeText(reset("usage_promotion", "whatever", 0))).toBe("You have more usage available (promotion).");
+  });
+
+  it("names the time of an older reset, and survives a broken notice", async () => {
+    const { n, i } = await load("en");
+    const old = n.noticeText(message(`usage_reset|reset_used|five_hour|${earlier}|0`));
+    expect(old).toBe(`I saw your 5-hour usage reset${i.whenShort(earlier)} (free reset).`);
+    expect(old).toMatch(/ (at|on) \S+/);
+    for (const body of ["usage_reset", "usage_reset|", "usage_reset|reset_used|five_hour|x|y"]) {
+      expect(n.noticeText(message(body)), body).not.toMatch(/[|{}]|undefined|NaN/);
+    }
+  });
+
   it("falls back to a plain line, never a code, for what it does not know", async () => {
     const { n, i } = await load("en");
     expect(n.noticeText(message("something_new|1"))).toBe(i.t("msg.info"));
@@ -279,6 +338,7 @@ describe("a notice's button", () => {
     expect(await hrefs(`task_integrated|${TASK}|Precios|abc1234|0`)).toEqual([`/p/1/board?task=${TASK}`]);
     expect(await hrefs(`integration_failed|${TASK}|conflict|Precios`)).toEqual([`/p/1/board?task=${TASK}`]);
     expect(await hrefs(`limit|${until}|${PROVIDER}`)).toEqual(["/p/1/board"]);
+    expect(await hrefs(`usage_reset|reset_used|five_hour|${until}|2`)).toEqual(["/p/1/board"]);
     expect(await hrefs("task_cap|weekly|91|80|0")).toEqual(["/p/1/usage"]);
     expect(await hrefs(`report|${DOC}|head|Plan`)).toEqual([`/p/1/docs/${DOC}`]);
     expect(await hrefs(`shared_left|${TASK}|${DOC}|notes|Precios`)).toEqual([`/p/1/docs/${DOC}`]);

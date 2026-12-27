@@ -299,6 +299,8 @@ const es = {
   "settings.language.es": "Español",
   "settings.language.en": "English",
   "time.now": "ahora",
+  "time.atClock": " a las {time}",
+  "time.onDay": " el {time}",
   "chat.lead": "Trina",
   "top.usage": "Uso",
   "top.fiveHour": "5 h",
@@ -735,6 +737,14 @@ const es = {
   "notice.answeredNotesPlain": "Le he pasado tus notas a la tarea; sigue con ellas.",
   "notice.task_cap.until": "Has llegado a tu tope de uso {window} ({cap} %); el equipo para hasta {when}.",
   "notice.task_cap.raise": "Has llegado a tu tope de uso {window} ({cap} %); el equipo para hasta que subas el tope o el presupuesto.",
+  "notice.usage_reset.five_hour": "He visto que tu uso de 5 horas se ha reiniciado{when} (reset gratuito).",
+  "notice.usage_reset.weekly": "He visto que tu uso semanal se ha reiniciado{when} (reset gratuito).",
+  "notice.usage_reset.other": "He visto que tu uso se ha reiniciado{when} (reset gratuito).",
+  "notice.usage_promotion.five_hour": "Tienes más uso disponible en la ventana de 5 horas{when} (promoción).",
+  "notice.usage_promotion.weekly": "Tienes más uso disponible esta semana{when} (promoción).",
+  "notice.usage_promotion.other": "Tienes más uso disponible{when} (promoción).",
+  "notice.usage_released.one": "He retomado 1 tarea.",
+  "notice.usage_released.many": "He retomado {n} tareas en pausa.",
   "notice.lead_cap.until": "Has llegado a tu tope de uso {window} ({cap} %); no puedo responderte hasta {when}, y entonces te contesto sola.",
   "notice.lead_cap.raise": "Has llegado a tu tope de uso {window} ({cap} %); te contesto en cuanto subas el tope o el presupuesto.",
   "notice.lead_failed.session": "Se me ha perdido el hilo de la conversación; escríbeme otra vez y empiezo uno nuevo.",
@@ -963,6 +973,10 @@ const es = {
   "usage.capMark": "Tope del proyecto: {cap} %",
   "usage.noBudget": "Aún sin datos del plan",
   "usage.resets": "Se restablece {when}",
+  "usage.event.reset_used.detected": "Reset detectado{when}",
+  "usage.event.reset_used.manual": "Reset anotado a mano{when}",
+  "usage.event.usage_promotion.detected": "Promoción detectada{when}",
+  "usage.event.usage_promotion.manual": "Promoción anotada a mano{when}",
   "usage.project": "Este proyecto: {paid} cobrados, {saved} ahorrados",
   "usage.spent": "Gasto real y ahorro",
   "usage.paid": "Gasto real",
@@ -1367,6 +1381,8 @@ const en: Record<Key, string> = {
   "settings.language.es": "Español",
   "settings.language.en": "English",
   "time.now": "now",
+  "time.atClock": " at {time}",
+  "time.onDay": " on {time}",
   "chat.lead": "Trina",
   "top.usage": "Usage",
   "top.fiveHour": "5 h",
@@ -1803,6 +1819,14 @@ const en: Record<Key, string> = {
   "notice.answeredNotesPlain": "I passed your notes on to the task; it carries on with them.",
   "notice.task_cap.until": "You reached your {window} usage cap ({cap} %); the team stops until {when}.",
   "notice.task_cap.raise": "You reached your {window} usage cap ({cap} %); the team stops until you raise the cap or the budget.",
+  "notice.usage_reset.five_hour": "I saw your 5-hour usage reset{when} (free reset).",
+  "notice.usage_reset.weekly": "I saw your weekly usage reset{when} (free reset).",
+  "notice.usage_reset.other": "I saw your usage reset{when} (free reset).",
+  "notice.usage_promotion.five_hour": "You have more usage available in the 5-hour window{when} (promotion).",
+  "notice.usage_promotion.weekly": "You have more usage available this week{when} (promotion).",
+  "notice.usage_promotion.other": "You have more usage available{when} (promotion).",
+  "notice.usage_released.one": "I resumed 1 paused task.",
+  "notice.usage_released.many": "I resumed {n} paused tasks.",
   "notice.lead_cap.until": "You reached your {window} usage cap ({cap} %); I cannot answer until {when}, and then I'll reply on my own.",
   "notice.lead_cap.raise": "You reached your {window} usage cap ({cap} %); I'll answer as soon as you raise the cap or the budget.",
   "notice.lead_failed.session": "I lost the thread of our conversation; write to me again and I'll start a new one.",
@@ -2031,6 +2055,10 @@ const en: Record<Key, string> = {
   "usage.capMark": "Project cap: {cap} %",
   "usage.noBudget": "No data from the plan yet",
   "usage.resets": "Resets {when}",
+  "usage.event.reset_used.detected": "Reset detected{when}",
+  "usage.event.reset_used.manual": "Reset noted by hand{when}",
+  "usage.event.usage_promotion.detected": "Promotion detected{when}",
+  "usage.event.usage_promotion.manual": "Promotion noted by hand{when}",
   "usage.project": "This project: {paid} charged, {saved} saved",
   "usage.spent": "Real spending and savings",
   "usage.paid": "Real spending",
@@ -2200,6 +2228,12 @@ export function at(ms: number): string {
   const mins = Math.round((ms - Date.now()) / 60_000);
   const rel = mins <= 0 ? t("time.now") : mins < 90 ? rtf.format(mins, "minute") : rtf.format(Math.round(mins / 60), "hour");
   return `${when} (${rel})`;
+}
+
+/** A short local time to append to a sentence: " a las 14:02", or " el 27 dic, 14:02" when it is not today. */
+export function whenShort(ms: number): string {
+  const sameDay = new Date(ms).toDateString() === new Date().toDateString();
+  return fmt(sameDay ? "time.atClock" : "time.onDay", { time: sameDay ? clock.format(ms) : dtf.format(ms) });
 }
 
 /** An estimate of what work would cost paid by use, never money charged: the sign says so wherever it shows. */

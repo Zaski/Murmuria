@@ -27,6 +27,7 @@ pub mod orders;
 pub mod pipeline;
 pub mod providers;
 pub mod requests;
+pub mod resets;
 pub mod runner;
 pub mod settings;
 pub mod steps;

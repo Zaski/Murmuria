@@ -461,6 +461,9 @@ async fn ask<S: Store>(
         })
         .await;
     let (reply, asked) = read(got, input.vetoes.len());
+    // Only a verdict in the asked shape proves the model answered: a text that merely came back (a limit, a refusal)
+    // does not.
+    let ok = matches!(asked, Asked::Ruled(_));
     let note = match &asked {
         Asked::Ruled(b) if b.is_empty() => "clear".to_owned(),
         Asked::Ruled(b) => format!("{} broken", b.len()),
@@ -468,7 +471,8 @@ async fn ask<S: Store>(
     };
     let (provider, model) = crate::providers::run_identity(model);
     let now = now_ms();
-    st.saw_plan(&reply.rate).await;
+    st.saw_plan(work.project, &provider, &reply.rate, started, ok)
+        .await;
     st.record_run(Run {
         project_id: work.project,
         task_id: work.task,
@@ -487,7 +491,7 @@ async fn ask<S: Store>(
         } else {
             (now - started).max(0)
         },
-        ok: matches!(asked, Asked::Ruled(_)),
+        ok,
         note,
         started_at: started,
         ..Default::default()
