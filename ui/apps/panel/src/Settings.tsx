@@ -8,7 +8,10 @@ import { RealMoney } from "./RealMoney";
 import { Icon } from "./icons";
 import type { Role } from "./people";
 import { modelOptions, vetoModelOptions } from "./registry";
+import { OutageSettings } from "./OutageSettings";
 import { Providers } from "./Providers";
+import { UsdInput } from "./UsdInput";
+import { useLive } from "./events";
 import { applyTheme, storedTheme, THEMES } from "./theme";
 
 export function GlobalSettings() {
@@ -236,7 +239,10 @@ export function SettingsPanel({ project }: { project?: number }) {
   const client = useQueryClient();
   const put = useMutation({
     mutationFn: ({ key, value }: { key: string; value: unknown }) => api.putSetting(key, value, project),
-    onSettled: () => client.invalidateQueries({ queryKey: ["settings"] }),
+    // With live events, the core's settings event refreshes the page; without them, or if the write failed, ask again.
+    onSettled: (_r, e) => {
+      if (e || !useLive.getState().connected) void client.invalidateQueries({ queryKey: ["settings"] });
+    },
   });
   const save = (key: string, value: unknown) => put.mutate({ key, value });
   const byKey = new Map((q.data ?? []).map((s) => [s.key, s]));
@@ -245,6 +251,7 @@ export function SettingsPanel({ project }: { project?: number }) {
       {project !== undefined && <p className="muted">{t("settings.project")}</p>}
       <TeamTable byKey={byKey} project={project} save={save} />
       {project === undefined && <RealMoney />}
+      <OutageSettings byKey={byKey} project={project} save={save} />
       {GROUPS.map((g) => (
         <section key={g.title} id={g.id} className="card">
           <h3>{tx(g.title)}</h3>
@@ -347,29 +354,9 @@ function Refusals({ s, save }: { s: Setting; save: (k: string, v: unknown) => vo
   );
 }
 
-/** A budget in dollars: committed when the field loses focus or Enter is pressed. */
+/** A budget in dollars. */
 function Budget({ s, save }: { s: Setting; save: (k: string, v: unknown) => void }) {
-  const [draft, setDraft] = useState(String(s.value ?? 0));
-  const commit = () => {
-    const n = Number(draft.replace(",", "."));
-    if (Number.isFinite(n) && n >= 0 && n !== s.value) save(s.key, n);
-    else setDraft(String(s.value ?? 0));
-  };
-  return (
-    <div className="row">
-      <input
-        type="number"
-        min="0"
-        step="any"
-        inputMode="decimal"
-        value={draft}
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={commit}
-        onKeyDown={(e) => e.key === "Enter" && commit()}
-      />
-      <span className="muted small">{t("settings.usage.hint")}</span>
-    </div>
-  );
+  return <UsdInput key={String(s.value)} value={Number(s.value ?? 0)} label={tx(`settings.${s.key}`)} hint={t("settings.usage.hint")} onSave={(n) => save(s.key, n)} />;
 }
 
 function Languages({ s, save }: { s: Setting; save: (k: string, v: unknown) => void }) {

@@ -928,6 +928,22 @@
   .languages .lang { flex: 1; font-weight: 550; }
   .languages li:first-child .lang { color: var(--accent-text); }
   .languages .row { max-width: 380px; }
+  /* "When usage runs out": a whole row switches a way; the arrows only move it. */
+  .out-setting .hint { margin: 0; }
+  .out-ways { list-style: none; padding: 0; margin: 0.2rem 0; display: grid; gap: 0.35rem; }
+  .out-ways > li { display: grid; gap: 0.1rem; padding: 0.2rem 0.3rem 0.2rem 0.2rem; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface); }
+  .out-ways > li.off .out-way-name { color: var(--text-2); }
+  .out-way { display: flex; align-items: center; gap: 0.2rem; min-width: 0; }
+  .out-way > .out-way-name { flex: 1; min-width: 0; font-weight: 550; padding: 0.3rem 0.4rem; overflow-wrap: anywhere; }
+  .out-way-toggle { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; text-align: left; white-space: normal; background: transparent; border-color: transparent; box-shadow: none; }
+  .out-way-toggle[aria-disabled="true"] { cursor: default; }
+  .out-way-toggle > .out-way-name { font-weight: 550; overflow-wrap: anywhere; }
+  .out-ways button.icon[aria-disabled="true"] { opacity: 0.4; cursor: default; }
+  .out-ways > li > details.more { padding-left: 0.4rem; }
+  .out-roles { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 11rem), 1fr)); gap: 0.35rem; }
+  .out-role { display: flex; align-items: center; gap: 0.5rem; padding: 0.4rem 0.6rem; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface); cursor: pointer; }
+  .out-role:hover { background: var(--surface-2); }
+  .out-role input { width: auto; flex: none; }
   .veto-list { list-style: none; padding: 0; margin: 0.4rem 0; display: grid; gap: 0.5rem; }
   .veto { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
   .veto input { flex: 1 1 10rem; min-width: 0; }

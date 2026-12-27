@@ -282,9 +282,16 @@ async fn arbitrate<S: Store>(
         cwd: cx.cwd.clone(),
         ..Default::default()
     };
+    let call = crate::outage::gather::Call {
+        project: cx.p.id,
+        role: "head",
+        model: &model,
+        tools: true,
+    };
+    let seat = crate::outage::gather::seat(st, call).await;
     let mut ruled = None;
     for _ in 0..2 {
-        let launch = Launch::new(cx.p.id, task.id, "head", &model, &effort);
+        let launch = Launch::seated(cx.p.id, task.id, "head", &seat, &effort);
         input.model = launch.model.clone();
         input.effort = launch.effort.clone();
         match st.pipeline.worker.arbitrate(input.clone()).await {

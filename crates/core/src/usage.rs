@@ -362,12 +362,13 @@ pub fn hit(limits: &Limits, provider: &str, text: &str, now: i64) -> (ProviderLi
     }
 }
 
-/// What the hold says when the plan charges extra usage the owner did not allow ([`stop_extra`]).
+/// What the hold says when the plan charges extra usage ([`stop_extra`]): only a project whose owner allowed it goes on.
 pub const EXTRA_NOT_ALLOWED: &str =
-    "it began to charge extra usage, and your monthly limit of real money does not allow it";
+    "it began to charge extra usage, and you have not allowed extra usage for this project";
 
-/// Hold Claude until its plan starts again: it began to charge extra usage and nothing more may be charged. True when
-/// it is news.
+/// Hold Claude until its plan starts again: it began to charge extra usage. The monthly limit of real money alone
+/// never lifts the hold; only a project whose owner armed extra usage goes on under it (`crate::outage::extra`). True
+/// when it is news.
 pub fn stop_extra(limits: &Limits, signals: &[RateSignal], now: i64) -> bool {
     let Some(extra) = signals.iter().rev().find(|s| s.overage) else {
         return false;
@@ -399,11 +400,25 @@ pub fn stop_extra(limits: &Limits, signals: &[RateSignal], now: i64) -> bool {
     true
 }
 
-/// The owner allows real money now: what [`stop_extra`] held goes on.
-pub fn allow_extra(limits: &Limits) {
-    if let Ok(mut map) = limits.lock() {
-        map.retain(|_, l| l.text != EXTRA_NOT_ALLOWED);
-    }
+/// Whether what a call said shows the plan has usage again: no extra usage was charged and every window it read is
+/// under 100 %. It says so only when it read at least one window.
+pub fn plan_has_usage(signals: &[RateSignal]) -> bool {
+    let mut read = signals
+        .iter()
+        .filter(|s| s.window != "overage")
+        .filter_map(|s| s.utilization)
+        .peekable();
+    read.peek().is_some() && !signals.iter().any(|s| s.overage) && read.all(|u| u < 100.0)
+}
+
+/// The plan started again: what [`stop_extra`] held goes on. Nothing else lifts that hold before its time.
+pub fn end_extra_hold(limits: &Limits) -> bool {
+    let Ok(mut map) = limits.lock() else {
+        return false;
+    };
+    let before = map.len();
+    map.retain(|_, l| l.text != EXTRA_NOT_ALLOWED);
+    map.len() != before
 }
 
 /// What passes after a limit's own time before anything counts on it being gone. The queue and what the limit cut short
@@ -859,12 +874,31 @@ mod tests {
             active(&limits, "claude", NOW).map(|l| (l.until, l.known)),
             Some((NOW + 9 * HOUR, true))
         );
-        allow_extra(&limits);
+        assert!(end_extra_hold(&limits));
         assert!(active(&limits, "claude", NOW).is_none());
-        // Allowing it lifts nothing else.
+        // The plan starting again lifts nothing else.
         hit(&limits, "claude", "rate limit", NOW);
-        allow_extra(&limits);
+        assert!(!end_extra_hold(&limits));
         assert!(active(&limits, "claude", NOW).is_some());
+    }
+
+    #[test]
+    fn the_plan_has_usage_again_only_when_every_window_read_is_under_its_limit_and_nothing_extra_was_charged()
+     {
+        let five = signal("five_hour", 20.0, NOW + HOUR);
+        let mut week = signal("seven_day", 99.0, NOW + 9 * HOUR);
+        assert!(plan_has_usage(&[five.clone(), week.clone()]));
+        assert!(!plan_has_usage(&[]), "nothing read says nothing");
+        let unread = RateSignal {
+            utilization: None,
+            ..five.clone()
+        };
+        assert!(!plan_has_usage(&[unread]));
+        week.utilization = Some(100.0);
+        assert!(!plan_has_usage(&[five.clone(), week.clone()]));
+        week.utilization = Some(40.0);
+        week.overage = true;
+        assert!(!plan_has_usage(&[five, week]), "a call charged extra usage");
     }
 
     #[test]

@@ -177,12 +177,20 @@ pub const KEPT_ASKER: &str = "integrator";
 pub const SONG_EFFECTS: &[&str] = &["add_song_project", "add_song_global", "drop_song"];
 /// Who asks the decision about a proposed song.
 pub const SONG_ASKER: &str = "coach";
+/// What an option of the two questions about paid extra usage does: say no (on either), say yes to the first, or
+/// confirm on the second (see `outage::extra`).
+pub const EXTRA_EFFECTS: &[&str] = &["extra_no", "extra_yes", "extra_confirm"];
+/// The answers to extra usage that only the owner may give: no one deciding for them can spend their money.
+pub const OWNER_ONLY_EFFECTS: &[&str] = &["extra_yes", "extra_confirm"];
+/// Who asks the questions about extra usage.
+pub const EXTRA_ASKER: &str = "engineering";
 
 /// The effects only the core sets on a decision that `asked_by` asks, in the draft's order, if it asks one.
 pub fn asker_effects(asked_by: &str) -> Option<&'static [&'static str]> {
     match asked_by {
         KEPT_ASKER => Some(KEPT_EFFECTS),
         SONG_ASKER => Some(SONG_EFFECTS),
+        EXTRA_ASKER => Some(EXTRA_EFFECTS),
         _ => None,
     }
 }
@@ -482,6 +490,8 @@ pub struct Run {
     pub member: Option<i64>,
     /// The restricted model that refused the seat's work and that the run was moved off; empty when it was not.
     pub rerouted_from: String,
+    /// The grant of paid extra usage the run spent (`outage::extra`); None for a run within the plan.
+    pub extra_grant_id: Option<i64>,
 }
 
 /// The unrestricted model that took Trina's turn because she refused to pass the request on.
@@ -658,6 +668,9 @@ pub(crate) async fn insert_decision(
     .fetch_one(&mut **tx)
     .await?;
     for (i, o) in d.options.iter().enumerate() {
+        let effect = effect_of(o);
+        // A yes to extra usage is the owner's alone: whoever asks never files it decided (the schema refuses it too).
+        let decided = d.decided == Some(i) && !OWNER_ONLY_EFFECTS.contains(&effect.as_str());
         let option: i64 = sqlx::query_scalar(
             "INSERT INTO decision_options(decision_id, label, pros, cons, body, media, summary, recommended, effect)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
@@ -670,10 +683,10 @@ pub(crate) async fn insert_decision(
         .bind(o.media.trim())
         .bind(o.summary.trim())
         .bind(o.recommended)
-        .bind(effect_of(o))
+        .bind(effect)
         .fetch_one(&mut **tx)
         .await?;
-        if d.decided == Some(i) {
+        if decided {
             sqlx::query("UPDATE decisions SET state = 'decided', decided_by = 'murmuria', chosen = ? WHERE id = ?")
                 .bind(option)
                 .bind(id)
@@ -2008,8 +2021,8 @@ impl WorkStore for Sqlite {
         sqlx::query(
             "INSERT INTO runs(project_id, task_id, role, provider, model, effort, tokens_in, tokens_out, tokens_cache,
                cost_usd, duration_ms, ok, note, started_at, outcome, digest, request_id, escalated_from, member,
-               rerouted_from, paid_usd)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               rerouted_from, paid_usd, extra_grant_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(r.project_id)
         .bind(r.task_id)
@@ -2032,6 +2045,7 @@ impl WorkStore for Sqlite {
         .bind(r.member)
         .bind(r.rerouted_from)
         .bind(r.paid_usd)
+        .bind(r.extra_grant_id)
         .execute(&self.pool)
         .await
         .map(|done| done.last_insert_rowid())

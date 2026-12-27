@@ -10595,6 +10595,152 @@ async fn a_judge_reply_that_is_no_verdict_lifts_no_limit_and_a_verdict_does() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The notes of the project's runs of `role`, with the model each one ran on.
+async fn noted_runs(st: &AppState<Sqlite>, p: i64, role: &str) -> Vec<(String, String)> {
+    sqlx::query_as("SELECT model, note FROM runs WHERE project_id = ? AND role = ? ORDER BY id")
+        .bind(p)
+        .bind(role)
+        .fetch_all(&st.store.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn out_of_claude_a_listed_head_moves_to_a_local_model_and_an_unlisted_one_meets_the_limit() {
+    use crate::outage::gather::testing::{LOCAL, follow, local_ready};
+    for listed in [true, false] {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heads = seen.clone();
+        let mut worker = Scripted::new(no_build(), Box::new(|_, _| approve()));
+        // A Claude model answers the limit, as the CLI does while it lasts.
+        worker.head = Box::new(move |n, i| {
+            heads.lock().unwrap().push(i.model.clone());
+            if crate::providers::run_identity(&i.model).0 == "claude" {
+                Err(CallError::Limit("You've hit your 5-hour limit".into()))
+            } else {
+                Ok(mirrored(n, i))
+            }
+        });
+        let (st, _repo, p, t, dir) = setup(&format!("head-out-{listed}"), worker, "normal").await;
+        let st = st.with_models(local_ready(&dir).await);
+        st.store
+            .set_setting(Some(p), "head.model", Some(&json!("opus")))
+            .await
+            .unwrap();
+        let roles: &[&str] = if listed { &["head"] } else { &["starling"] };
+        follow(&st.store, p, roles, &["local"]).await;
+        st.limits
+            .lock()
+            .unwrap()
+            .insert("claude".into(), usage::claude_limit(now_ms(), true));
+        let project = st.store.project(p).await.unwrap().unwrap();
+        let piece = st
+            .store
+            .claim_task(p, now_ms(), Some(t), &[])
+            .await
+            .unwrap()
+            .expect("the piece is claimed");
+        run_task(&st, &project, piece).await;
+        let seen = seen.lock().unwrap().clone();
+        let runs = noted_runs(&st, p, "head").await;
+        if listed {
+            // The head writes its orders on the local model, and its run says why.
+            assert_eq!(seen, [LOCAL]);
+            assert_eq!(runs.len(), 1, "{runs:?}");
+            assert_eq!(runs[0].0, "qwen3.8:27b");
+            assert!(
+                runs[0].1.starts_with("outage|local|") && runs[0].1.contains(&format!("|{LOCAL}")),
+                "{runs:?}"
+            );
+        } else {
+            assert!(!seen.is_empty());
+            assert!(seen.iter().all(|m| m != LOCAL), "{seen:?}");
+            assert!(
+                runs.iter().all(|(_, n)| !n.starts_with("outage|")),
+                "{runs:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
+async fn out_of_claude_a_listed_judge_moves_to_another_provider_and_an_unlisted_one_stays() {
+    for listed in [true, false] {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let judges = seen.clone();
+        let mut worker = Scripted::new(no_build(), Box::new(|_, _| approve()));
+        worker.vigia = Box::new(move |_, c| {
+            judges.lock().unwrap().push(c.model.clone());
+            judged(&[])
+        });
+        let (st, _repo, p, t, dir) = setup(&format!("judge-out-{listed}"), worker, "small").await;
+        let closed = crate::ollama::testing::closed_port().await;
+        let st = st.with_models(Arc::new(crate::runner::Models::for_tests(
+            &closed,
+            std::collections::HashMap::new(),
+            &dir,
+        )));
+        st.models.keys.set("openai", "test-key").unwrap();
+        *st.models.money.lock().unwrap() = crate::money::Money {
+            month_cap_usd: 10.0,
+            month_paid_usd: 0.0,
+        };
+        veto_work(&st, p).await;
+        let roles: &[&str] = if listed { &["vigia"] } else { &["starling"] };
+        follow_with_others(&st, p, roles).await;
+        st.limits
+            .lock()
+            .unwrap()
+            .insert("claude".into(), usage::claude_limit(now_ms(), true));
+        let verdict = crate::vigia_judge::judge(
+            &st,
+            crate::vigia_judge::Work {
+                project: p,
+                task: Some(t),
+                request: None,
+                subject: crate::vigia_judge::Subject::Order,
+                text: "a tip calculator",
+            },
+        )
+        .await;
+        assert_eq!(verdict, crate::vigia_judge::Verdict::Clear);
+        let seen = seen.lock().unwrap().clone();
+        let runs = noted_runs(&st, p, VIGIA).await;
+        if listed {
+            // A text role may take a model of another provider.
+            assert_eq!(seen, ["openai:gpt-5"]);
+            assert_eq!(runs.len(), 1, "{runs:?}");
+            assert_eq!(runs[0].0, "gpt-5");
+            assert!(
+                runs[0].1.starts_with("outage|provider|sonnet|openai:gpt-5"),
+                "{runs:?}"
+            );
+        } else {
+            assert_eq!(seen, ["sonnet"]);
+            assert!(
+                runs.iter().all(|(_, n)| !n.starts_with("outage|")),
+                "{runs:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// In project `p`, `roles` follow `usage.when_out`, which moves them to another provider: OpenAI's GPT-5.
+async fn follow_with_others(st: &AppState<Sqlite>, p: i64, roles: &[&str]) {
+    crate::outage::gather::testing::follow(&st.store, p, roles, &["provider"]).await;
+    for (key, value) in [
+        ("usage.other_models", json!(["openai:gpt-5"])),
+        ("vigia.model", json!("sonnet")),
+    ] {
+        st.store
+            .set_setting(Some(p), key, Some(&value))
+            .await
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn a_claude_reset_leaves_a_local_model_wait_alone_and_a_local_role_runs_through_the_limit() {
     let ran = Arc::new(AtomicUsize::new(0));

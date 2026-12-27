@@ -34,11 +34,45 @@ pub trait VetoSource: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<crate::vigia::Veto>, String>> + Send + '_>>;
 }
 
+/// A Claude call that runs on paid extra usage: the CLI arguments that keep it under what its grant has left, and
+/// what it holds (its project's one slot) until it ends.
+pub struct ExtraTicket {
+    pub args: Vec<String>,
+    pub hold: Box<dyn Send + Sync>,
+}
+
+/// What [`ClaudeGate`] says of a Claude call about to start.
+pub enum Admission {
+    /// Nothing holds Claude for extra usage: the call runs as usual.
+    Plan,
+    /// It runs on extra usage.
+    Extra(ExtraTicket),
+    /// Another call of its project runs on extra usage: it waits for that one.
+    Busy,
+    /// It may not run now; the text is the limit it waits on.
+    Refused(String),
+}
+
+/// Whether a Claude call may start while Claude is held for extra usage, read when it is about to start.
+pub trait ClaudeGate: Send + Sync {
+    fn admit<'a>(
+        &'a self,
+        scope: Scope,
+        role: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Admission> + Send + 'a>>;
+}
+
+/// How often a call waiting for its project's extra usage slot looks again.
+const BUSY_RETRY: Duration = Duration::from_secs(2);
+
 /// Everything the runners and the health check share: one per core.
 pub struct Models {
     /// Where the gate of [`run_agent`] reads the vetoes; set once by the core. Without one, no call is gated (a
     /// state built for a test, or a tool that has no project).
     pub(crate) veto_source: OnceLock<Arc<dyn VetoSource>>,
+    /// Where a Claude call learns whether it may run on extra usage; set once by the core. Without one, no call is
+    /// gated.
+    pub(crate) claude_gate: OnceLock<Arc<dyn ClaudeGate>>,
     /// For the OpenAI-compatible providers.
     pub http: reqwest::Client,
     pub ollama: Ollama,
@@ -79,6 +113,7 @@ impl Models {
         let (http, local) = clients();
         Self {
             veto_source: OnceLock::new(),
+            claude_gate: OnceLock::new(),
             http,
             ollama: Ollama::new(local, ollama_url, models_dir),
             keys,
@@ -132,6 +167,11 @@ impl Models {
         let _ = self.veto_source.set(source);
     }
 
+    /// Where every Claude call asks whether it may run on extra usage. The first gate set stays.
+    pub fn set_claude_gate(&self, gate: Arc<dyn ClaudeGate>) {
+        let _ = self.claude_gate.set(gate);
+    }
+
     /// Where a provider's API is.
     pub fn base_url(&self, p: &ProviderInfo) -> String {
         if let Some(u) = self.endpoints.get(p.id) {
@@ -178,6 +218,8 @@ pub struct AgentCall<'a> {
     pub cwd: &'a Path,
     /// Whose vetoes the call is held to.
     pub scope: Scope,
+    /// The role its run is recorded as ("starling", "lead"…).
+    pub role: &'a str,
     /// A model ref (see [`providers`]).
     pub model: &'a str,
     /// The effort for the provider, as [`providers::effort_for`] gives it.
@@ -330,6 +372,12 @@ pub async fn run_agent(models: &Models, c: AgentCall<'_>) -> Result<Reply, CallE
         ProviderKind::ClaudeCli => {
             let exe = c.exe.ok_or(CallError::NotInstalled)?;
             let (_, id) = providers::parse_ref(c.model).unwrap_or(("claude", c.model));
+            // Held until the call ends: while it runs, no other call of its project starts on extra usage.
+            let ticket = admit(models, &c).await?;
+            let mut args = cli_args(&c);
+            if let Some(t) = &ticket {
+                args.extend(t.args.iter().cloned());
+            }
             let log = models.log(
                 c.log.as_deref(),
                 &claude::log_title(&c.what, provider.id, id, c.effort),
@@ -339,7 +387,7 @@ pub async fn run_agent(models: &Models, c: AgentCall<'_>) -> Result<Reply, CallE
                 cwd: c.cwd,
                 model: id,
                 effort: c.effort,
-                args: cli_args(&c),
+                args,
                 message: c.message,
                 timeout: c.timeout,
                 trace: c.trace,
@@ -359,6 +407,28 @@ pub async fn run_agent(models: &Models, c: AgentCall<'_>) -> Result<Reply, CallE
             Some(m) => run_remote(models, c, provider, m).await,
             None => Err(CallError::Failed(format!("unknown model {}", c.model))),
         },
+    }
+}
+
+/// Whether a Claude call may start: as usual, on extra usage with its ticket, or not now (a limit it waits on). A call
+/// whose project already has one on extra usage waits for it, unless it is stopped first.
+async fn admit(models: &Models, c: &AgentCall<'_>) -> Result<Option<ExtraTicket>, CallError> {
+    let Some(gate) = models.claude_gate.get() else {
+        return Ok(None);
+    };
+    let mut waiting = None;
+    loop {
+        match gate.admit(c.scope, c.role).await {
+            Admission::Plan => return Ok(None),
+            Admission::Extra(ticket) => return Ok(Some(ticket)),
+            Admission::Refused(limit) => return Err(CallError::Limit(limit)),
+            Admission::Busy => {
+                waiting
+                    .get_or_insert_with(|| Waiting::new(c.track))
+                    .until(tokio::time::sleep(BUSY_RETRY))
+                    .await?;
+            }
+        }
     }
 }
 
@@ -579,6 +649,7 @@ mod tests {
             exe: Some(exe),
             cwd,
             scope: Scope::Project(1),
+            role: "starling",
             model,
             effort,
             schema: Some(serde_json::json!({"type": "object"})),

@@ -369,6 +369,7 @@ impl ClaudeLead {
             &self.models,
             crate::runner::AgentCall {
                 scope: crate::runner::Scope::Project(input.project_id),
+                role: "lead",
                 exe: self.exe.as_deref(),
                 cwd: &cwd,
                 model: &input.model,
@@ -400,6 +401,7 @@ impl ClaudeLead {
             &self.models,
             crate::runner::AgentCall {
                 scope: crate::runner::Scope::Project(project),
+                role: "probe",
                 exe: self.exe.as_deref(),
                 cwd: &cwd,
                 model: PROBE_MODEL,
@@ -446,6 +448,7 @@ impl ClaudeLead {
             &self.models,
             crate::runner::AgentCall {
                 scope: crate::runner::Scope::Project(input.project_id),
+                role: "lead",
                 exe: self.exe.as_deref(),
                 cwd: &self.scratch,
                 model: &input.model,

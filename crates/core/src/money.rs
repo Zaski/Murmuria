@@ -38,6 +38,11 @@ impl Money {
             )
         })
     }
+
+    /// What may still be charged this month, in US dollars.
+    pub fn left_usd(&self) -> f64 {
+        (self.month_cap_usd - self.month_paid_usd).max(0.0)
+    }
 }
 
 /// The start of the local calendar month `now` is in, in ms.
@@ -94,6 +99,8 @@ mod tests {
         assert!(money(10.0, 3.0).refuses().is_none());
         let over = money(10.0, 10.0).refuses().unwrap();
         assert!(over.contains("10.00 of 10.00 USD"), "{over}");
+        assert_eq!(money(10.0, 3.0).left_usd(), 7.0);
+        assert_eq!(money(10.0, 12.0).left_usd(), 0.0, "never below nothing");
     }
 
     #[test]

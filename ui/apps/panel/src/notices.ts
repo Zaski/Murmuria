@@ -1,8 +1,8 @@
 import type { Message } from "./api";
 import { capText, parseCap, usageWindow } from "./caps";
-import { at, fmt, t, tx, whenShort } from "./i18n";
+import { at, fmt, t, tx, usd, whenShort } from "./i18n";
 import { roleName } from "./people";
-import { leadModelWaitText } from "./registry";
+import { leadModelWaitText, refName } from "./registry";
 
 /**
  * The chat's notices, as the core stores them (`<kind>|<field>|…`), turned into one short line in the owner's
@@ -133,6 +133,25 @@ export function noticeText(m: Pick<Message, "body">): string {
         code: requestCode(rest[0]),
         title: rest.slice(3).join("|"),
       });
+    // `outage_move|<task>|<local|provider>|<from>|<to>`: a task went on with another model because Claude ran out of
+    // usage; `extra_ask|<decision>|<cap>`: Murmuria asks to buy extra usage; `extra_spent|<grant>|<spent>|<cap>`: the cap of
+    // an extra usage grant was reached. Amounts are dollars.
+    case "outage_move": {
+      const [, way, , to] = rest;
+      const name = to ? refName(to) : "";
+      const kind = name && (way === "local" || way === "provider") ? way : "other";
+      return fmt(`notice.outage_move.${kind}`, { to: name });
+    }
+    case "extra_ask": {
+      const cap = Number(rest[1]);
+      return Number.isFinite(cap) && cap > 0 ? fmt("notice.extra_ask", { cap: usd(cap) }) : t("notice.extra_ask_plain");
+    }
+    case "extra_spent": {
+      const spent = Number(rest[1]);
+      const cap = Number(rest[2]);
+      const known = rest[1] && rest[2] && Number.isFinite(spent) && Number.isFinite(cap) && spent >= 0 && cap > 0;
+      return known ? fmt("notice.extra_spent", { spent: usd(spent), cap: usd(cap) }) : t("notice.extra_spent_plain");
+    }
     // `song_kept|<decision>|<own|clash|used|elsewhere>|<song name>`: a song that did not go where the owner chose.
     case "song_kept": {
       const [, why, ...name] = rest;
@@ -180,11 +199,13 @@ export function noticeTarget(m: Pick<Message, "body">): NoticeTarget {
     case "integration_failed":
     case "task_blocked":
     case "answered":
+    case "outage_move":
       return task(rest[0]);
     case "question":
       return decision(positive(rest[1]));
     case "decision":
     case "song_kept":
+    case "extra_ask":
       return decision(positive(rest[0]));
     case "task_waiting":
       return decision(waitingDecision(m.body));
@@ -197,6 +218,7 @@ export function noticeTarget(m: Pick<Message, "body">): NoticeTarget {
       return { to: "tab", tab: "board", label: t("notice.toBoard") };
     case "task_cap":
     case "lead_cap":
+    case "extra_spent":
       return { to: "tab", tab: "usage", label: t("notice.toUsage") };
     case "kickoff":
     case "vetoed":

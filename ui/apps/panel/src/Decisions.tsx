@@ -517,6 +517,13 @@ function useAutosave(initial: string, save: (v: string) => void) {
   return { value, change, flush: () => flush(value) };
 }
 
+/** Which of the two yeses that buy extra usage a decision asks for, read from what its options do. */
+function extraStep(d: Decision): "first" | "second" | null {
+  if (d.options.some((o) => o.effect === "extra_confirm")) return "second";
+  if (d.options.some((o) => o.effect === "extra_yes")) return "first";
+  return null;
+}
+
 export function DecisionPage({ project, id }: { project: number; id: number }) {
   const q = useQuery({ queryKey: ["decisions", project], queryFn: () => api.decisions(project) });
   const backlog = useQuery({ queryKey: ["backlog", project], queryFn: () => api.backlog(project) });
@@ -548,6 +555,7 @@ export function DecisionPage({ project, id }: { project: number; id: number }) {
   const free = shown.options.length === 0;
   const anything = shown.options.some((o) => o.starred || o.note.trim()) || commentBox.value.trim() !== "";
   const who = roleName(asker(shown));
+  const step = extraStep(shown);
   return (
     <article className="decision-page">
       <Link className="crumbs link-btn" to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "decisions" }}>
@@ -580,6 +588,11 @@ export function DecisionPage({ project, id }: { project: number; id: number }) {
           )}
           {st === "taken" && !chosen && <span className="chip info">{t("decisions.notNeededHint")}</span>}
           {shown.request_id !== null && <PlanChip project={project} request={shown.request_id} />}
+          {step && (
+            <span className="chip info">
+              <Icon name="bolt" /> {t(`decision.extra.${step}`)}
+            </span>
+          )}
         </div>
         {st === "taken" && current && shown.purpose === "behalf" && <p className="hint">{t("plan.revokeHint")}</p>}
         {shown.context && shown.context !== shown.title && !isHtml(shown.context) && (

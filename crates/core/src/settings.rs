@@ -44,6 +44,61 @@ pub fn effort_flag(v: &Value) -> String {
     }
 }
 
+/// The roles that may follow `usage.when_out` for their own calls, as the setting spells them.
+pub const OUTAGE_ROLES: &[&str] = &[
+    "starling",
+    "head",
+    "direction",
+    "lead",
+    "specialist",
+    "visto",
+    "coach",
+    "vigia",
+    "integrator",
+];
+
+/// A list of strings that all pass `known` and never repeat.
+fn distinct_strings(v: &Value, known: impl Fn(&str) -> bool) -> Option<Vec<&str>> {
+    let names: Vec<&str> = v
+        .as_array()?
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<_>>()?;
+    let distinct = names
+        .iter()
+        .enumerate()
+        .all(|(i, n)| known(n) && !names[..i].contains(n));
+    distinct.then_some(names)
+}
+
+/// What to do when usage runs out, in order: not empty, each way known and named once.
+fn when_out(v: &Value) -> bool {
+    distinct_strings(v, |w| crate::outage::Way::parse(w).is_some()).is_some_and(|l| !l.is_empty())
+}
+
+/// The roles that follow the plan: any of the known ones, each once; none is allowed.
+fn when_out_roles(v: &Value) -> bool {
+    distinct_strings(v, |r| OUTAGE_ROLES.contains(&r)).is_some()
+}
+
+/// `auto` or a model of Ollama in the catalog.
+fn local_model(v: &Value) -> bool {
+    v.as_str() == Some("auto")
+        || v.as_str()
+            .and_then(providers::resolve)
+            .is_some_and(|(p, m)| p.kind == providers::ProviderKind::Ollama && m.is_some())
+}
+
+/// Models of providers that are neither Claude nor local, each once.
+fn other_models(v: &Value) -> bool {
+    distinct_strings(v, |r| {
+        providers::resolve(r).is_some_and(|(p, m)| {
+            m.is_some() && p.id != "claude" && p.location != providers::Location::Local
+        })
+    })
+    .is_some()
+}
+
 /// A folder inside the project: relative, never climbing out of it, with no drive.
 pub fn relative_dir(dir: &str) -> bool {
     let d = dir.trim();
@@ -317,6 +372,38 @@ pub const KNOWN: &[Known] = &[
         valid: |v| one_of(v, &["reroute", "ask", "never"]),
     },
     Known {
+        // What a call does when its model's usage runs out, in order, the first that applies winning: `wait` for the
+        // renewal, `local` (a local model), `provider` (another provider's model) or `extra` (paid extra usage, only
+        // under `usage.extra_cap_usd` and the owner's two yeses). Waiting when nothing else applies is implicit.
+        key: "usage.when_out",
+        default: || json!(["provider", "local", "wait"]),
+        valid: when_out,
+    },
+    Known {
+        // The roles that follow `usage.when_out` for their own calls; every other role waits for the renewal.
+        key: "usage.when_out_roles",
+        default: || json!(["starling"]),
+        valid: when_out_roles,
+    },
+    Known {
+        // The local model the `local` way moves a call to: "auto" picks the most capable one that is ready.
+        key: "usage.local_model",
+        default: || json!("auto"),
+        valid: local_model,
+    },
+    Known {
+        // The models of other providers the `provider` way tries, in order.
+        key: "usage.other_models",
+        default: || json!([]),
+        valid: other_models,
+    },
+    Known {
+        // The most extra usage may cost, in US dollars. 0 means it never starts.
+        key: "usage.extra_cap_usd",
+        default: || json!(0),
+        valid: money,
+    },
+    Known {
         // The licences a new dependency may have before a task is integrated; any other, or none, stops it.
         key: "vigia.licences",
         default: || json!(PERMISSIVE_LICENCES),
@@ -581,6 +668,160 @@ mod tests {
         let e = get(&all, "models.refusals");
         assert_eq!((&e.value, e.source), (&json!("never"), Source::Project));
         assert_eq!(e.inherited, json!("ask"));
+    }
+
+    #[test]
+    fn running_out_of_usage_defaults_to_another_provider_then_local_then_waiting_without_money() {
+        let all = effective(&[], &[]);
+        assert_eq!(
+            get(&all, "usage.when_out").value,
+            json!(["provider", "local", "wait"])
+        );
+        assert_eq!(get(&all, "usage.when_out_roles").value, json!(["starling"]));
+        assert_eq!(get(&all, "usage.local_model").value, json!("auto"));
+        assert_eq!(get(&all, "usage.other_models").value, json!([]));
+        assert_eq!(get(&all, "usage.extra_cap_usd").value, json!(0));
+    }
+
+    #[test]
+    fn when_out_is_a_non_empty_list_of_distinct_known_ways() {
+        let k = known("usage.when_out").unwrap();
+        for ok in [
+            json!(["wait"]),
+            json!(["extra", "local", "wait"]),
+            json!(["wait", "local", "provider", "extra"]),
+        ] {
+            assert!((k.valid)(&ok), "{ok}");
+        }
+        for bad in [
+            json!([]),
+            json!(["local", "local"]),
+            json!(["sometimes"]),
+            json!(["Local"]),
+            json!(["local", 3]),
+            json!("local"),
+            json!(null),
+        ] {
+            assert!(!(k.valid)(&bad), "{bad}");
+        }
+        let project = vec![("usage.when_out".to_owned(), json!(["wait"]))];
+        let all = effective(&[], &project);
+        let e = get(&all, "usage.when_out");
+        assert_eq!((&e.value, e.source), (&json!(["wait"]), Source::Project));
+        // A stored value that is not valid falls back to the default.
+        let stored = vec![("usage.when_out".to_owned(), json!([]))];
+        assert_eq!(
+            get(&effective(&stored, &[]), "usage.when_out").source,
+            Source::Default
+        );
+    }
+
+    #[test]
+    fn the_roles_that_follow_are_distinct_known_ones_and_may_be_none() {
+        let k = known("usage.when_out_roles").unwrap();
+        for ok in [
+            json!([]),
+            json!(["starling"]),
+            json!(OUTAGE_ROLES),
+            json!(["lead", "head"]),
+        ] {
+            assert!((k.valid)(&ok), "{ok}");
+        }
+        for bad in [
+            json!(["starling", "starling"]),
+            json!(["trina"]),
+            json!([""]),
+            json!([1]),
+            json!("starling"),
+        ] {
+            assert!(!(k.valid)(&bad), "{bad}");
+        }
+        let global = vec![(
+            "usage.when_out_roles".to_owned(),
+            json!(["starling", "head"]),
+        )];
+        let project = vec![("usage.when_out_roles".to_owned(), json!([]))];
+        let all = effective(&global, &project);
+        let e = get(&all, "usage.when_out_roles");
+        assert_eq!((&e.value, e.source), (&json!([]), Source::Project));
+        assert_eq!(e.inherited, json!(["starling", "head"]));
+    }
+
+    #[test]
+    fn the_local_model_is_auto_or_an_ollama_model() {
+        let k = known("usage.local_model").unwrap();
+        for ok in [
+            "auto",
+            "ollama:qwen3.8:27b",
+            "ollama:huihui_ai/qwen3.8-abliterated:27b",
+        ] {
+            assert!((k.valid)(&json!(ok)), "{ok}");
+        }
+        for bad in ["sonnet", "openai:gpt-5", "ollama:unknown", "Auto", ""] {
+            assert!(!(k.valid)(&json!(bad)), "{bad}");
+        }
+        assert!(!(k.valid)(&json!(4)));
+        let project = vec![("usage.local_model".to_owned(), json!("ollama:qwen3.8:27b"))];
+        let all = effective(&[], &project);
+        let e = get(&all, "usage.local_model");
+        assert_eq!(
+            (&e.value, e.source),
+            (&json!("ollama:qwen3.8:27b"), Source::Project)
+        );
+        assert_eq!(e.inherited, json!("auto"));
+    }
+
+    #[test]
+    fn other_models_are_distinct_catalog_models_of_neither_claude_nor_a_local_provider() {
+        let k = known("usage.other_models").unwrap();
+        for ok in [
+            json!([]),
+            json!(["openai:gpt-5"]),
+            json!(["gemini:gemini-2.5-flash", "openrouter:openai/gpt-5-mini"]),
+        ] {
+            assert!((k.valid)(&ok), "{ok}");
+        }
+        for bad in [
+            json!(["openai:gpt-5", "openai:gpt-5"]),
+            json!(["sonnet"]),
+            json!(["claude-opus-4-1"]),
+            json!(["claude:sonnet"]),
+            json!(["ollama:qwen3.8:27b"]),
+            json!(["openai:unknown"]),
+            json!(["nobody:model"]),
+            json!([""]),
+            json!([1]),
+            json!("openai:gpt-5"),
+        ] {
+            assert!(!(k.valid)(&bad), "{bad}");
+        }
+        let global = vec![("usage.other_models".to_owned(), json!(["openai:gpt-5"]))];
+        let project = vec![("usage.other_models".to_owned(), json!(["xai:grok-4"]))];
+        let all = effective(&global, &project);
+        let e = get(&all, "usage.other_models");
+        assert_eq!(
+            (&e.value, e.source),
+            (&json!(["xai:grok-4"]), Source::Project)
+        );
+        assert_eq!(e.inherited, json!(["openai:gpt-5"]));
+    }
+
+    #[test]
+    fn the_extra_usage_cap_is_money_and_zero_by_default() {
+        let k = known("usage.extra_cap_usd").unwrap();
+        assert_eq!((k.default)(), json!(0));
+        for ok in [json!(0), json!(5), json!(12.5)] {
+            assert!((k.valid)(&ok), "{ok}");
+        }
+        for bad in [json!(-1), json!("5"), json!(null), json!(true)] {
+            assert!(!(k.valid)(&bad), "{bad}");
+        }
+        let global = vec![("usage.extra_cap_usd".to_owned(), json!(10))];
+        let project = vec![("usage.extra_cap_usd".to_owned(), json!(3))];
+        let all = effective(&global, &project);
+        let e = get(&all, "usage.extra_cap_usd");
+        assert_eq!((&e.value, e.source), (&json!(3), Source::Project));
+        assert_eq!(e.inherited, json!(10));
     }
 
     #[test]

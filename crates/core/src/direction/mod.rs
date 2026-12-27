@@ -134,6 +134,7 @@ impl Director for ClaudeDirector {
                 &self.models,
                 crate::runner::AgentCall {
                     scope: crate::runner::Scope::Project(call.project),
+                    role: call.seat.role(),
                     exe: self.exe.as_deref(),
                     cwd: &cwd,
                     model: &call.model,
@@ -254,12 +255,20 @@ async fn running<S: Store>(st: &AppState<S>, project: i64) -> bool {
 
 /// What stops the project's jobs now, if anything: checked before every job, so a gated project calls nobody.
 async fn gate<S: Store>(st: &AppState<S>, project: i64) -> Option<Gate> {
-    let now = now_ms();
-    if let Some(l) = crate::usage::active(&st.limits, "claude", now) {
+    // Out of usage, Rumbo moves as `usage.when_out` lets him, or the jobs wait for the limit to lift.
+    let (rumbo, _) = conf(st, project).await.rumbo;
+    let call = crate::outage::gather::Call {
+        project,
+        role: Seat::Rumbo.role(),
+        model: &rumbo,
+        tools: true,
+    };
+    if let crate::outage::gather::Plan::Wait(l) = crate::outage::gather::plan(st, call).await {
         return Some(Gate::Limit(Duration::from_millis(
-            (l.until + crate::usage::LIFT_MARGIN - now).max(0) as u64,
+            (l.until + crate::usage::LIFT_MARGIN - now_ms()).max(0) as u64,
         )));
     }
+    let now = now_ms();
     if !running(st, project).await {
         return Some(Gate::Paused);
     }
@@ -383,15 +392,18 @@ impl<S: Store> Ctx<S> {
         // Only Rumbo's own call may move the request: only it keeps a copy of the call for a second try.
         let retry = (fallback.is_none() && seat == Seat::Rumbo && self.reroute)
             .then(|| (message.clone(), schema.clone()));
-        let (model, effort) = match fallback {
-            Some(m) => {
-                let effort = crate::providers::effort_for(&m, effort);
-                (m, effort)
-            }
-            None => (model.clone(), effort.clone()),
+        let model = fallback.unwrap_or_else(|| model.clone());
+        // Out of usage, the call may move as `usage.when_out` lets its role; the envelope stays the same.
+        let call = crate::outage::gather::Call {
+            project: self.project,
+            role: seat.role(),
+            model: &model,
+            tools: true,
         };
+        let on = crate::outage::gather::seat(&self.st, call).await;
+        let model = on.model.clone();
         let (structured, said) = self
-            .call_once(&seat, slot, &model, &effort, message, schema, &note)
+            .call_once(&seat, slot, &on, &on.effort(effort), message, schema, &note)
             .await?;
         let Some((message, schema)) = retry else {
             return Ok(structured);
@@ -444,26 +456,27 @@ impl<S: Store> Ctx<S> {
             .add_project_notice(self.project, "fallback", &body, &n.to_string())
             .await;
         announce(&self.st, self.project, n);
-        let effort = crate::providers::effort_for(to_ref, &effort);
-        self.call_once(&seat, slot, to_ref, &effort, message, schema, &note)
+        let to = crate::outage::gather::Seat::on(to_ref);
+        self.call_once(&seat, slot, &to, &to.effort(effort), message, schema, &note)
             .await
             .map(|(structured, _)| structured)
     }
 
-    /// One call on `model`, its run recorded: the answer and the text the model said. While it runs the project is
-    /// watched: stopped, the call is killed (again on every check, in case it registered after the first kill) and
-    /// the job waits.
+    /// One call on `on`'s model, its run recorded with `on`'s note: the answer and the text the model said. While it
+    /// runs the project is watched: stopped, the call is killed (again on every check, in case it registered after the
+    /// first kill) and the job waits.
     #[allow(clippy::too_many_arguments)]
     async fn call_once(
         &self,
         seat: &Seat,
         slot: i64,
-        model: &str,
+        on: &crate::outage::gather::Seat,
         effort: &str,
         message: Sealed,
         schema: Value,
         note: &str,
     ) -> Result<(Value, String), Stop> {
+        let model = on.model.as_str();
         if !running(&self.st, self.project).await {
             return Err(Stop::Stopped);
         }
@@ -521,7 +534,7 @@ impl<S: Store> Ctx<S> {
                 run.paid_usd = r.paid_usd;
                 run.duration_ms = r.duration_ms;
                 run.ok = true;
-                run.note = note.chars().take(300).collect();
+                run.note = on.noted(note).chars().take(300).collect();
                 if stopped {
                     Err(Stop::Stopped)
                 } else {
@@ -537,7 +550,11 @@ impl<S: Store> Ctx<S> {
                     CallError::Failed(t) | CallError::Stalled(t) | CallError::Cut(t) => t.clone(),
                     CallError::Unavailable(t) => format!("model not available yet: {t}"),
                 };
-                run.note = format!("{note}: {why}").chars().take(300).collect();
+                run.note = on
+                    .noted(&format!("{note}: {why}"))
+                    .chars()
+                    .take(300)
+                    .collect();
                 match e {
                     _ if stopped => Err(Stop::Stopped),
                     CallError::Limit(t) => {

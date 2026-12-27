@@ -958,6 +958,60 @@ async fn a_stopped_or_limited_project_calls_nobody() {
 }
 
 #[tokio::test]
+async fn out_of_claude_a_listed_rumbo_moves_to_a_local_model_and_an_unlisted_one_waits() {
+    use crate::outage::gather::testing::{LOCAL, follow, local_ready};
+    for listed in [true, false] {
+        let fake = Fake::new(|_, _| Ok(answer("improvement", "relay")));
+        let s = setup(&format!("dir-out-{listed}"), fake.clone()).await;
+        let st = s.st.clone().with_models(local_ready(&s._dir).await);
+        hand_over(&s).await;
+        let roles: &[&str] = if listed {
+            &["direction"]
+        } else {
+            &["starling"]
+        };
+        follow(&s.db, s.project, roles, &["local"]).await;
+        st.limits
+            .lock()
+            .unwrap()
+            .insert("claude".into(), crate::usage::claude_limit(now_ms(), true));
+        let gate = run_pending(&st, s.project).await;
+        if listed {
+            // Rumbo runs on the local model with the same envelope, and its run says why.
+            assert_eq!(gate, Gate::Idle);
+            let rumbo: Vec<DirectorCall> = fake
+                .calls()
+                .into_iter()
+                .filter(|c| c.seat == Seat::Rumbo)
+                .collect();
+            assert_eq!(rumbo.len(), 1);
+            assert_eq!(rumbo[0].model, LOCAL);
+            let o = open(rumbo[0].message.text()).unwrap();
+            assert_eq!(o.block("owner_words"), Some(WORDS));
+            let runs: Vec<(String, String, String)> = sqlx::query_as(
+                "SELECT provider, model, note FROM runs WHERE project_id = ? AND role = 'direction'",
+            )
+            .bind(s.project)
+            .fetch_all(&s.db.pool)
+            .await
+            .unwrap();
+            assert_eq!(runs.len(), 1, "{runs:?}");
+            assert_eq!(
+                (runs[0].0.as_str(), runs[0].1.as_str()),
+                ("ollama", "qwen3.8:27b")
+            );
+            assert!(
+                runs[0].2.starts_with(&format!("outage|local|opus|{LOCAL}")),
+                "{runs:?}"
+            );
+        } else {
+            assert!(matches!(gate, Gate::Limit(_)), "{gate:?}");
+            assert!(fake.calls().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_limit_during_a_call_keeps_the_job_for_later() {
     let fake = Fake::new(|_, _| Err(CallError::Limit("Claude AI usage limit reached".into())));
     let s = setup("dir-limit", fake.clone()).await;

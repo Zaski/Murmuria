@@ -126,6 +126,33 @@ function samples({ i }: Mods) {
       target: { to: "decision", id: DECISION },
     },
     {
+      body: `outage_move|${TASK}|local|claude:sonnet|ollama:qwen3:27b`,
+      line: i.fmt("notice.outage_move.local", { to: "qwen3:27b" }),
+      target: { to: "task", id: TASK },
+    },
+    {
+      body: `outage_move|${TASK}|provider|claude:sonnet|openai:gpt-mini`,
+      line: i.fmt("notice.outage_move.provider", { to: "gpt-mini" }),
+      target: { to: "task", id: TASK },
+    },
+    { body: `outage_move|${TASK}|local||`, line: i.t("notice.outage_move.other"), target: { to: "task", id: TASK } },
+    {
+      body: `extra_ask|${DECISION}|5.00`,
+      line: i.fmt("notice.extra_ask", { cap: i.usd(5) }),
+      target: { to: "decision", id: DECISION },
+    },
+    { body: `extra_ask|${DECISION}|`, line: i.t("notice.extra_ask_plain"), target: { to: "decision", id: DECISION } },
+    {
+      body: "extra_spent|40|4.97|5.00",
+      line: i.fmt("notice.extra_spent", { spent: i.usd(4.97), cap: i.usd(5) }),
+      target: { to: "tab", tab: "usage", label: i.t("notice.toUsage") },
+    },
+    {
+      body: "extra_spent|40||",
+      line: i.t("notice.extra_spent_plain"),
+      target: { to: "tab", tab: "usage", label: i.t("notice.toUsage") },
+    },
+    {
       body: `limit|${until}|${PROVIDER}`,
       line: i.fmt("notice.limit", { when: at(until) }),
       target: { to: "tab", tab: "board", label: i.t("notice.toBoard") },
@@ -350,6 +377,9 @@ describe("a notice's button", () => {
     expect(await hrefs(`limit|${until}|${PROVIDER}`)).toEqual(["/p/1/board"]);
     expect(await hrefs(`usage_reset|reset_used|five_hour|${until}|2`)).toEqual(["/p/1/board"]);
     expect(await hrefs("task_cap|weekly|91|80|0")).toEqual(["/p/1/usage"]);
+    expect(await hrefs(`outage_move|${TASK}|local|claude:sonnet|ollama:qwen3:27b`)).toEqual([`/p/1/board?task=${TASK}`]);
+    expect(await hrefs(`extra_ask|${DECISION}|5.00`)).toEqual([`/p/1/decisions/${DECISION}`]);
+    expect(await hrefs("extra_spent|40|4.97|5.00")).toEqual(["/p/1/usage"]);
     expect(await hrefs(`report|${DOC}|head|Plan`)).toEqual([`/p/1/docs/${DOC}`]);
     expect(await hrefs(`shared_left|${TASK}|${DOC}|notes|Precios`)).toEqual([`/p/1/docs/${DOC}`]);
     expect(await hrefs(`question|${TASK}|${DECISION}|starling|Precios`)).toEqual([`/p/1/decisions/${DECISION}`]);

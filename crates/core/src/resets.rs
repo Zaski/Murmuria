@@ -154,9 +154,14 @@ fn evidence(prev: &Observation, obs: &Observation) -> String {
 
 /// A limit the provider dated itself that is overtaken by a successful call well before its end: the limit was lifted
 /// early. A guessed limit never counts, and neither does a call that `started` before the limit was hit (it was
-/// already running, so its success says nothing of the limit).
+/// already running, so its success says nothing of the limit). Nor does the hold on extra usage: the provider answers
+/// under it, charging extra usage, so a success there is a call the owner paid for, not a lift.
 pub fn lifted_early(limit: &ProviderLimit, started: i64, success_at: i64) -> Option<Detected> {
-    if !limit.known || started <= limit.since || success_at >= limit.until - LIFT_MARGIN_MS {
+    if !limit.known
+        || limit.text == crate::usage::EXTRA_NOT_ALLOWED
+        || started <= limit.since
+        || success_at >= limit.until - LIFT_MARGIN_MS
+    {
         return None;
     }
     Some(Detected {
@@ -276,6 +281,10 @@ pub(crate) async fn apply<S: Store>(st: &AppState<S>, project: i64, detected: De
     };
     if lifts && let Ok(mut limits) = st.limits.lock() {
         limits.remove(&detected.provider);
+    }
+    // The plan's window started again: the extra usage granted for this outage ends with it.
+    if lifts && detected.provider == "claude" {
+        crate::outage::extra::end_window(st, now).await;
     }
     let mut released: BTreeMap<i64, usize> = BTreeMap::new();
     for task in &done.released {
@@ -733,6 +742,12 @@ mod tests {
             lifted_early(&limit(false, NOW + 3 * HOUR_MS, "limit"), NOW, NOW),
             None
         );
+    }
+
+    #[test]
+    fn a_call_paid_with_extra_usage_under_its_hold_is_not_a_lift() {
+        let held = limit(true, NOW + 3 * HOUR_MS, crate::usage::EXTRA_NOT_ALLOWED);
+        assert_eq!(lifted_early(&held, held.since + 1, NOW), None);
     }
 
     #[test]

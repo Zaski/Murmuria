@@ -100,9 +100,21 @@ async fn ask_head<S: Store>(
     input: &mut prompt::HeadInput,
     round: &mut i64,
 ) -> Result<fit::HeadAnswer, Stop> {
+    let call = crate::outage::gather::Call {
+        project,
+        role: "head",
+        model: &input.model,
+        tools: true,
+    };
+    let seat = crate::outage::gather::seat(st, call).await;
     loop {
-        let launch = Launch::new(project, piece, "head", &input.model, &input.effort);
-        let out = st.pipeline.worker.head(input.clone()).await;
+        let launch = Launch::seated(project, piece, "head", &seat, &input.effort);
+        let call = prompt::HeadInput {
+            model: launch.model.clone(),
+            effort: launch.effort.clone(),
+            ..input.clone()
+        };
+        let out = st.pipeline.worker.head(call).await;
         let (answer, found) = match out {
             Ok(o) => {
                 let answer = Answer {

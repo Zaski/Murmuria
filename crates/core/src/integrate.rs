@@ -892,7 +892,14 @@ pub(crate) async fn resolve_once<S: Store>(
     sides: Sides,
     retry: &mut Option<detect::Retry>,
 ) -> Result<Option<String>, Stop> {
-    let launch = Launch::new(p.id, task.id, "integrator", model, effort);
+    let call = crate::outage::gather::Call {
+        project: p.id,
+        role: "integrator",
+        model,
+        tools: true,
+    };
+    let seat = crate::outage::gather::seat(st, call).await;
+    let launch = Launch::seated(p.id, task.id, "integrator", &seat, effort);
     let input = ResolveInput {
         task: task.clone(),
         during: sides.during,

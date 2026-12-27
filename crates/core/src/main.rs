@@ -134,6 +134,10 @@ async fn main() -> ExitCode {
         )
         .with_director(Arc::new(director))
         .with_models(models);
+    // Under the hold for extra usage, a Claude call goes on only for a project the owner armed.
+    state
+        .models
+        .set_claude_gate(Arc::new(murmuria_core::outage::extra::Gate(state.clone())));
     pipeline::spawn(state.clone());
     // While Claude's limit is in force nothing calls it: a small check looks for a reset used meanwhile.
     murmuria_core::resets::spawn_probe(state.clone());

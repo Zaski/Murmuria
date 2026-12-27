@@ -894,11 +894,23 @@ pub async fn write_drafts<S: Store>(st: &AppState<S>, project: i64, drafts: Vec<
     let own = st.store.settings(Some(project)).await.unwrap_or_default();
     let all = settings::effective(&global, &own);
     let (model, effort) = crate::api::lead_brain(&all);
+    // The writer is the lead's text call: out of usage, it may move as `usage.when_out` lets the lead.
+    let call = crate::outage::gather::Call {
+        project,
+        role: "lead",
+        model: &model,
+        tools: false,
+    };
+    let seat = match crate::outage::gather::plan(st, call).await {
+        crate::outage::gather::Plan::Run(seat) => seat,
+        crate::outage::gather::Plan::Wait(_) => {
+            return published
+                + publish_as_is(st, project, &left, "the provider's limit is on").await;
+        }
+    };
+    let (model, effort) = (seat.model.clone(), seat.effort(&effort));
     let (provider, _) = crate::providers::run_identity(&model);
     let now = now_ms();
-    if crate::usage::active(&st.limits, &provider, now).is_some() {
-        return published + publish_as_is(st, project, &left, "the provider's limit is on").await;
-    }
     if let Some(over) = crate::usage::check(st, project, now).await {
         let why = format!("the project is over its cap ({})", over.detail());
         return published + publish_as_is(st, project, &left, &why).await;
@@ -959,7 +971,7 @@ pub async fn write_drafts<S: Store>(st: &AppState<S>, project: i64, drafts: Vec<
                     paid_usd: out.env.paid_usd,
                     duration_ms: out.env.duration_ms,
                     ok: true,
-                    note: format!("drafts: {}", calling.len()),
+                    note: seat.noted(&format!("drafts: {}", calling.len())),
                     started_at: started,
                     ..Run::default()
                 })
@@ -1005,7 +1017,7 @@ pub async fn write_drafts<S: Store>(st: &AppState<S>, project: i64, drafts: Vec<
                     provider: provider.clone(),
                     model: model.clone(),
                     ok: false,
-                    note: text.chars().take(300).collect(),
+                    note: seat.noted(&text).chars().take(300).collect(),
                     started_at: started,
                     ..Run::default()
                 })

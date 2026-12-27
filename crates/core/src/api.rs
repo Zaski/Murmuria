@@ -54,6 +54,7 @@ pub trait Store:
     + crate::formation::FormationStore
     + crate::vigia_judge::VetoStore
     + crate::songs::SongStore
+    + crate::outage::ExtraStore
 {
 }
 impl<
@@ -71,7 +72,8 @@ impl<
         + crate::board::BoardStore
         + crate::formation::FormationStore
         + crate::vigia_judge::VetoStore
-        + crate::songs::SongStore,
+        + crate::songs::SongStore
+        + crate::outage::ExtraStore,
 > Store for T
 {
 }
@@ -100,6 +102,8 @@ pub struct AppState<S> {
     pub gather: Duration,
     /// The providers and models, their keys and their health.
     pub models: Arc<crate::runner::Models>,
+    /// Projects with a call on extra usage running now (`crate::outage::extra`).
+    pub extra_running: crate::outage::extra::Running,
 }
 
 impl<S> AppState<S> {
@@ -118,6 +122,7 @@ impl<S> AppState<S> {
             writing: Arc::default(),
             gather: crate::drafts::GATHER,
             models: Arc::new(crate::runner::Models::detached()),
+            extra_running: Arc::default(),
         }
     }
 
@@ -162,8 +167,9 @@ impl<S> AppState<S> {
 impl<S: Store> AppState<S> {
     /// What a call of `provider` for `project`, `started` at that time, said of the plan, after every call (`ok` when
     /// it succeeded). Its windows are kept, since the caps are measured against them. When the plan charges extra
-    /// usage and the limit of real money refuses it, Claude is held. Then the signals and the call's success go
-    /// through [`crate::resets::observe`], which notices a reset or a promotion and acts on it.
+    /// usage, Claude is held: only a project whose owner armed extra usage goes on (`crate::outage::extra`). When it
+    /// says the plan has usage again, the extra usage granted ends. Then the signals and the call's success go through
+    /// [`crate::resets::observe`], which notices a reset or a promotion and acts on it.
     pub async fn saw_plan(
         &self,
         project: i64,
@@ -173,12 +179,17 @@ impl<S: Store> AppState<S> {
         ok: bool,
     ) {
         let now = now_ms();
-        let money = self.models.money.lock().map(|m| *m).unwrap_or_default();
-        if provider == "claude"
-            && money.refuses().is_some()
-            && crate::usage::stop_extra(&self.limits, signals, now)
-        {
-            self.emit("usage", 0, json!({}));
+        if provider == "claude" {
+            if crate::usage::stop_extra(&self.limits, signals, now) {
+                self.emit("usage", 0, json!({}));
+            }
+            if crate::usage::plan_has_usage(signals) {
+                if crate::usage::end_extra_hold(&self.limits) {
+                    self.pipeline.kick();
+                    self.emit("usage", 0, json!({}));
+                }
+                crate::outage::extra::end_window(self, now).await;
+            }
         }
         let seen = crate::usage::seen(provider, signals, now);
         if !seen.is_empty()
@@ -191,9 +202,28 @@ impl<S: Store> AppState<S> {
 
     /// Store a run and tell the interfaces once, with the project's new usage version (the run's id).
     /// A run that could not be stored is logged and announces nothing.
-    pub async fn record_run(&self, run: Run) -> Option<i64> {
+    /// A run Claude charged as extra usage counts against the project's open grant, whatever its state: what was
+    /// spent during the outage is never left out of what the grant may still spend.
+    pub async fn record_run(&self, mut run: Run) -> Option<i64> {
         let (project, task, paid) = (run.project_id, run.task_id, run.paid_usd > 0.0);
-        match self.store.add_run(run).await {
+        let claude = run.provider == "claude";
+        if paid && claude && run.extra_grant_id.is_none() {
+            run.extra_grant_id = match self.store.extra_grant(project).await {
+                Ok(grant) => grant.map(|g| g.id),
+                Err(e) => {
+                    crate::steps::note(format!(
+                        "the extra usage grant of project {project} was not read: {e}"
+                    ));
+                    None
+                }
+            };
+        }
+        let stored = self.store.add_run(run).await;
+        if claude {
+            // What a call on extra usage spent counts now: the project's next one may start.
+            crate::outage::extra::settled(&self.extra_running, project);
+        }
+        match stored {
             Ok(id) => {
                 if paid {
                     crate::money::refresh(self).await;
@@ -996,20 +1026,24 @@ pub fn spawn_lead<S: Store>(st: AppState<S>, project: i64) {
         st.emit("lead", project, json!({"busy": true}));
         let mut retry_in = None;
         let mut failed = false;
-        let mut limited = false;
+        let mut limited: Option<String> = None;
         loop {
             let pending = st.store.unanswered(project).await.unwrap_or_default();
             if pending.is_empty() {
                 break;
             }
-            // The provider's own limit: say so once, then wait for it to lift without calling it.
-            if let Some(limit) = crate::usage::active(&st.limits, "claude", now_ms()) {
-                say_limit(&st, project, &limit).await;
-                retry_in = Some(until_lift(&limit));
-                limited = true;
-                break;
-            }
-            match lead_turn(&st, project, &pending).await {
+            // The provider's own limit: the lead moves when `usage.when_out` lets it, else says so once and waits for
+            // the limit to lift without calling it.
+            let seat = match lead_plan(&st, project).await {
+                crate::outage::gather::Plan::Run(seat) => seat,
+                crate::outage::gather::Plan::Wait(limit) => {
+                    say_limit(&st, project, &limit).await;
+                    retry_in = Some(until_lift(&limit));
+                    limited = Some(limit.provider);
+                    break;
+                }
+            };
+            match lead_turn(&st, project, &pending, seat).await {
                 Ok(()) => {}
                 Err(wait) => {
                     failed = wait.is_none();
@@ -1030,8 +1064,9 @@ pub fn spawn_lead<S: Store>(st: AppState<S>, project: i64) {
                 tokio::pin!(lifted);
                 lifted.as_mut().enable();
                 // A limit that ended between the check above and now needs no wait at all.
-                let lifted_already =
-                    limited && crate::usage::active(&st.limits, "claude", now_ms()).is_none();
+                let lifted_already = limited.as_deref().is_some_and(|provider| {
+                    crate::usage::active(&st.limits, provider, now_ms()).is_none()
+                });
                 if !lifted_already {
                     tokio::select! {
                         _ = tokio::time::sleep(wait) => {}
@@ -1052,6 +1087,20 @@ pub fn spawn_lead<S: Store>(st: AppState<S>, project: i64) {
             spawn_lead(st, project);
         }
     });
+}
+
+/// What the lead's next turn runs on (`crate::outage::gather::plan`).
+async fn lead_plan<S: Store>(st: &AppState<S>, project: i64) -> crate::outage::gather::Plan {
+    let global = st.store.settings(None).await.unwrap_or_default();
+    let own = st.store.settings(Some(project)).await.unwrap_or_default();
+    let (model, _) = lead_brain(&settings::effective(&global, &own));
+    let call = crate::outage::gather::Call {
+        project,
+        role: "lead",
+        model: &model,
+        tools: true,
+    };
+    crate::outage::gather::plan(st, call).await
 }
 
 /// How long the lead waits for a model that is not ready before it tries again.
@@ -1183,6 +1232,7 @@ async fn lead_turn<S: Store>(
     st: &AppState<S>,
     project: i64,
     pending: &[Message],
+    seat: crate::outage::gather::Seat,
 ) -> Result<(), Option<Duration>> {
     let Ok(Some(p)) = st.store.project(project).await else {
         return Err(None);
@@ -1285,7 +1335,15 @@ async fn lead_turn<S: Store>(
     let global = st.store.settings(None).await.unwrap_or_default();
     let own = st.store.settings(Some(project)).await.unwrap_or_default();
     let all = settings::effective(&global, &own);
-    let (model, effort) = lead_brain(&all);
+    let (_, effort) = lead_brain(&all);
+    // Out of usage, the turn may run on another model: the same envelope, without the session only Trina's own model
+    // can resume.
+    let (model, effort) = (seat.model.clone(), seat.effort(&effort));
+    let session = if seat.moved() {
+        None
+    } else {
+        st.store.lead_session(project).await.ok().flatten()
+    };
     let mode = all
         .iter()
         .find(|e| e.key == "project.mode")
@@ -1306,7 +1364,7 @@ async fn lead_turn<S: Store>(
         owner_words: owner_words.clone(),
         context,
         rules,
-        session: st.store.lead_session(project).await.ok().flatten(),
+        session,
         model: model.clone(),
         effort: effort.clone(),
         preferences: preferences(&all),
@@ -1344,6 +1402,7 @@ async fn lead_turn<S: Store>(
                 paid_usd: out.paid_usd,
                 duration_ms: out.duration_ms,
                 ok: true,
+                note: seat.note.clone(),
                 started_at: started,
                 ..Run::default()
             };
@@ -1358,7 +1417,7 @@ async fn lead_turn<S: Store>(
             let (out, fallback) = match moved {
                 Some((out, fallback)) => {
                     run.outcome = crate::detect::Outcome::Refusal.as_str().into();
-                    run.note = fallback.reason.chars().take(300).collect();
+                    run.note = seat.noted(&fallback.reason).chars().take(300).collect();
                     (out, Some(fallback))
                 }
                 None => (out, None),
@@ -1387,8 +1446,9 @@ async fn lead_turn<S: Store>(
                 owner_words,
                 backlog: out.backlog,
                 decisions: out.decisions,
-                // The fallback runs outside Trina's session, so it has none to store: hers goes on as it was.
-                session_id: out.session_id,
+                // The fallback runs outside Trina's session, so it has none to store: hers goes on as it was. So does
+                // a turn moved off her model.
+                session_id: out.session_id.filter(|_| !seat.moved()),
                 fallback,
             };
             let Ok((_, handed)) = st.store.record_lead_turn(turn).await else {
@@ -1442,7 +1502,7 @@ async fn lead_turn<S: Store>(
             let (code, wait) = match &e {
                 LeadError::NotInstalled => ("lead_not_installed".to_owned(), None),
                 LeadError::Limit(t) => {
-                    let (limit, _) = crate::usage::hit(&st.limits, "claude", t, now_ms());
+                    let (limit, _) = crate::usage::hit(&st.limits, &provider, t, now_ms());
                     st.emit("usage", project, json!({}));
                     (
                         format!("lead_limit|{}|{}", limit.until, limit.text),
@@ -1464,7 +1524,7 @@ async fn lead_turn<S: Store>(
                 effort: launched_effort,
                 duration_ms: (now_ms() - started).max(0),
                 ok: false,
-                note: code.chars().take(300).collect(),
+                note: seat.noted(&code).chars().take(300).collect(),
                 started_at: started,
                 ..Run::default()
             })
@@ -2419,6 +2479,18 @@ pub fn decided_text(d: &Decision) -> String {
     text
 }
 
+/// Whether `option` of `decision` is a yes only the owner may give (`work::OWNER_ONLY_EFFECTS`).
+async fn owner_only<S: Store>(
+    st: &AppState<S>,
+    decision: i64,
+    option: i64,
+) -> Result<bool, Failure> {
+    let d = st.store.decision(decision).await.map_err(database)?;
+    Ok(d.iter()
+        .flat_map(|d| &d.options)
+        .any(|o| o.id == option && crate::work::OWNER_ONLY_EFFECTS.contains(&o.effect.as_str())))
+}
+
 /// The user picks an option. The tasks the decision blocked go on with the answer; any other decision goes to the
 /// lead, in the conversation.
 async fn choose<S: Store>(
@@ -2426,6 +2498,14 @@ async fn choose<S: Store>(
     Path(id): Path<i64>,
     Json(c): Json<Choice>,
 ) -> Result<Json<Decision>, Failure> {
+    if c.by_murmuria && owner_only(&st, id, c.option_id).await? {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "owner_only",
+            "Only the owner can say yes to spending money on extra usage",
+            None,
+        ));
+    }
     let d = st
         .store
         .choose(
@@ -2436,6 +2516,18 @@ async fn choose<S: Store>(
         .await
         .map_err(database)?
         .ok_or_else(not_found)?;
+    // Extra usage moves with the owner's answers to its two questions; Trina is not called.
+    if crate::outage::extra::owner_chose(&st, &d).await {
+        st.emit("decisions", d.project_id, json!({}));
+        st.emit("projects", d.project_id, json!({}));
+        let d = st
+            .store
+            .decision(d.id)
+            .await
+            .map_err(database)?
+            .unwrap_or(d);
+        return Ok(Json(d));
+    }
     // A refused part or a ruling's order takes the answer before anything could release it with the answer as words.
     let refused = crate::formation::refusal::owner_answered(&st, &d).await;
     let ruled = refused || crate::formation::ruling::owner_chose(&st, &d).await;
@@ -3432,14 +3524,12 @@ async fn put_setting<S: Store>(
         )
         .await
         .map_err(database)?;
-    if p.key == crate::money::CAP_KEY {
+    // The money limit alone lifts no hold on extra usage: only a project's two yeses do. A new limit or cap may let an
+    // armed grant go on, so the pipeline looks again.
+    if p.key == crate::money::CAP_KEY || p.key == crate::outage::extra::CAP_KEY {
         crate::money::refresh(&st).await;
-        let money = st.models.money.lock().map(|m| *m).unwrap_or_default();
-        if money.refuses().is_none() {
-            crate::usage::allow_extra(&st.limits);
-            st.pipeline.kick();
-        }
-        st.emit("usage", 0, json!({}));
+        st.pipeline.kick();
+        st.emit("usage", p.project_id.unwrap_or(0), json!({}));
     }
     st.emit("settings", p.project_id.unwrap_or(0), json!({}));
     // Back to autopilot: what waited for a go-ahead goes ahead.
@@ -3944,6 +4034,98 @@ mod tests {
         assert!(u["providers"][0]["limit"]["until"].as_i64().unwrap() > now_ms());
         assert_eq!(u["providers"][0]["limit"]["known"], true);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A lead that answers every turn and keeps the model and session each one ran with.
+    struct Seen(Arc<Mutex<Vec<Turn>>>);
+    /// The model a lead turn ran on and the session it resumed, if any.
+    type Turn = (String, Option<String>);
+    impl Lead for Seen {
+        fn answer(&self, input: LeadInput) -> LeadFuture<'_> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((input.model.clone(), input.session.clone()));
+            Box::pin(async move {
+                Ok(LeadOutput {
+                    reply: "Hecho".into(),
+                    structured: true,
+                    session_id: Some("s1".into()),
+                    model: "test".into(),
+                    ..LeadOutput::default()
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn out_of_claude_a_listed_lead_moves_to_a_local_model_and_an_unlisted_one_waits() {
+        use crate::outage::gather::testing::{LOCAL, follow, local_ready};
+        for listed in [true, false] {
+            let (db, dir) = store(&format!("api-lead-out-{listed}")).await;
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let state = AppState::new(db.clone(), Arc::new(Seen(seen.clone())))
+                .with_models(local_ready(&dir).await);
+            let app = router(state.clone());
+            let (_, p) = call(
+                &app,
+                "POST",
+                "/api/projects",
+                Some(json!({"name": "Alpha"})),
+            )
+            .await;
+            let id = p["id"].as_i64().unwrap();
+            db.set_setting(Some(id), "lead.model", Some(&json!("sonnet")))
+                .await
+                .unwrap();
+            let roles: &[&str] = if listed { &["lead"] } else { &["starling"] };
+            follow(&db, id, roles, &["local"]).await;
+            state
+                .limits
+                .lock()
+                .unwrap()
+                .insert("claude".into(), crate::usage::claude_limit(now_ms(), true));
+            call(
+                &app,
+                "POST",
+                &format!("/api/projects/{id}/messages"),
+                Some(json!({"text": "Hola"})),
+            )
+            .await;
+            settle(&app, &p["id"], 2).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let runs: Vec<(String, String, String)> = sqlx::query_as(
+                "SELECT provider, model, note FROM runs WHERE project_id = ? AND role = 'lead'",
+            )
+            .bind(id)
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+            let m = db.messages(id).await.unwrap();
+            let waited = m.iter().any(|m| m.body.starts_with("lead_limit|"));
+            let seen = seen.lock().unwrap().clone();
+            if listed {
+                // The turn runs on the local model, with no Claude session, and says so in its run.
+                assert_eq!(seen, [(LOCAL.to_owned(), None)]);
+                assert_eq!(runs.len(), 1, "{runs:?}");
+                assert_eq!(
+                    (runs[0].0.as_str(), runs[0].1.as_str()),
+                    ("ollama", "qwen3.8:27b")
+                );
+                assert!(
+                    runs[0]
+                        .2
+                        .starts_with(&format!("outage|local|sonnet|{LOCAL}")),
+                    "{runs:?}"
+                );
+                assert!(!waited, "{m:?}");
+            } else {
+                assert!(seen.is_empty(), "{seen:?}");
+                assert!(runs.is_empty(), "{runs:?}");
+                assert!(waited, "{m:?}");
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]

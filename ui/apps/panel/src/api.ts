@@ -165,7 +165,7 @@ export type BacklogEntry = {
 
 /** What choosing an option of a backlog decision does to its entry: "" leaves it proposed. */
 /** What choosing an option does: to a backlog entry (planned, dropped) or to a plan at its kickoff (go, dropped). */
-export type BacklogEffect = "" | "planned" | "dropped" | "go";
+export type BacklogEffect = "" | "planned" | "dropped" | "go" | "extra_yes" | "extra_confirm" | "extra_no";
 
 /** A decision on a proposed entry, already in the owner's language; the core adds the context. */
 export type BacklogDecisionRequest = {

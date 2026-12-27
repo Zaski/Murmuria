@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ModelHealth, ProviderHealth } from "./api";
-import { costText, modelOptions, stateTone, traits } from "./registry";
+import { chosenModelName, costText, localModelOptions, modelOptions, otherModelCandidates, refName, stateTone, traits } from "./registry";
 
 const model = (provider: string, id: string, ref: string, state: ModelHealth["state"], extra: Partial<ModelHealth> = {}): ModelHealth => ({
   provider,
@@ -95,5 +95,31 @@ describe("traits and states", () => {
     expect(stateTone("downloading")).toBe("warn");
     expect(stateTone("down")).toBe("bad");
     expect(stateTone("not_connected")).toBe("");
+  });
+});
+
+describe("choices for when usage runs out", () => {
+  it("names a ref as people say it", () => {
+    expect(refName("ollama:qwen3:27b")).toBe("qwen3:27b");
+    expect(refName("openai:gpt-5")).toBe("gpt-5");
+    expect(refName("claude:sonnet")).toBe(refName("sonnet"));
+  });
+
+  it("offers Automatic first, then the local models, and keeps a stored value that is not installed", () => {
+    expect(localModelOptions(list, "auto").map((o) => o.value)).toEqual(["auto", "ollama:qwen3.8:27b", "ollama:huihui_ai/qwen3.8-abliterated:27b"]);
+    const kept = localModelOptions(list, "ollama:gone:1b");
+    expect(kept.at(-1)).toEqual({ value: "ollama:gone:1b", label: "gone:1b" });
+    expect(localModelOptions([], "auto").map((o) => o.value)).toEqual(["auto"]);
+  });
+
+  it("offers only what a connected provider other than Claude's and not local gives", () => {
+    const options = otherModelCandidates(list);
+    expect(options).toEqual([{ value: "openai:gpt-5", label: "OpenAI: GPT-5" }]);
+    expect(otherModelCandidates([list[0], list[1]])).toEqual([]);
+  });
+
+  it("calls a chosen model by its label when the registry knows it", () => {
+    expect(chosenModelName(list, "openai:gpt-5")).toBe("GPT-5");
+    expect(chosenModelName(list, "openai:unknown-one")).toBe("unknown-one");
   });
 });

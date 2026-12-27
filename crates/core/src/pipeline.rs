@@ -699,6 +699,7 @@ impl ClaudeWorker {
             &self.models,
             crate::runner::AgentCall {
                 scope: crate::runner::Scope::Task(task),
+                role,
                 exe: self.exe.as_deref(),
                 cwd,
                 model,
@@ -749,6 +750,7 @@ impl ClaudeWorker {
             &self.models,
             crate::runner::AgentCall {
                 scope: crate::runner::Scope::Project(project),
+                role,
                 exe: self.exe.as_deref(),
                 cwd,
                 model,
@@ -913,6 +915,7 @@ impl Worker for ClaudeWorker {
                 &self.models,
                 crate::runner::AgentCall {
                     scope: crate::runner::Scope::Project(i.project_id),
+                    role: "starling",
                     exe: self.exe.as_deref(),
                     cwd: &i.cwd,
                     model: &i.model,
@@ -966,6 +969,7 @@ impl Worker for ClaudeWorker {
                 &self.models,
                 crate::runner::AgentCall {
                     scope: crate::runner::Scope::Project(i.task.project_id),
+                    role: "integrator",
                     exe: self.exe.as_deref(),
                     cwd: &i.cwd,
                     model: &i.model,
@@ -1128,6 +1132,7 @@ impl Worker for ClaudeWorker {
                 &self.models,
                 crate::runner::AgentCall {
                     scope: crate::runner::Scope::Project(c.project),
+                    role: "vigia",
                     exe: self.exe.as_deref(),
                     cwd: &c.cwd,
                     model: &c.model,
@@ -2802,10 +2807,13 @@ pub fn spawn<S: crate::api::Store>(st: crate::api::AppState<S>) {
 /// Start what can start now. Public for tests.
 pub async fn tick<S: crate::api::Store>(st: &crate::api::AppState<S>) {
     crate::money::refresh(st).await;
-    // While the provider's own limit lasts, nothing starts: it would only fail again.
-    if usage::active(&st.limits, "claude", now_ms()).is_some() {
-        return;
-    }
+    // While the provider's own limit lasts, nothing starts: it would only fail again. Held because it began to charge
+    // extra usage, only a project whose owner armed it goes on (`crate::outage::extra`).
+    let extra_only = match usage::active(&st.limits, "claude", now_ms()) {
+        None => false,
+        Some(l) if l.text == usage::EXTRA_NOT_ALLOWED => true,
+        Some(_) => return,
+    };
     let Ok(projects) = st.store.runnable_projects().await else {
         return;
     };
@@ -2822,6 +2830,9 @@ pub async fn tick<S: crate::api::Store>(st: &crate::api::AppState<S>) {
             continue;
         }
         if hold_for_caps(st, p.id).await {
+            continue;
+        }
+        if extra_only && !crate::outage::extra::may_go_on(st, p.id).await {
             continue;
         }
         // Work that touches what a finished, not yet integrated branch touches waits for that branch.
@@ -3101,9 +3112,25 @@ pub(crate) struct Launch {
     pub(crate) member: Option<i64>,
     /// The key its process is tracked under ([`claude::member_key`] for a seat).
     pub(crate) key: i64,
+    /// `outage|<way>|<from>|<to>` when its provider was out and the call moved; empty when it runs as set.
+    pub(crate) outage: String,
 }
 
 impl Launch {
+    /// A call on the seat [`crate::outage::gather`] gave it, recorded with the seat's note.
+    pub(crate) fn seated(
+        project: i64,
+        task: i64,
+        role: &'static str,
+        seat: &crate::outage::gather::Seat,
+        effort: &str,
+    ) -> Self {
+        Self {
+            outage: seat.note.clone(),
+            ..Self::new(project, task, role, &seat.model, effort)
+        }
+    }
+
     /// `model` is the role's model ref; the effort is what its provider takes of `effort`.
     pub(crate) fn new(
         project: i64,
@@ -3123,6 +3150,7 @@ impl Launch {
             rerouted_from: String::new(),
             member: None,
             key: task,
+            outage: String::new(),
         }
     }
 
@@ -3185,7 +3213,7 @@ pub(crate) async fn record<S: crate::api::Store>(
             (now - l.started).max(0)
         },
         ok,
-        note: end.note,
+        note: crate::outage::gather::joined(&l.outage, &end.note),
         started_at: l.started,
         request_id: None,
         outcome: end.outcome,
@@ -3193,6 +3221,7 @@ pub(crate) async fn record<S: crate::api::Store>(
         escalated_from: l.escalated_from.clone(),
         member: l.member,
         rerouted_from: l.rerouted_from.clone(),
+        extra_grant_id: None,
     };
     st.record_run(run).await;
 }
@@ -3770,12 +3799,19 @@ async fn coach<S: crate::api::Store>(
         .as_str()
         .unwrap_or("sonnet")
         .to_owned();
-    // The limit that matters is the one of the provider the coach runs on.
-    let provider = crate::providers::run_identity(&model).0;
-    let now = now_ms();
-    if usage::active(&st.limits, &provider, now).is_some()
-        || usage::check(st, p.id, now).await.is_some()
-    {
+    // The limit that matters is the one of the provider the coach runs on; out of it, the coach may move as
+    // `usage.when_out` lets it, or the lessons wait for another order.
+    let call = crate::outage::gather::Call {
+        project: p.id,
+        role: "coach",
+        model: &model,
+        tools: false,
+    };
+    let crate::outage::gather::Plan::Run(seat) = crate::outage::gather::plan(st, call).await else {
+        return;
+    };
+    let provider = crate::providers::run_identity(&seat.model).0;
+    if usage::check(st, p.id, now_ms()).await.is_some() {
         return;
     }
     let department = if task.department.trim().is_empty() {
@@ -3796,11 +3832,11 @@ async fn coach<S: crate::api::Store>(
             (true, false) => format!("{} ({}, failed)", r.role, r.model),
         })
         .collect();
-    let launch = Launch::new(
+    let launch = Launch::seated(
         p.id,
         task.id,
         "coach",
-        &model,
+        &seat,
         &crate::settings::effort_flag(&setting(&eff, "coach.effort")),
     );
     let gaps = crate::songs::coach_gaps_or_none(&st.store, p.id, &department).await;
@@ -4480,21 +4516,33 @@ enum Again {
 
 /// The model a review runs on, and the restricted one it was just moved off after a refusal, said once.
 struct ReviewSeat {
-    model: String,
+    seat: crate::outage::gather::Seat,
     off: String,
 }
 
 impl ReviewSeat {
-    fn new(model: &str) -> Self {
+    /// The review of `role` set to `model`: out of usage, on what [`crate::outage::gather::seat`] gives it.
+    async fn new<S: crate::api::Store>(
+        st: &crate::api::AppState<S>,
+        project: i64,
+        role: &str,
+        model: &str,
+    ) -> Self {
+        let call = crate::outage::gather::Call {
+            project,
+            role,
+            model,
+            tools: true,
+        };
         Self {
-            model: model.to_owned(),
+            seat: crate::outage::gather::seat(st, call).await,
             off: String::new(),
         }
     }
 
     /// The launch of the review's next run, which records the model it was moved off.
     fn launch(&mut self, project: i64, task: i64, role: &'static str, effort: &str) -> Launch {
-        let mut launch = Launch::new(project, task, role, &self.model, effort);
+        let mut launch = Launch::seated(project, task, role, &self.seat, effort);
         launch.rerouted_from = std::mem::take(&mut self.off);
         launch
     }
@@ -4504,7 +4552,8 @@ impl ReviewSeat {
         match again {
             Again::Retry(note) => Some(note),
             Again::Moved(to) => {
-                self.off = std::mem::replace(&mut self.model, to);
+                let to = crate::outage::gather::Seat::on(&to);
+                self.off = std::mem::replace(&mut self.seat, to).model;
                 None
             }
         }
@@ -4568,7 +4617,7 @@ async fn review_once<S: crate::api::Store>(
     round: &mut i64,
 ) -> Result<ReviewOut, Stop> {
     let mut retry = None;
-    let mut seat = ReviewSeat::new(&input.model);
+    let mut seat = ReviewSeat::new(st, cx.p.id, "head", &input.model).await;
     loop {
         let launch = seat.launch(cx.p.id, cx.task.id, "head_review", &input.effort);
         let call = HeadReviewInput {
@@ -4610,7 +4659,7 @@ async fn lens_once<S: crate::api::Store>(
     round: &mut i64,
 ) -> Result<(Lens, VistoOut), Stop> {
     let mut retry = None;
-    let mut seat = ReviewSeat::new(&input.model);
+    let mut seat = ReviewSeat::new(st, cx.p.id, "visto", &input.model).await;
     loop {
         let mut launch = seat.launch(cx.p.id, cx.task.id, crate::visto::SOURCE, &input.effort);
         launch.key = claude::member_key(cx.task.id, input.lens.slot());

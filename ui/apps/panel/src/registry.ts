@@ -120,3 +120,47 @@ export function leadModelWaitText(body: string): string {
   const [, , state = ""] = body.split("|");
   return tx(`notice.lead_model_wait.${WAITS.includes(state) ? state : "other"}`);
 }
+
+/** A model ref (`provider:id`, the id may hold colons) as people say it: Claude's by name, any other by its id. */
+export function refName(ref: string): string {
+  const at = ref.indexOf(":");
+  if (at < 0) return modelName(ref);
+  const id = ref.slice(at + 1);
+  return ref.slice(0, at) === "claude" ? modelName(id) : id;
+}
+
+/**
+ * The choices of the local model of "when usage runs out": "auto" first, then the local models. The stored value
+ * is always among them, so the select never shows something it does not hold.
+ */
+export function localModelOptions(list: ProviderHealth[], current: string): ModelOption[] {
+  const options: ModelOption[] = [{ value: "auto", label: tx("out.local.auto") }];
+  for (const p of list.filter((p) => p.kind === "ollama")) {
+    for (const m of p.models) {
+      options.push({ value: m.ref, label: ready(m) || m.state === "unknown" ? m.label : `${m.label} (${tx(`prov.model.${m.state}`)})` });
+    }
+  }
+  if (current && !options.some((o) => o.value === current)) options.push({ value: current, label: refName(current) });
+  return options;
+}
+
+/**
+ * The models that may stand in for Claude from another provider: neither Claude's nor on this computer, from a
+ * provider that is connected, and that the provider offers.
+ */
+export function otherModelCandidates(list: ProviderHealth[]): ModelOption[] {
+  return list
+    .filter((p) => p.kind !== "claude_cli" && p.state === "ready")
+    .flatMap((p) =>
+      p.models.filter((m) => m.location !== "local" && m.state !== "not_offered").map((m) => ({ value: m.ref, label: `${p.name}: ${m.label}` })),
+    );
+}
+
+/** What a chosen model is called: the registry's label when it knows the ref, else the ref as people say it. */
+export function chosenModelName(list: ProviderHealth[], ref: string): string {
+  for (const p of list) {
+    const m = p.models.find((m) => m.ref === ref);
+    if (m) return p.kind === "claude_cli" ? claudeLabel(m.id) : m.label;
+  }
+  return refName(ref);
+}

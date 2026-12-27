@@ -615,6 +615,13 @@ pub struct Call<'a> {
     pub log: Option<Log>,
 }
 
+/// The arguments that stop a call once it has cost `usd` (for [`Call::args`]): a call on extra usage may spend no more
+/// than its grant has left. Rounded down to the cent, so the CLI never gets more than is left.
+pub fn max_budget_args(usd: f64) -> Vec<String> {
+    let cents = (usd.max(0.0) * 100.0 + 1e-9).floor() / 100.0;
+    vec!["--max-budget-usd".into(), format!("{cents:.2}")]
+}
+
 /// The arguments and the extra environment a call's process is started with.
 pub fn command_parts(call: &Call<'_>) -> (Vec<String>, Vec<(String, String)>) {
     let format = if call.trace { "stream-json" } else { "json" };
@@ -1328,6 +1335,32 @@ mod tests {
         });
         assert!(args.ends_with(&["--effort".to_owned(), "high".to_owned()]));
         assert!(args.contains(&"json".to_owned()));
+    }
+
+    #[test]
+    fn a_call_on_extra_usage_is_stopped_at_what_is_left_rounded_down() {
+        assert_eq!(max_budget_args(4.567), ["--max-budget-usd", "4.56"]);
+        assert_eq!(max_budget_args(0.3), ["--max-budget-usd", "0.30"]);
+        assert_eq!(max_budget_args(-1.0), ["--max-budget-usd", "0.00"]);
+        let (args, _) = command_parts(&Call {
+            exe: Path::new("claude"),
+            cwd: Path::new("."),
+            model: "opus",
+            effort: "",
+            args: max_budget_args(2.0),
+            message: crate::envelope::Envelope::new("You build.").seal(),
+            timeout: Duration::from_secs(1),
+            trace: false,
+            idle_timeout: None,
+            track: None,
+            what: "x".into(),
+            env: Vec::new(),
+            log: None,
+        });
+        // The flag only works with --print, which every call has.
+        assert_eq!(args[0], "-p");
+        let at = args.iter().position(|a| a == "--max-budget-usd").unwrap();
+        assert_eq!(args[at + 1], "2.00");
     }
 
     #[test]

@@ -391,10 +391,18 @@ pub async fn judge<S: Store>(st: &AppState<S>, work: Work<'_>) -> Verdict {
     if vigia::model_vetoed(&primary, &all) {
         why = format!("the owner vetoes Vigía's model {primary}");
     } else {
+        // Out of usage, the judge may move as `usage.when_out` lets it.
+        let call = crate::outage::gather::Call {
+            project: work.project,
+            role: crate::pipeline::VIGIA,
+            model: &primary,
+            tools: false,
+        };
+        let seat = crate::outage::gather::seat(st, call).await;
         for _ in 0..2 {
-            match ask(st, &work, &input, &primary, &effort).await {
+            match ask(st, &work, &input, &seat, &effort).await {
                 Asked::Ruled(b) => {
-                    ruled = Some((b, primary.clone()));
+                    ruled = Some((b, seat.model.clone()));
                     break;
                 }
                 Asked::Refused(r) => {
@@ -411,7 +419,15 @@ pub async fn judge<S: Store>(st: &AppState<S>, work: Work<'_>) -> Verdict {
             .map(|m| m.model_ref)
             .find(|r| *r != primary && !vigia::model_vetoed(r, &all));
         match fallback {
-            Some(f) => match ask(st, &work, &input, f, &effort).await {
+            Some(f) => match ask(
+                st,
+                &work,
+                &input,
+                &crate::outage::gather::Seat::on(f),
+                &effort,
+            )
+            .await
+            {
                 Asked::Ruled(b) => ruled = Some((b, f.to_owned())),
                 Asked::Refused(r) | Asked::Unusable(r) => why = format!("{why}; then {f}: {r}"),
             },
@@ -436,15 +452,16 @@ pub async fn judge<S: Store>(st: &AppState<S>, work: Work<'_>) -> Verdict {
     verdict
 }
 
-/// One call of the judge on `model`, recorded as a run of the work's task or request.
+/// One call of the judge on `seat`, recorded as a run of the work's task or request with the seat's note.
 async fn ask<S: Store>(
     st: &AppState<S>,
     work: &Work<'_>,
     input: &JudgeInput,
-    model: &str,
+    seat: &crate::outage::gather::Seat,
     effort: &str,
 ) -> Asked {
-    let effort = crate::providers::effort_for(model, effort);
+    let model = seat.model.as_str();
+    let effort = seat.effort(effort);
     let started = now_ms();
     let cwd = st.pipeline.worktrees.join(crate::pipeline::VIGIA);
     let _ = std::fs::create_dir_all(&cwd);
@@ -469,6 +486,7 @@ async fn ask<S: Store>(
         Asked::Ruled(b) => format!("{} broken", b.len()),
         Asked::Refused(r) | Asked::Unusable(r) => r.chars().take(300).collect(),
     };
+    let note = seat.noted(&note);
     let (provider, model) = crate::providers::run_identity(model);
     let now = now_ms();
     st.saw_plan(work.project, &provider, &reply.rate, started, ok)
