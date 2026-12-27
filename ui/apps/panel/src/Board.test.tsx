@@ -177,9 +177,16 @@ describe("a work order's sheet", () => {
     const unknown = sheet.getByText("unknown.thing");
     expect(unknown.closest("button")).toBeNull();
     expect(unknown.getAttribute("title")).toBe(t("board.songMissing"));
-    // The library is read as the project sees it; the order's own layer only once a song is opened.
-    expect(get).toHaveBeenCalledWith(1);
-    expect(get).toHaveBeenCalledTimes(1);
+    // The library is read once as the project sees it, and once as the order does.
+    expect(get.mock.calls).toEqual([[1], [1, 12]]);
+  });
+
+  it("marks a song vetoed for this order alone before any is opened", async () => {
+    library(orderSong({ vetoed: "order" }));
+    mountSheet();
+    const chip = await screen.findByRole("button", { name: `Accesibilidad web, ${t("board.songVetoed")}` });
+    expect(chip.getAttribute("aria-expanded")).toBe("false");
+    expect(chip.className).toContain("vetoed");
   });
 
   it("shows a report's delivery behind its own fold, formatted", () => {

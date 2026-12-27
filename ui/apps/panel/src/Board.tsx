@@ -704,8 +704,8 @@ export function OrderSheet(props: {
 /**
  * A work order's songs: each chip opens what its starling gets, and from which layer and version. Until the order
  * starts the owner may change a text for this order alone, take it back to the project's, or veto a song here; once
- * it has started they read the version it got. The names come from the library as the project reads it (shared with
- * the Team view); an opened song reads it as the order does.
+ * it has started they read the version it got. The names come at once from the library as the project reads it (shared
+ * with the Team view); then the library as the order reads it says what is vetoed here alone.
  */
 function OrderSongs(props: { order: WorkOrder; project: number; started: boolean; since: number | null; active: boolean }) {
   const { order, project } = props;
@@ -713,7 +713,7 @@ function OrderSongs(props: { order: WorkOrder; project: number; started: boolean
   const [open, toggle] = useOpenSet<string>();
   const base = useId();
   const library = useSongs({ project }, props.active);
-  const here = useSongs(at, open.size > 0);
+  const here = useSongs(at, props.active);
   const songs = here.data ?? library.data;
   const frozen = props.started ? { since: props.since } : undefined;
   const panel = (i: number) => `${base}-song-${i}`;
