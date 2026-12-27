@@ -151,7 +151,7 @@
   button.panic:hover:not(:disabled) { background: color-mix(in oklch, var(--bad) 18%, var(--surface)); }
   .nav-link {
     display: inline-flex; align-items: center; gap: 0.4rem; height: 34px; padding: 0 0.7rem; border-radius: var(--r-sm);
-    color: var(--text-2); font-weight: 550; font-size: 0.9rem;
+    color: var(--text-2); font-weight: 550; font-size: 0.9rem; white-space: nowrap;
   }
   .nav-link:hover, .nav-link.active { background: var(--surface-3); color: var(--text); }
   .theme-pick { display: inline-flex; padding: 2px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); }
@@ -969,10 +969,15 @@
 
   /* ---- Narrower windows -------------------------------------------------------------------------------------- */
   @media (max-width: 900px) { .meter-label { display: none; } }
+  @media (max-width: 1000px) { .nav-link .label { display: none; } }
   /* With nothing charged it gives its place up first; every project's own line still says so. */
-  @media (max-width: 1250px) { .meter.paid:not(.some) { display: none; } }
+  @media (max-width: 1500px) { .meter.paid:not(.some) { display: none; } }
+  @media (max-width: 1400px) { .provider .bar { display: none; } }
+  /* The sidebar beside it already says who is at work. */
+  @media (min-width: 921px) and (max-width: 1080px) { .crew { display: none; } }
   @media (max-width: 1180px) {
-    .provider .bar { display: none; }
+    /* The dots still say the crew is at work; the plan's percentages need the room. */
+    .crew .label { display: none; }
     .graph-wrap { grid-template-columns: 1fr; }
     .graph-side { position: static; }
     .docs { grid-template-columns: 220px minmax(0, 1fr); }
@@ -987,7 +992,6 @@
     }
     .shell.nav-open .sidebar { translate: 0 0; }
     .shell.nav-open .scrim { display: block; position: fixed; inset: var(--topbar) 0 0 0; z-index: 5; background: oklch(0.15 0.03 265 / 0.35); }
-    .crew .label { display: none; }
     .docs { grid-template-columns: 1fr; }
     .doc-list { position: static; }
     .docs.has-doc .doc-list, .docs:not(.has-doc) .doc { display: none; }
