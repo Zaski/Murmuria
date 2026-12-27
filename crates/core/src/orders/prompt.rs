@@ -10,7 +10,7 @@ use super::fit::{
     DELIVERS, MAX_ASKS, MAX_FILES, MAX_ORDERS, MAX_SETTLED, MAX_SONGS, MAX_STARLINGS,
     RUNNABLE_FORMATIONS, SIZES,
 };
-use super::store::{HeadBoard, WorkOrderView};
+use super::store::{EarlierOrder, HeadBoard, WorkOrderView};
 use crate::detect;
 use crate::envelope::{Envelope, Sealed};
 use crate::formation::MemberKind;
@@ -131,6 +131,52 @@ pub struct MemberBrief {
     pub draft: String,
 }
 
+/// What a head reads of its piece's earlier orders when one was dropped and it plans the rest. Empty for a piece
+/// planned for the first time.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Earlier {
+    pub done: Vec<String>,
+    pub dropped: Vec<String>,
+    pub waiting: Vec<String>,
+}
+
+/// How much of a done order's outcome its head reads again.
+const EARLIER_CHARS: usize = 600;
+
+pub(crate) fn done_line(o: &EarlierOrder) -> String {
+    format!(
+        "{} {}: {}",
+        o.code(),
+        o.title,
+        super::fit::clip(&o.outcome, EARLIER_CHARS)
+    )
+}
+
+pub(crate) fn dropped_line(o: &EarlierOrder, kept: Option<&str>) -> String {
+    let kept = kept.map_or_else(
+        || "Its change was not kept.".to_owned(),
+        |r| format!("Its change is kept in the commit `{r}`."),
+    );
+    format!(
+        "{} {}\nDropped because: {}\n{kept}\nIt asked: {}\nDone when: {}",
+        o.code(),
+        o.title,
+        o.outcome,
+        o.what,
+        o.done_when
+    )
+}
+
+pub(crate) fn waiting_line(o: &EarlierOrder) -> String {
+    format!(
+        "{} {}\nIt asked: {}\nDone when: {}",
+        o.code(),
+        o.title,
+        o.what,
+        o.done_when
+    )
+}
+
 /// Everything a head reads for one piece.
 #[derive(Debug, Clone, Default)]
 pub struct HeadInput {
@@ -162,6 +208,7 @@ pub struct HeadInput {
     pub veto: Vec<String>,
     /// What the owner said of an earlier delivery of the piece.
     pub findings: Vec<String>,
+    pub earlier: Earlier,
     /// Why its last orders could not be used, on a corrective call.
     pub unusable: Vec<String>,
     pub retry: Option<detect::Retry>,
@@ -302,6 +349,16 @@ const ASKS_SAY: &str = "When your piece needs work another department owns (a de
     `asks` instead of ordering it yourself. An answer that asks has no orders: you are called again with the \
     deliveries on your board.";
 
+/// What a head is told when it plans a piece again after a dropped order.
+const EARLIER_SAY: &str = "You planned this piece before, and an order of it was dropped. Each `order_done` is \
+    committed in this folder already: never order it again. Each `order_dropped` is not: it says why, what it asked \
+    and, when its change was kept, the commit that keeps it (a starling reads it with `git show` and may start from \
+    it: say so in the order when it helps). Each `order_waiting` never started and was taken back. Write every order \
+    still needed for the whole assignment to be done: the dropped work, in smaller orders or another way so that it \
+    ends well this time, and the waiting ones, changed where they counted on the dropped work. Anything that says the \
+    piece is finished (documentation, a changelog) goes last. `after` counts only the orders you write now. Write no \
+    orders only when the assignment is already done without the dropped work, and say why in summary.";
+
 pub fn head_message(i: &HeadInput) -> Sealed {
     let e = Envelope::new(HEAD_ORDERS)
         .system(crate::work::HOW_TO_ASK)
@@ -361,6 +418,16 @@ pub fn head_message(i: &HeadInput) -> Sealed {
             "Each `finding` is what the user said of an earlier delivery of this piece: your orders must answer it.",
         )
         .items("finding", i.findings.iter().map(String::as_str))
+        .say_if(!i.earlier.dropped.is_empty(), EARLIER_SAY)
+        .items("order_done", i.earlier.done.iter().map(String::as_str))
+        .items(
+            "order_dropped",
+            i.earlier.dropped.iter().map(String::as_str),
+        )
+        .items(
+            "order_waiting",
+            i.earlier.waiting.iter().map(String::as_str),
+        )
         .say_if(
             !i.unusable.is_empty(),
             "Your previous orders could not be used; each `unusable` says why. Write them again so they can.",
@@ -371,12 +438,13 @@ pub fn head_message(i: &HeadInput) -> Sealed {
 
 /// The schema of a head's answer. A list that is empty gives a free string, or no items at all, never an empty enum.
 /// `ask_keys` are the departments the head may ask for work: the others of the project that are on. With none, the
-/// answer has no asks and at least one order.
+/// answer has no asks and at least one order, unless the piece is planned again (`replanning`): it may need no more.
 pub fn head_schema(
     specialties: &[String],
     songs: &[String],
     models: &[String],
     ask_keys: &[String],
+    replanning: bool,
 ) -> Value {
     let text = json!({"type": "string"});
     let one_of = |list: &[String]| {
@@ -434,7 +502,7 @@ pub fn head_schema(
         }}})
     };
     // A head with nobody to ask answers with orders; one that may ask can answer with asks alone.
-    let min_orders = usize::from(ask_keys.is_empty());
+    let min_orders = usize::from(ask_keys.is_empty() && !replanning);
     json!({"type": "object", "additionalProperties": false,
     "required": ["summary", "settled", "needs_user", "asks", "orders"],
     "properties": {
@@ -496,6 +564,9 @@ pub const HEAD_BLOCKS: &[&str] = &[
     "lesson",
     "veto",
     "finding",
+    "order_done",
+    "order_dropped",
+    "order_waiting",
     "unusable",
     "retry_reason",
 ];

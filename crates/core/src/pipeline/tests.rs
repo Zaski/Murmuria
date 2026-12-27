@@ -415,6 +415,16 @@ pub(crate) fn at_tip() -> Option<brakes::Proof> {
 /// owner's comment on a piece sent back) in what it asks. Each attempt says so in its summary, so a second batch
 /// is not taken for a repeat of the first.
 pub(crate) fn mirrored(attempt: usize, input: &HeadInput) -> HeadOut {
+    // The one order was dropped: this head wants nothing more of the piece.
+    if !input.earlier.dropped.is_empty() {
+        return HeadOut {
+            answer: HeadAnswer {
+                summary: "Nothing more".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+    }
     let piece = &input.piece;
     let mut what = crate::orders::fit::own_objective(piece).to_owned();
     for f in &input.findings {
@@ -1948,8 +1958,10 @@ async fn a_head_that_never_approves_stops_at_the_round_limit() {
     );
     worker.head = Box::new(|n, i| {
         let mut h = mirrored(n, i);
-        h.answer.orders[0].delivers = "report".into();
-        h.answer.orders[0].rounds = 2;
+        if let Some(o) = h.answer.orders.first_mut() {
+            o.delivers = "report".into();
+            o.rounds = 2;
+        }
         Ok(h)
     });
     // Every draft is new, and every one still has both faults.
@@ -2179,7 +2191,7 @@ fn a_question_becomes_a_decision_the_owner_can_read_at_a_glance() {
         ["O0", "O2", "O3", "O4"]
     );
     for schema in [
-        crate::orders::prompt::head_schema(&[], &[], &[], &[]),
+        crate::orders::prompt::head_schema(&[], &[], &[], &[], false),
         build_schema(false),
         crate::orders::prompt::report_schema(false),
     ] {
@@ -6912,7 +6924,9 @@ async fn calls(st: &AppState<Sqlite>, order: i64) -> (i64, i64, i64) {
 fn with_rounds(worker: &mut Scripted, rounds: i64) {
     worker.head = Box::new(move |n, i| {
         let mut h = mirrored(n, i);
-        h.answer.orders[0].rounds = rounds;
+        if let Some(o) = h.answer.orders.first_mut() {
+            o.rounds = rounds;
+        }
         Ok(h)
     });
 }
@@ -7362,7 +7376,9 @@ async fn a_possible_secret_left_at_the_cap_is_never_accepted() {
 fn one_order(worker: &mut Scripted, shape: fn(&mut OrderAnswer)) {
     worker.head = Box::new(move |n, i| {
         let mut h = mirrored(n, i);
-        shape(&mut h.answer.orders[0]);
+        if let Some(o) = h.answer.orders.first_mut() {
+            shape(o);
+        }
         Ok(h)
     });
 }

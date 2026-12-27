@@ -786,6 +786,7 @@ impl Worker for ClaudeWorker {
                 &i.song_refs,
                 &i.model_refs,
                 &i.ask_keys,
+                !i.earlier.dropped.is_empty(),
             );
             let env = self
                 .read_only_call(
@@ -3645,8 +3646,10 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
             }
             crate::drafts::spawn_writer(st.clone(), p.id);
         }
-        // Dropped at the round cap: the order ends cancelled with the reason, and its piece goes on without it.
+        // Dropped at the round cap: the order ends cancelled with the reason, and its piece goes back to its head, who
+        // plans what is missing; or it goes on without it, with the missing work in the backlog.
         Err(Stop::Dropped(why)) => {
+            let again = crate::orders::replan(st, &task, &why).await;
             let ended = patch(
                 st,
                 id,
@@ -3659,7 +3662,10 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
             )
             .await;
             let _ = st.store.add_task_event(id, "dropped", &why).await;
-            if let Some(piece) = ended.and_then(|t| t.parent_id) {
+            if again {
+                st.pipeline.kick();
+            } else if let Some(piece) = ended.and_then(|t| t.parent_id) {
+                crate::orders::missing_to_backlog(st, id, &why).await;
                 crate::orders::after_order(st, piece).await;
             }
         }

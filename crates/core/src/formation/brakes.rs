@@ -508,8 +508,8 @@ pub fn ruling_decision(cx: &RulingFacts, out: &RuleOut, manual: bool) -> Ruling 
         option(
             &out.drop,
             Verdict::Drop,
-            "Drop the order",
-            "Cancel the order and discard its change.",
+            "Drop it and plan it again",
+            "Discard this change; its head plans the work again.",
         ),
     ];
     let decided = (!manual).then(|| options.iter().position(|o| o.recommended).unwrap_or(1));
@@ -1042,7 +1042,7 @@ mod tests {
         assert!(d.options[0].recommended && !d.options[1].recommended);
         assert_eq!(d.options[0].label, "Aceptar");
         assert_eq!(d.options[0].cons, "queda un fallo", "obvious cons go");
-        assert_eq!(d.options[1].label, "Drop the order");
+        assert_eq!(d.options[1].label, "Drop it and plan it again");
         assert_eq!((d.decided, d.ruling_task), (Some(0), Some(9)));
         assert_eq!(
             (d.kind.as_str(), d.asked_by.as_str(), d.group.as_str()),

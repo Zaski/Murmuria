@@ -1,6 +1,6 @@
 //! The round cap: when an order runs out of rounds, its head rules instead of the order stopping blocked. Accept
 //! commits the change as it is and sends the open findings to the backlog; drop cancels the order and discards its
-//! change, keeping a copy. In autopilot Murmuria records the ruling as decided on the head's behalf and applies it at
+//! change, keeping a copy, and its piece goes back to the head, who plans that work again. In autopilot Murmuria records the ruling as decided on the head's behalf and applies it at
 //! once; in manual mode it waits for the owner, with the change parked outside the shared worktree.
 
 use serde_json::json;
@@ -383,7 +383,7 @@ async fn drop_order<S: Store>(st: &AppState<S>, cx: &OrderCtx, note: &str) -> Re
     let (parked, _) = st.store.parked(task.id).await.unwrap_or_default();
     let worktree = cx.git && !report(cx);
     let change = if !parked.is_empty() {
-        parked
+        parked.clone()
     } else if worktree {
         git::change_patch(&cx.cwd).await.unwrap_or_default()
     } else {
@@ -391,6 +391,17 @@ async fn drop_order<S: Store>(st: &AppState<S>, cx: &OrderCtx, note: &str) -> Re
     };
     if !secret {
         keep_dropped(st, task.id, &change).await;
+        // What is still in the worktree is kept as a commit too, for the starling that does the work again.
+        if worktree && parked.is_empty() && !change.trim().is_empty() {
+            let name = crate::orders::dropped_ref(task.id);
+            let message = format!("Dropped change of {}", cx.order.code);
+            if let Err(e) = git::keep_as_ref(&cx.cwd, &name, &message).await {
+                crate::steps::note(format!(
+                    "task {}: the change was not kept as a commit: {e}",
+                    task.id
+                ));
+            }
+        }
     }
     if worktree && let Err(e) = git::discard(&cx.cwd, &cx.folder, &cx.links).await {
         crate::steps::note(format!(

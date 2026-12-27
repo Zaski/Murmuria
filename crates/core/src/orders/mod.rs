@@ -20,7 +20,8 @@ use std::path::PathBuf;
 use serde_json::json;
 
 pub use store::{
-    AskTrail, AuditRun, Cascaded, HeadBoard, NewAsks, NewOrders, OrderStore, WorkOrderView,
+    AskTrail, AuditRun, Cascaded, EarlierOrder, HeadBoard, NewAsks, NewOrders, OrderStore,
+    WorkOrderView,
 };
 
 use crate::api::{AppState, Store};
@@ -28,10 +29,11 @@ use crate::claude::Reply;
 use crate::db::Project;
 use crate::departments::DepartmentView;
 use crate::pipeline::{
-    self, Answer, Launch, Question, Stop, failure, halt, judge, patch, reroute, setting, stage,
+    self, Answer, Launch, Question, Stop, TaskPatch, failure, halt, judge, patch, reroute, setting,
+    stage,
 };
 use crate::settings::Effective;
-use crate::work::{NewDecision, Task};
+use crate::work::{NewBacklog, NewDecision, Task};
 
 /// The department a piece with none, or an unknown one, belongs to: the old pipeline was all code work.
 pub const DEFAULT_DEPARTMENT: &str = "engineering";
@@ -245,6 +247,126 @@ async fn take_asks<S: Store>(
     })
 }
 
+/// The ref that keeps the change of a dropped order, on top of what its piece had then.
+pub(crate) fn dropped_ref(order: i64) -> String {
+    format!("refs/murmuria/dropped/{order}")
+}
+
+/// What the head of a piece planned again reads of its earlier orders: nothing unless its last batch had a dropped one.
+async fn earlier<S: Store>(
+    st: &AppState<S>,
+    piece: i64,
+    cwd: &std::path::Path,
+) -> (prompt::Earlier, Vec<EarlierOrder>) {
+    let orders = match st.store.orders_so_far(piece).await {
+        Ok(orders) => orders,
+        Err(e) => {
+            crate::steps::note(format!("task {piece}: its earlier orders not read: {e}"));
+            Vec::new()
+        }
+    };
+    let last = orders.last().map_or(0, |o| o.batch);
+    let dropped: Vec<EarlierOrder> = orders
+        .iter()
+        .filter(|o| o.batch == last && o.dropped())
+        .cloned()
+        .collect();
+    let mut read = prompt::Earlier::default();
+    if dropped.is_empty() {
+        return (read, dropped);
+    }
+    for o in &dropped {
+        let kept = dropped_ref(o.task_id);
+        let kept = crate::formation::git::has_ref(cwd, &kept)
+            .await
+            .then_some(kept);
+        read.dropped.push(prompt::dropped_line(o, kept.as_deref()));
+    }
+    for o in &orders {
+        if o.done() {
+            read.done.push(prompt::done_line(o));
+        } else if o.batch == last && o.taken_back() {
+            read.waiting.push(prompt::waiting_line(o));
+        }
+    }
+    (read, dropped)
+}
+
+/// A dropped order: its piece goes back to its head, who plans what is missing before any order that counted on it
+/// runs. False when the piece goes on without it (see [`OrderStore::replan_piece`]).
+pub(crate) async fn replan<S: Store>(st: &AppState<S>, dropped: &Task, why: &str) -> bool {
+    match st.store.replan_piece(dropped.id, why).await {
+        Ok(Some(piece)) => {
+            crate::steps::note(format!(
+                "task {}: goes back to its head, order {} was dropped",
+                piece.id, dropped.id
+            ));
+            st.emit("tasks", piece.project_id, json!({"task": piece}));
+            st.emit("projects", piece.project_id, json!({}));
+            true
+        }
+        Ok(None) => false,
+        Err(e) => {
+            crate::steps::note(format!(
+                "task {}: its piece not planned again: {e}",
+                dropped.id
+            ));
+            false
+        }
+    }
+}
+
+/// The work of a dropped order that nobody will plan again goes to the backlog, so what the piece lacks is written
+/// down. Not when the owner chose to leave it out: a part a model refused, or a debate.
+pub(crate) async fn missing_to_backlog<S: Store>(st: &AppState<S>, dropped: i64, why: &str) {
+    let (Ok(Some(task)), Ok(Some(order))) = (
+        st.store.task(dropped).await,
+        st.store.work_order(dropped).await,
+    ) else {
+        return;
+    };
+    if !order.refusal.is_empty() || order.phase == "arbitrating" {
+        return;
+    }
+    let entry = NewBacklog {
+        kind: "improvement".into(),
+        title: fit::clip(&task.title, 120),
+        details: format!(
+            "{} was dropped and its piece (task {}) was integrated without it.\nWhy: {}\n\n{}\n\nDone when: {}",
+            order.code,
+            order.piece_id,
+            why.trim(),
+            task.objective.trim(),
+            task.done_when.trim()
+        ),
+        trigger_note: String::new(),
+    };
+    match st
+        .store
+        .add_backlog(task.project_id, entry, "head", "proposed")
+        .await
+    {
+        Ok(_) => st.emit("backlog", task.project_id, json!({})),
+        Err(e) => crate::steps::note(format!("task {dropped}: not in the backlog: {e}")),
+    }
+}
+
+/// The head of a piece planned again wrote no more orders: the piece ends with what is done.
+async fn go_on_without<S: Store>(st: &AppState<S>, piece: i64, why: &str) {
+    let _ = st.store.add_task_event(piece, "left_out", why).await;
+    patch(
+        st,
+        piece,
+        TaskPatch {
+            state: Some("todo".into()),
+            stage: Some("ordered".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    after_order(st, piece).await;
+}
+
 /// The head stage of a piece: its head writes the work orders, or asks other departments first, and the piece waits
 /// for them. It always ends in a stop: [`Stop::Ordered`] when the orders are stored, [`Stop::Asked`] when the asks
 /// are, or why neither is.
@@ -304,6 +426,8 @@ async fn head_stage<S: Store>(
         .into_iter()
         .map(|f| f.text)
         .collect();
+    let (earlier, dropped) = earlier(st, piece.id, &cwd).await;
+    let replanning = !dropped.is_empty();
     let manual = setting(eff, "project.mode").as_str() == Some("manual");
     let trail = st.store.ask_trail(piece.id).await.unwrap_or_default();
     // A head deep in a chain of asks, or that asked its rounds already, is offered no department to ask; nor ever
@@ -356,6 +480,7 @@ async fn head_stage<S: Store>(
             })
             .collect(),
         findings,
+        earlier,
         unusable: Vec::new(),
         retry: None,
         cwd,
@@ -401,6 +526,14 @@ async fn head_stage<S: Store>(
     }
     let ask_notes = take_asks(st, &asking, &ctx, &answer, &call.settled).await?;
     let mut settled = call.settled;
+    if replanning && answer.orders.is_empty() {
+        crate::steps::note(format!(
+            "task {}: {} needs no more orders",
+            piece.id, dept.head
+        ));
+        go_on_without(st, piece.id, &fit::summary(&answer.summary)).await;
+        return Ok(());
+    }
     let orders = match fit::fit(&answer, &ctx) {
         Ok(orders) => orders,
         Err(mut why) => {
@@ -424,6 +557,16 @@ async fn head_stage<S: Store>(
                     answer = again;
                     orders
                 }
+                _ if replanning => {
+                    // One order for the whole piece would do again what is done: it ends with what it has.
+                    let why = "the head gave no usable work order twice";
+                    crate::steps::note(format!("task {}: {why}", piece.id));
+                    for o in &dropped {
+                        missing_to_backlog(st, o.task_id, &o.outcome).await;
+                    }
+                    go_on_without(st, piece.id, why).await;
+                    return Ok(());
+                }
                 _ => {
                     crate::steps::note(format!(
                         "task {}: the head gave no usable work order twice: one for the whole piece",
@@ -435,7 +578,9 @@ async fn head_stage<S: Store>(
         }
     };
     let summary = fit::summary(&answer.summary);
-    let plan = fit::render_plan(piece.id, &summary, &settled, &orders);
+    // Their codes go on from the ones the piece already had.
+    let before = st.store.last_position(piece.id).await.unwrap_or(0);
+    let plan = fit::render_plan(piece.id, before, &summary, &settled, &orders);
     let saved = st
         .store
         .save_orders(NewOrders {

@@ -12,8 +12,8 @@ use crate::claude::Reply;
 use crate::db::now_ms;
 use crate::envelope::open;
 use crate::pipeline::tests::{
-    Scripted, add_task, approve, first_order, mirrored, orders_of, proven_finding, published,
-    settle, setup, sh, starling_runs, task_notices, writes_tip,
+    Scripted, add_task, approve, built, first_order, mirrored, orders_of, proven_finding,
+    published, settle, setup, sh, starling_runs, task_notices, writes_tip,
 };
 use crate::pipeline::{PipelineStore, ReviewOut};
 use crate::work::{NewTask, WorkStore};
@@ -262,7 +262,9 @@ async fn an_order_with_one_round_goes_to_its_head_after_one_failed_review() {
     );
     worker.head = Box::new(|_, i| {
         let mut h = mirrored(0, i);
-        h.answer.orders[0].rounds = 1;
+        if let Some(o) = h.answer.orders.first_mut() {
+            o.rounds = 1;
+        }
         Ok(h)
     });
     let (st, _repo, p, t, dir) = setup("orders-rounds", worker, "normal").await;
@@ -280,6 +282,223 @@ async fn an_order_with_one_round_goes_to_its_head_after_one_failed_review() {
     assert_eq!(order.rounds, 1);
     assert_eq!(order.verdict, "drop");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What the head read each time it planned the piece.
+type Plans = Arc<Mutex<Vec<super::prompt::Earlier>>>;
+
+/// Rejects every order whose title starts with «Bad», approves the rest.
+fn rejects_bad(i: &super::review::HeadReviewInput) -> Result<ReviewOut, crate::claude::CallError> {
+    if !i.title.starts_with("Bad") {
+        return approve();
+    }
+    Ok(ReviewOut {
+        approve: false,
+        findings: vec![proven_finding("major", "round to cents")],
+        summary: "no".into(),
+        reply: Reply::default(),
+    })
+}
+
+/// An order of one round, after the ones at `after`.
+fn once(title: &str, after: &[i64]) -> OrderAnswer {
+    OrderAnswer {
+        rounds: 1,
+        after: after.to_vec(),
+        ..change(title, &format!("Do «{title}»"))
+    }
+}
+
+/// A worker whose builds write a file of their own per order, whose head answers `plans[n]` (the last one from then
+/// on) and drops what is called «Bad».
+fn replanning(plans: Vec<Vec<OrderAnswer>>, read: &Plans) -> Scripted {
+    let mut worker = Scripted::new(
+        Box::new(|n, i| {
+            let file = i.title.to_lowercase().replace(' ', "-");
+            std::fs::write(i.cwd.join(format!("{file}.txt")), format!("{n}\n")).unwrap();
+            // What a finding proves against.
+            std::fs::write(i.cwd.join("tip.cr"), format!("puts {n}\n")).unwrap();
+            Ok(built(
+                &format!("Did {}", i.title),
+                &format!("Do {}", i.title),
+            ))
+        }),
+        Box::new(|_, i| rejects_bad(i)),
+    );
+    let read = read.clone();
+    worker.head = Box::new(move |n, i| {
+        read.lock().unwrap().push(i.earlier.clone());
+        let orders = plans[n.min(plans.len() - 1)].clone();
+        Ok(answer(&format!("Plan {}", n + 1), orders))
+    });
+    worker
+}
+
+fn ended(orders: &[crate::work::Task]) -> Vec<(&str, &str, &str)> {
+    orders
+        .iter()
+        .map(|o| (o.title.as_str(), o.state.as_str(), o.stage.as_str()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_dropped_order_sends_its_piece_back_to_its_head_for_what_is_missing() {
+    let read = Plans::default();
+    let worker = replanning(
+        vec![
+            vec![once("One", &[]), once("Bad two", &[]), once("Docs", &[2])],
+            vec![once("Two", &[])],
+        ],
+        &read,
+    );
+    let (st, repo, _p, t, dir) = setup("orders-replan", worker, "normal").await;
+    let piece = settle(&st, t).await;
+    let orders = orders_of(&st, t).await;
+    // The order that counted on the dropped one never ran: it was taken back with it.
+    assert_eq!(
+        ended(&orders),
+        [
+            ("One", "done", "done"),
+            ("Bad two", "cancelled", "dropped"),
+            ("Docs", "cancelled", "replanned"),
+            ("Two", "done", "done"),
+        ]
+    );
+    assert_eq!(piece.state, "done", "{}", piece.outcome);
+    // The codes go on from the first plan's, in the plan too.
+    assert!(piece.plan.contains(&format!("W-{t}.4 ")), "{}", piece.plan);
+    for done in ["W-{t}.1 One", "W-{t}.4 Two"] {
+        let done = done.replace("{t}", &t.to_string());
+        assert!(piece.outcome.contains(&done), "{done}: {}", piece.outcome);
+    }
+    assert!(!piece.outcome.contains("Left out"), "{}", piece.outcome);
+    assert!(st.store.backlog(piece.project_id).await.unwrap().is_empty());
+
+    // The dropped change is kept as a commit, outside the piece's branch.
+    let kept = super::dropped_ref(orders[1].id);
+    assert_eq!(sh(&repo, &["show", &format!("{kept}:bad-two.txt")]), "1");
+    let read = read.lock().unwrap().clone();
+    assert_eq!(read.len(), 2);
+    assert_eq!(
+        read[0],
+        Default::default(),
+        "nothing came before the first plan"
+    );
+    let second = &read[1];
+    assert_eq!(second.done, [format!("W-{t}.1 One: Did One")]);
+    assert_eq!(second.dropped.len(), 1);
+    for part in [
+        format!("W-{t}.2 Bad two"),
+        "Dropped because: the head chose drop".into(),
+        kept,
+        "Do «Bad two»".into(),
+    ] {
+        assert!(second.dropped[0].contains(&part), "{part}: {second:?}");
+    }
+    assert_eq!(second.waiting.len(), 1);
+    assert!(
+        second.waiting[0].starts_with(&format!("W-{t}.3 Docs")),
+        "{second:?}"
+    );
+    let events = st.store.task_events(t).await.unwrap();
+    assert_eq!(events.iter().filter(|e| e.kind == "replanned").count(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_piece_whose_work_keeps_being_dropped_goes_on_without_it_and_writes_it_down() {
+    let read = Plans::default();
+    let worker = replanning(
+        vec![
+            vec![once("One", &[]), once("Bad two", &[])],
+            vec![once("Bad two", &[])],
+        ],
+        &read,
+    );
+    let (st, _repo, p, t, dir) = setup("orders-replan-cap", worker, "normal").await;
+    let piece = settle(&st, t).await;
+    let plans = read.lock().unwrap().len() as i64;
+    assert_eq!(plans, 1 + super::store::MAX_REPLANS);
+    assert_eq!(piece.state, "done", "{}", piece.outcome);
+    let last = orders_of(&st, t).await.len();
+    assert!(
+        piece.outcome.contains(&format!(
+            "Left out: W-{t}.{last} Bad two: the head chose drop"
+        )),
+        "{}",
+        piece.outcome
+    );
+    assert!(
+        piece.outcome.contains(&format!("W-{t}.1 One")),
+        "{}",
+        piece.outcome
+    );
+    let backlog = st.store.backlog(p).await.unwrap();
+    assert_eq!(backlog.len(), 1, "written down once, not at every drop");
+    assert_eq!(
+        (backlog[0].title.as_str(), backlog[0].state.as_str()),
+        ("Bad two", "proposed")
+    );
+    assert!(
+        backlog[0].details.contains("Do «Bad two»"),
+        "{:?}",
+        backlog[0]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_piece_planned_again_ends_when_its_head_needs_no_more_orders() {
+    let read = Plans::default();
+    let worker = replanning(
+        vec![vec![once("One", &[]), once("Bad two", &[])], vec![]],
+        &read,
+    );
+    let (st, _repo, p, t, dir) = setup("orders-replan-none", worker, "normal").await;
+    let piece = settle(&st, t).await;
+    assert_eq!(read.lock().unwrap().len(), 2);
+    assert_eq!(piece.state, "done", "{}", piece.outcome);
+    assert_eq!(
+        orders_of(&st, t).await.len(),
+        2,
+        "no order for the whole piece"
+    );
+    assert!(piece.outcome.contains("Left out"), "{}", piece.outcome);
+    let events = st.store.task_events(t).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "left_out" && e.note == "Plan 2")
+    );
+    assert!(
+        st.store.backlog(p).await.unwrap().is_empty(),
+        "its head said it is not needed"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn only_a_head_that_plans_again_reads_of_earlier_orders_and_may_write_none() {
+    let first = HeadInput::default();
+    let text = head_message(&first).text().to_owned();
+    assert!(!text.contains("order_dropped"));
+    let again = HeadInput {
+        earlier: super::prompt::Earlier {
+            done: vec!["W-1.1 One: did it".into()],
+            dropped: vec!["W-1.2 Two".into()],
+            waiting: vec!["W-1.3 Three".into()],
+        },
+        ..Default::default()
+    };
+    let text = head_message(&again).text().to_owned();
+    for label in ["order_done", "order_dropped", "order_waiting"] {
+        assert!(HEAD_BLOCKS.contains(&label));
+        assert!(text.contains(label), "{label}");
+    }
+    for (replanning, min) in [(false, 1), (true, 0)] {
+        let schema = super::prompt::head_schema(&[], &[], &[], &[], replanning);
+        assert_eq!(schema["properties"]["orders"]["minItems"], min);
+    }
 }
 
 #[tokio::test]
@@ -1303,7 +1522,7 @@ fn a_starling_of_a_formation_reads_only_its_own_seat() {
 async fn a_head_cannot_hand_out_what_the_code_will_not_run() {
     // The shape of what a head is offered: the formations that run, models with tools, never an empty list in the
     // schema.
-    let schema = super::prompt::head_schema(&[], &[], &[], &[]);
+    let schema = super::prompt::head_schema(&[], &[], &[], &[], false);
     let items = &schema["properties"]["orders"]["items"];
     let order = &items["properties"];
     assert!(order["specialty"].get("enum").is_none() && order["model"].get("enum").is_none());
@@ -1339,6 +1558,7 @@ async fn a_head_cannot_hand_out_what_the_code_will_not_run() {
         &["engineering.clean_code".into()],
         &refs,
         &ask_keys,
+        false,
     );
     let order = &schema["properties"]["orders"]["items"]["properties"];
     assert_eq!(
@@ -1982,7 +2202,9 @@ fn a_starlings_message_and_answer_have_no_part_in_the_board() {
                 .contains("asks")
         );
     }
-    assert!(super::prompt::head_schema(&[], &[], &[], &[])["properties"]["asks"].is_object());
+    assert!(
+        super::prompt::head_schema(&[], &[], &[], &[], false)["properties"]["asks"].is_object()
+    );
 }
 
 #[tokio::test]
@@ -2145,7 +2367,7 @@ fn forged_title(kind: &str) -> String {
 
 #[test]
 fn a_head_is_offered_the_other_departments_that_are_on_and_never_its_own() {
-    let none = super::prompt::head_schema(&[], &[], &[], &[]);
+    let none = super::prompt::head_schema(&[], &[], &[], &[], false);
     assert_eq!(none["properties"]["asks"]["maxItems"], 0);
     assert!(
         none["required"]
@@ -2159,7 +2381,7 @@ fn a_head_is_offered_the_other_departments_that_are_on_and_never_its_own() {
         "with nobody to ask, the answer has an order"
     );
     let keys: Vec<String> = vec!["uiux".into(), "marketing".into()];
-    let schema = super::prompt::head_schema(&[], &[], &[], &keys);
+    let schema = super::prompt::head_schema(&[], &[], &[], &keys, false);
     assert_eq!(schema["properties"]["orders"]["minItems"], 0);
     let asks = &schema["properties"]["asks"];
     assert_eq!(asks["maxItems"], 3);
@@ -2954,8 +3176,13 @@ async fn a_head_neither_sees_nor_may_pick_a_song_its_project_vetoes() {
     let seen = shown.clone();
     let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
     worker.head = Box::new(move |n, i| {
-        let schema =
-            super::prompt::head_schema(&i.specialty_keys, &i.song_refs, &i.model_refs, &i.ask_keys);
+        let schema = super::prompt::head_schema(
+            &i.specialty_keys,
+            &i.song_refs,
+            &i.model_refs,
+            &i.ask_keys,
+            false,
+        );
         seen.lock().unwrap().push((
             songs_in(head_message(i).text()),
             schema["properties"]["orders"]["items"]["properties"]["songs"]["items"]["enum"].clone(),

@@ -220,12 +220,14 @@ pub struct AuditRun {
 }
 
 /// The orders an audit of this task covers (`?1`): the task itself when it is an order, else the orders of its latest
-/// batch. A literal, for `concat!`.
+/// batch and, of a piece planned again, the ones done before. A literal, for `concat!`.
 macro_rules! audited_orders {
     () => {
         "SELECT w.task_id FROM work_orders w
          WHERE w.task_id = ?1
-            OR (w.piece_id = ?1 AND w.batch = (SELECT max(batch) FROM work_orders WHERE piece_id = ?1))"
+            OR (w.piece_id = ?1 AND w.batch = (SELECT max(batch) FROM work_orders WHERE piece_id = ?1))
+            OR (w.piece_id = ?1 AND EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = ?1 AND e.kind = 'replanned')
+                AND EXISTS (SELECT 1 FROM tasks d WHERE d.id = w.task_id AND d.state = 'done'))"
     };
 }
 
@@ -340,6 +342,79 @@ pub struct AskTrail {
 
 /// How far up the chain of asks [`OrderStore::ask_trail`] looks: one step past the deepest chain a head may ask from.
 const CHAIN_STEPS: usize = fit::MAX_ASK_DEPTH + 1;
+
+/// See [`OrderStore::last_position`].
+async fn last_position(
+    conn: &mut sqlx::SqliteConnection,
+    piece_id: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT coalesce(max(position), 0) FROM work_orders WHERE piece_id = ?")
+        .bind(piece_id)
+        .fetch_one(conn)
+        .await
+}
+
+/// How many times a piece goes back to its head because an order of it was dropped.
+pub const MAX_REPLANS: i64 = 2;
+
+/// An order of a piece as its head reads it when the piece is planned again.
+#[derive(Debug, Clone, Default, PartialEq, sqlx::FromRow)]
+pub struct EarlierOrder {
+    pub task_id: i64,
+    pub piece_id: i64,
+    pub batch: i64,
+    pub position: i64,
+    pub title: String,
+    pub what: String,
+    pub done_when: String,
+    pub state: String,
+    pub stage: String,
+    pub outcome: String,
+}
+
+impl EarlierOrder {
+    /// `W-<piece>.<position>`.
+    pub fn code(&self) -> String {
+        fit::code(self.piece_id, self.position)
+    }
+
+    pub fn done(&self) -> bool {
+        self.state == "done"
+    }
+
+    pub fn dropped(&self) -> bool {
+        self.state == "cancelled" && self.stage == "dropped"
+    }
+
+    /// It never started: it was taken back when its piece was planned again.
+    pub fn taken_back(&self) -> bool {
+        self.state == "cancelled" && self.stage == "replanned"
+    }
+}
+
+/// See [`OrderStore::orders_so_far`].
+async fn so_far(
+    conn: &mut sqlx::SqliteConnection,
+    piece_id: i64,
+) -> Result<Vec<EarlierOrder>, sqlx::Error> {
+    let mut all: Vec<EarlierOrder> = sqlx::query_as(
+        "SELECT w.task_id, w.piece_id, w.batch, w.position, t.title, t.objective AS what, t.done_when, t.state,
+                t.stage, t.outcome
+         FROM work_orders w JOIN tasks t ON t.id = w.task_id WHERE w.piece_id = ? ORDER BY w.batch, w.position",
+    )
+    .bind(piece_id)
+    .fetch_all(conn)
+    .await?;
+    let mut from = all.last().map_or(0, |o| o.batch);
+    while let Some(before) = all.iter().map(|o| o.batch).filter(|b| *b < from).max() {
+        if !all.iter().any(|o| o.batch == before && o.dropped()) {
+            break;
+        }
+        from = before;
+    }
+    all.retain(|o| o.batch >= from);
+    Ok(all)
+}
 
 /// The next batch of a piece: one more than the highest of its orders and of its head's summaries, so a batch of
 /// asks (a summary without orders) and a batch of orders never share a number.
@@ -466,9 +541,27 @@ pub trait OrderStore: Clone + Send + Sync + 'static {
         task_id: i64,
         text: &str,
     ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+    /// The highest position among all the orders the piece ever had; 0 with none.
+    fn last_position(&self, piece_id: i64)
+    -> impl Future<Output = Result<i64, sqlx::Error>> + Send;
+    /// The orders that make up a piece's work so far: its latest batch and, before it, each batch that ended in a
+    /// dropped order, since the next one goes on from it.
+    fn orders_so_far(
+        &self,
+        piece_id: i64,
+    ) -> impl Future<Output = Result<Vec<EarlierOrder>, sqlx::Error>> + Send;
+    /// The work of order `dropped` was dropped with `why`: in one transaction, it ends cancelled, the orders of its
+    /// piece that never started are taken back, and the piece goes back to its head, who plans what is missing. None,
+    /// and nothing changed, when the piece goes on without that order: the owner chose to leave it out, the piece was
+    /// planned again [`MAX_REPLANS`] times already, it no longer waits on its orders or another one is under way.
+    fn replan_piece(
+        &self,
+        dropped: i64,
+        why: &str,
+    ) -> impl Future<Output = Result<Option<Task>, sqlx::Error>> + Send;
     /// End a piece whose latest batch of orders is all done or cancelled, in one transaction: done when at least one
-    /// is done (its outcome one line per done order), else cancelled. Returns it with its branch; None when it is
-    /// not waiting on orders or some are still open.
+    /// is done (its outcome one line per done order, then one per order left out), else cancelled. Returns it with its
+    /// branch; None when it is not waiting on orders or some are still open.
     fn finish_piece(
         &self,
         piece_id: i64,
@@ -709,12 +802,7 @@ impl OrderStore for Sqlite {
             return Ok(None);
         };
         let batch = next_batch(&mut tx, piece.id).await?;
-        let base: i64 = sqlx::query_scalar(
-            "SELECT coalesce(max(position), 0) FROM work_orders WHERE piece_id = ?",
-        )
-        .bind(piece.id)
-        .fetch_one(&mut *tx)
-        .await?;
+        let base = last_position(&mut tx, piece.id).await?;
         let mut ids: Vec<i64> = Vec::new();
         for o in new.orders {
             let id: i64 = sqlx::query_scalar(
@@ -906,6 +994,76 @@ impl OrderStore for Sqlite {
             .map(|_| ())
     }
 
+    async fn last_position(&self, piece_id: i64) -> Result<i64, sqlx::Error> {
+        let mut conn = self.pool.acquire().await?;
+        last_position(&mut conn, piece_id).await
+    }
+
+    async fn orders_so_far(&self, piece_id: i64) -> Result<Vec<EarlierOrder>, sqlx::Error> {
+        let mut conn = self.pool.acquire().await?;
+        so_far(&mut conn, piece_id).await
+    }
+
+    async fn replan_piece(&self, dropped: i64, why: &str) -> Result<Option<Task>, sqlx::Error> {
+        let now = now_ms();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // A part refused by a model, or a debate, that the owner chose to leave out is not planned again.
+        let found: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT w.piece_id, w.position FROM work_orders w JOIN tasks p ON p.id = w.piece_id
+             WHERE w.task_id = ?1 AND w.refusal = '' AND w.phase <> 'arbitrating'
+               AND p.stage = 'ordered' AND p.state NOT IN ('done', 'cancelled')
+               AND NOT EXISTS (SELECT 1 FROM tasks o WHERE o.parent_id = p.id AND o.id <> ?1 AND o.state = 'working')
+               AND (SELECT count(*) FROM task_events e WHERE e.task_id = p.id AND e.kind = 'replanned') < ?2",
+        )
+        .bind(dropped)
+        .bind(MAX_REPLANS)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((piece_id, position)) = found else {
+            return Ok(None);
+        };
+        let code = fit::code(piece_id, position);
+        for (sql, note) in [
+            (
+                "UPDATE tasks SET state = 'cancelled', stage = 'dropped', outcome = ?2, updated_at = ?3,
+                   state_changed_at = ?3 WHERE id = ?1",
+                why.to_owned(),
+            ),
+            (
+                "UPDATE tasks SET state = 'cancelled', stage = 'replanned', outcome = ?2, paused_until = NULL,
+                   pause_reason = '', blocked_by_decision = NULL, updated_at = ?3, state_changed_at = ?3
+                 WHERE parent_id = (SELECT parent_id FROM tasks WHERE id = ?1) AND id <> ?1
+                   AND state NOT IN ('done', 'cancelled')",
+                format!("Planned again with its piece: {code} was dropped before it started"),
+            ),
+        ] {
+            sqlx::query(sql)
+                .bind(dropped)
+                .bind(note)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+        }
+        // A piece the owner paused stays paused, and goes to its head when it is resumed.
+        let piece: Task = sqlx::query_as(
+            "UPDATE tasks SET state = CASE WHEN state = 'paused' THEN state ELSE 'todo' END, stage = 'queued',
+               review_round = 0, updated_at = ?2, state_changed_at = ?2
+             WHERE id = ?1 RETURNING *",
+        )
+        .bind(piece_id)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO task_events(task_id, kind, note, created_at) VALUES (?, 'replanned', ?, ?)")
+            .bind(piece_id)
+            .bind(format!("{code} was dropped: its head plans what is missing. {why}"))
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(piece))
+    }
+
     async fn finish_piece(
         &self,
         piece_id: i64,
@@ -922,32 +1080,30 @@ impl OrderStore for Sqlite {
         if waiting.is_none() {
             return Ok(None);
         }
-        let orders: Vec<(i64, String, String, String)> = sqlx::query_as(
-            "SELECT w.position, t.title, t.state, t.outcome FROM work_orders w JOIN tasks t ON t.id = w.task_id
-             WHERE w.piece_id = ?1 AND w.batch = (SELECT max(batch) FROM work_orders WHERE piece_id = ?1)
-             ORDER BY w.position",
-        )
-        .bind(piece_id)
-        .fetch_all(&mut *tx)
-        .await?;
+        let orders = so_far(&mut tx, piece_id).await?;
         // None left (the owner deleted them) is as good as all cancelled: there is nothing more to wait for.
         if orders
             .iter()
-            .any(|(_, _, state, _)| state != "done" && state != "cancelled")
+            .any(|o| o.state != "done" && o.state != "cancelled")
         {
             return Ok(None);
         }
-        let done: Vec<String> = orders
+        let line = |o: &EarlierOrder| {
+            format!(
+                "{} {}: {}",
+                o.code(),
+                o.title,
+                fit::clip(&o.outcome, OUTCOME_CHARS)
+            )
+        };
+        let done: Vec<String> = orders.iter().filter(|o| o.done()).map(line).collect();
+        // A dropped order of an earlier batch was planned again; one of the last batch is work the piece lacks.
+        let last = orders.last().map_or(0, |o| o.batch);
+        let left_out = orders
             .iter()
-            .filter(|(_, _, state, _)| state == "done")
-            .map(|(position, title, _, outcome)| {
-                format!(
-                    "{} {title}: {}",
-                    fit::code(piece_id, *position),
-                    fit::clip(outcome, OUTCOME_CHARS)
-                )
-            })
-            .collect();
+            .filter(|o| o.batch == last && o.dropped())
+            .map(|o| format!("Left out: {}", line(o)));
+        let outcome: Vec<String> = done.iter().cloned().chain(left_out).collect();
         // Finished work that has a branch to move goes back to the queue: the piece is done once it is integrated.
         let touches = touches.filter(|_| !done.is_empty());
         let (state, stage) = match (done.is_empty(), touches) {
@@ -963,7 +1119,7 @@ impl OrderStore for Sqlite {
         )
         .bind(piece_id)
         .bind(state)
-        .bind(done.join("\n"))
+        .bind(outcome.join("\n"))
         .bind(now)
         .bind(stage)
         .bind(touches)

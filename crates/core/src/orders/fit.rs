@@ -964,8 +964,15 @@ pub fn settled_lines(v: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The piece's plan as the panel shows it: the summary, what was settled and one line per order.
-pub fn render_plan(piece_id: i64, summary: &str, settled: &[String], orders: &[Order]) -> String {
+/// The piece's plan as the panel shows it: the summary, what was settled and one line per order. `before` is the last
+/// position of the piece's earlier orders, which these go on from; 0 for its first plan.
+pub fn render_plan(
+    piece_id: i64,
+    before: i64,
+    summary: &str,
+    settled: &[String],
+    orders: &[Order],
+) -> String {
     let mut out = String::new();
     if !summary.trim().is_empty() {
         out.push_str(summary.trim());
@@ -987,7 +994,7 @@ pub fn render_plan(piece_id: i64, summary: &str, settled: &[String], orders: &[O
                 ", after {}",
                 o.after
                     .iter()
-                    .map(|n| code(piece_id, *n))
+                    .map(|n| code(piece_id, before + *n))
                     .collect::<Vec<_>>()
                     .join(" ")
             )
@@ -1004,7 +1011,7 @@ pub fn render_plan(piece_id: i64, summary: &str, settled: &[String], orders: &[O
         };
         out.push_str(&format!(
             "- {} {} ({}, {}, {}/{}, {}{parts}{models}{after}): {}\n",
-            code(piece_id, o.position),
+            code(piece_id, before + o.position),
             o.specialty,
             o.delivers,
             o.formation,
@@ -2101,7 +2108,7 @@ mod tests {
         b.title = "Build".into();
         b.after = vec![1];
         let got = run(vec![a, b], "sonnet").unwrap();
-        let text = render_plan(12, "Two steps", &["chose sonnet".into()], &got);
+        let text = render_plan(12, 0, "Two steps", &["chose sonnet".into()], &got);
         assert!(text.starts_with("Two steps\n\nSettled:\n- chose sonnet\n\nWork orders:\n"));
         assert!(
             text.contains("- W-12.1 implementation (report, solo, sonnet/medium, remote): Plan")
@@ -2114,7 +2121,7 @@ mod tests {
         let mut split = formed("parallel", 2);
         split.parts = vec![part("A", "a", &[]), part("B", "b", &[])];
         let got = run(vec![split, formed("chorus", 2)], "sonnet").unwrap();
-        let text = render_plan(12, "", &[], &got);
+        let text = render_plan(12, 0, "", &[], &got);
         assert!(
             text.contains("(change, parallel, sonnet/medium, remote, parts 2): Do it"),
             "{text}"

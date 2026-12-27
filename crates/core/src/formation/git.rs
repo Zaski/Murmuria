@@ -142,6 +142,25 @@ pub(crate) async fn change_patch(wt: &Path) -> Result<String, String> {
     git_exact(wt, &["diff", "--cached", "--binary", "HEAD"]).await
 }
 
+/// Keep the worktree's change, already staged, as a commit named `name` on top of its HEAD. The branch stays where it
+/// is.
+pub(crate) async fn keep_as_ref(wt: &Path, name: &str, message: &str) -> Result<(), String> {
+    let tree = git(wt, &["write-tree"]).await?;
+    let commit = git(
+        wt,
+        &["commit-tree", tree.trim(), "-p", "HEAD", "-m", message],
+    )
+    .await?;
+    git(wt, &["update-ref", name, commit.trim()]).await?;
+    Ok(())
+}
+
+pub(crate) async fn has_ref(wt: &Path, name: &str) -> bool {
+    git(wt, &["rev-parse", "--verify", "--quiet", name])
+        .await
+        .is_ok()
+}
+
 /// What the order changed in each linked repository's copy: {"<rel>": "<patch>"}, only the changed ones.
 pub(crate) async fn shared_patches(
     wt: &Path,
