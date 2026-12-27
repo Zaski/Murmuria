@@ -969,7 +969,8 @@
 
   /* ---- Narrower windows -------------------------------------------------------------------------------------- */
   @media (max-width: 900px) { .meter-label { display: none; } }
-  @media (max-width: 1000px) { .nav-link .label { display: none; } }
+  @media (max-width: 1020px) { .nav-link .label { display: none; } }
+  @media (max-width: 780px) { .panic .label { display: none; } }
   /* With nothing charged it gives its place up first; every project's own line still says so. */
   @media (max-width: 1500px) { .meter.paid:not(.some) { display: none; } }
   @media (max-width: 1400px) { .provider .bar { display: none; } }
