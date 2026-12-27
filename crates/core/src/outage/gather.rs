@@ -131,7 +131,13 @@ pub async fn snapshot<S: Store>(
         return s;
     }
     let vetoes = crate::vigia::vetoes(&value(all, "vigia.vetoes"));
+    // A model the owner left out of the ones in use is no way out, unless they chose that very one for it.
+    let left_out = strings(&value(all, "models.outside_plan"));
     for m in providers::models_of("ollama") {
+        if left_out.iter().any(|r| r == m.model_ref) && s.local_pick.as_deref() != Some(m.model_ref)
+        {
+            continue;
+        }
         s.locals.push(LocalCandidate {
             model_ref: m.model_ref.to_owned(),
             ready: matches!(
@@ -286,6 +292,55 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::work::WorkStore;
+    use serde_json::json;
+
+    /// A lead that is not installed: nothing here needs it.
+    struct Quiet;
+    impl crate::lead::Lead for Quiet {
+        fn answer(&self, _: crate::lead::LeadInput) -> crate::lead::LeadFuture<'_> {
+            Box::pin(async { Err(crate::lead::LeadError::NotInstalled) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_model_left_out_of_use_takes_no_call_unless_the_owner_chose_it() {
+        let (db, dir) = crate::db::tests::store("outage-left-out").await;
+        let st = AppState::new(db.clone(), std::sync::Arc::new(Quiet))
+            .with_models(testing::local_ready(&dir).await);
+        let p: i64 = sqlx::query_scalar(
+            "INSERT INTO projects(name, created_at, updated_at) VALUES ('Faro', 0, 0) RETURNING id",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        testing::follow(&db, p, &["lead"], &["local"]).await;
+        st.limits
+            .lock()
+            .unwrap()
+            .insert("claude".into(), crate::usage::claude_limit(now_ms(), true));
+        let call = Call {
+            project: p,
+            role: "lead",
+            model: "sonnet",
+            tools: true,
+        };
+        for (pick, left_out, moves) in [
+            ("auto", json!([]), true),
+            ("auto", json!([testing::LOCAL]), false),
+            (testing::LOCAL, json!([testing::LOCAL]), true),
+        ] {
+            for (key, v) in [
+                ("usage.local_model", json!(pick)),
+                ("models.outside_plan", left_out.clone()),
+            ] {
+                db.set_setting(Some(p), key, Some(&v)).await.unwrap();
+            }
+            let moved = matches!(plan(&st, call).await, Plan::Run(s) if s.model == testing::LOCAL);
+            assert_eq!(moved, moves, "{pick}, left out {left_out}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn notes_join_with_the_outage_note_first() {
