@@ -133,6 +133,12 @@ export function noticeText(m: Pick<Message, "body">): string {
         code: requestCode(rest[0]),
         title: rest.slice(3).join("|"),
       });
+    // `song_kept|<decision>|<own|clash|used|elsewhere>|<song name>`: a song that did not go where the owner chose.
+    case "song_kept": {
+      const [, why, ...name] = rest;
+      const known = ["own", "clash", "used", "elsewhere"].includes(why ?? "");
+      return fmt(known ? `notice.song_kept.${why}` : "notice.song_kept", { title: name.join("|") });
+    }
   }
   const key = `notice.${code}`;
   return tx(key) === key ? t("msg.info") : tx(key);
@@ -178,6 +184,7 @@ export function noticeTarget(m: Pick<Message, "body">): NoticeTarget {
     case "question":
       return decision(positive(rest[1]));
     case "decision":
+    case "song_kept":
       return decision(positive(rest[0]));
     case "task_waiting":
       return decision(waitingDecision(m.body));

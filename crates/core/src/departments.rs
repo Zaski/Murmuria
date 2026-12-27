@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::db::{Sqlite, now_ms};
+use crate::songs::Resolved as Song;
 
 /// The areas, in the order the organisation shows them.
 pub const AREAS: &[&str] = &["coordinate", "create", "care", "operate"];
@@ -17,8 +18,6 @@ pub const AREAS: &[&str] = &["coordinate", "create", "care", "operate"];
 /// a request needs it), `per_project` (convened for every request while available), `exposed` (locked on in a
 /// project that is published, per_project otherwise) and `scheduled` (convened when there is scheduled work).
 pub const ACTIVATIONS: &[&str] = &["always", "on_demand", "per_project", "exposed", "scheduled"];
-/// What a specialty is: its own starling, a song a starling carries, or either depending on the work.
-pub const KINDS: &[&str] = &["starling", "song", "both"];
 
 /// Longest name or head a project's own department may have.
 const NAME_MAX: usize = 60;
@@ -32,7 +31,6 @@ pub struct SpecialtyView {
     pub key: String,
     /// English; the panel shows house specialties in the owner's language by key.
     pub name: String,
-    pub kind: String,
 }
 
 /// Where a department's state comes from.
@@ -77,9 +75,6 @@ pub struct DepartmentView {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct NewSpecialty {
     pub name: String,
-    /// starling (default) or song.
-    #[serde(default)]
-    pub kind: String,
 }
 
 /// A project's own department.
@@ -257,7 +252,7 @@ pub fn slug(name: &str) -> String {
 }
 
 /// `base`, or `base_2`, `base_3`… : the first one `taken` does not hold, within the key length.
-fn free_key(base: &str, taken: &[String]) -> String {
+pub(crate) fn free_key(base: &str, taken: &[String]) -> String {
     if !taken.iter().any(|k| k == base) {
         return base.to_owned();
     }
@@ -272,12 +267,21 @@ fn free_key(base: &str, taken: &[String]) -> String {
         .unwrap_or_else(|| base.to_owned())
 }
 
-/// One line about a department for an agent's prompt, in English.
-pub fn prompt_line(d: &DepartmentView) -> String {
+/// One line about a department for an agent's prompt, in English: its key, name, head and specialties, then apart
+/// the names of its songs among `songs` (the project's pickable songs; none leaves them out).
+pub fn prompt_line(d: &DepartmentView, songs: &[Song]) -> String {
     let specialties: Vec<&str> = d.specialties.iter().map(|s| s.name.as_str()).collect();
     let mut line = format!("{}: {}, head {}", d.key, d.name, d.head);
     if !specialties.is_empty() {
         line.push_str(&format!("; {}", specialties.join(", ")));
+    }
+    let songs: Vec<&str> = songs
+        .iter()
+        .filter(|s| s.department == d.key)
+        .map(|s| s.name.as_str())
+        .collect();
+    if !songs.is_empty() {
+        line.push_str(&format!("; songs: {}", songs.join(", ")));
     }
     line
 }
@@ -398,8 +402,8 @@ impl Sqlite {
     ) -> Result<Vec<DepartmentView>, sqlx::Error> {
         let pid = project.unwrap_or(0);
         let rows: Vec<Row> = sqlx::query_as(ROWS).bind(pid).fetch_all(&self.pool).await?;
-        let specs: Vec<(i64, String, String, String)> = sqlx::query_as(
-            "SELECT department_id, key, name, kind FROM specialties
+        let specs: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT department_id, key, name FROM specialties
              WHERE department_id IN (SELECT id FROM departments WHERE project_id IS NULL OR project_id = ?)
              ORDER BY position, id",
         )
@@ -407,11 +411,11 @@ impl Sqlite {
         .fetch_all(&self.pool)
         .await?;
         let mut by_dept: HashMap<i64, Vec<SpecialtyView>> = HashMap::new();
-        for (d, key, name, kind) in specs {
+        for (d, key, name) in specs {
             by_dept
                 .entry(d)
                 .or_default()
-                .push(SpecialtyView { key, name, kind });
+                .push(SpecialtyView { key, name });
         }
         let acts: Vec<(i64, i64, String, bool, i64)> = sqlx::query_as(
             "SELECT department_id, request, changed_by, active, changed_at FROM department_activations
@@ -595,10 +599,7 @@ impl DepartmentStore for Sqlite {
             return Err(AddError::Invalid("area"));
         }
         if new.specialties.len() > SPECIALTIES_MAX
-            || new
-                .specialties
-                .iter()
-                .any(|s| !valid_text(&s.name) || !["", "starling", "song"].contains(&s.kind.trim()))
+            || new.specialties.iter().any(|s| !valid_text(&s.name))
         {
             return Err(AddError::Invalid("specialties"));
         }
@@ -641,16 +642,11 @@ impl DepartmentStore for Sqlite {
         for (i, s) in new.specialties.iter().enumerate() {
             let k = free_key(&slug(&s.name), &keys);
             sqlx::query(
-                "INSERT INTO specialties(department_id, key, name, kind, position) VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO specialties(department_id, key, name, position) VALUES (?, ?, ?, ?)",
             )
             .bind(id)
             .bind(&k)
             .bind(s.name.trim())
-            .bind(if s.kind.trim() == "song" {
-                "song"
-            } else {
-                "starling"
-            })
             .bind(i as i64 + 1)
             .execute(&mut *tx)
             .await?;
@@ -722,8 +718,8 @@ mod tests {
             3,
         ),
         ("product", "create", "Diana", "", true, "on_demand", 4),
-        ("engineering", "create", "Bit", "bit", false, "on_demand", 8),
-        ("uiux", "create", "Clic", "clic", false, "on_demand", 3),
+        ("engineering", "create", "Bit", "bit", false, "on_demand", 7),
+        ("uiux", "create", "Clic", "clic", false, "on_demand", 2),
         ("research", "create", "Lupe", "lupe", false, "on_demand", 4),
         ("art", "create", "Paleta", "paleta", false, "on_demand", 4),
         ("audiovisual", "create", "Toma", "", true, "on_demand", 3),
@@ -813,15 +809,8 @@ mod tests {
             .iter()
             .flat_map(|d| d.specialties.iter().map(move |s| (d.key.as_str(), s)))
             .collect();
-        assert_eq!(specs.len(), 61);
-        for (d, s) in &specs {
-            let expected = match (*d, s.key.as_str()) {
-                ("engineering", "clean_code") | ("uiux", "accessibility") => "song",
-                ("engineering", "optimisation") => "both",
-                _ => "starling",
-            };
-            assert_eq!(s.kind, expected, "{d}.{}", s.key);
-        }
+        // The songs that were specialties live in the songs library now.
+        assert_eq!(specs.len(), 59);
         let eng: Vec<&str> = all[3].specialties.iter().map(|s| s.key.as_str()).collect();
         assert_eq!(
             eng,
@@ -832,17 +821,42 @@ mod tests {
                 "backend",
                 "data",
                 "implementation",
-                "optimisation",
-                "clean_code"
+                "optimisation"
             ]
         );
         assert_eq!(
-            (all[6].name.as_str(), prompt_line(&all[6])),
+            (all[6].name.as_str(), prompt_line(&all[6], &[])),
             (
                 "Visual art",
                 "art: Visual art, head Paleta; Illustration, Iconography, Brand and corporate image, 3D".into()
             )
         );
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_heads_line_names_its_departments_pickable_songs_apart() {
+        use crate::songs::{At, SongStore};
+        let (db, dir) = store("dept-line-songs").await;
+        let p = project(&db, "P", None).await;
+        db.veto_song(At::Project(p), "engineering.tests_first", true)
+            .await
+            .unwrap();
+        let all = db.departments(p, None).await.unwrap();
+        let songs = db.head_songs(p).await.unwrap();
+        let eng = all.iter().find(|d| d.key == "engineering").unwrap();
+        assert_eq!(
+            prompt_line(eng, &songs),
+            "engineering: Engineering, head Bit; Architecture and systems (classes, services and how they talk), \
+             Communications and networks (APIs, protocols, internet, real time), Frontend, Backend, Data, \
+             Implementation (write and test the code), Optimisation (fast and frugal); songs: Optimisation (fast \
+             and frugal), Clean code (patterns, standards, maintainable)"
+        );
+        // A department with no songs of its own among them lists none.
+        let mut bare = eng.clone();
+        bare.key = "legal".into();
+        assert!(!prompt_line(&bare, &songs).contains("songs:"));
         db.pool.close().await;
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1138,20 +1152,9 @@ mod tests {
                     name: " Legal ".into(),
                     head: "Ley".into(),
                     area: Some("care".into()),
-                    specialties: vec![
-                        NewSpecialty {
-                            name: "Contratos".into(),
-                            kind: String::new(),
-                        },
-                        NewSpecialty {
-                            name: "Tono legal".into(),
-                            kind: "song".into(),
-                        },
-                        NewSpecialty {
-                            name: "Contratos!".into(),
-                            kind: "starling".into(),
-                        },
-                    ],
+                    specialties: ["Contratos", "Litigios", "Contratos!"]
+                        .map(|name| NewSpecialty { name: name.into() })
+                        .to_vec(),
                 },
             )
             .await
@@ -1168,19 +1171,8 @@ mod tests {
             ),
             ("legal", "care", true, None, "on_demand", true, 4)
         );
-        let specs: Vec<(&str, &str)> = legal
-            .specialties
-            .iter()
-            .map(|s| (s.key.as_str(), s.kind.as_str()))
-            .collect();
-        assert_eq!(
-            specs,
-            [
-                ("contratos", "starling"),
-                ("tono_legal", "song"),
-                ("contratos_2", "starling")
-            ]
-        );
+        let specs: Vec<&str> = legal.specialties.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(specs, ["contratos", "litigios", "contratos_2"]);
         // Listed after the house's in its area.
         let all = db.departments(p, None).await.unwrap();
         let care: Vec<&str> = all
@@ -1245,8 +1237,7 @@ mod tests {
                     name: "N".into(),
                     head: "H".into(),
                     specialties: vec![NewSpecialty {
-                        name: "S".into(),
-                        kind: "both".into(),
+                        name: "x".repeat(61),
                     }],
                     ..Default::default()
                 },
@@ -1311,7 +1302,7 @@ mod tests {
         .fetch_one(&db.pool)
         .await
         .unwrap();
-        assert_eq!(left, (16, 61, 0));
+        assert_eq!(left, (16, 59, 0));
         db.pool.close().await;
         let _ = std::fs::remove_dir_all(dir);
     }

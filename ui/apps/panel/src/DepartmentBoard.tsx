@@ -2,11 +2,12 @@
 // the owner just sees it. Each ask is a row with its deliveries nested under it; a whole row opens its details.
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useId, useMemo, useRef, useState } from "react";
+import { useId, useMemo, useRef } from "react";
 import { api, type BoardParty, type BoardPiece, type BoardPost } from "./api";
 import { t, tx } from "./i18n";
 import { Icon } from "./icons";
 import { Prose } from "./prose";
+import { useOpenSet } from "./useOpenSet";
 
 /** The posts of one request: its asks, each with the deliveries that answer it, and the deliveries with no ask. */
 export type Group = { request: number | null; asks: { ask: BoardPost; deliveries: BoardPost[] }[]; loose: BoardPost[]; latest: number };
@@ -42,7 +43,7 @@ const keyOf = (g: Group) => g.request ?? 0;
 
 export function DepartmentBoard({ id }: { id: number }) {
   const q = useQuery({ queryKey: ["board", id], queryFn: () => api.getBoard(id) });
-  const [open, setOpen] = useState<Set<number>>(new Set());
+  const [open, toggle] = useOpenSet<number>();
   // Once a group is on screen it keeps its place: a new post in an older request must not move the list under the
   // reader. Only requests that were not there yet go on top.
   const placed = useRef<number[]>([]);
@@ -52,13 +53,6 @@ export function DepartmentBoard({ id }: { id: number }) {
     placed.current = [...fresh.filter((g) => !known.has(keyOf(g))).map(keyOf), ...placed.current.filter((k) => fresh.some((g) => keyOf(g) === k))];
     return placed.current.map((k) => fresh.find((g) => keyOf(g) === k)!);
   }, [q.data]);
-  const toggle = (post: number) =>
-    setOpen((o) => {
-      const n = new Set(o);
-      if (n.has(post)) n.delete(post);
-      else n.add(post);
-      return n;
-    });
   const title = useId();
   return (
     <section className="deptboard" aria-labelledby={title}>

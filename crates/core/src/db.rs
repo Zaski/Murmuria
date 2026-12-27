@@ -1314,6 +1314,288 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Migration 0038 on a database at 0037: the specialties that were only a song go, the rest keep their ids, and
+    /// none has a kind any more; the songs library keeps the songs they were.
+    #[tokio::test]
+    async fn migration_0038_leaves_specialties_as_starlings_and_songs_in_the_library() {
+        let dir = temp_dir("migrate-0038");
+        let options = SqliteConnectOptions::new()
+            .filename(dir.join("old.db"))
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        for m in MIGRATOR.iter().filter(|m| m.version < 38) {
+            sqlx::raw_sql(m.sql.as_ref()).execute(&pool).await.unwrap();
+        }
+        let kinds: Vec<(String, String)> = sqlx::query_as(
+            "SELECT d.key || '.' || s.key, s.kind FROM specialties s JOIN departments d ON d.id = s.department_id
+               WHERE s.kind <> 'starling' ORDER BY s.id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(kinds.contains(&("engineering.clean_code".into(), "song".into())));
+        assert!(kinds.contains(&("engineering.optimisation".into(), "both".into())));
+        let starlings: Vec<(i64, String)> =
+            sqlx::query_as("SELECT id, key FROM specialties WHERE kind <> 'song' ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let migration = MIGRATOR
+            .iter()
+            .find(|m| m.version == 38)
+            .expect("migration 0038");
+        sqlx::raw_sql(migration.sql.as_ref())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let after: Vec<(i64, String)> =
+            sqlx::query_as("SELECT id, key FROM specialties ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(after, starlings);
+        let kind: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pragma_table_info('specialties') WHERE name = 'kind'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(kind, 0);
+        let gone: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM specialties WHERE key IN ('clean_code', 'accessibility')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(gone, 0);
+        let optimisation: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM specialties s JOIN departments d ON d.id = s.department_id
+               WHERE d.project_id IS NULL AND d.key = 'engineering' AND s.key = 'optimisation'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(optimisation, 1);
+        let songs: Vec<String> = sqlx::query_scalar(
+            "SELECT d.key || '.' || s.key FROM songs s JOIN departments d ON d.id = s.department_id
+               WHERE s.project_id IS NULL
+                 AND d.key || '.' || s.key IN ('engineering.clean_code', 'engineering.optimisation', 'uiux.accessibility')
+               ORDER BY 1",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            songs,
+            [
+                "engineering.clean_code",
+                "engineering.optimisation",
+                "uiux.accessibility"
+            ]
+        );
+        // The unique key of a department's specialties holds after the migration.
+        let twice = sqlx::raw_sql(
+            "INSERT INTO specialties(department_id, key, name, position)
+               SELECT department_id, key, name, 99 FROM specialties WHERE key = 'optimisation'",
+        )
+        .execute(&pool)
+        .await;
+        assert!(twice.is_err());
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Migration 0039 on a database at 0038: the options keep their rows and index, and may now place a song.
+    #[tokio::test]
+    async fn migration_0039_keeps_the_options_and_lets_them_place_a_song() {
+        let dir = temp_dir("migrate-0039");
+        let options = SqliteConnectOptions::new()
+            .filename(dir.join("old.db"))
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        for m in MIGRATOR.iter().filter(|m| m.version < 39) {
+            sqlx::raw_sql(m.sql.as_ref()).execute(&pool).await.unwrap();
+        }
+        sqlx::raw_sql(
+            "INSERT INTO projects(id, name, created_at, updated_at) VALUES (1, 'A', 0, 0);
+             INSERT INTO decisions(id, project_id, title, created_at, updated_at) VALUES (1, 1, 'd', 0, 0);
+             INSERT INTO decision_options(decision_id, label, pros, recommended, effect) VALUES
+               (1, 'keep', 'fast', 1, 'keep_work'), (1, 'move', '', 0, 'reroute');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let before = sqlx::query(
+            "INSERT INTO decision_options(decision_id, label, effect) VALUES (1, 's', 'drop_song')",
+        )
+        .execute(&pool)
+        .await;
+        assert!(before.is_err());
+        let migration = MIGRATOR
+            .iter()
+            .find(|m| m.version == 39)
+            .expect("migration 0039");
+        sqlx::raw_sql(migration.sql.as_ref())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let kept: Vec<(String, String, bool, String)> = sqlx::query_as(
+            "SELECT label, pros, recommended, effect FROM decision_options WHERE decision_id = 1 ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            kept,
+            [
+                ("keep".into(), "fast".into(), true, "keep_work".into()),
+                ("move".into(), String::new(), false, "reroute".into())
+            ]
+        );
+        let index: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'decision_options_by_decision'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(index, 1);
+        // The answer's lookup of its gap goes through the partial index.
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as("EXPLAIN QUERY PLAN SELECT id FROM song_gaps WHERE decision_id = 1")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(
+            plan.iter().any(|p| p.3.contains("song_gaps_by_decision")),
+            "{plan:?}"
+        );
+        for effect in crate::work::SONG_EFFECTS.iter().chain(&["reroute", ""]) {
+            sqlx::query(
+                "INSERT INTO decision_options(decision_id, label, effect) VALUES (1, 'o', ?)",
+            )
+            .bind(effect)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let unknown = sqlx::query(
+            "INSERT INTO decision_options(decision_id, label, effect) VALUES (1, 'o', 'elsewhere')",
+        )
+        .execute(&pool)
+        .await;
+        assert!(unknown.is_err());
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The keys of the house departments that migration 0019 creates, read from its departments list.
+    fn departments_of_0019() -> Vec<&'static str> {
+        let sql = include_str!("../migrations/0019_departments.sql");
+        let start = sql.find("INSERT INTO departments").unwrap();
+        let end = sql.find("INSERT INTO specialties").unwrap();
+        sql[start..end]
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("('"))
+            .filter_map(|row| row.split('\'').next())
+            .collect()
+    }
+
+    /// Every seeded song on a new database: each house department starts with default songs of real text, each
+    /// written once by the seed on the global layer, numbered from 1 within its department.
+    #[tokio::test]
+    async fn every_house_department_has_seeded_songs_of_real_text() {
+        let (db, dir) = store("seed-songs").await;
+        let departments: Vec<String> =
+            sqlx::query_scalar("SELECT key FROM departments WHERE project_id IS NULL ORDER BY id")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        // The house can gain departments later; the ones 0019 founded must all still be there.
+        let founded = departments_of_0019();
+        assert_eq!(
+            (founded.first(), founded.last()),
+            (Some(&"service"), Some(&"analytics")),
+            "0019 read whole: {founded:?}"
+        );
+        for key in &founded {
+            assert!(departments.iter().any(|d| d == key), "{key} is missing");
+        }
+
+        /// A seeded song with what its versions say (the only one's, when there is just one).
+        #[derive(sqlx::FromRow)]
+        struct Seeded {
+            department: String,
+            key: String,
+            position: i64,
+            versions: i64,
+            body: String,
+            version: i64,
+            author: String,
+            global: bool,
+        }
+        let seeded: Vec<Seeded> = sqlx::query_as(
+            "SELECT d.key AS department, s.key, s.position, count(v.id) AS versions,
+                    coalesce(max(v.body), '') AS body, coalesce(max(v.version), 0) AS version,
+                    coalesce(max(v.author), '') AS author,
+                    coalesce(min(v.project_id IS NULL AND v.task_id IS NULL AND v.inherit = 0), 0) AS global
+             FROM songs s
+             JOIN departments d ON d.id = s.department_id AND d.project_id IS NULL
+             LEFT JOIN song_versions v ON v.song_id = s.id
+             WHERE s.origin = 'seed' AND s.project_id IS NULL
+             GROUP BY s.id ORDER BY d.id, s.position",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        let all_seed: i64 = sqlx::query_scalar("SELECT count(*) FROM songs WHERE origin = 'seed'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            seeded.len() as i64,
+            all_seed,
+            "a seeded song outside the house"
+        );
+
+        for department in &departments {
+            let positions: Vec<i64> = seeded
+                .iter()
+                .filter(|s| &s.department == department)
+                .map(|s| s.position)
+                .collect();
+            assert!(!positions.is_empty(), "{department} has no default song");
+            assert!(positions.len() <= 3, "{department}: {positions:?}");
+            let expected: Vec<i64> = (1..=positions.len() as i64).collect();
+            assert_eq!(positions, expected, "{department}");
+        }
+
+        for s in &seeded {
+            let song = format!("{}.{}", s.department, s.key);
+            assert_eq!(s.versions, 1, "{song}: one version");
+            assert_eq!(
+                (s.version, s.author.as_str(), s.global),
+                (1, "seed", true),
+                "{song}"
+            );
+            // split_whitespace skips the ends, so this counts the words of the trimmed body.
+            let words = s.body.split_whitespace().count();
+            assert!((80..=250).contains(&words), "{song}: {words} words");
+            assert!(
+                murmuria_lookout::scan_text(&song, &s.body)
+                    .iter()
+                    .all(|f| f.rule != murmuria_lookout::Rule::PersonalPath),
+                "{song}: a personal path"
+            );
+            for filler in ["TODO", "TBD", "FIXME", "lorem", "ipsum", "XXX"] {
+                assert!(!s.body.contains(filler), "{song}: {filler}");
+            }
+        }
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn projects_are_created_listed_and_names_are_unique() {
         let (db, dir) = store("projects").await;

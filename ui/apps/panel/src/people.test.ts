@@ -52,10 +52,10 @@ describe("departments", () => {
     expect(tx("dept.art")).not.toBe("dept.art");
     expect(deptLabel({ key: "legal", name: "Legal", head: "Ley", custom: true })).toBe("Ley (Legal)");
     expect(deptLabel(null)).toBe(tx("dept.none"));
-    const brand = specialtyName(art, { key: "brand", name: "Brand and corporate image", kind: "starling" });
+    const brand = specialtyName(art, { key: "brand", name: "Brand and corporate image" });
     expect(brand).toBe(tx("spec.art.brand"));
     expect(brand).not.toBe("spec.art.brand");
-    expect(specialtyName({ key: "legal", custom: true }, { key: "x", name: "Contratos", kind: "song" })).toBe("Contratos");
+    expect(specialtyName({ key: "legal", custom: true }, { key: "x", name: "Contratos" })).toBe("Contratos");
   });
   it("have a steady colour, the house's own or one from the key", () => {
     expect(deptHue("art")).toBe(0);

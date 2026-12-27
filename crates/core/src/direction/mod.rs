@@ -595,7 +595,8 @@ fn department_line(d: &DepartmentView) -> String {
     } else {
         "available"
     };
-    format!("{}; {state}", prompt_line(d))
+    // Songs shape how work orders are written, which planning does not do: they stay out of direction's lines.
+    format!("{}; {state}", prompt_line(d, &[]))
 }
 
 /// The plan as data for a head or for Rumbo's next call: what it is, who does what and its tasks.
@@ -859,7 +860,7 @@ async fn run_job<S: Store>(
                     .departments
                     .iter()
                     .find(|d| d.key == a.department)
-                    .map(prompt_line)
+                    .map(|d| prompt_line(d, &[]))
                     .unwrap_or_else(|| a.department.clone());
                 (
                     Seat::Specialist(a.department.clone(), a.specialty.clone()),
@@ -990,7 +991,7 @@ async fn run_job<S: Store>(
                         .departments
                         .iter()
                         .find(|d| d.key == m.department)
-                        .map(prompt_line)
+                        .map(|d| prompt_line(d, &[]))
                         .unwrap_or_else(|| m.department.clone());
                     (
                         Seat::Head(m.department.clone()),

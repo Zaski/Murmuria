@@ -115,6 +115,16 @@ function samples({ i }: Mods) {
     },
     { body: `answered|${TASK}|${DECISION}|`, line: i.t("notice.answeredNotesPlain"), target: { to: "task", id: TASK } },
     { body: `decision|${DECISION}`, line: i.t("notice.decision"), target: { to: "decision", id: DECISION } },
+    ...["own", "clash", "used", "elsewhere"].map((why) => ({
+      body: `song_kept|${DECISION}|${why}|Código limpio`,
+      line: i.fmt(`notice.song_kept.${why}`, { title: "Código limpio" }),
+      target: { to: "decision", id: DECISION },
+    })),
+    {
+      body: `song_kept|${DECISION}|something_new|Código limpio`,
+      line: i.fmt("notice.song_kept", { title: "Código limpio" }),
+      target: { to: "decision", id: DECISION },
+    },
     {
       body: `limit|${until}|${PROVIDER}`,
       line: i.fmt("notice.limit", { when: at(until) }),

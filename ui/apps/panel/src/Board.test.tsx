@@ -2,9 +2,26 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api, type AuditOrder, type AuditSeat, type Department, type Lesson, type Task, type TaskAudit, type WorkOrder } from "./api";
+import {
+  api,
+  ApiFailure,
+  type AuditOrder,
+  type AuditSeat,
+  type Department,
+  type Lesson,
+  type ResolvedSong,
+  type Song,
+  type SongAt,
+  type SongLayer,
+  type SongVersion,
+  type Task,
+  type TaskAudit,
+  type TaskRun,
+  type TaskState,
+  type WorkOrder,
+} from "./api";
 import { AuditFold } from "./Audit";
-import { brain, lessonGroups, OrderSheet, songName, TaskCard } from "./Board";
+import { brain, lessonGroups, OrderSheet, songName, songsStarted, TaskCard } from "./Board";
 import { modelName } from "./registry";
 import { count, fmt, keysIn, t, tx, txIn } from "./i18n";
 
@@ -24,7 +41,7 @@ const dept = (key: string, head: string, specialties: [string, string][]): Depar
     head,
     custom: false,
     name: key,
-    specialties: specialties.map(([k, name]) => ({ key: k, name, kind: "starling" })),
+    specialties: specialties.map(([k, name]) => ({ key: k, name })),
   }) as unknown as Department;
 
 const DEPTS = [
@@ -55,10 +72,96 @@ const ORDER: WorkOrder = {
   head: "Bit",
 };
 
+const ver = (layer: SongLayer, version: number, body: string, created_at: number, inherit = false): SongVersion => ({
+  layer,
+  version,
+  body: inherit ? "" : body,
+  inherit,
+  author: "owner",
+  note: "",
+  created_at,
+});
+
+/** The accessibility song as the project reads it: the house's text, rewritten for this project at 2000. */
+const PROJECT_SONG: Song = {
+  id: 5,
+  reference: "uiux.accessibility",
+  name: "Accesibilidad web",
+  department: "uiux",
+  custom: false,
+  origin: "seed",
+  layer: "project",
+  version: 1,
+  body: "Project text.",
+  vetoed: null,
+  lines: [
+    { layer: "global", inherits: false, versions: [ver("global", 1, "House text.", 1000)] },
+    { layer: "project", inherits: false, versions: [ver("project", 1, "Project text.", 2000)] },
+  ],
+};
+
+/** The same song as work order 12 reads it; `own` gives the order a text of its own, written at 3000. */
+function orderSong(over: Partial<Song> = {}, own = false): Song {
+  const order = own
+    ? { layer: "order" as const, inherits: false, versions: [ver("order", 1, "Order text.", 3000)] }
+    : { layer: "order" as const, inherits: true, versions: [] };
+  return {
+    ...PROJECT_SONG,
+    ...(own ? { layer: "order" as const, version: 1, body: "Order text." } : {}),
+    lines: [...PROJECT_SONG.lines, order],
+    ...over,
+  };
+}
+
+/** The song as the core keeps it for order 12: a write changes it, and a later read gives it. */
+let orderNow: Song;
+
+/** The library for the project and for order 12 (the `task` the core is asked with). */
+function library(order: Song = orderSong()) {
+  orderNow = order;
+  return vi.spyOn(api, "projectSongs").mockImplementation(async (_p: number, task?: number) => (task === undefined ? [PROJECT_SONG] : [orderNow]));
+}
+
+/** The core keeps `s` for the order and answers a write with it, without its lines. */
+function keep(s: Song): ResolvedSong {
+  orderNow = s;
+  const { lines: _, ...r } = s;
+  return r;
+}
+
+const run = (started_at: number): TaskRun => ({ task_id: 12, role: "worker", provider: "claude", model: "claude-sonnet-5-5", ok: true, cost_usd: 0, started_at, effort: "", note: "" });
+
+/** Mounts a work order's sheet and, unless `folded`, unfolds it the way the owner does: by its summary. */
+function mountSheet(props: Partial<Parameters<typeof OrderSheet>[0]> = {}, folded = false) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const r = render(
+    <QueryClientProvider client={client}>
+      <OrderSheet order={ORDER} department={DEPTS[0]} project={1} state="todo" {...props} />
+    </QueryClientProvider>,
+  );
+  if (!folded) fireEvent.click(within(r.container).getByText(t("order.title")));
+  return r;
+}
+
+/** Opens a song's chip and gives its panel. */
+async function openSong(name: string) {
+  const chip = await screen.findByRole("button", { name: new RegExp(`^${name}`) });
+  expect(chip.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(chip);
+  expect(chip.getAttribute("aria-expanded")).toBe("true");
+  const panel = document.getElementById(chip.getAttribute("aria-controls") ?? "") as HTMLElement;
+  expect(panel).toBeTruthy();
+  expect(within(panel).getByRole("heading", { name })).toBeTruthy();
+  return within(panel);
+}
+
 describe("a work order's sheet", () => {
-  it("gives every field of the order", () => {
-    const { container } = render(<OrderSheet order={ORDER} department={DEPTS[0]} departments={DEPTS} />);
+  it("gives every field of the order", async () => {
+    const get = library();
+    const { container } = mountSheet();
     const sheet = within(container);
+    // The songs read by their name in the library, a ref the library does not have as it came.
+    expect(await sheet.findByText("Accesibilidad web")).toBeTruthy();
     expect(sheet.getByText(t("order.title"))).toBeTruthy();
     expect(sheet.getByText("W-9.2")).toBeTruthy();
     expect(sheet.getByText(fmt("order.from", { head: "Bit", specialty: tx("spec.engineering.backend") }))).toBeTruthy();
@@ -71,28 +174,215 @@ describe("a work order's sheet", () => {
     for (const f of ORDER.files) expect(sheet.getByText(f)).toBeTruthy();
     expect(sheet.getByText(ORDER.why)).toBeTruthy();
     expect(sheet.getByText(ORDER.note)).toBeTruthy();
-    // The songs read by their specialty's name, a ref nobody knows as it came.
-    expect(sheet.getByText(tx("spec.uiux.accessibility"))).toBeTruthy();
-    expect(sheet.getByText("unknown.thing")).toBeTruthy();
+    const unknown = sheet.getByText("unknown.thing");
+    expect(unknown.closest("button")).toBeNull();
+    expect(unknown.getAttribute("title")).toBe(t("board.songMissing"));
+    // The library is read as the project sees it; the order's own layer only once a song is opened.
+    expect(get).toHaveBeenCalledWith(1);
+    expect(get).toHaveBeenCalledTimes(1);
   });
 
   it("shows a report's delivery behind its own fold, formatted", () => {
-    const { container } = render(<OrderSheet order={ORDER} department={DEPTS[0]} departments={DEPTS} />);
+    library();
+    const { container } = mountSheet();
     expect(container.querySelector(".more-body strong")?.textContent).toBe("two");
   });
 
   it("leaves out what the order does not have", () => {
+    const get = library();
     const bare = { ...ORDER, why: "", note: "", delivery: "", files: [], songs: [], location: "local", unrestricted: true } as WorkOrder;
-    const { container } = render(<OrderSheet order={bare} department={DEPTS[0]} departments={DEPTS} />);
+    const { container } = mountSheet({ order: bare });
     const text = container.textContent ?? "";
     expect(text).toContain(t("order.local"));
     expect(text).toContain(t("order.unrestricted"));
     for (const k of ["order.why", "order.note", "order.files", "order.delivery", "board.songs"]) expect(text).not.toContain(t(k as "order.why"));
+    expect(get).not.toHaveBeenCalled();
   });
 
-  it("names a song by its specialty", () => {
-    expect(songName("engineering.backend", DEPTS)).toBe(tx("spec.engineering.backend"));
-    expect(songName("engineering.nothing", DEPTS)).toBe("engineering.nothing");
+  it("reads the library only once the sheet is unfolded, and only while the card is open", async () => {
+    const get = library();
+    const { container } = mountSheet({}, true);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(get).not.toHaveBeenCalled();
+    expect(screen.getByText("uiux.accessibility")).toBeTruthy();
+    fireEvent.click(within(container).getByText(t("order.title")));
+    expect(await screen.findByRole("button", { name: /^Accesibilidad web/ })).toBeTruthy();
+    expect(get).toHaveBeenCalledWith(1);
+    cleanup();
+    get.mockClear();
+    mountSheet({ active: false });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(get).not.toHaveBeenCalled();
+    expect(screen.getByText("uiux.accessibility")).toBeTruthy();
+  });
+
+  it("names a song by its name in the library, or by its ref", () => {
+    expect(songName("uiux.accessibility", [PROJECT_SONG])).toBe("Accesibilidad web");
+    expect(songName("uiux.nothing", [PROJECT_SONG])).toBe("uiux.nothing");
+    expect(songName("uiux.accessibility")).toBe("uiux.accessibility");
+  });
+
+  it("knows when an order has started: working, ended or with a run", () => {
+    for (const s of ["todo", "paused", "blocked"] as const) expect(songsStarted(s, [])).toBe(false);
+    for (const s of ["working", "done", "cancelled"] satisfies TaskState[]) expect(songsStarted(s, [])).toBe(true);
+    expect(songsStarted("todo", [run(5000)])).toBe(true);
+  });
+});
+
+describe("a waiting work order's songs", () => {
+  it("opens a chip on what its starling will get, from which layer and version", async () => {
+    const get = library();
+    mountSheet();
+    const panel = await openSong("Accesibilidad web");
+    await waitFor(() => expect(get).toHaveBeenCalledWith(1, 12));
+    expect(await panel.findByText("Project text.")).toBeTruthy();
+    expect(panel.getByText(new RegExp(fmt("songs.current.project", { n: 1 })))).toBeTruthy();
+    expect(panel.queryByText(t("board.songFrozen"))).toBeNull();
+    // Only this order's layer: no button reaches every project, and nothing to go back to yet.
+    expect(panel.queryByRole("button", { name: t("songs.editGlobal") })).toBeNull();
+    expect(panel.queryByRole("button", { name: t("songs.inherit.order") })).toBeNull();
+  });
+
+  it("changes the text for this order alone", async () => {
+    library();
+    const own = orderSong({}, true);
+    const write = vi.spyOn(api, "songVersion").mockImplementation(async (_id, _at, body) =>
+      keep({ ...own, body, lines: own.lines.map((l) => (l.layer === "order" ? { ...l, versions: [ver("order", 1, body, 3000)] } : l)) }),
+    );
+    mountSheet();
+    const panel = await openSong("Accesibilidad web");
+    fireEvent.click(await panel.findByRole("button", { name: new RegExp(t("songs.editOrder")) }));
+    const form = panel.getByRole("form", { name: t("songs.newOrder") });
+    expect(within(form).getByText(t("songs.orderHint"))).toBeTruthy();
+    fireEvent.change(within(form).getByLabelText(t("songs.text")), { target: { value: "  Only here. " } });
+    fireEvent.click(within(form).getByRole("button", { name: t("songs.saveOrder") }));
+    await waitFor(() => expect(write).toHaveBeenCalledWith(5, { project: 1, task: 12 }, "Only here.", ""));
+    expect(await panel.findByText("Only here.")).toBeTruthy();
+  });
+
+  it("takes an order with a text of its own back to the project's", async () => {
+    library(orderSong({}, true));
+    const back = vi.spyOn(api, "inheritSong").mockImplementation(async () => keep(orderSong()));
+    mountSheet();
+    const panel = await openSong("Accesibilidad web");
+    expect(await panel.findByText("Order text.")).toBeTruthy();
+    fireEvent.click(panel.getByRole("button", { name: t("songs.inherit.order") }));
+    await waitFor(() => expect(back).toHaveBeenCalledWith(5, { project: 1, task: 12 }));
+    expect(await panel.findByText("Project text.")).toBeTruthy();
+  });
+
+  it("vetoes a song for this order, and lifts that veto", async () => {
+    library();
+    const veto = vi.spyOn(api, "vetoSong").mockImplementation(async (_id: number, _at: SongAt, vetoed: boolean) =>
+      keep(orderSong({ vetoed: vetoed ? "order" : null })),
+    );
+    mountSheet();
+    const panel = await openSong("Accesibilidad web");
+    fireEvent.click(await panel.findByRole("button", { name: t("songs.veto.order") }));
+    await waitFor(() => expect(veto).toHaveBeenCalledWith(5, { project: 1, task: 12 }, true));
+    expect(await panel.findByText(t("songs.vetoedHint.order"))).toBeTruthy();
+    // The chip says it in its name, apart from the song's name.
+    const chip = screen.getByRole("button", { name: `Accesibilidad web, ${t("board.songVetoed")}` });
+    expect(chip.textContent).toContain(t("board.songVetoed"));
+    // Focus comes back to the button that acted, now the one that lifts the veto.
+    const lift = panel.getByRole("button", { name: t("songs.lift") });
+    await waitFor(() => expect(document.activeElement).toBe(lift));
+    fireEvent.click(lift);
+    await waitFor(() => expect(veto).toHaveBeenCalledWith(5, { project: 1, task: 12 }, false));
+    await waitFor(() => expect(chip.textContent).not.toContain(t("board.songVetoed")));
+  });
+
+  it("cannot lift from the order a veto the project made", async () => {
+    library(orderSong({ vetoed: "project" }));
+    mountSheet();
+    const chip = await screen.findByRole("button", { name: new RegExp(`^Accesibilidad web`) });
+    fireEvent.click(chip);
+    const panel = within(document.getElementById(chip.getAttribute("aria-controls") ?? "") as HTMLElement);
+    expect(await panel.findByText(t("songs.vetoedHint.fromProject"))).toBeTruthy();
+    expect(panel.queryByRole("button", { name: t("songs.lift") })).toBeNull();
+    expect(panel.queryByRole("button", { name: t("songs.veto.order") })).toBeNull();
+    expect(chip.textContent).toContain(t("board.songVetoed"));
+  });
+
+  it("says so when the core refuses because the order has just started", async () => {
+    library();
+    vi.spyOn(api, "vetoSong").mockRejectedValue(new ApiFailure(409, "started", "task"));
+    mountSheet();
+    const panel = await openSong("Accesibilidad web");
+    fireEvent.click(await panel.findByRole("button", { name: t("songs.veto.order") }));
+    expect(await panel.findByText(t("songs.err.started"))).toBeTruthy();
+  });
+});
+
+describe("a started work order's songs", () => {
+  /** Opens the song on an order that started, and checks it offers nothing to change. */
+  async function frozen(props: Partial<Parameters<typeof OrderSheet>[0]>) {
+    mountSheet(props);
+    const panel = await openSong("Accesibilidad web");
+    expect(panel.getByText(t("board.songFrozen"))).toBeTruthy();
+    await panel.findByText(/text\.$/);
+    for (const k of ["songs.editOrder", "songs.inherit.order", "songs.veto.order", "songs.lift"] as const) {
+      expect(panel.queryByRole("button", { name: new RegExp(t(k)) })).toBeNull();
+    }
+    expect(panel.queryByRole("form")).toBeNull();
+    return panel;
+  }
+
+  for (const state of ["working", "todo"] as const) {
+    it(`reads the version its latest run got, and offers nothing to change (${state}, with runs)`, async () => {
+      // The order got its own text at 3000, between its runs at 2500 and 6000: the latest run had it.
+      library(orderSong({}, true));
+      const panel = await frozen({ state, runs: [run(2500), run(6000)] });
+      expect(panel.getByText("Order text.")).toBeTruthy();
+      expect(panel.queryByText("Project text.")).toBeNull();
+      expect(panel.getByText(new RegExp(fmt("songs.current.order", { n: 1 })))).toBeTruthy();
+      // The history still reads, and marks the version that applied.
+      fireEvent.click(panel.getByRole("button", { name: new RegExp(t("songs.versions")) }));
+      const used = panel.getByText(t("songs.inUse")).closest("section") as HTMLElement;
+      expect(within(used).getByRole("heading").textContent).toBe(tx("songs.layer.order"));
+    });
+  }
+
+  it("reads the project's text when the order's own came after its only run", async () => {
+    library(orderSong({}, true));
+    const panel = await frozen({ state: "working", runs: [run(2500)] });
+    expect(panel.getByText("Project text.")).toBeTruthy();
+    expect(panel.queryByText("Order text.")).toBeNull();
+    expect(panel.getByText(new RegExp(fmt("songs.current.project", { n: 1 })))).toBeTruthy();
+  });
+
+  it("words a veto as it stands: the order's own from before it started, the project's as it is now", async () => {
+    library(orderSong({ vetoed: "order" }));
+    let panel = await frozen({ state: "working", runs: [run(6000)] });
+    expect(panel.getByText(t("songs.vetoedHint.orderStarted"))).toBeTruthy();
+    expect(panel.queryByText(t("songs.vetoedHint.order"))).toBeNull();
+    cleanup();
+    library(orderSong({ vetoed: "project" }));
+    panel = await frozen({ state: "working", runs: [run(6000)] });
+    expect(panel.getByText(t("songs.vetoedHint.fromProjectNow"))).toBeTruthy();
+    expect(panel.queryByText(t("songs.vetoedHint.fromProject"))).toBeNull();
+  });
+
+  it("speaks both languages for the board's songs", () => {
+    for (const k of [
+      "board.songFrozen",
+      "board.songLoading",
+      "board.songVetoed",
+      "board.songMissing",
+      "songs.editOrder",
+      "songs.inherit.order",
+      "songs.veto.order",
+      "songs.err.started",
+      "songs.vetoedHint.orderStarted",
+      "songs.vetoedHint.fromProjectNow",
+    ]) {
+      for (const l of ["es", "en"] as const) {
+        const text = txIn(l, k);
+        expect(text.trim()).not.toBe("");
+        expect(text).not.toContain("·");
+      }
+    }
+    expect(txIn("es", "board.songLookout")).toBe("board.songLookout");
   });
 });
 

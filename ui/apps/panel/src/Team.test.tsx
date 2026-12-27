@@ -5,7 +5,14 @@ import type { Department, DepartmentList } from "./api";
 import { fmt, t, tx } from "./i18n";
 
 const { api } = vi.hoisted(() => ({
-  api: { departments: vi.fn(), setDepartment: vi.fn(), addDepartment: vi.fn(), deleteDepartment: vi.fn(), getBoard: vi.fn() },
+  api: {
+    departments: vi.fn(),
+    setDepartment: vi.fn(),
+    addDepartment: vi.fn(),
+    deleteDepartment: vi.fn(),
+    getBoard: vi.fn(),
+    projectSongs: vi.fn(),
+  },
 }));
 vi.mock("./api", () => ({
   api,
@@ -24,39 +31,23 @@ vi.mock("./api", () => ({
 import { Team } from "./Team";
 
 /** The house's organisation as the core seeds it: key, area, head, portrait, activation, specialties. */
-const SEED: [string, Department["area"], string, string, Department["activation"], [string, Department["specialties"][0]["kind"]][]][] = [
-  ["service", "coordinate", "Trina", "trina", "always", [["intake", "starling"], ["presentation", "starling"], ["translation", "starling"]]],
-  ["direction", "coordinate", "Rumbo", "rumbo", "always", [["classification", "starling"], ["planning", "starling"], ["usage_allocation", "starling"]]],
-  ["product", "create", "Diana", "", "on_demand", [["vision", "starling"], ["priorities", "starling"], ["acceptance", "starling"], ["ux", "starling"]]],
-  [
-    "engineering",
-    "create",
-    "Bit",
-    "bit",
-    "on_demand",
-    [
-      ["architecture", "starling"],
-      ["networking", "starling"],
-      ["frontend", "starling"],
-      ["backend", "starling"],
-      ["data", "starling"],
-      ["implementation", "starling"],
-      ["optimisation", "both"],
-      ["clean_code", "song"],
-    ],
-  ],
-  ["uiux", "create", "Clic", "clic", "on_demand", [["flows", "starling"], ["usability", "starling"], ["accessibility", "song"]]],
-  ["research", "create", "Lupe", "lupe", "on_demand", [["web", "starling"], ["comparisons", "starling"], ["state_of_the_art", "starling"], ["scraping", "starling"]]],
-  ["art", "create", "Paleta", "paleta", "on_demand", [["illustration", "starling"], ["iconography", "starling"], ["brand", "starling"], ["modeling_3d", "starling"]]],
-  ["audiovisual", "create", "Toma", "", "on_demand", [["video_editing", "starling"], ["audio_voice", "starling"], ["animation", "starling"]]],
-  ["gamedesign", "create", "Dado", "dado", "on_demand", [["mechanics", "starling"], ["levels", "starling"], ["balance", "starling"]]],
-  ["content", "create", "Pluma", "pluma", "on_demand", [["writing", "starling"], ["translation", "starling"], ["marketing", "starling"]]],
-  ["docs", "create", "Folio", "folio", "per_project", [["for_agents", "starling"], ["technical", "starling"], ["for_people", "starling"]]],
-  ["quality", "care", "Visto", "visto", "per_project", [["tests", "starling"], ["fresh_eyes", "starling"], ["chorus_lenses", "starling"]]],
-  ["security", "care", "Vigía", "vigia", "exposed", [["secrets", "starling"], ["licences", "starling"], ["privacy", "starling"], ["vetoes", "starling"]]],
-  ["improvement", "care", "Silbo", "silbo", "per_project", [["retrospective", "starling"], ["rules", "starling"], ["model_routes", "starling"], ["new_songs", "starling"]]],
-  ["operations", "operate", "Tictac", "tictac", "scheduled", [["deployment", "starling"], ["scheduled_tasks", "starling"], ["backups", "starling"], ["monitoring", "starling"]]],
-  ["analytics", "operate", "Cifra", "cifra", "per_project", [["usage_costs", "starling"], ["metrics", "starling"], ["experiments", "starling"], ["dashboards", "starling"], ["context_read", "starling"]]],
+const SEED: [string, Department["area"], string, string, Department["activation"], string[]][] = [
+  ["service", "coordinate", "Trina", "trina", "always", ["intake", "presentation", "translation"]],
+  ["direction", "coordinate", "Rumbo", "rumbo", "always", ["classification", "planning", "usage_allocation"]],
+  ["product", "create", "Diana", "", "on_demand", ["vision", "priorities", "acceptance", "ux"]],
+  ["engineering", "create", "Bit", "bit", "on_demand", ["architecture", "networking", "frontend", "backend", "data", "implementation", "optimisation"]],
+  ["uiux", "create", "Clic", "clic", "on_demand", ["flows", "usability"]],
+  ["research", "create", "Lupe", "lupe", "on_demand", ["web", "comparisons", "state_of_the_art", "scraping"]],
+  ["art", "create", "Paleta", "paleta", "on_demand", ["illustration", "iconography", "brand", "modeling_3d"]],
+  ["audiovisual", "create", "Toma", "", "on_demand", ["video_editing", "audio_voice", "animation"]],
+  ["gamedesign", "create", "Dado", "dado", "on_demand", ["mechanics", "levels", "balance"]],
+  ["content", "create", "Pluma", "pluma", "on_demand", ["writing", "translation", "marketing"]],
+  ["docs", "create", "Folio", "folio", "per_project", ["for_agents", "technical", "for_people"]],
+  ["quality", "care", "Visto", "visto", "per_project", ["tests", "fresh_eyes", "chorus_lenses"]],
+  ["security", "care", "Vigía", "vigia", "exposed", ["secrets", "licences", "privacy", "vetoes"]],
+  ["improvement", "care", "Silbo", "silbo", "per_project", ["retrospective", "rules", "model_routes", "new_songs"]],
+  ["operations", "operate", "Tictac", "tictac", "scheduled", ["deployment", "scheduled_tasks", "backups", "monitoring"]],
+  ["analytics", "operate", "Cifra", "cifra", "per_project", ["usage_costs", "metrics", "experiments", "dashboards", "context_read"]],
 ];
 
 const house = (): Department[] =>
@@ -70,7 +61,7 @@ const house = (): Department[] =>
     portrait: portrait || null,
     provisional: !portrait,
     activation,
-    specialties: specs.map(([k, kind]) => ({ key: k, name: k, kind })),
+    specialties: specs.map((k) => ({ key: k, name: k })),
     active: true,
     locked: activation === "always",
     source: activation === "always" ? "fixed" : "default",
@@ -89,7 +80,7 @@ const legal: Department = {
   portrait: null,
   provisional: false,
   activation: "on_demand",
-  specialties: [{ key: "contratos", name: "Contratos", kind: "starling" }],
+  specialties: [{ key: "contratos", name: "Contratos" }],
   active: true,
   locked: false,
   source: "default",
@@ -121,6 +112,7 @@ beforeEach(() => {
   list = { exposed: false, request: 0, departments: [...all.slice(0, 14), legal, ...all.slice(14)] };
   api.departments.mockImplementation(async () => list);
   api.getBoard.mockResolvedValue({ posts: [] });
+  api.projectSongs.mockResolvedValue([]);
   api.setDepartment.mockImplementation(async (_p: number, key: string, active: boolean | null) => {
     const d = list.departments.find((x) => x.key === key)!;
     return { ...d, active: active ?? true, owner: active, source: active === null ? "rumbo" : "owner" };
@@ -199,27 +191,31 @@ describe("the Team view", () => {
     );
   });
 
-  it("opens a row to show its specialties, songs marked", async () => {
+  it("opens a row to show its specialties, all of them starlings", async () => {
     const { container } = show();
     await waitFor(() => expect(rows(container)).toHaveLength(17));
     for (const key of ["engineering", "uiux"]) {
       const d = list.departments.find((x) => x.key === key)!;
       fireEvent.click(within(row(container, key)).getByRole("button", { name: fmt("org.open", { name: label(d) }) }));
     }
-    const kinds = (key: string) =>
-      Object.fromEntries(
-        [...row(container, key).querySelectorAll<HTMLElement>(".orgchart-specs .chip")].map((c) => [
-          c.textContent?.replace(/\s+/g, " ").trim().split(" ")[0],
-          c.dataset.kind,
-        ]),
-      );
-    const eng = row(container, "engineering");
-    expect(eng.querySelectorAll(".orgchart-specs .chip")).toHaveLength(8);
-    expect(eng.querySelector('.chip[data-kind="song"]')?.textContent).toContain(tx("spec.engineering.clean_code"));
-    expect(eng.querySelector('.chip[data-kind="both"]')?.textContent).toContain(tx("spec.engineering.optimisation"));
-    expect(eng.querySelectorAll('.chip[data-kind="song"] svg, .chip[data-kind="both"] svg')).toHaveLength(2);
-    expect(row(container, "uiux").querySelector('.chip[data-kind="song"]')?.textContent).toContain(tx("spec.uiux.accessibility"));
-    expect(Object.values(kinds("uiux"))).toEqual(["starling", "starling", "song"]);
+    const chips = (key: string) => [...row(container, key).querySelectorAll<HTMLElement>(".orgchart-specs .chip")];
+    const eng = chips("engineering");
+    expect(eng).toHaveLength(7);
+    expect(eng.at(-1)?.textContent).toContain(tx("spec.engineering.optimisation"));
+    expect(chips("uiux").map((c) => c.textContent)).toEqual([tx("spec.uiux.flows"), tx("spec.uiux.usability")]);
+    // Songs live in the songs library: no specialty is marked as one.
+    expect(row(container, "engineering").querySelectorAll(".orgchart-specs svg, .orgchart-specs [data-kind]")).toHaveLength(0);
+  });
+
+  it("shows each open department's songs, read for this project", async () => {
+    const { container } = show();
+    await waitFor(() => expect(rows(container)).toHaveLength(17));
+    expect(api.projectSongs).not.toHaveBeenCalled();
+    const eng = list.departments.find((d) => d.key === "engineering")!;
+    fireEvent.click(within(row(container, "engineering")).getByRole("button", { name: fmt("org.open", { name: label(eng) }) }));
+    const songs = within(row(container, "engineering")).getByRole("region", { name: t("songs.title") });
+    await waitFor(() => expect(songs.textContent).toContain(t("songs.empty")));
+    expect(api.projectSongs).toHaveBeenCalledWith(1);
   });
 
   it("gives a department the owner switched back to Rumbo", async () => {
@@ -247,7 +243,7 @@ describe("the Team view", () => {
     fireEvent.change(within(sheet).getByLabelText(fmt("org.add.specialty", { n: 1 })), { target: { value: "Ofertas" } });
     fireEvent.click(within(sheet).getByRole("button", { name: t("org.add.more") }));
     fireEvent.change(within(sheet).getByLabelText(fmt("org.add.specialty", { n: 2 })), { target: { value: "Tono comercial" } });
-    fireEvent.click(within(sheet).getAllByLabelText(t("org.add.song"))[1]);
+    expect(within(sheet).queryAllByRole("checkbox")).toHaveLength(0);
     fireEvent.click(within(sheet).getByRole("button", { name: fmt("org.add.remove", { n: 1 }) }));
     fireEvent.click(within(sheet).getByRole("button", { name: t("org.add.send") }));
     await waitFor(() =>
@@ -255,7 +251,7 @@ describe("the Team view", () => {
         name: "Ventas",
         head: "Cobre",
         area: "operate",
-        specialties: [{ name: "Tono comercial", kind: "song" }],
+        specialties: [{ name: "Tono comercial" }],
       }),
     );
   });

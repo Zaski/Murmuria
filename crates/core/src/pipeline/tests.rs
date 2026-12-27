@@ -665,13 +665,23 @@ pub(crate) async fn start_order(st: &AppState<Sqlite>, piece: i64) -> i64 {
 /// What a head leaves behind for a piece, without calling one: the piece is claimed and gets one solo change order
 /// that mirrors it, as `mirrored` does. Returns the order's task id; the piece waits at `ordered`.
 pub(crate) async fn write_order(st: &AppState<Sqlite>, p: i64, piece: i64) -> i64 {
+    write_order_as(st, p, piece, |_| {}).await
+}
+
+/// [`write_order`], with the order changed by `edit` before it is saved.
+pub(crate) async fn write_order_as(
+    st: &AppState<Sqlite>,
+    p: i64,
+    piece: i64,
+    edit: impl FnOnce(&mut crate::orders::fit::Order),
+) -> i64 {
     let t = st
         .store
         .claim_task(p, now_ms(), Some(piece), &[])
         .await
         .unwrap()
         .expect("the piece is claimed");
-    let order = crate::orders::fit::Order {
+    let mut order = crate::orders::fit::Order {
         position: 1,
         title: t.title.clone(),
         specialty: "implementation".into(),
@@ -689,6 +699,7 @@ pub(crate) async fn write_order(st: &AppState<Sqlite>, p: i64, piece: i64) -> i6
         size: t.size.clone(),
         ..Default::default()
     };
+    edit(&mut order);
     let ids = st
         .store
         .save_orders(crate::orders::NewOrders {
@@ -963,13 +974,25 @@ fn every_role(
         delivers: "change".into(),
         ..Default::default()
     };
+    let songs = vec![crate::songs::Resolved {
+        id: 1,
+        reference: "engineering.clean_code".into(),
+        name: text(38),
+        department: "engineering".into(),
+        custom: false,
+        origin: crate::songs::Author::Seed,
+        layer: crate::songs::Layer::Order,
+        version: 2,
+        body: text(22),
+        vetoed: None,
+    }];
     let starling = StarlingInput {
         task_id: 7,
         order: order.clone(),
         title: text(0),
         what: text(1),
         done_when: text(2),
-        songs: vec![text(22)],
+        songs: songs.clone(),
         inputs: vec![(text(17), text(0), text(23))],
         preferences: text(11),
         findings: vec![text(12), text(13)],
@@ -989,6 +1012,7 @@ fn every_role(
         what: text(1),
         bar: text(2),
         inputs: vec![(text(17), text(0), text(23))],
+        songs,
         rules: rules.clone(),
         lessons: lessons.clone(),
         preferences: text(11),
@@ -2631,7 +2655,7 @@ async fn the_coach_keeps_lessons_the_next_agents_read_and_its_failure_never_undo
                     "c".into(),
                     "d".into(),
                 ],
-                reply: Reply::default(),
+                ..Default::default()
             })
         } else {
             Err(CallError::Failed("the coach broke".into()))
@@ -8428,6 +8452,99 @@ fn argues(seen: &Turns, i: &DebateInput) -> Result<DebateOut, CallError> {
     })
 }
 
+/// The two seeded songs an order of the formation tests carries, in this order.
+const SEAT_SONGS: [&str; 2] = ["engineering.clean_code", "engineering.optimisation"];
+
+/// The `song` blocks of a sealed message, in order.
+fn song_blocks(text: &str) -> Vec<String> {
+    open(text)
+        .unwrap()
+        .all("song")
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Every seat of an order of this shape, carrying [`SEAT_SONGS`]: the `song` blocks each leg, candidate or side was
+/// given, one entry per call.
+async fn songs_of_every_seat(tag: &str, shape: fn(&mut OrderAnswer)) -> Vec<Vec<String>> {
+    use crate::songs::SongStore;
+    let seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let (b, d) = (seen.clone(), seen.clone());
+    let mut worker = Scripted::new(
+        Box::new(move |n, i| {
+            b.lock()
+                .unwrap()
+                .push(song_blocks(starling_message(i).text()));
+            match i.member.as_ref() {
+                Some(m) if m.slot > 0 => {
+                    std::fs::write(i.cwd.join(format!("seat{}.txt", m.slot)), "done\n").unwrap();
+                    Ok(built("Seat done", "Add the seat's file"))
+                }
+                _ => writes_tip(n, i),
+            }
+        }),
+        Box::new(|_, _| approve()),
+    );
+    worker.debate = Box::new(move |_, i| {
+        d.lock().unwrap().push(song_blocks(
+            crate::formation::prompt::debate_message(i).text(),
+        ));
+        Ok(DebateOut {
+            argument: format!("Argument of side {}", i.side),
+            summary: format!("Side {}", i.side),
+            ..Default::default()
+        })
+    });
+    worker.head = Box::new(move |n, i| {
+        let mut h = mirrored(n, i);
+        shape(&mut h.answer.orders[0]);
+        h.answer.orders[0].songs = SEAT_SONGS.map(str::to_owned).to_vec();
+        Ok(h)
+    });
+    let (st, _, _, t, dir) = setup(tag, worker, "normal").await;
+    let done = settle(&st, t).await;
+    assert_eq!(done.state, "done", "{}", done.outcome);
+    let bodies: Vec<String> = {
+        let mut out = Vec::new();
+        for r in SEAT_SONGS {
+            out.push(
+                st.store
+                    .song(crate::songs::At::Global, r)
+                    .await
+                    .unwrap()
+                    .body,
+            );
+        }
+        out
+    };
+    let calls = seen.lock().unwrap().clone();
+    for blocks in &calls {
+        assert_eq!(blocks.len(), SEAT_SONGS.len(), "{blocks:?}");
+        for (block, body) in blocks.iter().zip(&bodies) {
+            assert!(block.ends_with(body.trim()), "{block}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    calls
+}
+
+#[tokio::test]
+async fn every_seat_of_a_relay_a_chorus_and_a_debate_gets_the_same_songs() {
+    for (tag, shape, seats) in [
+        ("seat-songs-relay", relay_of as fn(&mut OrderAnswer), 3),
+        ("seat-songs-chorus", chorus_of, 3),
+        ("seat-songs-debate", debate_of, 4),
+    ] {
+        let calls = songs_of_every_seat(tag, shape).await;
+        assert!(calls.len() >= seats, "{tag}: {} calls", calls.len());
+        assert!(
+            calls.iter().all(|c| c == &calls[0]),
+            "{tag}: every seat reads the same songs"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_debate_takes_two_turns_a_side_and_the_side_the_head_rules_for_builds_the_ruling() {
     use crate::formation::prompt::Turn;
@@ -10523,6 +10640,353 @@ async fn a_claude_reset_leaves_a_local_model_wait_alone_and_a_local_role_runs_th
     assert_eq!(
         (still.pause_reason.as_str(), still.paused_until),
         (model, Some(wait))
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The song the coach proposes in the song-gap tests.
+const SILBO_SONG: &str =
+    "Run the project's Crystal specs before saying a change is done, and read what they print.";
+
+/// The coach's report of the same missing song: new while the department has no open gap, else a repeat of it,
+/// and none once the owner declined it.
+fn reports_song_gap(i: &RememberInput) -> RememberOut {
+    if i.declined_gaps
+        .iter()
+        .any(|t| t == "No spec run before done")
+    {
+        return RememberOut::default();
+    }
+    let (kind, repeat_of) = match i.open_gaps.first() {
+        Some((id, _)) => (crate::songs::GapKind::Repeat, *id),
+        None => (crate::songs::GapKind::New, 0),
+    };
+    RememberOut {
+        song_gap: crate::songs::GapReport {
+            kind,
+            repeat_of,
+            title: "No spec run before done".into(),
+            song_name: "Crystal specs".into(),
+            song_text: SILBO_SONG.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// A second piece of project `p`, by title.
+async fn second_piece(st: &AppState<Sqlite>, p: i64, title: &str) -> i64 {
+    st.store
+        .file_tasks(
+            p,
+            "Otra",
+            &[NewTask {
+                title: title.into(),
+                objective: "Otra".into(),
+                done_when: "Hecho".into(),
+                size: "normal".into(),
+                ..Default::default()
+            }],
+            false,
+        )
+        .await
+        .unwrap();
+    st.store
+        .tasks(p)
+        .await
+        .unwrap()
+        .iter()
+        .find(|x| x.title == title)
+        .unwrap()
+        .id
+}
+
+/// The first gap of project `p`.
+#[derive(Debug, PartialEq, sqlx::FromRow)]
+pub(crate) struct TheGap {
+    pub id: i64,
+    pub seen: i64,
+    pub state: String,
+    pub decision_id: Option<i64>,
+    pub song_id: Option<i64>,
+}
+
+pub(crate) async fn the_gap(st: &AppState<Sqlite>, p: i64) -> TheGap {
+    sqlx::query_as(
+        "SELECT id, seen, state, decision_id, song_id FROM song_gaps WHERE project_id = ? ORDER BY id LIMIT 1",
+    )
+    .bind(p)
+    .fetch_one(&st.store.pool)
+    .await
+    .unwrap()
+}
+
+/// How many songs the library holds, in every layer.
+pub(crate) async fn songs_count(st: &AppState<Sqlite>) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM songs")
+        .fetch_one(&st.store.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_song_two_orders_lacked_becomes_a_decision_and_once_added_reaches_the_next_starling() {
+    use crate::songs::SongStore;
+    let starlings = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = starlings.clone();
+    let coached = Arc::new(Mutex::new(Vec::<RememberInput>::new()));
+    let asked = coached.clone();
+    let mut worker = Scripted::new(
+        Box::new(move |n, i| {
+            seen.lock()
+                .unwrap()
+                .push(starling_message(i).text().to_owned());
+            writes_tip(n, i)
+        }),
+        Box::new(|_, _| approve()),
+    );
+    worker.remember = Box::new(move |_, i| {
+        asked.lock().unwrap().push(i.clone());
+        Ok(reports_song_gap(i))
+    });
+    let (st, _repo, p, t, dir) = setup("pipe-song-gap", worker, "normal").await;
+    assert_eq!(settle(&st, t).await.state, "done");
+    let t2 = second_piece(&st, p, "Segunda").await;
+    assert_eq!(settle(&st, t2).await.state, "done");
+
+    // The coach was shown the department's songs, then the gap it had reported.
+    let inputs = coached.lock().unwrap().clone();
+    assert_eq!(inputs.len(), 2);
+    let clean = (
+        "engineering.clean_code".to_owned(),
+        "Clean code (patterns, standards, maintainable)".to_owned(),
+    );
+    assert!(inputs[0].songs.contains(&clean), "{:?}", inputs[0].songs);
+    assert!(
+        inputs[0]
+            .songs
+            .iter()
+            .all(|(r, _)| r.starts_with("engineering."))
+    );
+    assert!(inputs[0].open_gaps.is_empty());
+    let first = remember_prompt(&inputs[0]);
+    let first = open(first.text()).unwrap();
+    assert!(
+        first
+            .all("song")
+            .contains(&"engineering.clean_code: Clean code (patterns, standards, maintainable)")
+    );
+    assert!(first.all("open_gap").is_empty());
+    let (gap, did) = {
+        let g = the_gap(&st, p).await;
+        assert_eq!((g.seen, g.state.as_str(), g.song_id), (2, "proposed", None));
+        (g.id, g.decision_id.expect("a decision"))
+    };
+    assert_eq!(
+        inputs[1].open_gaps,
+        [(gap, "No spec run before done".to_owned())]
+    );
+    let second = remember_prompt(&inputs[1]);
+    assert_eq!(
+        open(second.text()).unwrap().all("open_gap"),
+        [format!("#{gap}: No spec run before done")]
+    );
+    assert_eq!(
+        count(
+            &st,
+            "SELECT count(*) FROM decisions WHERE project_id = ?",
+            p
+        )
+        .await,
+        1
+    );
+
+    // The owner sees who asks and the song, and adds it to this project.
+    let d = published(&st, did).await;
+    assert_eq!(d.asked_by, "coach");
+    assert!(
+        d.summary.contains("Silbo") && d.context.contains(SILBO_SONG),
+        "{d:?}"
+    );
+    assert_eq!(
+        d.options
+            .iter()
+            .map(|o| o.effect.as_str())
+            .collect::<Vec<_>>(),
+        crate::work::SONG_EFFECTS
+    );
+    let (status, _) = http_body(
+        &st,
+        "POST",
+        &format!("/api/decisions/{did}/choose"),
+        json!({"option_id": d.options[0].id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let TheGap {
+        state,
+        song_id: song,
+        ..
+    } = the_gap(&st, p).await;
+    assert_eq!(state, "adopted");
+    let added = st
+        .store
+        .head_songs(p)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| Some(s.id) == song)
+        .expect("a head can pick it");
+    assert_eq!(
+        (added.body.as_str(), added.origin, added.layer),
+        (
+            SILBO_SONG,
+            crate::songs::Author::Silbo,
+            crate::songs::Layer::Project
+        )
+    );
+
+    // An order that carries it gives the starling its text.
+    let t3 = second_piece(&st, p, "Tercera").await;
+    let reference = added.reference.clone();
+    let o = write_order_as(&st, p, t3, |order| order.songs = vec![reference]).await;
+    assert_eq!(settle(&st, o).await.state, "done");
+    let last = starlings.lock().unwrap().last().cloned().unwrap();
+    let blocks = open(&last).unwrap();
+    assert!(
+        blocks.all("song").iter().any(|b| b.contains(SILBO_SONG)),
+        "{last}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_song_gap_answered_in_words_or_left_out_adds_no_song_and_an_idle_improvement_department_records_none()
+ {
+    let coached = Arc::new(Mutex::new(Vec::<RememberInput>::new()));
+    let asked = coached.clone();
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    worker.remember = Box::new(move |_, i| {
+        asked.lock().unwrap().push(i.clone());
+        Ok(reports_song_gap(i))
+    });
+    let (st, repo, p, t, dir) = setup("pipe-song-gap-out", worker, "normal").await;
+    let project = st.store.project(p).await.unwrap().unwrap();
+    let o1 = write_order(&st, p, t).await;
+    let t2 = second_piece(&st, p, "Segunda").await;
+    let o2 = write_order(&st, p, t2).await;
+    let t3 = second_piece(&st, p, "Tercera").await;
+    let o3 = write_order(&st, p, t3).await;
+    let first = st.store.task(o1).await.unwrap().unwrap();
+    let second = st.store.task(o2).await.unwrap().unwrap();
+    let third = st.store.task(o3).await.unwrap().unwrap();
+    let songs = songs_count(&st).await;
+    let row = |g: TheGap| (g.seen, g.state, g.decision_id, g.song_id);
+
+    // With continuous improvement off, the coach does not run and nothing is recorded.
+    st.store
+        .set_activation(
+            p,
+            0,
+            "improvement",
+            Some(false),
+            crate::departments::By::Owner,
+        )
+        .await
+        .unwrap();
+    coach(&st, &project, first.clone(), "Done".into(), repo.clone()).await;
+    coach(&st, &project, second.clone(), "Done".into(), repo.clone()).await;
+    assert_eq!(
+        count(
+            &st,
+            "SELECT count(*) FROM song_gaps WHERE project_id = ?",
+            p
+        )
+        .await,
+        0
+    );
+
+    st.store
+        .set_activation(
+            p,
+            0,
+            "improvement",
+            Some(true),
+            crate::departments::By::Owner,
+        )
+        .await
+        .unwrap();
+    coach(&st, &project, first, "Done".into(), repo.clone()).await;
+    assert_eq!(row(the_gap(&st, p).await), (1, "open".into(), None, None));
+    coach(&st, &project, second, "Done".into(), repo.clone()).await;
+    let did = the_gap(&st, p).await.decision_id.expect("a decision");
+    let d = published(&st, did).await;
+
+    // Answered in words: the library is as it was and the gap waits for a choice.
+    let (status, _) = http_body(
+        &st,
+        "PATCH",
+        &format!("/api/decisions/{did}"),
+        json!({"comment": "Better as a lesson"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = http_body(
+        &st,
+        "POST",
+        &format!("/api/decisions/{did}/feedback"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        row(the_gap(&st, p).await),
+        (2, "proposed".into(), Some(did), None)
+    );
+    assert_eq!(songs_count(&st).await, songs);
+
+    // Not now: still no song.
+    let (status, chose) = http_body(
+        &st,
+        "POST",
+        &format!("/api/decisions/{did}/choose"),
+        json!({"option_id": d.options[2].id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{chose}");
+    assert_eq!(
+        row(the_gap(&st, p).await),
+        (2, "declined".into(), Some(did), None)
+    );
+    assert_eq!(songs_count(&st).await, songs);
+
+    // The next coach is told the owner declined it, and asks nothing again.
+    coach(&st, &project, third, "Done".into(), repo).await;
+    let last = coached.lock().unwrap().last().cloned().unwrap();
+    assert!(last.open_gaps.is_empty(), "{:?}", last.open_gaps);
+    assert_eq!(last.declined_gaps, ["No spec run before done"]);
+    assert_eq!(
+        open(remember_prompt(&last).text())
+            .unwrap()
+            .all("declined_gap"),
+        ["No spec run before done"]
+    );
+    assert_eq!(
+        count(
+            &st,
+            "SELECT count(*) FROM song_gaps WHERE project_id = ?",
+            p
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &st,
+            "SELECT count(*) FROM decisions WHERE project_id = ?",
+            p
+        )
+        .await,
+        1
     );
     let _ = std::fs::remove_dir_all(dir);
 }

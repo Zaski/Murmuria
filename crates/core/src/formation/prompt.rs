@@ -168,6 +168,8 @@ pub struct DebateInput {
     pub bar: String,
     /// What the earlier orders it waits for gave: (code, title, text).
     pub inputs: Vec<(String, String, String)>,
+    /// The order's songs, read at its layer.
+    pub songs: Vec<crate::songs::Resolved>,
     pub rules: Vec<String>,
     pub lessons: Vec<String>,
     pub preferences: String,
@@ -205,6 +207,7 @@ pub const DEBATER_BLOCKS: &[&str] = &[
     "do",
     "bar",
     "file",
+    "song",
     "input",
     "position",
     "own_proposal",
@@ -220,6 +223,7 @@ pub fn debate_message(i: &DebateInput) -> Sealed {
     let e = Envelope::new(DEBATER)
         .say("`work_order` names the order, `do` is what it asks and `bar` what it must meet.")
         .say("Each `file`, when present, is a project path the order is about.")
+        .say(crate::orders::prompt::SAY_SONGS)
         .say("Each `input`, when present, is what an earlier order of the same piece delivered.")
         .say("`preferences`, when present, holds the owner's tool preferences.");
     let e = match &i.turn {
@@ -238,7 +242,8 @@ pub fn debate_message(i: &DebateInput) -> Sealed {
         .data("work_order", format!("{}: {}", o.code, i.task.title.trim()))
         .data("do", i.what.as_str())
         .data("bar", i.bar.as_str())
-        .items("file", o.files.iter().map(String::as_str))
+        .items("file", o.files.iter().map(String::as_str));
+    let e = crate::orders::prompt::sing(e, &i.songs)
         .items(
             "input",
             i.inputs

@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::departments::{DepartmentView, SpecialtyView};
+use crate::departments::DepartmentView;
 use crate::pipeline::{MAX_ROUNDS, setting};
 use crate::providers::{self, Cost, Location};
 use crate::settings::Effective;
@@ -257,43 +257,13 @@ pub fn offered_for(eff: &[Effective]) -> Vec<Offered> {
     offered
 }
 
-/// A song a starling may carry: its ref and its name.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Song {
-    pub reference: String,
-    pub name: String,
-}
-
-/// Every song of the project's departments: their specialties of kind song or both.
-pub fn songs_of(departments: &[DepartmentView]) -> Vec<Song> {
-    departments
-        .iter()
-        .flat_map(|d| {
-            d.specialties
-                .iter()
-                .filter(|s| s.kind == "song" || s.kind == "both")
-                .map(move |s| Song {
-                    reference: format!("{}.{}", d.key, s.key),
-                    name: s.name.clone(),
-                })
-        })
-        .collect()
-}
-
-/// The specialties a starling of the department can have: kind starling or both.
-pub fn starling_specialties(d: &DepartmentView) -> Vec<&SpecialtyView> {
-    d.specialties
-        .iter()
-        .filter(|s| s.kind == "starling" || s.kind == "both")
-        .collect()
-}
-
 /// What the orders are checked against.
 #[derive(Debug, Clone, Copy)]
 pub struct FitContext<'a> {
     /// The head's own department.
     pub department: &'a DepartmentView,
-    pub songs: &'a [Song],
+    /// The songs the head may pick: the library's pickable ones for the project.
+    pub songs: &'a [crate::songs::Resolved],
     pub models: &'a [Offered],
     /// The owner's effective vetoes: a vetoed model is never given to an order, whatever `models` holds.
     pub vetoes: &'a [Veto],
@@ -706,7 +676,7 @@ pub fn fit(a: &HeadAnswer, ctx: &FitContext) -> Result<Vec<Order>, Vec<String>> 
     let mut kept: Vec<Order> = Vec::new();
     // The head's position of each kept order, to map `after`.
     let mut from: Vec<(i64, i64)> = Vec::new();
-    let specialties = starling_specialties(ctx.department);
+    let specialties = &ctx.department.specialties;
     let models = allowed(ctx);
     if a.orders.is_empty() {
         reasons.push("the answer has no work orders".to_owned());
@@ -742,7 +712,7 @@ pub fn fit(a: &HeadAnswer, ctx: &FitContext) -> Result<Vec<Order>, Vec<String>> 
                     .map(|s| s.key.clone())
                     .unwrap_or_else(|| ctx.department.key.clone());
                 note.push(format!(
-                    "specialty «{}» is not one of {}'s starling specialties: {fallback}",
+                    "specialty «{}» is not one of {}'s specialties: {fallback}",
                     one_line(&o.specialty),
                     ctx.department.key
                 ));
@@ -911,7 +881,9 @@ pub fn own_objective(piece: &Task) -> &str {
 
 /// The order the code writes when the head gives none it can use: the whole piece, solo, on the starling settings.
 pub fn fallback_order(piece: &Task, ctx: &FitContext) -> Order {
-    let specialty = starling_specialties(ctx.department)
+    let specialty = ctx
+        .department
+        .specialties
         .first()
         .map(|s| s.key.clone())
         .unwrap_or_else(|| ctx.department.key.clone());
@@ -1088,7 +1060,7 @@ pub fn confirm_list(choices: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::departments::Source;
+    use crate::departments::{Source, SpecialtyView};
 
     /// The default of `models.outside_plan`.
     fn outside() -> Vec<String> {
@@ -1096,10 +1068,9 @@ mod tests {
     }
 
     fn dept() -> DepartmentView {
-        let sp = |key: &str, name: &str, kind: &str| SpecialtyView {
+        let sp = |key: &str, name: &str| SpecialtyView {
             key: key.into(),
             name: name.into(),
-            kind: kind.into(),
         };
         DepartmentView {
             key: "engineering".into(),
@@ -1112,10 +1083,9 @@ mod tests {
             provisional: false,
             activation: "on_demand".into(),
             specialties: vec![
-                sp("architecture", "Architecture and systems", "starling"),
-                sp("implementation", "Implementation", "starling"),
-                sp("optimisation", "Optimisation", "both"),
-                sp("clean_code", "Clean code", "song"),
+                sp("architecture", "Architecture and systems"),
+                sp("implementation", "Implementation"),
+                sp("optimisation", "Optimisation"),
             ],
             active: true,
             locked: false,
@@ -1126,8 +1096,27 @@ mod tests {
         }
     }
 
-    fn songs() -> Vec<Song> {
-        songs_of(&[dept()])
+    /// A pickable song of the global layer.
+    fn song(reference: &str, name: &str) -> crate::songs::Resolved {
+        crate::songs::Resolved {
+            id: 0,
+            reference: reference.into(),
+            name: name.into(),
+            department: "engineering".into(),
+            custom: false,
+            origin: crate::songs::Author::Seed,
+            layer: crate::songs::Layer::Global,
+            version: 1,
+            body: format!("{name} text."),
+            vetoed: None,
+        }
+    }
+
+    fn songs() -> Vec<crate::songs::Resolved> {
+        vec![
+            song("engineering.optimisation", "Optimisation"),
+            song("engineering.clean_code", "Clean code"),
+        ]
     }
 
     fn order(what: &str) -> OrderAnswer {
@@ -1322,26 +1311,26 @@ mod tests {
     }
 
     #[test]
-    fn a_specialty_outside_the_department_or_a_song_becomes_its_first_starling_specialty() {
+    fn a_specialty_outside_the_department_or_a_song_becomes_its_first_specialty() {
         let mut a = order("x");
         a.specialty = "illustration".into();
         let o = one(a);
         assert_eq!(o.specialty, "architecture");
         assert!(o.note.contains("illustration"), "{}", o.note);
-        // A song-only specialty changes how the work is done; it is never a starling of its own.
+        // A song changes how the work is done; it is never a starling of its own.
         let mut a = order("x");
         a.specialty = "clean_code".into();
         assert_eq!(one(a).specialty, "architecture");
-        // A specialty of kind both is a starling too, and its name works as well as its key.
+        // A specialty's name works as well as its key.
         let mut a = order("x");
         a.specialty = "Optimisation".into();
         assert_eq!(one(a).specialty, "optimisation");
     }
 
     #[test]
-    fn a_department_without_starling_specialties_uses_its_own_key() {
+    fn a_department_without_specialties_uses_its_own_key() {
         let mut d = dept();
-        d.specialties.retain(|s| s.kind == "song");
+        d.specialties.clear();
         let (s, m) = (songs(), offered_models("sonnet", &outside()));
         let ctx = FitContext {
             department: &d,
@@ -1971,15 +1960,11 @@ mod tests {
             ["engineering.clean_code", "engineering.optimisation"]
         );
         assert!(o.note.contains("art.illustration"));
-        let mut d = dept();
+        let d = dept();
+        let mut s = songs();
         for i in 0..8 {
-            d.specialties.push(SpecialtyView {
-                key: format!("s{i}"),
-                name: format!("S{i}"),
-                kind: "song".into(),
-            });
+            s.push(song(&format!("engineering.s{i}"), &format!("S{i}")));
         }
-        let s = songs_of(&[d.clone()]);
         let m = offered_models("sonnet", &outside());
         let ctx = FitContext {
             department: &d,

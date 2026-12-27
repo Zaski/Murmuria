@@ -58,7 +58,7 @@ export type WorkOrder = {
   effort: string;
   location: "local" | "remote";
   unrestricted: boolean;
-  /** Song refs, `<department>.<specialty>`. */
+  /** Song refs, `<department>.<song key>`, as the songs library names them. */
   songs: string[];
   files: string[];
   /** Only when it changes how the work is done. */
@@ -417,8 +417,8 @@ export const AREAS: Area[] = ["coordinate", "create", "care", "operate"];
 /** How a department is on when nobody chose (see the core's departments module). */
 export type Activation = "always" | "on_demand" | "per_project" | "exposed" | "scheduled";
 
-/** A specialty: its own starling, a song a starling carries, or either. */
-export type Specialty = { key: string; name: string; kind: "starling" | "song" | "both" };
+/** A specialty: a starling of its own in its department. Songs live in the songs library. */
+export type Specialty = { key: string; name: string };
 
 /** A department with its head, its specialties and its state in a project (or one of its requests). */
 export type Department = {
@@ -474,8 +474,55 @@ export type NewDepartment = {
   name: string;
   head: string;
   area: Area;
-  specialties: { name: string; kind: "starling" | "song" }[];
+  specialties: { name: string }[];
 };
+
+/** A layer of the songs library: every project's (the house's), one project's, or one of its work orders'. */
+export type SongLayer = "global" | "project" | "order";
+/** Who wrote a song or a version: the house's seed, the owner, or Silbo (a song the owner approved). */
+export type SongAuthor = "seed" | "owner" | "silbo";
+
+/** One version in one layer's line. An inheriting version has no text: the layer takes the one above. */
+export type SongVersion = {
+  layer: SongLayer;
+  version: number;
+  body: string;
+  inherit: boolean;
+  author: SongAuthor;
+  note: string;
+  created_at: number;
+};
+
+/** One layer's line of a song, newest version first. */
+export type SongLine = { layer: SongLayer; inherits: boolean; versions: SongVersion[] };
+
+/** A song as one layer sees it, with its lines from where it starts (top first) down to that layer. */
+export type Song = {
+  id: number;
+  /** `<department key>.<song key>`. */
+  reference: string;
+  name: string;
+  department: string;
+  /** A project's own song, not the house's: it has no layer for every project. */
+  custom: boolean;
+  origin: SongAuthor;
+  /** The layer the text comes from. */
+  layer: SongLayer;
+  /** The number of that layer's version whose text is used. */
+  version: number;
+  body: string;
+  /** Where it is vetoed for the asked layer, if it is. */
+  vetoed: SongLayer | null;
+  lines: SongLine[];
+};
+
+/** What a write gives back: the song as the written layer now sees it, without its lines. */
+export type ResolvedSong = Omit<Song, "lines">;
+
+export type NewSong = { department: string; name: string; body: string; note?: string };
+
+/** The layer a song is read or written at below every project's: a project's, or with `task` one of its work orders'. */
+export type SongAt = { project: number; task?: number };
 
 export type PointKind = "must" | "should" | "constraint" | "open";
 
@@ -817,6 +864,27 @@ export const api = {
     call<void>("DELETE", `/api/projects/${project}/departments/${encodeURIComponent(key)}`),
   /** The project's department board, newest posts first (read only). */
   getBoard: (project: number) => call<{ posts: BoardPost[] }>("GET", `/api/projects/${project}/board`),
+  /** The house's songs, each with its line for every project. */
+  houseSongs: () => call<Song[]>("GET", "/api/songs"),
+  /**
+   * Every song the project sees (vetoed ones included, and marked), with its lines down to the project's or, with
+   * `task`, down to that work order's. 422 `task_mismatch` when the task is not one of the project's work orders.
+   */
+  projectSongs: (project: number, task?: number) =>
+    call<Song[]>("GET", `/api/projects/${project}/songs${task === undefined ? "" : `?task=${task}`}`),
+  /** A house song for every project. 422 `unknown_department`; 409 `exists`; 400 `invalid` with the field. */
+  addHouseSong: (s: NewSong) => call<ResolvedSong>("POST", "/api/songs", s),
+  /** A song of the project's own. 422 `unknown_department`; 409 `exists`; 400 `invalid` with the field. */
+  addProjectSong: (project: number, s: NewSong) => call<ResolvedSong>("POST", `/api/projects/${project}/songs`, s),
+  /** A new version of the text: for a project or one of its work orders, or for every project when `at` is null. */
+  songVersion: (song: number, at: SongAt | null, body: string, note = "") =>
+    call<ResolvedSong>("POST", `/api/songs/${song}/versions`, { project: at?.project ?? null, task: at?.task, body, note }),
+  /** The layer takes the text above again. 409 `nothing_above` or `already_inherits`. */
+  inheritSong: (song: number, at: SongAt, note = "") =>
+    call<ResolvedSong>("POST", `/api/songs/${song}/inherit`, { project: at.project, task: at.task, note }),
+  /** Veto the song for a project or one of its work orders, or lift the veto. */
+  vetoSong: (song: number, at: SongAt, vetoed: boolean) =>
+    call<ResolvedSong>("PUT", `/api/songs/${song}/veto`, { project: at.project, task: at.task, vetoed }),
   requests: (project: number) => call<RequestSummary[]>("GET", `/api/projects/${project}/requests`),
   request: (project: number, n: number) => call<RequestView>("GET", `/api/projects/${project}/requests/${n}`),
   /** Project direction's latest plan of R-n (null while the first is being made). 404 for no such request. */

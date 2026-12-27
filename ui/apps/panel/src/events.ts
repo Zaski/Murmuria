@@ -99,6 +99,10 @@ export function connect(client: QueryClient): () => void {
           client.invalidateQueries({ queryKey: ["request", p] });
           client.invalidateQueries({ queryKey: ["plan", p] });
           break;
+        case "songs":
+          // Project 0 is a change to the house's layer, which every project sees.
+          client.invalidateQueries({ queryKey: p ? ["songs", p] : ["songs"] });
+          break;
         case "board":
           client.invalidateQueries({ queryKey: ["board", p] });
           break;

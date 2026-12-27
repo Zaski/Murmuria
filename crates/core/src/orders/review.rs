@@ -215,10 +215,11 @@ pub(crate) async fn head_review_input<S: Store>(
             format!("{code} {} ({})", t.title.trim(), t.state)
         })
         .collect();
+    let songs = crate::songs::head_songs_or_none(&st.store, p.id).await;
     HeadReviewInput {
         piece: cx.piece.clone(),
         you_are: dept
-            .map(crate::departments::prompt_line)
+            .map(|d| crate::departments::prompt_line(d, &songs))
             .unwrap_or_default(),
         owner_language: super::owner_language(language, &cx.eff),
         board,

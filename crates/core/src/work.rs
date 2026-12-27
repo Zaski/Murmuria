@@ -172,6 +172,20 @@ pub const KICKOFF_EFFECTS: &[&str] = &["go", "dropped"];
 pub const KEPT_EFFECTS: &[&str] = &["keep_work", "drop_work"];
 /// Who asks the decision about kept work.
 pub const KEPT_ASKER: &str = "integrator";
+/// What an option of the decision about a song the coach proposes does: add it to the project, add it to every
+/// project, or leave it out. The order is the draft's, as for kept work.
+pub const SONG_EFFECTS: &[&str] = &["add_song_project", "add_song_global", "drop_song"];
+/// Who asks the decision about a proposed song.
+pub const SONG_ASKER: &str = "coach";
+
+/// The effects only the core sets on a decision that `asked_by` asks, in the draft's order, if it asks one.
+pub fn asker_effects(asked_by: &str) -> Option<&'static [&'static str]> {
+    match asked_by {
+        KEPT_ASKER => Some(KEPT_EFFECTS),
+        SONG_ASKER => Some(SONG_EFFECTS),
+        _ => None,
+    }
+}
 /// What an option of a head's ruling on a work order at its round cap does: commit the order's change as it is, or
 /// drop the order. The order is the draft's, as for kept work.
 pub const RULING_EFFECTS: &[&str] = &["accept_order", "drop_order"];
@@ -552,7 +566,7 @@ pub(crate) async fn insert_decision(
             _ => Vec::new(),
         };
     let kickoff = d.purpose == "kickoff";
-    let kept = d.asked_by == KEPT_ASKER;
+    let asker = asker_effects(&d.asked_by);
     let effect_of = |o: &NewOption| -> String {
         // A head's ruling at the round cap, or the part a restricted model refused: set by the core only, like the
         // decision about kept work.
@@ -565,9 +579,9 @@ pub(crate) async fn insert_decision(
                 String::new()
             };
         }
-        // The decision about kept work: set by the core only (`effect` never comes from outside).
-        if kept {
-            return if KEPT_EFFECTS.contains(&o.effect.as_str()) {
+        // The decision about kept work or a proposed song: set by the core only (`effect` never comes from outside).
+        if let Some(effects) = asker {
+            return if effects.contains(&o.effect.as_str()) {
                 o.effect.clone()
             } else {
                 String::new()

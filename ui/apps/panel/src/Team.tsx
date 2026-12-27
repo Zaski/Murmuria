@@ -1,6 +1,6 @@
 // The project's team: its departments as an org chart by area, each with its head, its specialties and whether it
 // works in this project. The owner switches departments here; their choice wins over Rumbo's. Starlings stay
-// anonymous: only the heads have a name and a face.
+// anonymous: only the heads have a name and a face. Each department also shows its songs as this project sees them.
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useRef, useState } from "react";
 import { ApiFailure, api, AREAS, type Area, type Department, type DepartmentList, type NewDepartment } from "./api";
@@ -9,6 +9,8 @@ import { DepartmentBoard } from "./DepartmentBoard";
 import { ago, fmt, t, tx } from "./i18n";
 import { Icon } from "./icons";
 import { deptHue, deptLabel, deptName, specialtyName, useDepartments } from "./people";
+import { Songs } from "./Songs";
+import { useOpenSet } from "./useOpenSet";
 
 /** The words for an error the core gave back, by its code (and field). */
 function orgError(e: unknown): string {
@@ -44,7 +46,7 @@ function changedBy(d: Department): string {
 export function Team({ id }: { id: number }) {
   const q = useDepartments(id);
   const client = useQueryClient();
-  const [open, setOpen] = useState<Set<string>>(new Set());
+  const [open, toggle] = useOpenSet<string>();
   const [adding, setAdding] = useState(false);
   // The core answers with the department as it now is: put it in place, so no row moves and nothing reloads.
   const put = (d: Department) =>
@@ -64,18 +66,12 @@ export function Team({ id }: { id: number }) {
       client.invalidateQueries({ queryKey: ["tasks", id] });
     },
   });
-  const toggle = (key: string) =>
-    setOpen((o) => {
-      const n = new Set(o);
-      if (n.has(key)) n.delete(key);
-      else n.add(key);
-      return n;
-    });
   if (q.isError) return <p className="empty-line">{t("org.err.load")}</p>;
   const all = q.data?.departments ?? [];
   const row = (d: Department) => (
     <DepartmentRow
       key={d.key}
+      project={id}
       d={d}
       open={open.has(d.key)}
       toggle={() => toggle(d.key)}
@@ -128,6 +124,7 @@ export function Team({ id }: { id: number }) {
 }
 
 function DepartmentRow(props: {
+  project: number;
   d: Department;
   open: boolean;
   toggle: () => void;
@@ -191,14 +188,13 @@ function DepartmentRow(props: {
             ) : (
               <ul className="chips orgchart-specs">
                 {d.specialties.map((s) => (
-                  <li key={s.key} className="chip" data-kind={s.kind} title={tx(`org.kind.${s.kind}`)}>
-                    {s.kind !== "starling" && <Icon name="song" size={13} />}
+                  <li key={s.key} className="chip">
                     {specialtyName(d, s)}
-                    {s.kind !== "starling" && <span className="orgchart-sr">{tx(`org.kind.${s.kind}`)}</span>}
                   </li>
                 ))}
               </ul>
             )}
+            <Songs project={props.project} department={d.key} name={deptName(d)} custom={d.custom} />
             <p className="small">
               {changedBy(d)}{" "}
               {d.owner !== null && d.rumbo !== null && <span className="muted">{t(d.rumbo ? "org.rumboWas.on" : "org.rumboWas.off")}</span>}
@@ -233,7 +229,7 @@ function DepartmentRow(props: {
   );
 }
 
-type Draft = { name: string; song: boolean };
+type Draft = { name: string };
 
 /** The sheet that adds a department of the project's own. */
 function AddDepartment({ project, close }: { project: number; close: () => void }) {
@@ -242,8 +238,7 @@ function AddDepartment({ project, close }: { project: number; close: () => void 
   const [name, setName] = useState("");
   const [head, setHead] = useState("");
   const [area, setArea] = useState<Area>("create");
-  const [specs, setSpecs] = useState<Draft[]>([{ name: "", song: false }]);
-  const ids = useId();
+  const [specs, setSpecs] = useState<Draft[]>([{ name: "" }]);
   useEffect(() => {
     if (!box.current?.open) box.current?.showModal();
   }, []);
@@ -261,7 +256,7 @@ function AddDepartment({ project, close }: { project: number; close: () => void 
       area,
       specialties: specs
         .filter((s) => s.name.trim())
-        .map((s) => ({ name: s.name.trim(), kind: s.song ? "song" : "starling" })),
+        .map((s) => ({ name: s.name.trim() })),
     });
   const edit = (i: number, patch: Partial<Draft>) => setSpecs((all) => all.map((s, j) => (j === i ? { ...s, ...patch } : s)));
   return (
@@ -289,7 +284,6 @@ function AddDepartment({ project, close }: { project: number; close: () => void 
         </label>
         <fieldset className="orgchart-specs-edit">
           <legend>{t("org.add.specialties")}</legend>
-          <p className="small muted">{t("org.add.songHint")}</p>
           {specs.map((s, i) => (
             <div key={i} className="orgchart-spec-row">
               <input
@@ -298,10 +292,6 @@ function AddDepartment({ project, close }: { project: number; close: () => void 
                 aria-label={fmt("org.add.specialty", { n: i + 1 })}
                 onChange={(e) => edit(i, { name: e.target.value })}
               />
-              <span className="toggle">
-                <input id={`${ids}-song-${i}`} type="checkbox" checked={s.song} onChange={(e) => edit(i, { song: e.target.checked })} />
-                <label htmlFor={`${ids}-song-${i}`}>{t("org.add.song")}</label>
-              </span>
               <button
                 type="button"
                 className="icon"
@@ -313,7 +303,7 @@ function AddDepartment({ project, close }: { project: number; close: () => void 
               </button>
             </div>
           ))}
-          <button type="button" className="small ghost orgchart-more" onClick={() => setSpecs((all) => [...all, { name: "", song: false }])}>
+          <button type="button" className="small ghost orgchart-more" onClick={() => setSpecs((all) => [...all, { name: "" }])}>
             <Icon name="plus" size={15} /> {t("org.add.more")}
           </button>
         </fieldset>

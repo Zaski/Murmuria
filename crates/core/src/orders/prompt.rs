@@ -15,6 +15,7 @@ use crate::detect;
 use crate::envelope::{Envelope, Sealed};
 use crate::formation::MemberKind;
 use crate::pipeline::{MAX_ROUNDS, SAY_KEEP, SAY_NOT_GIT, SAY_RESUMED_FILES, SAY_RESUMED_GIT};
+use crate::songs::Resolved;
 use crate::work::Task;
 
 pub const HEAD_ORDERS: &str = "You are the head of a department in Murmuria, a studio where a team of AI agents \
@@ -178,8 +179,8 @@ pub struct StarlingInput {
     pub title: String,
     pub what: String,
     pub done_when: String,
-    /// The names of the songs on the order.
-    pub songs: Vec<String>,
+    /// The order's songs, read at its layer.
+    pub songs: Vec<Resolved>,
     /// What the earlier orders it waits for gave: (code, title, text).
     pub inputs: Vec<(String, String, String)>,
     pub rules: Vec<String>,
@@ -243,6 +244,27 @@ pub(crate) fn with_retry(e: Envelope, retry: &Option<detect::Retry>) -> Envelope
     }
 }
 
+/// What a starling is told of its `song` blocks.
+pub(crate) const SAY_SONGS: &str = "Each `song`, when present, is know-how to carry while you work: its name, where \
+    it comes from (its ref, and the layer and version its text is read from), then its text.";
+
+/// A starling's songs as `song` blocks: `<name> (<ref>, <layer> version <n>)`, a newline, then the text.
+pub(crate) fn sing(e: Envelope, songs: &[Resolved]) -> Envelope {
+    e.items(
+        "song",
+        songs.iter().map(|s| {
+            format!(
+                "{} ({}, {} version {})\n{}",
+                s.name,
+                s.reference,
+                s.layer.as_str(),
+                s.version,
+                s.body
+            )
+        }),
+    )
+}
+
 pub(crate) fn keep_to(e: Envelope, rules: &[String], lessons: &[String]) -> Envelope {
     e.say_if(!rules.is_empty() || !lessons.is_empty(), SAY_KEEP)
         .items("owner_rule", rules.iter().map(String::as_str))
@@ -283,7 +305,7 @@ const ASKS_SAY: &str = "When your piece needs work another department owns (a de
 pub fn head_message(i: &HeadInput) -> Sealed {
     let e = Envelope::new(HEAD_ORDERS)
         .system(crate::work::HOW_TO_ASK)
-        .say("`you_are` names your department, its head and its specialties.")
+        .say("`you_are` names your department, its head, its specialties and, apart, its songs.")
         .say("`owner_language` is the user's language: write each order's title in it.")
         .say(
             "`assignment` is your department's part of the request: its title, its objective with what the \
@@ -550,7 +572,7 @@ pub fn starling_message(i: &StarlingInput) -> Sealed {
         .say("Your work order: `work_order` says which and who gave it, `do` what to do and `done_when` when it is done.")
         .say("Each `file`, when present, is a project path the order is about.")
         .say("`why`, when present, is why the order is done this way.")
-        .say("Each `song`, when present, is know-how to carry while you work.")
+        .say(SAY_SONGS)
         .say("`formation` is how the order's starlings work, and `rounds` how many rounds of fixes it may take.")
         .say(
             "Each `input`, when present, is what an earlier order of the same piece delivered and this one builds \
@@ -584,8 +606,8 @@ pub fn starling_message(i: &StarlingInput) -> Sealed {
         .data("do", i.what.as_str())
         .data("done_when", i.done_when.as_str())
         .items("file", o.files.iter().map(String::as_str))
-        .data_opt("why", o.why.as_str())
-        .items("song", i.songs.iter().map(String::as_str))
+        .data_opt("why", o.why.as_str());
+    let e = sing(e, &i.songs)
         .data("formation", formation_line(o, i.member.as_ref()))
         .data(
             "rounds",

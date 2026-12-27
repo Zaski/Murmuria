@@ -832,6 +832,7 @@ async fn a_department_keeps_its_own_lessons_and_only_its_head_and_starlings_read
         Ok(crate::pipeline::RememberOut {
             lessons: vec![format!("Learned in {}", i.task.department)],
             reply: reply(),
+            ..Default::default()
         })
     });
     let (st, _repo, p, t, dir) = setup("orders-memory", worker, "normal").await;
@@ -2742,5 +2743,252 @@ async fn the_head_of_an_ordinary_request_keeps_its_own_model() {
     let (st, _repo, _p, t, dir) = setup("orders-plain-head", worker, "small").await;
     assert_eq!(settle(&st, t).await.state, "done");
     assert_eq!(seen.lock().unwrap().as_slice(), ["opus"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---- the songs a head picks from and the songs a starling carries ----
+
+const CLEAN: &str = "engineering.clean_code";
+const OPT: &str = "engineering.optimisation";
+const SECRETS: &str = "security.secrets";
+
+/// A `song` block as a starling should read it: its name, ref, layer and version, then its text.
+fn song_block(s: &crate::songs::Resolved) -> String {
+    format!(
+        "{} ({}, {} version {})\n{}",
+        s.name,
+        s.reference,
+        s.layer.as_str(),
+        s.version,
+        s.body
+    )
+}
+
+/// A piece whose one solo change order carries `songs`, and the prompts its starlings were given. `before` runs
+/// once the order is written, before it starts. Returns the state, the project, the order and the prompts.
+async fn starling_prompts_of<F>(
+    tag: &str,
+    songs: &[&str],
+    before: F,
+) -> (
+    crate::api::AppState<crate::db::Sqlite>,
+    i64,
+    i64,
+    Vec<String>,
+    std::path::PathBuf,
+)
+where
+    F: AsyncFnOnce(&crate::api::AppState<crate::db::Sqlite>, i64, i64),
+{
+    let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = prompts.clone();
+    let worker = Scripted::new(
+        Box::new(move |n, i| {
+            seen.lock()
+                .unwrap()
+                .push(starling_message(i).text().to_owned());
+            writes_tip(n, i)
+        }),
+        Box::new(|_, _| approve()),
+    );
+    let (st, _repo, p, t, dir) = setup(tag, worker, "small").await;
+    let refs: Vec<String> = songs.iter().map(|s| (*s).to_owned()).collect();
+    let o = crate::pipeline::tests::write_order_as(&st, p, t, |order| order.songs = refs).await;
+    before(&st, p, o).await;
+    let done = settle(&st, o).await;
+    assert_eq!(done.state, "done", "{}", done.outcome);
+    let sent = prompts.lock().unwrap().clone();
+    assert!(!sent.is_empty(), "the starling ran");
+    (st, p, o, sent, dir)
+}
+
+/// The `song` blocks of a sealed message, in order.
+fn songs_in(prompt: &str) -> Vec<String> {
+    open(prompt)
+        .unwrap()
+        .all("song")
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_starling_prompt_holds_exactly_the_text_of_its_order_songs_in_order() {
+    use crate::songs::{At, SongStore};
+    let (st, p, o, sent, dir) =
+        starling_prompts_of("songs-exact", &[CLEAN, OPT], async |_, _, _| {}).await;
+    let mut wanted = Vec::new();
+    for r in [CLEAN, OPT] {
+        wanted.push(song_block(
+            &st.store.song(At::Order(p, o), r).await.unwrap(),
+        ));
+    }
+    let others: Vec<String> = st
+        .store
+        .songs(At::Project(p))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.reference != CLEAN && s.reference != OPT)
+        .map(|s| s.body.trim().to_owned())
+        .collect();
+    assert!(!others.is_empty());
+    for prompt in &sent {
+        assert_eq!(songs_in(prompt), wanted);
+        for body in &others {
+            assert!(
+                !prompt.contains(body.as_str()),
+                "another song's text: {body}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_song_block_carries_the_song_text_not_only_its_name() {
+    use crate::songs::{At, SongStore};
+    let (st, p, _, sent, dir) =
+        starling_prompts_of("songs-content", &[OPT], async |_, _, _| {}).await;
+    let seeded = st.store.song(At::Project(p), OPT).await.unwrap();
+    let blocks = songs_in(&sent[0]);
+    assert_eq!(blocks.len(), 1);
+    let (head, body) = blocks[0]
+        .split_once('\n')
+        .expect("a head line, then the text");
+    assert_eq!(
+        head,
+        format!("{} ({OPT}, global version {})", seeded.name, seeded.version)
+    );
+    assert_eq!(body, seeded.body);
+    assert!(
+        body.len() > seeded.name.len() * 3 && body.contains('\n'),
+        "the seeded text is real know-how: {body}"
+    );
+    assert!(open(&sent[0]).unwrap().block("song").is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn an_order_veto_and_a_project_veto_each_keep_a_song_out_of_the_prompt() {
+    use crate::songs::{At, SongStore};
+    let (st, p, o, sent, dir) =
+        starling_prompts_of("songs-vetoed", &[CLEAN, OPT, SECRETS], async |st, p, o| {
+            st.store
+                .veto_song(At::Order(p, o), OPT, true)
+                .await
+                .unwrap();
+            st.store
+                .veto_song(At::Project(p), SECRETS, true)
+                .await
+                .unwrap();
+        })
+        .await;
+    let kept = song_block(&st.store.song(At::Order(p, o), CLEAN).await.unwrap());
+    let opt = st.store.song(At::Global, OPT).await.unwrap();
+    let secrets = st.store.song(At::Global, SECRETS).await.unwrap();
+    for prompt in &sent {
+        assert_eq!(songs_in(prompt), std::slice::from_ref(&kept));
+        assert!(!prompt.contains(opt.body.trim()), "the order's veto holds");
+        assert!(
+            !prompt.contains(secrets.body.trim()),
+            "the project's veto holds"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn order_text_wins_over_project_text_and_project_text_over_global() {
+    use crate::songs::{At, Author, SongStore};
+    let (_st, _, _, sent, dir) =
+        starling_prompts_of("songs-layers", &[CLEAN, OPT], async |st, p, o| {
+            for (at, r, body) in [
+                (
+                    At::Project(p),
+                    CLEAN,
+                    "Clean code, as this project keeps it.",
+                ),
+                (
+                    At::Order(p, o),
+                    CLEAN,
+                    "Clean code, as this order needs it.",
+                ),
+                (
+                    At::Project(p),
+                    OPT,
+                    "Optimisation, as this project keeps it.",
+                ),
+            ] {
+                st.store
+                    .write_song(at, r, body, "", Author::Owner)
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+    for prompt in &sent {
+        let blocks = songs_in(prompt);
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert!(
+            blocks[0].contains(&format!("({CLEAN}, order version "))
+                && blocks[0].ends_with("\nClean code, as this order needs it."),
+            "{}",
+            blocks[0]
+        );
+        assert!(
+            blocks[1].contains(&format!("({OPT}, project version "))
+                && blocks[1].ends_with("\nOptimisation, as this project keeps it."),
+            "{}",
+            blocks[1]
+        );
+        assert!(!prompt.contains("Clean code, as this project keeps it."));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_head_neither_sees_nor_may_pick_a_song_its_project_vetoes() {
+    use crate::songs::{At, SongStore};
+    let shown = Arc::new(Mutex::new(Vec::<(Vec<String>, serde_json::Value)>::new()));
+    let seen = shown.clone();
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    worker.head = Box::new(move |n, i| {
+        let schema =
+            super::prompt::head_schema(&i.specialty_keys, &i.song_refs, &i.model_refs, &i.ask_keys);
+        seen.lock().unwrap().push((
+            songs_in(head_message(i).text()),
+            schema["properties"]["orders"]["items"]["properties"]["songs"]["items"]["enum"].clone(),
+        ));
+        let mut h = mirrored(n, i);
+        h.answer.orders[0].songs = vec![CLEAN.into(), OPT.into()];
+        Ok(h)
+    });
+    let (st, _repo, p, t, dir) = setup("songs-head-veto", worker, "small").await;
+    st.store
+        .veto_song(At::Project(p), CLEAN, true)
+        .await
+        .unwrap();
+    let done = settle(&st, t).await;
+    assert_eq!(done.state, "done", "{}", done.outcome);
+    let shown = shown.lock().unwrap().clone();
+    assert_eq!(shown.len(), 1);
+    let (blocks, picks) = &shown[0];
+    let opt = st.store.song(At::Project(p), OPT).await.unwrap();
+    assert!(
+        blocks.contains(&format!("{OPT}: {}", opt.name)),
+        "{blocks:?}"
+    );
+    assert!(!blocks.iter().any(|b| b.starts_with(CLEAN)), "{blocks:?}");
+    let picks: Vec<&str> = picks
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(picks.contains(&OPT) && !picks.contains(&CLEAN), "{picks:?}");
+    let order = first_order(&st, t).await;
+    let wo = st.store.work_order(order.id).await.unwrap().unwrap();
+    assert_eq!(wo.songs, [OPT], "the vetoed pick is dropped");
     let _ = std::fs::remove_dir_all(dir);
 }

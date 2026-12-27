@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
-import { api, type Department, type Graph, type Lesson, type Task, type TaskRun, type TaskState, type WorkOrder } from "./api";
+import { useEffect, useId, useRef, useState } from "react";
+import { api, type Department, type Graph, type Lesson, type Song, type SongAt, type Task, type TaskRun, type TaskState, type WorkOrder } from "./api";
 import { AuditFold } from "./Audit";
 import { Avatar } from "./Avatar";
 import { waitedDecision, waitingText } from "./blocked";
@@ -26,6 +26,8 @@ import { CardControls } from "./CardControls";
 import { Details } from "./Decisions";
 import { Objective } from "./Objective";
 import { Prose } from "./prose";
+import { SongDetails, useSongs } from "./Songs";
+import { useOpenSet } from "./useOpenSet";
 import { modelName, modelWaitText } from "./registry";
 import { actionError, dependentsOf, taskControls } from "./taskControls";
 import { useCostMarks } from "./costMarks";
@@ -423,12 +425,6 @@ export function TaskCard(props: {
             </dd>
           </>
         )}
-        <dt>{t("board.songs")}</dt>
-        <dd>
-          <span className="chip song">
-            <Icon name="song" size={14} /> {t("board.songLookout")}
-          </span>
-        </dd>
       </dl>
       {task.plan && (
         <details className="plan">
@@ -436,7 +432,7 @@ export function TaskCard(props: {
           <p className="pre">{task.plan}</p>
         </details>
       )}
-      {task.order && <OrderSheet order={task.order} department={dept} departments={props.departments} />}
+      {task.order && <OrderSheet order={task.order} department={dept} project={task.project_id} state={task.state} runs={runs} active={open} />}
       {!isProposed(task) && (task.state !== "todo" || isWaiting(task) || runs.length > 0) && <AuditFold task={task} />}
       {task.branch && (
         <p className="small">
@@ -613,19 +609,40 @@ function GraphView(props: {
   );
 }
 
-/** A song ref (`<department>.<specialty>`) as the owner reads it: the specialty's name, or the ref as it came. */
-export function songName(ref: string, departments?: Department[]): string {
-  const [key, spec] = [ref.slice(0, ref.indexOf(".")), ref.slice(ref.indexOf(".") + 1)];
-  const d = departments?.find((x) => x.key === key);
-  const s = d?.specialties.find((x) => x.key === spec);
-  return d && s ? specialtyName(d, s) : ref;
+/** A song ref (`<department>.<key>`) as the owner reads it: its name in the songs library, or the ref as it came. */
+export function songName(ref: string, songs?: Song[]): string {
+  return songs?.find((s) => s.reference === ref)?.name ?? ref;
+}
+
+/**
+ * Whether a work order's starling already got its songs: once it works, ends or has a run. From then on the core
+ * refuses to change them for this order alone (a run to come still reads the project's and every project's texts as
+ * they are then). Until then the owner may change them for this order.
+ */
+export function songsStarted(state: TaskState, runs: TaskRun[]): boolean {
+  return !["todo", "paused", "blocked"].includes(state) || runs.length > 0;
+}
+
+/** When the order's latest run started (milliseconds): the last time its starling got its songs. Null with no run. */
+export function latestRun(runs: TaskRun[]): number | null {
+  return runs.length === 0 ? null : Math.max(...runs.map((r) => r.started_at));
 }
 
 /** The work order behind a task, folded: who wrote it, who does it and how, what it touches, and what a report said. */
-export function OrderSheet({ order, department: dept, departments }: { order: WorkOrder; department?: Department; departments?: Department[] }) {
+export function OrderSheet(props: {
+  order: WorkOrder;
+  department?: Department;
+  project: number;
+  state: TaskState;
+  runs?: TaskRun[];
+  /** Whether the card is open: the songs library is read only then, and once the sheet itself is open. */
+  active?: boolean;
+}) {
+  const { order, department: dept } = props;
   const spec = dept?.specialties.find((s) => s.key === order.specialty);
+  const [unfolded, setUnfolded] = useState(false);
   return (
-    <details className="plan order-sheet">
+    <details className="plan order-sheet" onToggle={(e) => setUnfolded(e.currentTarget.open)}>
       <summary>{t("order.title")}</summary>
       <dl className="task-facts">
         <dt>{t("order.code")}</dt>
@@ -654,16 +671,13 @@ export function OrderSheet({ order, department: dept, departments }: { order: Wo
           </>
         )}
         {order.songs.length > 0 && (
-          <>
-            <dt>{t("board.songs")}</dt>
-            <dd>
-              {order.songs.map((x) => (
-                <span key={x} className="chip song">
-                  <Icon name="song" size={14} /> {songName(x, departments)}
-                </span>
-              ))}
-            </dd>
-          </>
+          <OrderSongs
+            order={order}
+            project={props.project}
+            started={songsStarted(props.state, props.runs ?? [])}
+            since={latestRun(props.runs ?? [])}
+            active={unfolded && (props.active ?? true)}
+          />
         )}
         {order.why && (
           <>
@@ -684,6 +698,107 @@ export function OrderSheet({ order, department: dept, departments }: { order: Wo
         </Details>
       )}
     </details>
+  );
+}
+
+/**
+ * A work order's songs: each chip opens what its starling gets, and from which layer and version. Until the order
+ * starts the owner may change a text for this order alone, take it back to the project's, or veto a song here; once
+ * it has started they read the version it got. The names come from the library as the project reads it (shared with
+ * the Team view); an opened song reads it as the order does.
+ */
+function OrderSongs(props: { order: WorkOrder; project: number; started: boolean; since: number | null; active: boolean }) {
+  const { order, project } = props;
+  const at: SongAt = { project, task: order.task_id };
+  const [open, toggle] = useOpenSet<string>();
+  const base = useId();
+  const library = useSongs({ project }, props.active);
+  const here = useSongs(at, open.size > 0);
+  const songs = here.data ?? library.data;
+  const frozen = props.started ? { since: props.since } : undefined;
+  const panel = (i: number) => `${base}-song-${i}`;
+  return (
+    <>
+      <dt>{t("board.songs")}</dt>
+      <dd className="order-songs">
+        {order.songs.map((ref, i) => {
+          const s = songs?.find((x) => x.reference === ref);
+          const name = songName(ref, songs);
+          if (!s) {
+            return (
+              <span key={ref} className="chip song" title={songs ? t("board.songMissing") : undefined}>
+                <Icon name="song" size={14} /> {name}
+              </span>
+            );
+          }
+          const shown = open.has(ref);
+          return (
+            <button
+              key={ref}
+              type="button"
+              className={`chip song${s.vetoed ? " vetoed" : ""}`}
+              aria-expanded={shown}
+              aria-controls={shown ? panel(i) : undefined}
+              onClick={() => toggle(ref)}
+            >
+              <Icon name="song" size={14} />
+              <span>
+                {name}
+                {s.vetoed && <span className="faint">, {t("board.songVetoed")}</span>}
+              </span>
+              <Icon name="down" size={14} />
+            </button>
+          );
+        })}
+      </dd>
+      {open.size > 0 && (
+        <dd className="order-song-panels">
+          {order.songs.map(
+            (ref, i) =>
+              open.has(ref) && (
+                <OrderSong
+                  key={ref}
+                  id={panel(i)}
+                  name={songName(ref, songs)}
+                  song={here.data?.find((x) => x.reference === ref)}
+                  loading={here.isPending}
+                  failed={here.isError}
+                  at={at}
+                  frozen={frozen}
+                />
+              ),
+          )}
+        </dd>
+      )}
+    </>
+  );
+}
+
+/** One opened song of a work order: what its starling gets (or got, once it started) and what the owner may do. */
+function OrderSong(props: {
+  id: string;
+  name: string;
+  song?: Song;
+  loading: boolean;
+  failed: boolean;
+  at: SongAt;
+  frozen?: { since: number | null };
+}) {
+  const heading = `${props.id}-name`;
+  return (
+    <section id={props.id} className="order-song" aria-labelledby={heading}>
+      <h5 id={heading}>{props.name}</h5>
+      {props.frozen && <p className="small muted">{t("board.songFrozen")}</p>}
+      {props.song ? (
+        <SongDetails id={`${props.id}-details`} song={props.song} at={props.at} frozen={props.frozen} />
+      ) : props.failed ? (
+        <p className="small why">{t("songs.err.load")}</p>
+      ) : props.loading ? (
+        <p className="small faint">{t("board.songLoading")}</p>
+      ) : (
+        <p className="small faint">{t("board.songMissing")}</p>
+      )}
+    </section>
   );
 }
 

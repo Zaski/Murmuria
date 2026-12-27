@@ -381,6 +381,7 @@ async fn insert_ruling(
             decision: d,
             ruling: true,
             refusal: false,
+            ..Default::default()
         };
         hide_and_block(tx, task.id, id, &draft, now).await?;
     }
@@ -855,6 +856,7 @@ impl FormationStore for Sqlite {
             decision: d,
             ruling: false,
             refusal: true,
+            ..Default::default()
         };
         hide_and_block(&mut tx, task.id, id, &draft, now).await?;
         let r = Refusal { decision: id, ..r };

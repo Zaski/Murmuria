@@ -268,8 +268,8 @@ async fn head_stage<S: Store>(
     let starling_effort = text("starling.effort", "auto");
     let models = fit::offered_for(eff);
     let vetoes = crate::vigia::vetoes(&setting(eff, "vigia.vetoes"));
-    let songs = fit::songs_of(&all);
-    let specialties = fit::starling_specialties(&dept);
+    let songs = crate::songs::head_songs_or_none(&st.store, p.id).await;
+    let specialties = &dept.specialties;
     let request = st
         .store
         .piece_request(piece.id)
@@ -312,7 +312,7 @@ async fn head_stage<S: Store>(
         };
     let mut input = prompt::HeadInput {
         piece: piece.clone(),
-        you_are: crate::departments::prompt_line(&dept),
+        you_are: crate::departments::prompt_line(&dept, &songs),
         owner_language: owner_language(request.language, eff),
         board,
         lessons: pipeline::active_lessons(st, p.id, &dept.key).await,

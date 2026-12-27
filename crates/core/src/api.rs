@@ -26,6 +26,9 @@ use crate::lead::{Lead, LeadError, LeadInput};
 use crate::pipeline::{self, Pipeline, PipelineStore};
 use crate::requests::{self, RequestStore};
 use crate::settings;
+use crate::songs::{
+    At, Author, BODY_MAX, History, NAME_MAX, NOTE_MAX, NewSong, Resolved, SongError,
+};
 use crate::usage::UsageTotals;
 use crate::work::{
     BACKLOG_EFFECTS, BACKLOG_KINDS, BACKLOG_STATES, BacklogComment, BacklogDecisionError,
@@ -50,6 +53,7 @@ pub trait Store:
     + crate::board::BoardStore
     + crate::formation::FormationStore
     + crate::vigia_judge::VetoStore
+    + crate::songs::SongStore
 {
 }
 impl<
@@ -66,7 +70,8 @@ impl<
         + crate::orders::OrderStore
         + crate::board::BoardStore
         + crate::formation::FormationStore
-        + crate::vigia_judge::VetoStore,
+        + crate::vigia_judge::VetoStore
+        + crate::songs::SongStore,
 > Store for T
 {
 }
@@ -335,6 +340,17 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
             "/api/projects/{id}/departments/{key}",
             axum::routing::put(switch_department::<S>).delete(delete_department::<S>),
         )
+        .route(
+            "/api/songs",
+            get(global_songs::<S>).post(add_house_song::<S>),
+        )
+        .route(
+            "/api/projects/{id}/songs",
+            get(project_songs::<S>).post(add_project_song::<S>),
+        )
+        .route("/api/songs/{id}/versions", post(song_version::<S>))
+        .route("/api/songs/{id}/inherit", post(song_inherit::<S>))
+        .route("/api/songs/{id}/veto", axum::routing::put(song_veto::<S>))
         .route(
             "/api/settings",
             get(get_settings::<S>).put(put_setting::<S>),
@@ -1159,7 +1175,7 @@ async fn lead_departments<S: Store>(store: &S, project: i64) -> Vec<(String, Str
         store.house_departments().await.unwrap_or_default()
     };
     list.iter()
-        .map(|d| (d.key.clone(), departments::prompt_line(d)))
+        .map(|d| (d.key.clone(), departments::prompt_line(d, &[])))
         .collect()
 }
 
@@ -2440,6 +2456,8 @@ async fn choose<S: Store>(
         // Project direction's own: it goes ahead, stops or plans again; Trina is not called.
     } else if crate::integrate::owner_chose(&st, &d).await {
         // What to do with a cancelled task's kept work: the branch stays or goes; Trina is not called.
+    } else if crate::songs::owner_chose(&st, &d).await {
+        // Where a song the coach proposed goes: the library takes it or leaves it; Trina is not called.
     } else if released.is_empty() {
         let label = d
             .options
@@ -2879,9 +2897,29 @@ async fn switch_department<S: Store>(
 async fn add_department<S: Store>(
     State(st): State<AppState<S>>,
     Path(id): Path<i64>,
-    Json(d): Json<departments::NewDepartment>,
+    Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<departments::DepartmentView>), Failure> {
     must_exist(&st, id).await?;
+    // A specialty is a starling: one that still says a kind was meant for the songs library.
+    let has_kind = body["specialties"]
+        .as_array()
+        .is_some_and(|all| all.iter().any(|s| s.get("kind").is_some()));
+    if has_kind {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "Specialties are starlings only and take no kind; songs live in the songs library",
+            Some("specialties"),
+        ));
+    }
+    let d: departments::NewDepartment = serde_json::from_value(body).map_err(|_| {
+        fail(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "A department has a name, a head, an optional area and a list of specialties with names",
+            None,
+        )
+    })?;
     let view = st.store.add_department(id, d).await.map_err(|e| match e {
         departments::AddError::Invalid(field) => fail(
             StatusCode::BAD_REQUEST,
@@ -2890,7 +2928,7 @@ async fn add_department<S: Store>(
                 "name" => "Give the department a name of up to 60 characters",
                 "head" => "Give the department's head a name of up to 60 characters",
                 "area" => "The area is coordinate, create, care or operate",
-                _ => "Each specialty has a name of up to 60 characters and is a starling or a song",
+                _ => "Each specialty has a name of up to 60 characters",
             },
             Some(field),
         ),
@@ -2928,6 +2966,237 @@ async fn delete_department<S: Store>(
     st.emit("departments", id, json!({}));
     st.emit("tasks", id, json!({}));
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- Songs ----------------------------------------------------------------------------------------------------
+
+fn song_failure(e: SongError) -> Failure {
+    match e {
+        SongError::NotFound => not_found(),
+        SongError::UnknownDepartment => fail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unknown_department",
+            "No department with that key in the house or in this project",
+            Some("department"),
+        ),
+        SongError::NotAnOrder => fail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "task_mismatch",
+            "The task is not a work order of this project",
+            Some("task"),
+        ),
+        SongError::Started => fail(
+            StatusCode::CONFLICT,
+            "started",
+            "The work order has started: its songs are no longer changed for it alone",
+            Some("task"),
+        ),
+        SongError::Invalid(field) => match field {
+            "name" => invalid(
+                "name",
+                &format!("Give the song a name of up to {NAME_MAX} characters"),
+            ),
+            "body" => invalid(
+                "body",
+                &format!("Write the song's text, up to {BODY_MAX} characters"),
+            ),
+            "note" => invalid("note", &format!("A note has up to {NOTE_MAX} characters")),
+            "layer" => invalid(
+                "project",
+                "A veto is for a project or one of its work orders",
+            ),
+            other => invalid(other, "A value is not valid"),
+        },
+        SongError::NothingAbove => fail(
+            StatusCode::CONFLICT,
+            "nothing_above",
+            "The song starts at this layer: there is nothing above it to inherit from",
+            None,
+        ),
+        SongError::AlreadyInherits => fail(
+            StatusCode::CONFLICT,
+            "already_inherits",
+            "This layer already takes the song's text from the layer above",
+            None,
+        ),
+        SongError::Exists => fail(
+            StatusCode::CONFLICT,
+            "exists",
+            "The department already has a song with that name",
+            Some("name"),
+        ),
+        SongError::Db(e) => database(e),
+    }
+}
+
+/// The layer a request names: the house's (no project), a project's, or one of its work orders'.
+fn song_layer(project: Option<i64>, task: Option<i64>) -> Result<At, Failure> {
+    match (project, task) {
+        (None, None) => Ok(At::Global),
+        (None, Some(_)) => Err(invalid("project", "A work order's layer needs its project")),
+        (Some(p), None) => Ok(At::Project(p)),
+        (Some(p), Some(t)) => Ok(At::Order(p, t)),
+    }
+}
+
+/// A change to the library is heard by its project, or by every project (0) when it is the house's.
+fn songs_changed<S>(st: &AppState<S>, at: At, song: i64) {
+    st.emit("songs", at.project().unwrap_or(0), json!({"song": song}));
+}
+
+/// The house's library: every house song with its global line.
+async fn global_songs<S: Store>(
+    State(st): State<AppState<S>>,
+) -> Result<Json<Vec<History>>, Failure> {
+    Ok(Json(
+        st.store
+            .song_histories(At::Global)
+            .await
+            .map_err(song_failure)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct SongsQuery {
+    task: Option<i64>,
+}
+
+/// Every song the project sees, read at its layer or, with `?task=`, at one of its work orders'.
+async fn project_songs<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Query(q): Query<SongsQuery>,
+) -> Result<Json<Vec<History>>, Failure> {
+    must_exist(&st, id).await?;
+    let at = song_layer(Some(id), q.task)?;
+    Ok(Json(
+        st.store.song_histories(at).await.map_err(song_failure)?,
+    ))
+}
+
+/// A new house song, written by the owner.
+async fn add_house_song<S: Store>(
+    State(st): State<AppState<S>>,
+    Json(new): Json<NewSong>,
+) -> Result<(StatusCode, Json<Resolved>), Failure> {
+    let song = st
+        .store
+        .add_song(None, new, Author::Owner)
+        .await
+        .map_err(song_failure)?;
+    songs_changed(&st, At::Global, song.id);
+    Ok((StatusCode::CREATED, Json(song)))
+}
+
+/// A new song of the project's own, written by the owner.
+async fn add_project_song<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(new): Json<NewSong>,
+) -> Result<(StatusCode, Json<Resolved>), Failure> {
+    must_exist(&st, id).await?;
+    let song = st
+        .store
+        .add_song(Some(id), new, Author::Owner)
+        .await
+        .map_err(song_failure)?;
+    songs_changed(&st, At::Project(id), song.id);
+    Ok((StatusCode::CREATED, Json(song)))
+}
+
+#[derive(Deserialize)]
+struct SongVersionBody {
+    project: Option<i64>,
+    task: Option<i64>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Deserialize)]
+struct SongInheritBody {
+    project: i64,
+    task: Option<i64>,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Deserialize)]
+struct SongVetoBody {
+    project: i64,
+    task: Option<i64>,
+    vetoed: bool,
+}
+
+/// The song's reference where the owner writes at `at`, once the layer itself is known to exist. A work order that
+/// has started is refused: its starling already got its songs.
+async fn song_at<S: Store>(st: &AppState<S>, at: At, id: i64) -> Result<String, Failure> {
+    if let Some(p) = at.project() {
+        must_exist(st, p).await?;
+    }
+    let reference = st
+        .store
+        .song_reference(at, id)
+        .await
+        .map_err(song_failure)?;
+    if let At::Order(p, t) = at
+        && st.store.order_started(p, t).await.map_err(database)?
+    {
+        return Err(song_failure(SongError::Started));
+    }
+    Ok(reference)
+}
+
+/// A new version of the song's text by the owner, at the house's layer or a project's or work order's.
+async fn song_version<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(b): Json<SongVersionBody>,
+) -> Result<Json<Resolved>, Failure> {
+    let at = song_layer(b.project, b.task)?;
+    let reference = song_at(&st, at, id).await?;
+    let song = st
+        .store
+        .write_song(at, &reference, &b.body, &b.note, Author::Owner)
+        .await
+        .map_err(song_failure)?;
+    songs_changed(&st, at, id);
+    Ok(Json(song))
+}
+
+/// A project's or work order's layer goes back to the text of the layer above.
+async fn song_inherit<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(b): Json<SongInheritBody>,
+) -> Result<Json<Resolved>, Failure> {
+    let at = song_layer(Some(b.project), b.task)?;
+    let reference = song_at(&st, at, id).await?;
+    let song = st
+        .store
+        .inherit_song(at, &reference, &b.note, Author::Owner)
+        .await
+        .map_err(song_failure)?;
+    songs_changed(&st, at, id);
+    Ok(Json(song))
+}
+
+/// Veto a song for a project or one of its work orders, or lift the veto.
+async fn song_veto<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(b): Json<SongVetoBody>,
+) -> Result<Json<Resolved>, Failure> {
+    let at = song_layer(Some(b.project), b.task)?;
+    let reference = song_at(&st, at, id).await?;
+    let song = st
+        .store
+        .veto_song(at, &reference, b.vetoed)
+        .await
+        .map_err(song_failure)?;
+    songs_changed(&st, at, id);
+    Ok(Json(song))
 }
 
 // ---- Requests and the glossary --------------------------------------------------------------------------------
@@ -4911,13 +5180,48 @@ mod tests {
             "POST",
             &base,
             Some(json!({"name": "Ventas", "head": "Cobre", "area": "operate",
-                        "specialties": [{"name": "Ofertas", "kind": "song"}]})),
+                        "specialties": [{"name": "Ofertas"}]})),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(
-            (&v["key"], &v["custom"], &v["specialties"][0]["kind"]),
-            (&json!("ventas"), &json!(true), &json!("song"))
+            (&v["key"], &v["custom"], &v["specialties"][0]),
+            (
+                &json!("ventas"),
+                &json!(true),
+                &json!({"key": "ofertas", "name": "Ofertas"})
+            )
+        );
+        // A specialty is a starling: one that says a kind is refused, whatever the kind.
+        for kind in ["song", "starling"] {
+            let (status, e) = call(
+                &app,
+                "POST",
+                &base,
+                Some(json!({"name": "Compras", "head": "Hierro",
+                            "specialties": [{"name": "Pedidos"}, {"name": "Ofertas", "kind": kind}]})),
+            )
+            .await;
+            assert_eq!(
+                (status, &e["code"], &e["field"]),
+                (
+                    StatusCode::BAD_REQUEST,
+                    &json!("invalid"),
+                    &json!("specialties")
+                ),
+                "{kind}"
+            );
+        }
+        let (status, e) = call(
+            &app,
+            "POST",
+            &base,
+            Some(json!({"name": "Compras", "head": "Hierro", "specialties": [{}]})),
+        )
+        .await;
+        assert_eq!(
+            (status, &e["code"]),
+            (StatusCode::BAD_REQUEST, &json!("invalid"))
         );
         let (status, e) = call(
             &app,
@@ -5236,6 +5540,666 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _) = call(&app, "GET", "/api/projects/9999/glossary", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const OPT: &str = "engineering.optimisation";
+
+    /// A piece of the project and a work order under it: (piece, order).
+    async fn work_order(db: &crate::db::Sqlite, project: i64) -> (i64, i64) {
+        let mut ids: Vec<i64> = Vec::new();
+        for title in ["Piece", "Order"] {
+            let parent = ids.first().copied();
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO tasks(project_id, parent_id, title, department, created_at, updated_at,
+                                   state_changed_at)
+                 VALUES (?, ?, ?, 'engineering', 0, 0, 0) RETURNING id",
+            )
+            .bind(project)
+            .bind(parent)
+            .bind(title)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            ids.push(id);
+        }
+        sqlx::query(
+            "INSERT INTO work_orders(task_id, piece_id, batch, position, specialty, starlings, formation, rounds,
+                                     model, effort, location, songs, created_at)
+             VALUES (?, ?, 1, 1, 'backend', 1, 'solo', 1, 'sonnet', 'auto', 'local', '', 0)",
+        )
+        .bind(ids[1])
+        .bind(ids[0])
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        (ids[0], ids[1])
+    }
+
+    /// The song with that reference in a list of songs.
+    fn song_in<'a>(list: &'a Value, reference: &str) -> &'a Value {
+        list.as_array()
+            .and_then(|all| all.iter().find(|s| s["reference"] == reference))
+            .unwrap_or_else(|| panic!("{reference} not in {list}"))
+    }
+
+    /// (layer, version, body) of a song as a layer sees it.
+    fn text_of(song: &Value) -> (String, i64, String) {
+        (
+            song["layer"].as_str().unwrap_or("").to_owned(),
+            song["version"].as_i64().unwrap_or(0),
+            song["body"].as_str().unwrap_or("").to_owned(),
+        )
+    }
+
+    fn text(layer: &str, version: i64, body: &str) -> (String, i64, String) {
+        (layer.into(), version, body.into())
+    }
+
+    /// The (kind, project) of every event sent since the last call.
+    fn events_heard(rx: &mut broadcast::Receiver<Value>) -> Vec<(String, Value)> {
+        let mut kinds = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            kinds.push((
+                e["kind"].as_str().unwrap_or("").to_owned(),
+                e["project_id"].clone(),
+            ));
+        }
+        kinds
+    }
+
+    async fn new_project(app: &Router, name: &str) -> i64 {
+        let (_, p) = call(app, "POST", "/api/projects", Some(json!({"name": name}))).await;
+        p["id"].as_i64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn songs_are_read_with_their_history_and_written_at_each_layer() {
+        let (db, dir) = store("api-songs-layers").await;
+        let st = AppState::new(db.clone(), Arc::new(Silent));
+        let mut rx = st.events.subscribe();
+        let app = router(st);
+
+        // The house's library, each song with its global line.
+        let (status, house) = call(&app, "GET", "/api/songs", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let opt = song_in(&house, OPT);
+        assert_eq!(text_of(opt).0, "global");
+        assert_eq!(opt["lines"].as_array().unwrap().len(), 1);
+        let first = &opt["lines"][0];
+        assert_eq!(
+            (&first["layer"], &first["inherits"]),
+            (&json!("global"), &json!(false))
+        );
+        assert_eq!(
+            (
+                &first["versions"][0]["version"],
+                &first["versions"][0]["author"]
+            ),
+            (&json!(1), &json!("seed"))
+        );
+        let id = opt["id"].as_i64().unwrap();
+        let seed = opt["body"].as_str().unwrap().to_owned();
+
+        let p = new_project(&app, "Web").await;
+        let q = new_project(&app, "Shop").await;
+        let (piece, o) = work_order(&db, p).await;
+        let (_, oq) = work_order(&db, q).await;
+        events_heard(&mut rx);
+
+        // A project that overrides nothing reads the house's text; its line is empty and inherits.
+        let (status, list) = call(&app, "GET", &format!("/api/projects/{p}/songs"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let opt = song_in(&list, OPT);
+        assert_eq!(text_of(opt), text("global", 1, &seed));
+        assert_eq!(opt["vetoed"], Value::Null);
+        assert_eq!(
+            (&opt["lines"][1]["layer"], &opt["lines"][1]["inherits"]),
+            (&json!("project"), &json!(true))
+        );
+        assert_eq!(opt["lines"][1]["versions"], json!([]));
+
+        // A global edit by the owner reaches the project, and every project hears of it.
+        let versions = format!("/api/songs/{id}/versions");
+        let (status, r) = call(
+            &app,
+            "POST",
+            &versions,
+            Some(json!({"body": "  Global two ", "note": "sharper"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(text_of(&r), text("global", 2, "Global two"));
+        assert!(events_heard(&mut rx).contains(&("songs".into(), json!(0))));
+        let (_, list) = call(&app, "GET", &format!("/api/projects/{p}/songs"), None).await;
+        assert_eq!(
+            text_of(song_in(&list, OPT)),
+            text("global", 2, "Global two")
+        );
+
+        // The project's own text, then the order's, each heard by the project.
+        let (status, r) = call(
+            &app,
+            "POST",
+            &versions,
+            Some(json!({"project": p, "body": "Project text"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(text_of(&r), text("project", 1, "Project text"));
+        assert!(events_heard(&mut rx).contains(&("songs".into(), json!(p))));
+        let order_songs = format!("/api/projects/{p}/songs?task={o}");
+        let (status, list) = call(&app, "GET", &order_songs, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let opt = song_in(&list, OPT);
+        assert_eq!(text_of(opt), text("project", 1, "Project text"));
+        assert_eq!(
+            (&opt["lines"][2]["layer"], &opt["lines"][2]["inherits"]),
+            (&json!("order"), &json!(true))
+        );
+        let (status, r) = call(
+            &app,
+            "POST",
+            &versions,
+            Some(json!({"project": p, "task": o, "body": "Order text", "note": "for this order"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(text_of(&r), text("order", 1, "Order text"));
+        assert!(events_heard(&mut rx).contains(&("songs".into(), json!(p))));
+        let (_, list) = call(&app, "GET", &order_songs, None).await;
+        let opt = song_in(&list, OPT);
+        assert_eq!(text_of(opt), text("order", 1, "Order text"));
+        let lines: Vec<(&Value, &Value, usize)> = opt["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| {
+                (
+                    &l["layer"],
+                    &l["inherits"],
+                    l["versions"].as_array().unwrap().len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (&json!("global"), &json!(false), 2),
+                (&json!("project"), &json!(false), 1),
+                (&json!("order"), &json!(false), 1),
+            ]
+        );
+        let newest = &opt["lines"][2]["versions"][0];
+        assert_eq!(
+            (&newest["note"], &newest["author"], &newest["inherit"]),
+            (&json!("for this order"), &json!("owner"), &json!(false))
+        );
+        assert!(newest["created_at"].as_i64().unwrap() > 0);
+        assert_eq!(
+            opt["lines"][0]["versions"][0]["note"], "sharper",
+            "newest first"
+        );
+        // The project itself still reads its own text.
+        let (_, list) = call(&app, "GET", &format!("/api/projects/{p}/songs"), None).await;
+        assert_eq!(
+            text_of(song_in(&list, OPT)),
+            text("project", 1, "Project text")
+        );
+
+        // Another global edit reaches the project that does not override the song, not the one that does.
+        call(
+            &app,
+            "POST",
+            &versions,
+            Some(json!({"body": "Global three"})),
+        )
+        .await;
+        let (_, list) = call(&app, "GET", &format!("/api/projects/{q}/songs"), None).await;
+        assert_eq!(
+            text_of(song_in(&list, OPT)),
+            text("global", 3, "Global three")
+        );
+        let (_, list) = call(&app, "GET", &format!("/api/projects/{p}/songs"), None).await;
+        assert_eq!(text_of(song_in(&list, OPT)).2, "Project text");
+
+        // Back to inheriting: the order reads the project's text, the project the house's.
+        let inherit = format!("/api/songs/{id}/inherit");
+        let (status, r) = call(
+            &app,
+            "POST",
+            &inherit,
+            Some(json!({"project": p, "task": o, "note": "the project's is fine"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(text_of(&r), text("project", 1, "Project text"));
+        assert!(events_heard(&mut rx).contains(&("songs".into(), json!(p))));
+        let (status, e) = call(
+            &app,
+            "POST",
+            &inherit,
+            Some(json!({"project": p, "task": o})),
+        )
+        .await;
+        assert_eq!(
+            (status, &e["code"]),
+            (StatusCode::CONFLICT, &json!("already_inherits"))
+        );
+        let (status, r) = call(&app, "POST", &inherit, Some(json!({"project": p}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(text_of(&r), text("global", 3, "Global three"));
+        let (_, list) = call(&app, "GET", &order_songs, None).await;
+        let opt = song_in(&list, OPT);
+        assert_eq!(text_of(opt).0, "global");
+        assert_eq!(
+            (&opt["lines"][1]["inherits"], &opt["lines"][2]["inherits"]),
+            (&json!(true), &json!(true))
+        );
+        assert_eq!(opt["lines"][2]["versions"][0]["inherit"], true);
+        events_heard(&mut rx);
+
+        // Refusals: an empty text, a task without its project, a task that is not one of the project's work orders,
+        // a project or song that does not exist, and a note too long.
+        let refused = |status: StatusCode, e: &Value, code: &str, field: Option<&str>| {
+            assert_eq!(
+                (status, e["code"].as_str(), e["field"].as_str()),
+                (
+                    if code == "not_found" {
+                        StatusCode::NOT_FOUND
+                    } else {
+                        StatusCode::UNPROCESSABLE_ENTITY
+                    },
+                    Some(code),
+                    field
+                ),
+                "{e}"
+            );
+        };
+        let (s, e) = call(&app, "POST", &versions, Some(json!({"body": "  "}))).await;
+        refused(s, &e, "invalid", Some("body"));
+        let (s, e) = call(&app, "POST", &versions, Some(json!({"project": p}))).await;
+        refused(s, &e, "invalid", Some("body"));
+        let (s, e) = call(
+            &app,
+            "POST",
+            &versions,
+            Some(json!({"task": o, "body": "Text"})),
+        )
+        .await;
+        refused(s, &e, "invalid", Some("project"));
+        for task in [oq, piece] {
+            let (s, e) = call(
+                &app,
+                "POST",
+                &versions,
+                Some(json!({"project": p, "task": task, "body": "Text"})),
+            )
+            .await;
+            refused(s, &e, "task_mismatch", Some("task"));
+            let (s, e) = call(
+                &app,
+                "GET",
+                &format!("/api/projects/{p}/songs?task={task}"),
+                None,
+            )
+            .await;
+            refused(s, &e, "task_mismatch", Some("task"));
+            let (s, e) = call(
+                &app,
+                "POST",
+                &inherit,
+                Some(json!({"project": p, "task": task})),
+            )
+            .await;
+            refused(s, &e, "task_mismatch", Some("task"));
+        }
+        let (s, e) = call(
+            &app,
+            "POST",
+            &versions,
+            Some(json!({"project": 999, "body": "Text"})),
+        )
+        .await;
+        refused(s, &e, "not_found", None);
+        let (s, e) = call(
+            &app,
+            "POST",
+            "/api/songs/999999/versions",
+            Some(json!({"body": "Text"})),
+        )
+        .await;
+        refused(s, &e, "not_found", None);
+        let (s, e) = call(&app, "GET", "/api/projects/999/songs", None).await;
+        refused(s, &e, "not_found", None);
+        let (s, e) = call(
+            &app,
+            "POST",
+            &versions,
+            Some(json!({"body": "Text", "note": "n".repeat(301)})),
+        )
+        .await;
+        refused(s, &e, "invalid", Some("note"));
+        assert!(
+            events_heard(&mut rx).iter().all(|(k, _)| k != "songs"),
+            "a refused write changes nothing"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_started_work_order_keeps_its_songs() {
+        let (db, dir) = store("api-songs-started").await;
+        let st = AppState::new(db.clone(), Arc::new(Silent));
+        let mut rx = st.events.subscribe();
+        let app = router(st);
+        let (_, house) = call(&app, "GET", "/api/songs", None).await;
+        let id = song_in(&house, OPT)["id"].as_i64().unwrap();
+        let versions = format!("/api/songs/{id}/versions");
+        let inherit = format!("/api/songs/{id}/inherit");
+        let veto = format!("/api/songs/{id}/veto");
+        let p = new_project(&app, "Web").await;
+
+        // A waiting order takes a text of its own; the project's layer stays open whatever the order does.
+        let (_, waiting) = work_order(&db, p).await;
+        let (s, _) = call(
+            &app,
+            "POST",
+            &versions,
+            Some(json!({"project": p, "task": waiting, "body": "Order text"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+
+        // Working, ended, or waiting again after a run: each has started, and every order-layer write is refused.
+        let (_, working) = work_order(&db, p).await;
+        let (_, done) = work_order(&db, p).await;
+        let (_, ran) = work_order(&db, p).await;
+        for (task, state) in [(working, "working"), (done, "done")] {
+            sqlx::query("UPDATE tasks SET state = ? WHERE id = ?")
+                .bind(state)
+                .bind(task)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO runs(project_id, task_id, role, provider, model, ok, started_at)
+             VALUES (?, ?, 'builder', 'claude', 'm', 1, 0)",
+        )
+        .bind(p)
+        .bind(ran)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        events_heard(&mut rx);
+        for task in [working, done, ran] {
+            for (method, uri, body) in [
+                (
+                    "POST",
+                    &versions,
+                    json!({"project": p, "task": task, "body": "Late"}),
+                ),
+                ("POST", &inherit, json!({"project": p, "task": task})),
+                (
+                    "PUT",
+                    &veto,
+                    json!({"project": p, "task": task, "vetoed": true}),
+                ),
+            ] {
+                let (s, e) = call(&app, method, uri, Some(body)).await;
+                assert_eq!(
+                    (s, e["code"].as_str(), e["field"].as_str()),
+                    (StatusCode::CONFLICT, Some("started"), Some("task")),
+                    "{method} {uri} for {task}: {e}"
+                );
+            }
+        }
+        assert!(
+            events_heard(&mut rx).iter().all(|(k, _)| k != "songs"),
+            "a refused write changes nothing"
+        );
+        let (s, _) = call(
+            &app,
+            "POST",
+            &versions,
+            Some(json!({"project": p, "body": "Project text"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn songs_are_added_vetoed_and_kept_in_their_project() {
+        let (db, dir) = store("api-songs-add").await;
+        let st = AppState::new(db.clone(), Arc::new(Silent));
+        let mut rx = st.events.subscribe();
+        let app = router(st);
+        let p = new_project(&app, "Web").await;
+        let q = new_project(&app, "Shop").await;
+        let (piece, o) = work_order(&db, p).await;
+        let (_, oq) = work_order(&db, q).await;
+        events_heard(&mut rx);
+
+        // A house song by the owner: every project sees it and hears of it.
+        let (status, r) = call(
+            &app,
+            "POST",
+            "/api/songs",
+            Some(json!({"department": "security", "name": "Licence check", "body": "Check every licence."})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(
+            (&r["reference"], &r["custom"], &r["origin"]),
+            (
+                &json!("security.licence_check"),
+                &json!(false),
+                &json!("owner")
+            )
+        );
+        assert_eq!(text_of(&r), text("global", 1, "Check every licence."));
+        assert!(events_heard(&mut rx).contains(&("songs".into(), json!(0))));
+        let (_, list) = call(&app, "GET", &format!("/api/projects/{q}/songs"), None).await;
+        assert_eq!(
+            song_in(&list, "security.licence_check")["body"],
+            "Check every licence."
+        );
+
+        // Refusals: the same name, a department nobody has, an empty or missing text or name.
+        let refusals = [
+            (
+                json!({"department": "security", "name": "licence CHECK", "body": "Again"}),
+                StatusCode::CONFLICT,
+                "exists",
+                Some("name"),
+            ),
+            (
+                json!({"department": "sales", "name": "Pitch", "body": "Smile"}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unknown_department",
+                Some("department"),
+            ),
+            (
+                json!({"department": "security", "name": "Empty", "body": " "}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid",
+                Some("body"),
+            ),
+            (
+                json!({"department": "security", "body": "No name"}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid",
+                Some("name"),
+            ),
+        ];
+        for (body, status, code, field) in &refusals {
+            for uri in ["/api/songs".to_owned(), format!("/api/projects/{p}/songs")] {
+                let (s, e) = call(&app, "POST", &uri, Some(body.clone())).await;
+                assert_eq!(
+                    (s, e["code"].as_str(), e["field"].as_str()),
+                    (*status, Some(*code), *field),
+                    "{uri}: {body}"
+                );
+            }
+        }
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/api/projects/999/songs",
+            Some(json!({"department": "security", "name": "Fine", "body": "Text"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+
+        // A project's own song: seen by the project and its orders, by nobody else.
+        let (status, own) = call(
+            &app,
+            "POST",
+            &format!("/api/projects/{p}/songs"),
+            Some(json!({"department": "engineering", "name": "Rust style", "body": "Use the 2024 idioms."})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(
+            (&own["reference"], &own["custom"]),
+            (&json!("engineering.rust_style"), &json!(true))
+        );
+        assert_eq!(text_of(&own), text("project", 1, "Use the 2024 idioms."));
+        assert!(events_heard(&mut rx).contains(&("songs".into(), json!(p))));
+        let own_id = own["id"].as_i64().unwrap();
+        let (_, list) = call(
+            &app,
+            "GET",
+            &format!("/api/projects/{p}/songs?task={o}"),
+            None,
+        )
+        .await;
+        let mine = song_in(&list, "engineering.rust_style");
+        assert_eq!(text_of(mine).2, "Use the 2024 idioms.");
+        assert_eq!(mine["lines"].as_array().unwrap().len(), 2, "no global line");
+        for uri in ["/api/songs".to_owned(), format!("/api/projects/{q}/songs")] {
+            let (_, list) = call(&app, "GET", &uri, None).await;
+            assert!(
+                list.as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|s| s["id"] != json!(own_id)),
+                "{uri}"
+            );
+        }
+        let (s, _) = call(
+            &app,
+            "POST",
+            &format!("/api/songs/{own_id}/versions"),
+            Some(json!({"body": "House text"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/songs/{own_id}/veto"),
+            Some(json!({"project": q, "vetoed": true})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, e) = call(
+            &app,
+            "POST",
+            &format!("/api/songs/{own_id}/inherit"),
+            Some(json!({"project": p})),
+        )
+        .await;
+        assert_eq!(
+            (s, &e["code"]),
+            (StatusCode::CONFLICT, &json!("nothing_above"))
+        );
+
+        // Vetoes for the project cover its orders; one for an order covers that order only. Both can be lifted.
+        let (_, house) = call(&app, "GET", "/api/songs", None).await;
+        let id = song_in(&house, OPT)["id"].as_i64().unwrap();
+        let veto = format!("/api/songs/{id}/veto");
+        let vetoed_in = |list: &Value| song_in(list, OPT)["vetoed"].clone();
+        let project_songs = format!("/api/projects/{p}/songs");
+        let order_songs = format!("/api/projects/{p}/songs?task={o}");
+        let (status, r) = call(
+            &app,
+            "PUT",
+            &veto,
+            Some(json!({"project": p, "vetoed": true})),
+        )
+        .await;
+        assert_eq!((status, &r["vetoed"]), (StatusCode::OK, &json!("project")));
+        assert!(events_heard(&mut rx).contains(&("songs".into(), json!(p))));
+        let (_, list) = call(&app, "GET", &order_songs, None).await;
+        assert_eq!(vetoed_in(&list), json!("project"));
+        let (_, list) = call(&app, "GET", &format!("/api/projects/{q}/songs"), None).await;
+        assert_eq!(vetoed_in(&list), Value::Null);
+        let (_, r) = call(
+            &app,
+            "PUT",
+            &veto,
+            Some(json!({"project": p, "vetoed": false})),
+        )
+        .await;
+        assert_eq!(r["vetoed"], Value::Null);
+        let (_, list) = call(&app, "GET", &order_songs, None).await;
+        assert_eq!(vetoed_in(&list), Value::Null);
+
+        let (status, r) = call(
+            &app,
+            "PUT",
+            &veto,
+            Some(json!({"project": p, "task": o, "vetoed": true})),
+        )
+        .await;
+        assert_eq!((status, &r["vetoed"]), (StatusCode::OK, &json!("order")));
+        let (_, list) = call(&app, "GET", &order_songs, None).await;
+        assert_eq!(vetoed_in(&list), json!("order"));
+        let (_, list) = call(&app, "GET", &project_songs, None).await;
+        assert_eq!(vetoed_in(&list), Value::Null);
+        let (_, r) = call(
+            &app,
+            "PUT",
+            &veto,
+            Some(json!({"project": p, "task": o, "vetoed": false})),
+        )
+        .await;
+        assert_eq!(r["vetoed"], Value::Null);
+        let (_, list) = call(&app, "GET", &order_songs, None).await;
+        assert_eq!(vetoed_in(&list), Value::Null);
+        assert!(events_heard(&mut rx).contains(&("songs".into(), json!(p))));
+
+        // A veto for an order of another project or a task that is no work order, or of a project that does not
+        // exist, is refused.
+        for task in [oq, piece] {
+            let (s, e) = call(
+                &app,
+                "PUT",
+                &veto,
+                Some(json!({"project": p, "task": task, "vetoed": true})),
+            )
+            .await;
+            assert_eq!(
+                (s, &e["code"], &e["field"]),
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &json!("task_mismatch"),
+                    &json!("task")
+                )
+            );
+        }
+        let (s, _) = call(
+            &app,
+            "PUT",
+            &veto,
+            Some(json!({"project": 999, "vetoed": true})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert!(events_heard(&mut rx).iter().all(|(k, _)| k != "songs"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

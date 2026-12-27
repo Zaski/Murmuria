@@ -30,6 +30,7 @@ pub mod requests;
 pub mod resets;
 pub mod runner;
 pub mod settings;
+pub mod songs;
 pub mod steps;
 pub mod usage;
 pub mod vigia;

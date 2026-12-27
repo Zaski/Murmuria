@@ -71,6 +71,12 @@ pub struct RememberInput {
     pub runs: Vec<String>,
     /// Lessons its department already has, so the coach does not repeat them.
     pub lessons: Vec<String>,
+    /// The songs its department's heads may pick: (reference, name).
+    pub songs: Vec<(String, String)>,
+    /// The department's gaps in the songs library still open or proposed in this project: (id, title).
+    pub open_gaps: Vec<(i64, String)>,
+    /// The titles of the department's gaps whose song the owner chose not to add in this project.
+    pub declined_gaps: Vec<String>,
     pub cwd: PathBuf,
     pub model: String,
     /// low, medium, high, xhigh or max; empty leaves it to the CLI.
@@ -80,6 +86,8 @@ pub struct RememberInput {
 #[derive(Debug, Clone, Default)]
 pub struct RememberOut {
     pub lessons: Vec<String>,
+    /// Know-how the order lacked that a song would have given, if any.
+    pub song_gap: crate::songs::GapReport,
     pub reply: Reply,
 }
 
@@ -333,7 +341,17 @@ lessons that will help the department's next orders go right the first time: a c
 that caught a mistake, a pitfall to avoid. Each lesson is one or two sentences, general enough to reuse and specific \
 to this project; nothing that only matters to this order, nothing already in the lessons you are shown. An empty \
 list is fine when there is nothing worth keeping. Never put secrets, personal paths or private data in a lesson. \
-Write in the language of the order.";
+Write the lessons in the language of the order.
+You also report in song_gap whether the starling lacked know-how that a song would have given: a way of working or \
+knowledge it needed for this kind of order and had to work out, guess or miss, which none of the department's songs \
+you are shown covers. A song is a reusable text a head puts on the department's work orders; a gap is not one \
+project's convention (that is a lesson) nor something only this order needed. Kind none when there is no such gap. \
+Kind repeat when it is the same gap as one of the open gaps you are shown: repeat_of is that gap's id. Kind new for a \
+gap that is not among them, with repeat_of 0. A gap among the declined ones you are shown is answered already: the \
+owner chose not to add its song, so report kind none for it. For new and repeat, title is the gap in one short \
+sentence, song_name a short name for the song that fills it, and song_text the whole song: the instructions and \
+know-how a starling should follow, 80 to 250 words, in English, with no secrets, personal paths or private data. For \
+none, leave title, song_name and song_text empty and repeat_of 0.";
 
 /// A building starling's answer; a relay leg that is not the last also writes its `handoff`.
 fn build_schema(handoff: bool) -> Value {
@@ -382,9 +400,15 @@ fn resolve_schema() -> Value {
 }
 
 fn remember_schema() -> Value {
-    json!({"type": "object", "additionalProperties": false, "required": ["lessons"],
+    let text = json!({"type": "string"});
+    json!({"type": "object", "additionalProperties": false, "required": ["lessons", "song_gap"],
         "properties": {"lessons": {"type": "array", "maxItems": MAX_LESSONS_PER_TASK,
-            "items": {"type": "string"}}}})
+            "items": text},
+            "song_gap": {"type": "object", "additionalProperties": false,
+                "required": ["kind", "repeat_of", "title", "song_name", "song_text"],
+                "properties": {"kind": {"type": "string", "enum": ["none", "new", "repeat"]},
+                    "repeat_of": {"type": "integer"}, "title": text, "song_name": text,
+                    "song_text": text}}}})
 }
 
 /// Commands no agent may run: Murmuria and the owner handle history and remotes.
@@ -485,7 +509,19 @@ pub fn remember_prompt(i: &RememberInput) -> Sealed {
              it, then its text.",
         )
         .say("Each `run` is one agent call made for the work order.")
-        .say("Each `lesson` is a lesson the department already has: do not repeat them.");
+        .say("Each `lesson` is a lesson the department already has: do not repeat them.")
+        .say(
+            "Each `song` is one of the department's songs a head may put on an order, as its reference and name: a \
+             gap they cover is no gap.",
+        )
+        .say(
+            "Each `open_gap` is a gap of the department not filled yet, as its id and title: the same gap again is \
+             a repeat of that id.",
+        )
+        .say(
+            "Each `declined_gap` is the title of a gap whose song the owner already chose not to add: no gap to \
+             report again.",
+        );
     project_task(e, &i.project_name, &i.task)
         .data("builder_summary", i.summary.as_str())
         .items(
@@ -496,6 +532,19 @@ pub fn remember_prompt(i: &RememberInput) -> Sealed {
         )
         .items("run", i.runs.iter().map(String::as_str))
         .items("lesson", i.lessons.iter().map(String::as_str))
+        .items(
+            "song",
+            i.songs
+                .iter()
+                .map(|(reference, name)| format!("{reference}: {name}")),
+        )
+        .items(
+            "open_gap",
+            i.open_gaps
+                .iter()
+                .map(|(id, title)| format!("#{id}: {title}")),
+        )
+        .items("declined_gap", i.declined_gaps.iter().map(String::as_str))
         .seal()
 }
 
@@ -837,6 +886,9 @@ impl Worker for ClaudeWorker {
                             .take(MAX_LESSONS_PER_TASK)
                             .collect()
                     })
+                    .unwrap_or_default(),
+                // A gap that does not keep to the schema is no gap.
+                song_gap: serde_json::from_value(env.structured["song_gap"].clone())
                     .unwrap_or_default(),
                 reply: env,
             })
@@ -1530,6 +1582,7 @@ impl PipelineStore for Sqlite {
             decision: d,
             ruling: false,
             refusal: false,
+            ..Default::default()
         };
         sqlx::query(
             "UPDATE decisions SET weight = 'normal', drafting = 1, draft = ?, kept_task = ? WHERE id = ?",
@@ -2131,6 +2184,7 @@ impl PipelineStore for Sqlite {
             decision: d,
             ruling: false,
             refusal: false,
+            ..Default::default()
         };
         sqlx::query(
             "UPDATE decisions SET weight = 'blocking', drafting = 1, draft = ? WHERE id = ?",
@@ -3749,6 +3803,7 @@ async fn coach<S: crate::api::Store>(
         &model,
         &crate::settings::effort_flag(&setting(&eff, "coach.effort")),
     );
+    let gaps = crate::songs::coach_gaps_or_none(&st.store, p.id, &department).await;
     let out = st
         .pipeline
         .worker
@@ -3759,6 +3814,9 @@ async fn coach<S: crate::api::Store>(
             findings,
             runs,
             lessons: active_lessons(st, p.id, &department).await,
+            songs: crate::songs::department_songs_or_none(&st.store, p.id, &department).await,
+            open_gaps: gaps.open,
+            declined_gaps: gaps.declined,
             cwd,
             model: launch.model.clone(),
             effort: launch.effort.clone(),
@@ -3793,6 +3851,7 @@ async fn coach<S: crate::api::Store>(
             {
                 st.emit("lessons", p.id, json!({}));
             }
+            crate::songs::record_gap(st, p.id, &department, task.id, &o.song_gap).await;
         }
         Err(CallError::Limit(text)) => {
             usage::hit(&st.limits, &provider, &text, now_ms());
@@ -3977,31 +4036,6 @@ pub(crate) async fn propose<S: crate::api::Store>(
     }
 }
 
-/// The names of the songs on an order, from the project's departments.
-async fn song_names<S: crate::api::Store>(
-    st: &crate::api::AppState<S>,
-    project: i64,
-    refs: &[String],
-) -> Vec<String> {
-    if refs.is_empty() {
-        return Vec::new();
-    }
-    let all = crate::orders::fit::songs_of(
-        &st.store
-            .departments(project, None)
-            .await
-            .unwrap_or_default(),
-    );
-    refs.iter()
-        .map(|r| {
-            all.iter()
-                .find(|s| &s.reference == r)
-                .map(|s| s.name.clone())
-                .unwrap_or_else(|| r.clone())
-        })
-        .collect()
-}
-
 async fn work<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     p: &Project,
@@ -4104,7 +4138,7 @@ async fn work<S: crate::api::Store>(
         title: task.title.clone(),
         what: task.objective.clone(),
         done_when: task.done_when.clone(),
-        songs: song_names(st, p.id, &order.songs).await,
+        songs: st.store.order_songs(task.id).await.unwrap_or_default(),
         inputs: st.store.order_inputs(task.id).await.unwrap_or_default(),
         rules: crate::work::owner_rules(&st.store, p.id).await,
         lessons: active_lessons(st, p.id, &department).await,

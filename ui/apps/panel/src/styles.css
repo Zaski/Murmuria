@@ -238,7 +238,7 @@
   .chip.ok { color: var(--ok); background: var(--ok-soft); border-color: transparent; }
   .chip.bad { color: var(--bad); background: var(--bad-soft); border-color: transparent; }
   .chip.warn, .chip.proposed { color: var(--warn); background: var(--warn-soft); border-color: transparent; }
-  .chip.busy, .chip.planned { color: var(--busy); background: var(--busy-soft); border-color: transparent; }
+  .chip.busy { color: var(--busy); background: var(--busy-soft); border-color: transparent; }
   .chip.info { color: var(--info); background: var(--info-soft); border-color: transparent; }
   .chip.done { color: var(--ok); }
   .chip.stopped { color: var(--bad); }
@@ -635,12 +635,9 @@
   .how-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.5rem; font-size: 0.92rem; }
   .how-list li { line-height: 1.5; }
   .how-list li > .icon-svg { vertical-align: -3px; margin-right: 0.45rem; color: var(--text-3); }
-  .how-list .chip { margin-left: 0.35rem; }
   .how-boards { display: grid; gap: 0.7rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); }
   .how-board { display: grid; gap: 0.25rem; padding: 0.75rem 0.9rem; border-radius: var(--r); background: var(--surface-2); font-size: 0.9rem; }
-  .how-foot { display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }
   .chips { display: flex; flex-wrap: wrap; gap: 0.4rem; }
-  .chip.planned { border-style: dashed; color: var(--text-3); background: transparent; }
   @media (max-width: 700px) {
     .how { padding: 1rem; }
     .how-hero { grid-template-columns: 1fr; }
@@ -803,11 +800,9 @@
   .orgchart-details p { margin: 0; }
   .orgchart-specs { list-style: none; margin: 0; padding: 0; }
   .orgchart-specs .chip { white-space: normal; }
-  .orgchart-specs .chip[data-kind="song"], .orgchart-specs .chip[data-kind="both"] { color: var(--info); }
   .orgchart-actions { justify-content: flex-start; margin-top: 0.2rem; }
   .orgchart-foot { display: flex; gap: 0.5rem; align-items: flex-start; font-size: 0.86rem; margin: 0; }
   .orgchart-birds { flex: none; margin-top: 1px; }
-  .orgchart-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .orgchart-sheet { width: min(540px, 94vw); }
   .orgchart-specs-edit { border: 0; padding: 0; margin: 0; display: grid; gap: 0.5rem; min-width: 0; }
   .orgchart-specs-edit legend { font-size: 0.9rem; font-weight: 550; padding: 0; margin-bottom: 0.3rem; }
@@ -815,6 +810,66 @@
   .orgchart-spec-row > input { flex: 1; min-width: 0; }
   .orgchart-spec-row .toggle label { font-weight: 400; }
   .orgchart-more { justify-self: start; display: inline-flex; gap: 0.35rem; align-items: center; }
+  /* A department's songs: whole rows that open to the text, its layer and version, the actions and the history. */
+  .songs { display: grid; gap: 0.35rem; min-width: 0; margin-top: 0.2rem; }
+  .songs-list, .song-versions { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.1rem; min-width: 0; }
+  .songs-list > .song { border-radius: var(--r-sm); min-width: 0; }
+  .songs-list > .song.open { background: var(--surface); box-shadow: var(--shadow-1); }
+  .song-row, .song-version-row {
+    width: 100%; display: flex; gap: 0.6rem; align-items: center; justify-content: space-between; text-align: left;
+    padding: 0.4rem 0.55rem; min-height: 40px; white-space: normal; font-weight: 400;
+    background: transparent; border-color: transparent; box-shadow: none; border-radius: var(--r-sm);
+  }
+  .song-version-row { min-height: 34px; padding: 0.3rem 0.5rem; }
+  .song-row:active:not(:disabled), .song-version-row:active:not(:disabled) { scale: 1; }
+  .song-row:hover:not(:disabled), .song-version-row:hover:not(:disabled) { background: var(--surface-3); }
+  .song-row > .icon-svg, .song-version-row > .icon-svg { flex: none; color: var(--text-3); transition: rotate 160ms var(--ease-out); }
+  .song-row[aria-expanded="true"] > .icon-svg, .song-version-row[aria-expanded="true"] > .icon-svg { rotate: 180deg; }
+  .song-names { display: grid; min-width: 0; line-height: 1.35; }
+  .song-name { font-weight: 550; overflow-wrap: anywhere; }
+  .songs-list > .song.vetoed .song-name { color: var(--text-2); text-decoration: line-through; text-decoration-color: var(--text-3); }
+  .song-details { display: grid; gap: 0.5rem; padding: 0.1rem 0.6rem 0.7rem; min-width: 0; }
+  .song-text {
+    margin: 0; font-family: var(--font); font-size: 0.86rem; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere;
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 0.55rem 0.7rem;
+    max-height: 22rem; overflow: auto;
+  }
+  .song-actions { justify-content: flex-start; margin-top: 0; }
+  /* Busy while the core answers, yet still focusable: focus stays on the button that was pressed. */
+  .songs button[aria-disabled="true"], .song-details button[aria-disabled="true"] { opacity: 0.45; cursor: default; }
+  .song-history-open { justify-self: start; padding-left: 0; }
+  .song-history { display: grid; gap: 0.7rem; min-width: 0; }
+  .song-line { display: grid; gap: 0.25rem; min-width: 0; }
+  .song-line h5 { font-size: 0.8rem; font-weight: 600; color: var(--text-2); margin: 0; }
+  .song-version-name { overflow-wrap: anywhere; font-size: 0.86rem; }
+  .song-version-plain { padding: 0.3rem 0.5rem; }
+  .song-version .song-text { margin: 0.1rem 0.5rem 0.4rem; }
+  .song-in-use { margin-left: 0.45rem; vertical-align: 1px; }
+  .song-edit { display: grid; gap: 0.5rem; min-width: 0; }
+  .song-edit label { display: grid; gap: 0.3rem; font-size: 0.86rem; font-weight: 550; }
+  .song-edit .actions { margin-top: 0; }
+  .songs-new { padding: 0.6rem; border-radius: var(--r-sm); background: var(--surface); box-shadow: var(--shadow-1); }
+  .song-scope { border: 0; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 0.3rem 1.2rem; min-width: 0; }
+  .song-scope legend { font-size: 0.86rem; font-weight: 550; padding: 0; margin-bottom: 0.25rem; }
+  .song-edit .song-scope label { display: inline-flex; gap: 0.4rem; align-items: center; font-weight: 400; }
+  .song-scope input { width: auto; }
+  .songs-add { justify-self: start; }
+  /* A work order's songs on its card: chips that open, below them across the card, what its starling gets. */
+  .order-songs > button.chip {
+    min-height: 28px; padding: 0.12rem 0.55rem; font-size: 0.76rem; white-space: normal; text-align: left;
+    background: var(--surface-2); border-color: var(--border); color: var(--info); box-shadow: none; border-radius: 999px;
+  }
+  .order-songs > button.chip:hover:not(:disabled) { background: var(--surface-3); }
+  .order-songs > button.chip:active:not(:disabled) { scale: 1; }
+  .order-songs > button.chip > .icon-svg:last-child { color: var(--text-3); transition: rotate 160ms var(--ease-out); }
+  .order-songs > button.chip[aria-expanded="true"] { background: var(--surface); border-color: var(--border-strong); }
+  .order-songs > button.chip[aria-expanded="true"] > .icon-svg:last-child { rotate: 180deg; }
+  .order-songs > .chip.vetoed { color: var(--text-2); }
+  .task-facts dd.order-song-panels { grid-column: 1 / -1; display: grid; gap: 0.5rem; }
+  .order-song { display: grid; gap: 0.35rem; min-width: 0; padding-top: 0.55rem; border-radius: var(--r-sm); background: var(--surface); box-shadow: var(--shadow-1); }
+  .order-song > h5 { margin: 0; padding: 0 0.6rem; font-size: 0.86rem; font-weight: 600; overflow-wrap: anywhere; }
+  .order-song > p { margin: 0; padding: 0 0.6rem; }
+  .order-song > p:last-child { padding-bottom: 0.6rem; }
   .how-area { display: grid; gap: 0.35rem; }
   .how-area > strong { font-size: 0.84rem; font-weight: 600; color: var(--text-2); }
   @media (max-width: 700px) {

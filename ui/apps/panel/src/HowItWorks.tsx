@@ -1,5 +1,5 @@
 // "How Murmuria works": the whole company on one page, drawn rather than told. What can be read from the settings
-// (who is on, with which model and effort) is read, so the page stays true; what is planned but not built is marked.
+// (who is on, with which model and effort) is read, so the page stays true.
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
@@ -40,11 +40,10 @@ const ES = {
   lookoutDo: "Antes de guardar o subir nada, comprueba secretos, licencias, privacidad y tus límites. En un proyecto publicado no se puede apagar.",
   departments: "Departamentos",
   departmentsHint: "Dieciséis departamentos en cuatro áreas, cada uno con su jefe. Cada tarea lleva el suyo, y en cada proyecto los enciendes o apagas en Equipo.",
-  planned: "Planeado",
   songs: "Canciones",
   songsHint: "Una canción es un saber que se enseña a un estornino: Python, tono de marca, accesibilidad… El jefe elige cuáles lleva cada encargo, para no cargar contexto de más.",
-  songNow: "Vigía de secretos, en todas las tareas",
-  songLibrary: "Biblioteca de canciones elegidas por encargo",
+  songNow: "Una biblioteca en tres capas: la de todos los proyectos, la de cada proyecto y la de cada orden",
+  songLibrary: "Cambias o vetas una canción en Equipo, o solo para una orden en su ficha del tablero mientras no haya empezado",
   models: "Modelos",
   modelsHint: "Cada papel trabaja con un modelo y un esfuerzo; los cambias en Ajustes.",
   modelsCloud: "Claude: Fable, Opus, Sonnet y Haiku",
@@ -68,8 +67,6 @@ const ES = {
     ["Botón del pánico", "Congela todo; una segunda pulsación lo para. También en la bandeja."],
     ["Tu PC es tuyo", "Siempre queda una reserva de memoria para ti."],
   ],
-  plannedNote: "Lo marcado como planeado está en Decisiones, sección Paridad, para que decidas cuándo se recupera.",
-  toParity: "Ver la paridad",
 };
 
 const EN: Words = {
@@ -99,11 +96,10 @@ const EN: Words = {
   lookoutDo: "Before anything is saved or pushed, checks secrets, licences, privacy and your limits. On a published project it cannot be switched off.",
   departments: "Departments",
   departmentsHint: "Sixteen departments in four areas, each with its head. Every task carries its own, and in each project you switch them on or off in Team.",
-  planned: "Planned",
   songs: "Songs",
   songsHint: "A song is know-how taught to a starling: Python, brand tone, accessibility… The head picks which ones each work order carries, so no context is loaded for nothing.",
-  songNow: "Secrets lookout, on every task",
-  songLibrary: "A library of songs picked per work order",
+  songNow: "A library in three layers: every project's, each project's and each work order's",
+  songLibrary: "You change or veto a song in Team, or for one work order only on its board card until it starts",
   models: "Models",
   modelsHint: "Each role works with a model and an effort; change them in Settings.",
   modelsCloud: "Claude: Fable, Opus, Sonnet and Haiku",
@@ -127,8 +123,6 @@ const EN: Words = {
     ["Panic button", "Freezes everything; a second press stops it. Also in the tray."],
     ["Your PC is yours", "A memory reserve is always left for you."],
   ],
-  plannedNote: "What is marked planned is in Decisions, Parity section, for you to decide when it comes back.",
-  toParity: "See parity",
 };
 
 // The chain of a change, in order: the head's work order, the starling, the head's review, Visto (when Quality is on)
@@ -163,10 +157,6 @@ function Flock() {
       {birds}
     </svg>
   );
-}
-
-function Planned({ w }: { w: Words }) {
-  return <span className="chip planned">{w.planned}</span>;
 }
 
 export function HowItWorks() {
@@ -307,7 +297,7 @@ export function HowItWorks() {
               <Icon name="song" size={16} /> {w.songNow}
             </li>
             <li>
-              <Icon name="song" size={16} /> {w.songLibrary} <Planned w={w} />
+              <Icon name="song" size={16} /> {w.songLibrary}
             </li>
           </ul>
         </section>
@@ -356,15 +346,6 @@ export function HowItWorks() {
           ))}
         </div>
       </section>
-
-      <p className="hint how-foot">
-        {w.plannedNote}{" "}
-        {home !== undefined && (
-          <Link to="/p/$projectId/$tab" params={{ projectId: String(home), tab: "decisions" }} className="link-btn">
-            {w.toParity} <Icon name="arrow" size={15} />
-          </Link>
-        )}
-      </p>
       </>
       )}
     </section>

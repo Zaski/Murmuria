@@ -165,6 +165,7 @@ async fn side_turn<S: Store>(
         what: cx.task.objective.clone(),
         bar: cx.bar().to_owned(),
         inputs: base.inputs.clone(),
+        songs: base.songs.clone(),
         rules: cx.rules.clone(),
         lessons: cx.lessons.clone(),
         preferences: base.preferences.clone(),

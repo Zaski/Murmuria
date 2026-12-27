@@ -45,19 +45,26 @@ pub struct DecisionDraft {
     /// The owner's choice for a part a restricted model refused: its options move the part or leave it.
     #[serde(default)]
     pub refusal: bool,
+    /// A text the owner approves as it stands (a proposed song): the lead's context must quote it word for word.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verbatim: String,
 }
 
 impl DecisionDraft {
+    /// The lead's version of this draft, if it keeps to the owner's format and quotes the verbatim text whole.
+    pub fn fit(&self, w: &Written) -> Option<Fitted> {
+        let fitted = fit_decision_with(&self.decision, w, self.effects())?;
+        quotes(&fitted.decision.context, &self.verbatim).then_some(fitted)
+    }
+
     /// What the draft's options do, in their order: empty for an ordinary question.
     pub fn effects(&self) -> &'static [&'static str] {
         if self.ruling {
             crate::work::RULING_EFFECTS
         } else if self.refusal {
             crate::work::REFUSAL_EFFECTS
-        } else if self.decision.asked_by == crate::work::KEPT_ASKER {
-            crate::work::KEPT_EFFECTS
         } else {
-            &[]
+            crate::work::asker_effects(&self.decision.asked_by).unwrap_or(&[])
         }
     }
 }
@@ -179,6 +186,8 @@ or info, div.callout (also .warn or .ok), div.flow with span.arrow between steps
 diagrams. No scripts, no event attributes, nothing loaded from outside.
 - The owner can always choose, comment, reject or let Murmuria decide, so never add an option that only says none \
 of these.
+- When a draft gives a text to quote word for word, the context quotes it whole and unchanged, in its own language: \
+in HTML inside a pre, with <, > and & written as &lt;, &gt; and &amp;. The owner approves that text as it stands.
 - body: empty.
 
 For a report: title, topic and body, the report written for the owner, with the same HTML pieces when it has \
@@ -282,6 +291,12 @@ fn draft_text(d: &DraftIn) -> String {
             "The question as it shaped it (JSON):\n{}\n",
             serde_json::to_string_pretty(&q.decision).unwrap_or_default()
         ));
+        if !q.verbatim.trim().is_empty() {
+            p.push_str(&format!(
+                "The text to quote word for word in the context:\n{}\n",
+                q.verbatim
+            ));
+        }
         if !q.decision.options.is_empty() {
             let numbered: Vec<String> = q
                 .decision
@@ -426,12 +441,11 @@ pub struct Fitted {
 /// question answered in words and the version keeps it so); safe HTML. Who asks, the kind, the group and the
 /// weight stay the draft's. None sends the draft to the retry.
 pub fn fit_decision(draft: &NewDecision, w: &Written) -> Option<Fitted> {
-    let effects: &[&str] = if draft.asked_by == crate::work::KEPT_ASKER {
-        crate::work::KEPT_EFFECTS
-    } else {
-        &[]
-    };
-    fit_decision_with(draft, w, effects)
+    fit_decision_with(
+        draft,
+        w,
+        crate::work::asker_effects(&draft.asked_by).unwrap_or(&[]),
+    )
 }
 
 /// [`fit_decision`] for a draft whose options do `effects`, in their order.
@@ -523,6 +537,54 @@ pub fn fit_decision_with(
         improves,
         topic: t(&w.topic),
     })
+}
+
+/// Whether `context` quotes `text` whole, word for word: as plain text, or as HTML once its tags are dropped and
+/// its entities read. Only the spacing may differ. An empty text is always quoted.
+pub fn quotes(context: &str, text: &str) -> bool {
+    let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let want = words(text);
+    want.is_empty() || words(context).contains(&want) || words(&html_text(context)).contains(&want)
+}
+
+/// The text a piece of HTML shows: tags dropped (a block tag leaves a space), the common entities read.
+fn html_text(html: &str) -> String {
+    const BLOCKS: &[&str] = &[
+        "br", "p", "div", "pre", "li", "ul", "ol", "tr", "td", "th", "table", "h1", "h2", "h3",
+        "h4", "h5", "h6",
+    ];
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let Some(close) = rest[open..].find('>') else {
+            rest = &rest[open..];
+            break;
+        };
+        let tag = &rest[open + 1..open + close];
+        let name: String = tag
+            .trim_start_matches('/')
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if BLOCKS.contains(&name.as_str()) {
+            out.push(' ');
+        }
+        rest = &rest[open + close + 1..];
+    }
+    out.push_str(rest);
+    [
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&#x27;", "'"),
+        ("&nbsp;", " "),
+        ("&amp;", "&"),
+    ]
+    .iter()
+    .fold(out, |s, (entity, plain)| s.replace(entity, plain))
 }
 
 /// The lead's version of a report, if it has a title, a body and safe HTML.
@@ -1002,7 +1064,7 @@ async fn publish_written<S: Store>(st: &AppState<S>, project: i64, d: &Draft, w:
             let Ok(q) = serde_json::from_str::<DecisionDraft>(&d.draft) else {
                 return false;
             };
-            let Some(fitted) = fit_decision_with(&q.decision, w, q.effects()) else {
+            let Some(fitted) = q.fit(w) else {
                 return false;
             };
             match st.store.publish_decision(d.id, Some(&fitted)).await {
@@ -1529,6 +1591,106 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A song as Silbo proposes it, with the characters HTML must escape.
+    const SONG: &str = "Run the specs & read what they print:\n  <ok> or \"fail\".";
+
+    /// The song as the lead quotes it in HTML.
+    const SONG_HTML: &str =
+        "<pre>Run the specs &amp; read what they print:\n  &lt;ok&gt; or &quot;fail&quot;.</pre>";
+
+    #[test]
+    fn a_text_is_quoted_whole_as_plain_words_or_as_html_and_a_cut_or_changed_one_is_not() {
+        assert!(quotes(&format!("The song:\n{SONG}\nThat is all."), SONG));
+        assert!(quotes(
+            &format!("<div class=\"card\">{SONG_HTML}</div>"),
+            SONG
+        ));
+        // Only the spacing may differ.
+        assert!(quotes(
+            "<pre>Run  the specs &amp; read what they print: &lt;ok&gt; or &quot;fail&quot;.</pre>",
+            SONG
+        ));
+        assert!(quotes(
+            "<b>Run</b> the specs &amp; read what they print: &lt;ok&gt; or \"fail\".",
+            SONG
+        ));
+        // Cut, reworded or summed up: not the text the owner would approve.
+        assert!(!quotes(
+            "<pre>Run the specs &amp; read what they print:</pre>",
+            SONG
+        ));
+        assert!(!quotes(
+            "<pre>Run the tests &amp; read what they print: &lt;ok&gt; or &quot;fail&quot;.</pre>",
+            SONG
+        ));
+        assert!(!quotes("<p>Silbo asks to run the specs.</p>", SONG));
+        assert!(quotes("<p>Anything</p>", ""));
+    }
+
+    /// A proposed song's draft: an ordinary question whose context must quote `verbatim`.
+    fn song_draft(verbatim: &str) -> DecisionDraft {
+        DecisionDraft {
+            task_id: 1,
+            decision: asked().ask,
+            verbatim: verbatim.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_leads_version_of_a_proposed_song_is_kept_only_when_it_quotes_the_song_word_for_word() {
+        let mut w = written(1);
+        assert!(song_draft("").fit(&w).is_some(), "nothing to quote");
+        assert!(song_draft(SONG).fit(&w).is_none(), "the song is missing");
+        w.context =
+            "<div class=\"card\"><pre>Run the specs before saying it is done.</pre></div>".into();
+        assert!(song_draft(SONG).fit(&w).is_none(), "the lead's own words");
+        w.context = format!("<div class=\"card\">{SONG_HTML}</div>");
+        let fitted = song_draft(SONG).fit(&w).expect("the song quoted whole");
+        assert!(fitted.decision.context.contains(SONG_HTML));
+    }
+
+    #[tokio::test]
+    async fn a_proposed_song_the_lead_did_not_quote_is_written_again_with_the_song_in_the_prompt() {
+        let lead = Arc::new(Writer::new(Box::new(|n, _| {
+            let mut w = written(1);
+            if n > 0 {
+                w.context = format!("<div class=\"card\">{SONG_HTML}</div>");
+            }
+            Ok(vec![w])
+        })));
+        let (st, p, tasks, dir) = setup("drafts-verbatim", lead.clone(), Duration::ZERO, 1).await;
+        let did = st
+            .store
+            .ask_for_task(&tasks[0], "starling", &asked())
+            .await
+            .unwrap();
+        let draft = DecisionDraft {
+            task_id: tasks[0].id,
+            ..song_draft(SONG)
+        };
+        sqlx::query("UPDATE decisions SET draft = ? WHERE id = ?")
+            .bind(serde_json::to_string(&draft).unwrap())
+            .bind(did)
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        spawn_writer(st.clone(), p);
+        let d = published(&st, did).await;
+        assert_eq!(lead.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(d.written_by, "trina");
+        assert!(d.context.contains(SONG_HTML), "{}", d.context);
+        let seen = lead.seen.lock().unwrap()[0].clone();
+        let text = prompt(&seen).text().to_owned();
+        assert!(
+            text.contains(&format!(
+                "The text to quote word for word in the context:\n{SONG}\n"
+            )),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The integrator's question about kept work, as its draft says it.
     fn kept_draft() -> NewDecision {
         crate::integrate::kept_decision(
@@ -1918,6 +2080,7 @@ mod tests {
                         },
                         ruling: false,
                         refusal: false,
+                        ..Default::default()
                     }),
                     report: None,
                 },
