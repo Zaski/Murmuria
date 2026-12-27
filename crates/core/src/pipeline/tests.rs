@@ -6447,6 +6447,50 @@ async fn two_commits_of_a_task_become_one_on_main() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A branch moved onto a newer main while its orders run: only its own commits are its work.
+#[tokio::test]
+async fn a_branch_moved_onto_a_newer_main_carries_only_its_own_work() {
+    let worker = Scripted::new(
+        Box::new(|_, i| {
+            std::fs::write(i.cwd.join("a.txt"), "one\n").unwrap();
+            sh(&i.cwd, &["add", "-A"]);
+            sh(&i.cwd, &["commit", "-q", "-m", "Part one"]);
+            // Meanwhile main gets a commit, and somebody puts the branch on top of it.
+            let main = PathBuf::from(
+                sh(
+                    &i.cwd,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                )
+                .trim(),
+            )
+            .parent()
+            .unwrap()
+            .to_path_buf();
+            std::fs::write(main.join("elsewhere.txt"), "main's\n").unwrap();
+            sh(&main, &["add", "elsewhere.txt"]);
+            sh(&main, &["commit", "-q", "-m", "Work of somebody else"]);
+            sh(&i.cwd, &["rebase", "-q", "main"]);
+            std::fs::write(i.cwd.join("b.txt"), "two\n").unwrap();
+            Ok(built("Done", "Part two"))
+        }),
+        Box::new(|_, _| approve()),
+    );
+    let Integ {
+        st, repo, t, dir, ..
+    } = integ_setup("integ-moved-branch", worker, false).await;
+    let done = settle(&st, t).await;
+    assert_eq!(done.integration, "integrated", "{done:?}");
+    assert_eq!(
+        lf(sh(&repo, &["log", "-1", "--format=%B", "main"])).trim(),
+        "Part one\n\nAlso in this change:\n- Part two"
+    );
+    let files = lf(sh(&repo, &["show", "--name-only", "--format=", "main"]));
+    assert_eq!(files.trim(), "a.txt\nb.txt");
+    let touches: Vec<String> = serde_json::from_str(&done.touches).unwrap();
+    assert_eq!(touches, ["a.txt", "b.txt"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn the_owners_own_changes_in_the_main_checkout_move_with_it_and_a_clash_waits() {
     let Integ {

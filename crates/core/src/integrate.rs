@@ -279,22 +279,30 @@ async fn branch_in_main(folder: &Path, base: &str, branch: &str) -> bool {
 }
 
 /// Where a task's own work begins in its branch: the commit its worktree started from when that is still behind
-/// HEAD, otherwise the point where the branch left the base branch.
+/// HEAD, otherwise the point where the branch left the base branch. A branch moved onto a newer base branch since
+/// then begins at that newer point, so what the base branch already had is never taken for the task's own.
 async fn own_base(cwd: &Path, task: &Task, base_ref: &str) -> Option<String> {
-    if !task.base_sha.is_empty()
-        && git(
-            cwd,
-            &["merge-base", "--is-ancestor", &task.base_sha, "HEAD"],
-        )
-        .await
-        .is_ok()
-    {
-        return Some(task.base_sha.clone());
-    }
-    git(cwd, &["merge-base", "HEAD", base_ref])
+    let left = git(cwd, &["merge-base", "HEAD", base_ref])
         .await
         .ok()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let behind = async |older: &str, newer: &str| {
+        git(cwd, &["merge-base", "--is-ancestor", older, newer])
+            .await
+            .is_ok()
+    };
+    if task.base_sha.is_empty() || !behind(&task.base_sha, "HEAD").await {
+        return left;
+    }
+    if let Some(left) = left
+        && left != task.base_sha
+        && behind(&task.base_sha, &left).await
+        // A branch wholly in the base branch keeps its start: its work is there, not missing.
+        && rev(cwd, "HEAD").await.is_ok_and(|head| head != left)
+    {
+        return Some(left);
+    }
+    Some(task.base_sha.clone())
 }
 
 /// Whether the task's branch has commits of its own, not yet moved onto the base branch.
