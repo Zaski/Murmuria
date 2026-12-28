@@ -128,6 +128,18 @@ export function noticeText(m: Pick<Message, "body">): string {
     case "kickoff":
     case "replanned":
       return fmt(`notice.${code}`, { title: rest.slice(2).join("|") });
+    // `improved|<on trial>|<kept>|<undone>|<what stood out>`.
+    case "improved": {
+      const [tried, kept, undone, ...found] = rest;
+      const parts = [
+        ["tried", tried],
+        ["kept", kept],
+        ["undone", undone],
+      ]
+        .filter(([, n]) => Number(n) > 0)
+        .map(([k, n]) => fmt(n === "1" ? `notice.improved.${k}One` : `notice.improved.${k}`, { n: n ?? "" }));
+      return [found.join("|"), ...parts].filter(Boolean).join(" ");
+    }
     case "budget_warn":
       return fmt("notice.budget_warn", { pct: rest[2] ?? "", title: rest.slice(3).join("|") });
     case "direction_failed":

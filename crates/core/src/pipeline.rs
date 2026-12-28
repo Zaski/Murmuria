@@ -53,6 +53,7 @@ use crate::orders::review::{HeadReviewInput, head_review_message};
 use crate::orders::{HeadOut, ReportOut};
 use crate::phase::Phase;
 use crate::protocol::{self, Kind, Msg, Who};
+use crate::text_call::TextCall;
 use crate::usage;
 use crate::visto::{Lens, VistoInput, VistoOut};
 use crate::work::{NewDecision, Run, Task, insert_decision};
@@ -296,8 +297,8 @@ pub trait Worker: Send + Sync + 'static {
     fn arbitrate(&self, _input: ArbitrateInput) -> WorkFuture<'_, ArbitrateOut> {
         Box::pin(async { Err(CallError::NotInstalled) })
     }
-    /// Communication's writer puts a piece in the owner's words ([`crate::writer`]): no tools, in an empty folder.
-    fn write(&self, _input: crate::writer::WriteCall) -> WorkFuture<'_, Reply> {
+    /// A call that works from its message alone ([`crate::text_call`]): no tools, in an empty folder.
+    fn text(&self, _input: TextCall) -> WorkFuture<'_, Reply> {
         Box::pin(async { Err(CallError::NotInstalled) })
     }
     /// Vigía judges a piece of work against the owner's vetoes of work ([`crate::vigia_judge`]): no tools, in an
@@ -811,22 +812,9 @@ fn field(v: &Value, k: &str) -> String {
     v[k].as_str().unwrap_or_default().trim().to_owned()
 }
 
-/// A call that works from its message alone.
-struct TextCall<'a> {
-    role: &'static str,
-    project: i64,
-    task: Option<i64>,
-    model: &'a str,
-    effort: &'a str,
-    /// An empty folder.
-    cwd: &'a Path,
-    schema: Value,
-    message: Sealed,
-}
-
 impl ClaudeWorker {
     /// A call with no tool at all.
-    async fn text_call(&self, c: TextCall<'_>) -> Result<Reply, CallError> {
+    async fn text_call(&self, c: TextCall) -> Result<Reply, CallError> {
         let mut deny: Vec<&str> = NEVER.to_vec();
         deny.extend(INSTALLERS);
         deny.extend([
@@ -845,16 +833,16 @@ impl ClaudeWorker {
             "--disallowedTools".into(),
             deny.join(","),
         ];
-        let _ = std::fs::create_dir_all(c.cwd);
+        let _ = std::fs::create_dir_all(&c.cwd);
         crate::runner::run_agent(
             &self.models,
             crate::runner::AgentCall {
                 scope: crate::runner::Scope::Project(c.project),
                 role: c.role,
                 exe: self.exe.as_deref(),
-                cwd: c.cwd,
-                model: c.model,
-                effort: c.effort,
+                cwd: &c.cwd,
+                model: &c.model,
+                effort: &c.effort,
                 schema: Some(detect::with_result(c.schema, false)),
                 args,
                 message: c.message,
@@ -1225,30 +1213,18 @@ impl Worker for ClaudeWorker {
                 role: "vigia",
                 project: c.project,
                 task: c.task,
-                model: &c.model,
-                effort: &c.effort,
-                cwd: &c.cwd,
                 schema: crate::vigia_judge::schema(),
                 message: crate::vigia_judge::message(&c.input),
+                model: c.model,
+                effort: c.effort,
+                cwd: c.cwd,
             })
             .await
         })
     }
 
-    fn write(&self, c: crate::writer::WriteCall) -> WorkFuture<'_, Reply> {
-        Box::pin(async move {
-            self.text_call(TextCall {
-                role: crate::writer::ROLE,
-                project: c.sheet.piece.project,
-                task: Some(c.sheet.piece.task),
-                model: &c.model,
-                effort: &c.effort,
-                cwd: &c.cwd,
-                schema: crate::writer::schema(&c.sheet),
-                message: crate::writer::message(&c.sheet),
-            })
-            .await
-        })
+    fn text(&self, c: TextCall) -> WorkFuture<'_, Reply> {
+        Box::pin(self.text_call(c))
     }
 
     fn rule(&self, i: RuleInput) -> WorkFuture<'_, RuleOut> {
@@ -3739,7 +3715,8 @@ pub(crate) async fn record<S: crate::api::Store>(
         .await;
     let run = Run {
         project_id: l.project,
-        task_id: Some(l.task),
+        // A call of the project's own (the improvement cycle, the queue) belongs to no task.
+        task_id: (l.task > 0).then_some(l.task),
         role: l.role.into(),
         provider,
         model,
@@ -4016,14 +3993,19 @@ pub(crate) async fn active_lessons<S: crate::api::Store>(
     project: i64,
     department: &str,
 ) -> Vec<String> {
-    st.store
+    // What the team agreed to try goes first: the lessons after it come and go.
+    let mut all = st
+        .store
+        .working_rules(project, department)
+        .await
+        .unwrap_or_default();
+    let lessons = st
+        .store
         .lessons(project, Some(department), true, LESSONS_IN_PROMPT)
         .await
-        .unwrap_or_default()
-        .into_iter()
-        .rev()
-        .map(|l| l.text)
-        .collect()
+        .unwrap_or_default();
+    all.extend(lessons.into_iter().rev().map(|l| l.text));
+    all
 }
 
 /// A work order the pipeline finished: what the starling said, the branch it was committed on and where it worked.
@@ -4336,7 +4318,7 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
 
 /// Whether a department works in the project, which switches the stages that belong to it. A database that cannot
 /// say leaves the stage on, as it was before anyone chose.
-async fn department_on<S: crate::api::Store>(
+pub(crate) async fn department_on<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     project: i64,
     key: &str,
@@ -4639,9 +4621,10 @@ async fn place<S: crate::api::Store>(
 /// What a starling proposes waits in the backlog for the lead or the owner (record 0007).
 pub(crate) async fn propose<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
-    project: i64,
+    from: &Task,
     backlog: &[(String, String, String)],
 ) {
+    let project = from.project_id;
     let mut proposed = false;
     for (kind, title, details) in backlog {
         if crate::work::BACKLOG_KINDS.contains(&kind.as_str()) {
@@ -4650,6 +4633,7 @@ pub(crate) async fn propose<S: crate::api::Store>(
                 title: title.clone(),
                 details: details.clone(),
                 trigger_note: String::new(),
+                department: from.department.clone(),
             };
             proposed |= st
                 .store
@@ -5657,7 +5641,7 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
             seat.escalate(st, cx, &why).await;
             continue;
         }
-        propose(st, p.id, &built.backlog).await;
+        propose(st, task, &built.backlog).await;
         if !built.shortcuts.is_empty() {
             let _ = st
                 .store
@@ -5958,7 +5942,7 @@ async fn write_report<S: crate::api::Store>(
             None => break out,
         }
     };
-    propose(st, p.id, &out.backlog).await;
+    propose(st, task, &out.backlog).await;
     if !out.needs_user.is_empty() {
         return Err(Stop::Waiting(
             "starling",

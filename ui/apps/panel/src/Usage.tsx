@@ -60,72 +60,74 @@ export function Usage({ id }: { id: number }) {
           ) : null,
         )}
       </section>
-      <div className="usage-bar">
-        <h2>{t("usage.spent")}</h2>
-        <div className="segmented" role="radiogroup" aria-label={t("usage.range")}>
-          {RANGES.map((r) => (
-            <button
-              key={r}
-              type="button"
-              role="radio"
-              aria-checked={range.range === r}
-              className={range.range === r ? "on" : ""}
-              onClick={() => pick(r)}
-            >
-              {tx(`usage.range.${r}`)}
-            </button>
-          ))}
+      <section className="card usage-spent">
+        <div className="usage-bar">
+          <h2>{t("usage.spent")}</h2>
+          <div className="segmented" role="radiogroup" aria-label={t("usage.range")}>
+            {RANGES.map((r) => (
+              <button
+                key={r}
+                type="button"
+                role="radio"
+                aria-checked={range.range === r}
+                className={range.range === r ? "on" : ""}
+                onClick={() => pick(r)}
+              >
+                {tx(`usage.range.${r}`)}
+              </button>
+            ))}
+          </div>
         </div>
-      </div>
-      <div ref={body} className={`usage-body ${summary.isPlaceholderData ? "loading" : ""}`} style={{ minHeight }} aria-busy={summary.isFetching}>
-        {summary.isError && !s ? (
-          <p className="field-error">{usageError(summary.error)}</p>
-        ) : !s ? null : !hasUsage(s) ? (
-          <p className="empty-line">{t("usage.empty")}</p>
-        ) : (
-          <>
-            <Totals totals={s.totals} />
-            <p className="hint">{t("money.estimated.legend")}</p>
-            <Trend summary={s} range={summary.data!.range} />
-            <Breakdown title={t("usage.byRole")} n={s.by_role.length}>
-              <ul className="usage-rows">
-                {s.by_role.map((r, i) => (
-                  <li key={r.role} className="usage-row">
-                    <span className="usage-who">
-                      {r.role in ROLES && <Avatar role={r.role as Role} size={22} />}
-                      {roleName(r.role)}
-                    </span>
-                    <Share pct={roleShares[i]} />
-                    <RowCost totals={r} />
-                  </li>
-                ))}
-              </ul>
-            </Breakdown>
-            {s.by_task.length > 0 && (
-              <Breakdown title={t("usage.byTask")} n={s.by_task.length}>
+        <div ref={body} className={`usage-body ${summary.isPlaceholderData ? "loading" : ""}`} style={{ minHeight }} aria-busy={summary.isFetching}>
+          {summary.isError && !s ? (
+            <p className="field-error">{usageError(summary.error)}</p>
+          ) : !s ? null : !hasUsage(s) ? (
+            <p className="empty-line">{t("usage.empty")}</p>
+          ) : (
+            <>
+              <Totals totals={s.totals} />
+              <p className="hint">{t("money.estimated.legend")}</p>
+              <Trend summary={s} range={summary.data!.range} />
+              <Breakdown title={t("usage.byRole")} n={s.by_role.length}>
                 <ul className="usage-rows">
-                  {s.by_task.map((x, i) => (
-                    <li key={x.task_id}>
-                      <Link
-                        className="usage-row link"
-                        to="/p/$projectId/$tab"
-                        params={{ projectId: String(id), tab: "board" }}
-                        search={{ task: x.task_id }}
-                      >
-                        <span className="usage-who">
-                          <span className="faint">#{x.task_id}</span> <span className="usage-title">{x.title || `#${x.task_id}`}</span>
-                        </span>
-                        <Share pct={taskShares[i]} />
-                        <RowCost totals={x} />
-                      </Link>
+                  {s.by_role.map((r, i) => (
+                    <li key={r.role} className="usage-row">
+                      <span className="usage-who">
+                        {r.role in ROLES && <Avatar role={r.role as Role} size={22} />}
+                        {roleName(r.role)}
+                      </span>
+                      <Share pct={roleShares[i]} />
+                      <RowCost totals={r} />
                     </li>
                   ))}
                 </ul>
               </Breakdown>
-            )}
-          </>
-        )}
-      </div>
+              {s.by_task.length > 0 && (
+                <Breakdown title={t("usage.byTask")} n={s.by_task.length}>
+                  <ul className="usage-rows">
+                    {s.by_task.map((x, i) => (
+                      <li key={x.task_id}>
+                        <Link
+                          className="usage-row link"
+                          to="/p/$projectId/$tab"
+                          params={{ projectId: String(id), tab: "board" }}
+                          search={{ task: x.task_id }}
+                        >
+                          <span className="usage-who">
+                            <span className="faint">#{x.task_id}</span> <span className="usage-title">{x.title || `#${x.task_id}`}</span>
+                          </span>
+                          <Share pct={taskShares[i]} />
+                          <RowCost totals={x} />
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                </Breakdown>
+              )}
+            </>
+          )}
+        </div>
+      </section>
     </div>
   );
 }

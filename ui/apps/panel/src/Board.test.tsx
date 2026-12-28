@@ -57,6 +57,7 @@ const order = (id: number, state: "done" | "running" | "next", stage = "") => ({
 });
 const board = (cards: OwnerCard[], over: Partial<OwnerBoard> = {}): OwnerBoard => ({
   mood: "well",
+  ordered: null,
   reason: "none",
   until: null,
   starlings: 1,

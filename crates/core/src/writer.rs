@@ -1,14 +1,13 @@
 //! Communication's starling. A template tells the owner what repeats and costs nothing; what no template can say, the
 //! name of a feature and what a finished one brings, is written here in the owner's language.
 
-use std::path::PathBuf;
-
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::db::Sqlite;
 use crate::envelope::{Envelope, Sealed};
-use crate::pipeline::{self, Ending, Launch};
+use crate::pipeline;
+use crate::text_call::{self, Ask};
 use crate::work::{Task, notice_part};
 
 /// The role its calls are recorded with.
@@ -87,16 +86,6 @@ pub struct Written {
 pub struct OrderTitle {
     pub id: i64,
     pub title: String,
-}
-
-/// A call of the writer.
-#[derive(Debug, Clone)]
-pub struct WriteCall {
-    pub sheet: Sheet,
-    pub model: String,
-    pub effort: String,
-    /// An empty folder: the writer reads nothing of the project.
-    pub cwd: PathBuf,
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -267,63 +256,25 @@ pub async fn write<S: crate::api::Store>(st: &crate::api::AppState<S>, task: i64
         return;
     }
     let project = sheet.piece.project;
-    let global = st.store.settings(None).await.unwrap_or_default();
-    let local = st.store.settings(Some(project)).await.unwrap_or_default();
-    let eff = crate::settings::effective(&global, &local);
+    let eff = text_call::effective(st, project).await;
     let known = std::mem::take(&mut sheet.piece.language);
     sheet.piece.language = crate::orders::owner_language(Some(known), &eff);
-    let model = pipeline::setting(&eff, "writer.model")
-        .as_str()
-        .unwrap_or("sonnet")
-        .to_owned();
-    let call = crate::outage::gather::Call {
-        project,
+    let ask = Ask {
         role: ROLE,
-        model: &model,
-        tools: false,
+        project,
+        task: Some(task),
+        model: "writer.model",
+        effort: "writer.effort",
+        schema: schema(&sheet),
+        message: message(&sheet),
     };
-    let crate::outage::gather::Plan::Run(seat) = crate::outage::gather::plan(st, call).await else {
+    let Some(answer) = text_call::ask(st, ask).await else {
         return;
     };
-    let launch = Launch::seated(
-        project,
-        task,
-        ROLE,
-        &seat,
-        &crate::settings::effort_flag(&pipeline::setting(&eff, "writer.effort")),
-    );
-    let cwd = st.pipeline.worktrees.join(ROLE);
-    let _ = std::fs::create_dir_all(&cwd);
-    let out = st
-        .pipeline
-        .worker
-        .write(WriteCall {
-            sheet,
-            model: launch.model.clone(),
-            effort: launch.effort.clone(),
-            cwd,
-        })
-        .await;
-    match out {
-        Ok(reply) => {
-            let written = serde_json::from_value::<Written>(reply.structured.clone()).ok();
-            pipeline::record(st, &launch, &reply, written.is_some(), Ending::default()).await;
-            if let Some(w) = written
-                && st.store.keep_written(task, &w).await.is_ok()
-            {
-                st.emit("tasks", project, json!({}));
-            }
-        }
-        // A model not ready yet made no call: nothing to record.
-        Err(crate::claude::CallError::NotInstalled | crate::claude::CallError::Unavailable(_)) => {}
-        Err(e) => {
-            let end = Ending {
-                note: pipeline::error_note(&e),
-                ..Default::default()
-            };
-            let spent = crate::claude::take_spent(&st.pipeline.procs, launch.key);
-            pipeline::record(st, &launch, &spent, false, end).await;
-        }
+    if let Ok(w) = serde_json::from_value::<Written>(answer)
+        && st.store.keep_written(task, &w).await.is_ok()
+    {
+        st.emit("tasks", project, json!({}));
     }
 }
 
@@ -347,6 +298,7 @@ pub async fn tell_finished<S: crate::api::Store>(
         )
     };
     pipeline::task_notice(st, piece.project_id, piece.id, body, &piece.outcome).await;
+    crate::upkeep::after_feature(st, piece.project_id);
 }
 
 #[cfg(test)]

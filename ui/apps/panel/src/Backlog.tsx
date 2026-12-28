@@ -9,6 +9,9 @@ import { Icon, type IconName } from "./icons";
 
 const KINDS: BacklogKind[] = ["idea", "improvement", "bug", "feature"];
 export const KIND_ICON: Record<BacklogKind, IconName> = { idea: "ideas", improvement: "rise", bug: "bug", feature: "sparkle" };
+const AUTHORS = ["user", "lead", "starling", "head"];
+/** Who wrote it, in the reader's words; a name nobody listed goes as it is. */
+const authorName = (who: string) => (AUTHORS.includes(who) ? tx(`author.${who}`) : who);
 const closed = (e: BacklogEntry) => e.state === "done" || e.state === "dropped";
 
 /**
@@ -18,14 +21,24 @@ const closed = (e: BacklogEntry) => e.state === "done" || e.state === "dropped";
 export function Backlog({ id }: { id: number }) {
   const q = useQuery({ queryKey: ["backlog", id], queryFn: () => api.backlog(id) });
   const [kind, setKind] = useState<BacklogKind | "all">("all");
+  const [team, setTeam] = useState(false);
   const [showClosed, setShowClosed] = useState(false);
   const [justClosed, setJustClosed] = useState<Set<number>>(new Set());
-  const all = q.data ?? [];
+  const every = q.data ?? [];
+  const all = every.filter((e) => (e.audience === "team") === team);
+  const waiting = (mine: boolean) => every.filter((e) => (e.audience === "team") !== mine && !closed(e)).length;
   const list = all.filter((e) => (kind === "all" || e.kind === kind) && (closed(e) === showClosed || justClosed.has(e.id)));
   const closedCount = all.filter(closed).length;
   return (
     <div className="backlog">
-      <NewEntry id={id} />
+      <div className="segmented" role="radiogroup" aria-label={t("backlog.whose")}>
+        {[false, true].map((x) => (
+          <button key={String(x)} role="radio" aria-checked={team === x} className={team === x ? "on" : ""} onClick={() => setTeam(x)}>
+            {t(x ? "backlog.team" : "backlog.mine")} <span className="count">{waiting(!x)}</span>
+          </button>
+        ))}
+      </div>
+      {team ? <p className="block backlog-team">{t("backlog.teamHint")}</p> : <NewEntry id={id} />}
       <div className="filters" role="group">
         {(["all", ...KINDS] as const).map((k) => (
           <button key={k} className={`pill ${kind === k ? "on" : ""}`} aria-pressed={kind === k} onClick={() => setKind(k)}>
@@ -177,7 +190,7 @@ function Entry({ e, onClosed, settled }: { e: BacklogEntry; onClosed: () => void
     done: t("backlog.markDone"),
     dropped: t("backlog.drop"),
   };
-  const author = e.author === "user" || e.author === "lead" ? tx(`author.${e.author}`) : e.author;
+  const author = authorName(e.author);
   return (
     <article className={`card entry ${e.state} ${settled ? "settled" : ""}`}>
       <div className="entry-head">
@@ -260,7 +273,7 @@ function Comments({ entry }: { entry: number }) {
                   <p className="pre">{c.body}</p>
                   <span className="faint small" title={new Date(c.created_at).toLocaleString()}>
                     {fmt("backlog.byWhen", {
-                      who: c.author === "user" || c.author === "lead" ? tx(`author.${c.author}`) : c.author,
+                      who: authorName(c.author),
                       when: ago(c.created_at),
                     })}
                   </span>

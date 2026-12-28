@@ -278,6 +278,64 @@
   .panel-actions { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; }
   .panel-actions .actions { margin: 0; margin-left: auto; }
   .table-wrap { overflow-x: auto; }
+  .improve { display: grid; gap: 0.9rem; padding: 1.1rem; }
+  .improve-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0.9rem; align-items: center; }
+  .improve-head h3 { font-size: 1.2rem; font-weight: 700; }
+  .improve-head p, .queue-why span { max-width: none; }
+  .improve-head p { color: var(--text-2); }
+  .improve-numbers { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
+  .improve-numbers li { display: grid; gap: 0.1rem; align-content: start; background: var(--surface-2); border-radius: var(--r-s, 12px); padding: 0.7rem 0.85rem; }
+  .improve-numbers span { color: var(--text-2); font-size: 0.84rem; }
+  .improve-numbers b { font-size: 1.35rem; font-weight: 720; letter-spacing: -0.02em; }
+  .improve-numbers em { font-style: normal; font-size: 0.82rem; font-weight: 600; }
+  .improve-numbers em.ok { color: var(--ok); }
+  .improve-numbers em.bad { color: var(--bad); }
+  .improve-when { color: var(--text-2); font-size: 0.88rem; }
+  .improve-changes { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+  .improve-changes li { display: grid; grid-template-columns: 9.5rem minmax(0, 1fr) 8.5rem 9rem 6rem; gap: 0.9rem; align-items: center; background: var(--surface-2); border-radius: var(--r-s, 12px); padding: 0.7rem 0.85rem; }
+  .improve-changes .tag { justify-self: start; }
+  .improve-changes li > div { display: grid; gap: 0.1rem; min-width: 0; }
+  .improve-changes small { color: var(--text-2); font-size: 0.86rem; }
+  .improve-changes li.undone strong { color: var(--text-2); font-weight: 560; }
+  .improve-proof { display: grid; font-size: 0.86rem; }
+  .improve-proof b { font-weight: 620; }
+  .improve-proof span, .improve-who { color: var(--text-2); font-size: 0.86rem; }
+  .queue-why { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0.7rem; align-items: center; background: var(--surface-2); border-radius: var(--r-s, 12px); padding: 0.6rem 0.8rem; margin-bottom: 8px; max-width: none; }
+  .queue-why time { color: var(--text-3); font-size: 0.82rem; }
+  .backlog > .segmented { justify-self: start; background: var(--surface); }
+  .backlog-team { padding: 0.9rem 1.1rem; color: var(--text-2); max-width: none; }
+  .orgchart-head.card { padding: 0.9rem 1.1rem; }
+  /* One container per subject; what is inside are plain rows and tiles on it. */
+  .decision-section, .all-clear, .usage-spent, .doc-list, .docs > .doc { background: var(--surface); border-radius: var(--r-lg); padding: 1.1rem; }
+  .all-clear { font-size: 1.05rem; color: var(--text); }
+  .decision-section > h3, .usage .usage-spent h2 { font-size: 1.2rem; font-weight: 700; color: var(--text); }
+  .decision-section.yours > h3, .decision-section.ours > h3 { color: var(--text); }
+  .decision-section > .hint { max-width: none; }
+  .parity-area { gap: 0.6rem; margin-top: 0.9rem; }
+  .parity-area h4 { font-size: 1rem; color: var(--text); }
+  .decision-section .card, .decision-section .proposal, .decision-section .thread { background: var(--surface-2); border-radius: var(--r); }
+  .decision-section .threads { gap: 6px; }
+  .decision-section .thread:hover { background: var(--surface-3); }
+  .decision-card { grid-template-rows: auto auto 1fr; }
+  .decision-card .quick { border-top: none; align-self: end; }
+  .decision-hero { background: var(--surface); border-radius: var(--r-lg); padding: 1.2rem 1.3rem; }
+  .decision-hero .lead-line { max-width: none; }
+  .decision-page .keys-hint { background: var(--surface); border-radius: var(--r-lg); padding: 0.7rem 1.1rem; margin: 0; max-width: none; color: var(--text-2); }
+  .usage-spent { display: grid; gap: 0.9rem; }
+  .usage-spent .card { background: var(--surface-2); border-radius: var(--r); }
+  .usage-spent .usage-bar { margin: 0; }
+  .usage-spent .hint { max-width: none; }
+  .docs { gap: 0.85rem; grid-template-columns: 320px minmax(0, 1fr); }
+  .doc-list h3 { font-size: 0.95rem; font-weight: 700; color: var(--text); }
+  .doc-list .doc-link { background: none; min-height: 40px; }
+  .doc-list .doc-link:hover { background: var(--surface-2); }
+  .doc-list .doc-link.on { background: var(--text); color: var(--bg); }
+  .doc-list .doc-link.on .title { color: var(--bg); }
+  .settings > .settings-panel, .settings > #look, .settings > #phase { grid-column: 1 / -1; }
+  .settings-panel { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: 1rem; }
+  .settings-panel .setting { border: none; padding: 0; }
+  .settings-panel h3 { border: none; padding: 0; margin: 0 0 0.6rem; }
+  .settings > .settings-note { grid-column: 1 / -1; max-width: none; padding: 0.9rem 1.1rem; color: var(--text-2); }
   .protocol { list-style: none; margin: 0.7rem 0 0; padding: 0; display: grid; gap: 4px; }
   .protocol li > div, .protocol summary { display: grid; grid-template-columns: 7.6rem minmax(12rem, 1.1fr) minmax(0, 1.6fr) auto; gap: 0.8rem; align-items: center; padding: 0.5rem 0.75rem; border-radius: var(--r-sm); background: var(--surface-2); }
   .protocol summary { cursor: pointer; list-style: none; }
@@ -365,7 +423,7 @@
 
   /* ---- Skins --------------------------------------------------------------------------------------------------------- */
   .skins { display: grid; gap: 0.9rem; }
-  .skin-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(12.5rem, 1fr)); gap: 0.7rem; }
+  .skin-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(10.8rem, 1fr)); gap: 0.7rem; }
   .skin-grid button { display: grid; padding: 0; overflow: hidden; background: var(--surface-2); border-radius: var(--r); outline: 3px solid transparent; outline-offset: -3px; justify-content: stretch; }
   .skin-grid button.on { outline-color: var(--sun); }
   .skin-grid .art { position: relative; z-index: 0; display: block; height: 104px; background: linear-gradient(var(--scene-a), var(--scene-b) 42%, var(--scene-c) 74%); }

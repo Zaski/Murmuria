@@ -337,6 +337,7 @@ async fn to_backlog<S: Store>(st: &AppState<S>, cx: &OrderCtx) {
             details.push_str(&format!("\nProof: {}", f.proof));
         }
         let entry = NewBacklog {
+            department: cx.task.department.clone(),
             kind: "bug".into(),
             title: clip(&f.text, 120),
             details,

@@ -194,7 +194,39 @@ export type OwnerBoard = {
   questions: number;
   pulse: { running: number; needs_you: number; next: number; waiting: number; paused: number; done: number };
   objectives: Objective[];
+  /** Why the queue goes in this order, once Product has put it. */
+  ordered: { why: string; created_at: number } | null;
   cards: OwnerCard[];
+};
+
+/** What the team measures of its last features, lower always better. */
+export type Measure = "cost" | "orders" | "passes" | "returned" | "hours" | "faults";
+export type Measures = Record<Measure, number> & { features: number };
+export type ImprovementChange = {
+  id: number;
+  title: string;
+  why: string;
+  kind: "rule" | "setting";
+  /** Whose rule it is; empty for every department's. */
+  department: string;
+  setting: string;
+  value: string;
+  measure: Measure;
+  baseline: number;
+  result: number | null;
+  state: "trying" | "kept" | "undone";
+  /** Finished features it has been on trial for. */
+  seen: number;
+  created_at: number;
+  judged_at: number | null;
+};
+export type Improvement = {
+  now: Measures;
+  before: Measures;
+  found: string;
+  last: number | null;
+  next_in: number;
+  changes: ImprovementChange[];
 };
 
 /** What a set of runs added up to, as the core stored it with each run. */
@@ -241,6 +273,9 @@ export type BacklogEntry = {
   state: BacklogState;
   trigger_note: string;
   author: string;
+  /** Who goes through it: the owner, or the team by itself. */
+  audience: "owner" | "team";
+  department: string;
   created_at: number;
   updated_at: number;
   /** The decision on this entry waiting for the owner (its newest round). */
@@ -917,6 +952,9 @@ export const api = {
   mediaUrl: (project: number, path: string) => `/api/projects/${project}/media?path=${encodeURIComponent(path)}`,
   /** The owner's board; `all` brings back the done pieces that left it. */
   said: (id: number) => call<Said[]>("GET", `/api/tasks/${id}/said`),
+  improvement: (id: number) => call<Improvement>("GET", `/api/projects/${id}/improvement`),
+  improveNow: (id: number) => call<void>("POST", `/api/projects/${id}/improvement`),
+  undoImprovement: (change: number) => call<void>("POST", `/api/improvements/${change}/undo`),
   cards: (id: number, all = false) => call<OwnerBoard>("GET", `/api/projects/${id}/cards${all ? "?all=true" : ""}`),
   taskSeen: (id: number) => call<void>("POST", `/api/tasks/${id}/seen`),
   settings: (project?: number) =>

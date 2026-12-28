@@ -165,6 +165,9 @@ pub struct BacklogEntry {
     pub state: String,
     pub trigger_note: String,
     pub author: String,
+    /// Who goes through it: the owner, or the team (a head).
+    pub audience: String,
+    pub department: String,
     pub created_at: i64,
     pub updated_at: i64,
     /// The decision on this entry waiting for the owner, if any (its newest round).
@@ -256,6 +259,9 @@ pub struct NewBacklog {
     pub details: String,
     #[serde(default)]
     pub trigger_note: String,
+    /// The department whose work it comes from, for its head to go through; empty when none is known.
+    #[serde(default, skip_deserializing)]
+    pub department: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -1591,7 +1597,8 @@ const SUMMARY: &str = "SELECT p.*,
   (SELECT count(*) FROM decisions d WHERE d.project_id = p.id AND d.state <> 'decided' AND d.kind <> 'parity'
      AND d.drafting = 0)
      AS pending_decisions,
-  (SELECT count(*) FROM backlog b WHERE b.project_id = p.id AND b.state IN ('proposed', 'open', 'planned')) AS open_backlog,
+  (SELECT count(*) FROM backlog b WHERE b.project_id = p.id AND b.state IN ('proposed', 'open', 'planned')
+     AND b.audience = 'owner') AS open_backlog,
   max(p.updated_at,
       coalesce((SELECT max(m.created_at) FROM messages m WHERE m.project_id = p.id), 0),
       coalesce((SELECT max(t.updated_at) FROM tasks t WHERE t.project_id = p.id), 0)) AS last_activity
@@ -1833,8 +1840,11 @@ impl WorkStore for Sqlite {
     ) -> Result<BacklogEntry, sqlx::Error> {
         let now = now_ms();
         let id: i64 = sqlx::query_scalar(
-            "INSERT INTO backlog(project_id, kind, title, details, state, trigger_note, author, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            "INSERT INTO backlog(project_id, kind, title, details, state, trigger_note, author, created_at, updated_at,
+                                 audience, department)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+               iif(?7 IN ('user', 'lead') OR ?2 = 'feature', 'owner', 'team'), coalesce(nullif(?10, ''), 'engineering'))
+             RETURNING id",
         )
         .bind(project)
         .bind(e.kind)
@@ -1845,6 +1855,7 @@ impl WorkStore for Sqlite {
         .bind(author)
         .bind(now)
         .bind(now)
+        .bind(e.department.trim())
         .fetch_one(&self.pool)
         .await?;
         self.backlog_entry(id)
@@ -2357,12 +2368,14 @@ mod tests {
                 terms,
                 backlog: vec![
                     NewBacklog {
+                        department: String::new(),
                         kind: "improvement".into(),
                         title: "Remember me".into(),
                         details: String::new(),
                         trigger_note: String::new(),
                     },
                     NewBacklog {
+                        department: String::new(),
                         kind: "nonsense".into(),
                         title: "Ignored".into(),
                         details: String::new(),
@@ -2541,6 +2554,7 @@ mod tests {
             .add_backlog(
                 p,
                 NewBacklog {
+                    department: String::new(),
                     kind: "bug".into(),
                     title: "Flaky test".into(),
                     details: String::new(),
@@ -2606,6 +2620,7 @@ mod tests {
         db.add_backlog(
             p,
             NewBacklog {
+                department: String::new(),
                 kind: "idea".into(),
                 title: title.into(),
                 details: "Some details".into(),
@@ -2774,6 +2789,8 @@ mod tests {
     #[test]
     fn a_backlog_context_reads_in_the_owners_words() {
         let e = BacklogEntry {
+            audience: "owner".into(),
+            department: "engineering".into(),
             id: 1,
             project_id: 1,
             kind: "bug".into(),
@@ -2821,6 +2838,7 @@ mod tests {
         let p = project(&db, "Alpha").await;
         let other = project(&db, "Beta").await;
         let new = |title: &str| NewBacklog {
+            department: String::new(),
             kind: "idea".into(),
             title: title.into(),
             details: String::new(),

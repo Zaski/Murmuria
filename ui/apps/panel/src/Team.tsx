@@ -7,6 +7,7 @@ import { ApiFailure, api, AREAS, type Area, type Department, type DepartmentList
 import { Face } from "./Avatar";
 import { DepartmentBoard } from "./DepartmentBoard";
 import { ago, fmt, t, tx } from "./i18n";
+import { Improve } from "./Improve";
 import { Icon } from "./icons";
 import { deptHue, deptLabel, deptName, specialtyName, useDepartments } from "./people";
 import { Songs } from "./Songs";
@@ -92,7 +93,8 @@ export function Team({ id }: { id: number }) {
   const area = (a: Area) => all.filter((d) => d.area === a);
   return (
     <section className="orgchart">
-      <header className="orgchart-head">
+      <Improve id={id} />
+      <header className="card orgchart-head">
         <p className="hint">{t("org.intro")}</p>
         <button className="primary" onClick={() => setAdding(true)}>
           <Icon name="plus" size={16} /> {t("org.add")}

@@ -6,6 +6,8 @@ import { txIn } from "./i18n";
 const entry = (state: BacklogEntry["state"], over: Partial<BacklogEntry> = {}): BacklogEntry => ({
   id: 3,
   project_id: 1,
+  audience: "owner",
+  department: "engineering",
   kind: "feature",
   title: "Export to PDF",
   details: "",

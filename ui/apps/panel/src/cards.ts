@@ -2,7 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { api, type CardState, type Department, type OrderCard, type OwnerBoard, type OwnerCard } from "./api";
-import { at, count, fmt, t, tx } from "./i18n";
+import { ago, at, count, fmt, t, tx } from "./i18n";
 import { specialtyName, stageRole } from "./people";
 
 export function useBoard(project: number, all = false) {
@@ -43,9 +43,9 @@ export function nowLine(c: OwnerCard, board: OwnerBoard, ds?: Department[]): str
     case "paused":
       return c.until ? `${tx(`reason.${c.reason}`)} ${fmt("now.until", { when: at(c.until) })}` : tx(`reason.${c.reason}`);
     case "done":
-      return fmt("now.done", { when: at(c.changed_at) });
+      return fmt("now.done", { when: ago(c.changed_at) });
     case "dropped":
-      return fmt("now.dropped", { when: at(c.changed_at) });
+      return fmt("now.dropped", { when: ago(c.changed_at) });
   }
 }
 

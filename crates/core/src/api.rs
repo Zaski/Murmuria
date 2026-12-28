@@ -59,6 +59,8 @@ pub trait Store:
     + crate::cards::CardStore
     + crate::protocol::ProtocolStore
     + crate::writer::WriterStore
+    + crate::improve::ImproveStore
+    + crate::upkeep::UpkeepStore
 {
 }
 impl<
@@ -81,7 +83,9 @@ impl<
         + crate::phase::PhaseStore
         + crate::cards::CardStore
         + crate::protocol::ProtocolStore
-        + crate::writer::WriterStore,
+        + crate::writer::WriterStore
+        + crate::improve::ImproveStore
+        + crate::upkeep::UpkeepStore,
 > Store for T
 {
 }
@@ -359,6 +363,11 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
         .route("/api/projects/{id}/media", get(media::<S>))
         .route("/api/projects/{id}/requests", get(list_requests::<S>))
         .route("/api/projects/{id}/board", get(project_board::<S>))
+        .route(
+            "/api/projects/{id}/improvement",
+            get(improvement::<S>).post(improve_now::<S>),
+        )
+        .route("/api/improvements/{id}/undo", post(undo_improvement::<S>))
         .route(
             "/api/projects/{id}/requests/{number}",
             get(get_request::<S>),
@@ -1331,7 +1340,9 @@ async fn lead_turn<S: Store>(
     }
     for b in backlog
         .iter()
-        .filter(|b| ["proposed", "open", "planned"].contains(&b.state.as_str()))
+        .filter(|b| {
+            b.audience == "owner" && ["proposed", "open", "planned"].contains(&b.state.as_str())
+        })
         .take(30)
     {
         context.push_str(&format!(
@@ -1762,6 +1773,45 @@ async fn task_words<S: Store>(
 }
 
 /// What the parts of Murmuria said to each other about a piece and its orders, oldest first.
+async fn improvement<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<crate::improve::View>, Failure> {
+    must_exist(&st, id).await?;
+    crate::improve::view(&st.store, id)
+        .await
+        .map(Json)
+        .map_err(database)
+}
+
+/// The owner asks for a look at how the team works, without waiting for the next one.
+async fn improve_now<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, Failure> {
+    must_exist(&st, id).await?;
+    crate::upkeep::now(&st, id);
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// The owner undoes a change of the team's.
+async fn undo_improvement<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, Failure> {
+    let Some((project, change)) = st.store.change(id).await.map_err(database)? else {
+        return Err(not_found());
+    };
+    if change.state != "undone" {
+        st.store
+            .settle_change(project, &change, None, false)
+            .await
+            .map_err(database)?;
+        st.emit("improvement", project, json!({}));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn task_said<S: Store>(
     State(st): State<AppState<S>>,
     Path(id): Path<i64>,
@@ -3773,6 +3823,7 @@ mod tests {
                     reply: format!("Recibido: {} ({})", input.owner_words, input.preferences),
                     request: Some(quoting(&input.owner_words)),
                     backlog: vec![NewBacklog {
+                        department: String::new(),
                         kind: "improvement".into(),
                         title: "Later".into(),
                         details: String::new(),
@@ -5297,6 +5348,7 @@ mod tests {
             .add_backlog(
                 id,
                 NewBacklog {
+                    department: String::new(),
                     kind: "feature".into(),
                     title: "Export to PDF".into(),
                     details: "From the board".into(),

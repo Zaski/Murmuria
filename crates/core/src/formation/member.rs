@@ -285,7 +285,7 @@ where
             Err(Stop::AtCap(why)) => return Ok(Err(why)),
             Err(stop) => return Err(stop),
         }
-        propose(st, cx.p.id, &out.backlog).await;
+        propose(st, &cx.task, &out.backlog).await;
         if !out.needs_user.is_empty() {
             return Err(Stop::Waiting(
                 "starling",

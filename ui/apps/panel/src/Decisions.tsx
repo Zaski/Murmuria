@@ -126,7 +126,7 @@ export function Decisions({ id }: { id: number }) {
   const decided = chains.filter((c) => status(c[0]) === "decided").sort((a, b) => b[0].updated_at - a[0].updated_at);
   const proposedTasks = (tasks.data ?? []).filter(isProposed);
   // An idea with its decision open already shows as that decision.
-  const proposedIdeas = (backlog.data ?? []).filter((e) => e.state === "proposed" && !e.open_decision_id);
+  const proposedIdeas = (backlog.data ?? []).filter((e) => e.audience !== "team" && e.state === "proposed" && !e.open_decision_id);
   const loading = q.isPending || tasks.isPending || backlog.isPending;
   const nothing = pending.length + sent.length + proposedTasks.length + proposedIdeas.length + parity.length === 0;
   return (

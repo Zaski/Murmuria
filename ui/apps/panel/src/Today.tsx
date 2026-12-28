@@ -11,7 +11,8 @@ import { AwayDigest } from "./Away";
 import { CardPanel, type PanelTab } from "./CardPanel";
 import { inState, nowLine, useBoard } from "./cards";
 import { Ring } from "./glyphs";
-import { at, count, fmt, t, tx, usd } from "./i18n";
+import { ago, at, count, fmt, t, tx, usd } from "./i18n";
+import { noticeHint, noticeText } from "./notices";
 import { Icon } from "./icons";
 import { useSkin } from "./look";
 import { useDepartments } from "./people";
@@ -53,7 +54,7 @@ export function Today({ id }: { id: number }) {
             {done.length === 0 ? (
               <p className="quiet">{t("today.haveNone")}</p>
             ) : (
-              done.map((c) => <Line key={c.id} card={c} text={c.summary || fmt("now.done", { when: at(c.changed_at) })} onOpen={open} action={t("today.see")} />)
+              done.map((c) => <Line key={c.id} card={c} text={c.summary || fmt("now.done", { when: ago(c.changed_at) })} onOpen={open} action={t("today.see")} />)
             )}
           </section>
           <section className="block">
@@ -194,7 +195,7 @@ function TrinaSays({ id }: { id: number }) {
     },
   });
   const last = [...(q.data?.messages ?? [])].reverse().find((m) => m.author === "lead" && m.kind !== "error");
-  const words = last?.body.trim().split(/\n\s*\n/)[0] ?? "";
+  const words = !last ? "" : last.kind === "text" ? last.body.trim().split(/\n\s*\n/)[0] : noticeText(last) || noticeHint(last);
   return (
     <section className="block">
       <header className="block-head">

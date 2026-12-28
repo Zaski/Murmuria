@@ -19,6 +19,7 @@ use std::path::PathBuf;
 
 use serde_json::json;
 
+pub use store::OVERSPENT;
 pub use store::{
     AskTrail, AuditRun, Cascaded, EarlierOrder, HeadBoard, NewAsks, NewOrders, OrderStore,
     WorkOrderView,
@@ -357,6 +358,7 @@ pub(crate) async fn missing_to_backlog<S: Store>(st: &AppState<S>, dropped: i64,
             task.done_when.trim()
         ),
         trigger_note: String::new(),
+        department: task.department.clone(),
     };
     match st
         .store

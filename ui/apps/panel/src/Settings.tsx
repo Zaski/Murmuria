@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { api, type Phase, type Setting } from "./api";
 import { Avatar } from "./Avatar";
 import { chosenLang, fmt, t, tx } from "./i18n";
@@ -24,10 +24,10 @@ export function GlobalSettings() {
         <span className="chip">{t("settings.global")}</span>
       </header>
       <div className="tab-body">
-        <div className="settings">
-          <section className="card">
-            <h3>{t("settings.language")}</h3>
+        <SettingsPanel>
+          <section className="card settings-panel">
             <div className="setting">
+              <h3>{t("settings.language")}</h3>
               <div className="segmented" role="radiogroup" aria-label={t("settings.language")}>
                 {(["system", "es", "en"] as const).map((v) => (
                   <button
@@ -47,12 +47,12 @@ export function GlobalSettings() {
                 ))}
               </div>
             </div>
-            <h3>{t("theme.label")}</h3>
-            <ThemeSetting />
+            <div className="setting">
+              <h3>{t("theme.label")}</h3>
+              <ThemeSetting />
+            </div>
           </section>
-          <Providers />
-        </div>
-        <SettingsPanel />
+        </SettingsPanel>
       </div>
     </section>
   );
@@ -87,6 +87,7 @@ const TEAM: { role: Role; key: string; switchable: boolean; department?: string 
   { role: "integrator", key: "integrator", switchable: false },
   { role: "coach", key: "coach", switchable: false, department: "improvement" },
   { role: "writer", key: "writer", switchable: false },
+  { role: "improver", key: "improver", switchable: false, department: "improvement" },
 ];
 const EFFORTS = ["auto", "low", "medium", "high", "xhigh", "max"];
 
@@ -239,7 +240,7 @@ function TeamTable({ byKey, project, save }: { byKey: Map<string, Setting>; proj
 }
 
 /** Global settings, or one project's: each row says where its value comes from and can go back to the global. */
-export function SettingsPanel({ project }: { project?: number }) {
+export function SettingsPanel({ project, children }: { project?: number; children?: ReactNode }) {
   const q = useQuery({ queryKey: ["settings", project ?? 0], queryFn: () => api.settings(project) });
   const client = useQueryClient();
   const put = useMutation({
@@ -251,22 +252,28 @@ export function SettingsPanel({ project }: { project?: number }) {
   });
   const save = (key: string, value: unknown) => put.mutate({ key, value });
   const byKey = new Map((q.data ?? []).map((s) => [s.key, s]));
+  const group = (g: (typeof GROUPS)[number]) => (
+    <section key={g.title} id={g.id} className="card">
+      <h3>{tx(g.title)}</h3>
+      {g.keys.map((k) => {
+        const s = byKey.get(k);
+        if (!s) return null;
+        return <Row key={k} s={s} project={project} save={save} own={k === "ui.skin" ? byKey.get("ui.skins")?.value : undefined} />;
+      })}
+    </section>
+  );
+  // How it looks goes first, beside the language or the project's phase; then who works in it.
+  const first = project === undefined ? 1 : 2;
   return (
     <div className="settings">
-      {project !== undefined && <p className="muted">{t("settings.project")}</p>}
+      {project !== undefined && <p className="card settings-note">{t("settings.project")}</p>}
+      {children}
+      {GROUPS.slice(0, first).map(group)}
+      {project === undefined && <Providers />}
       <TeamTable byKey={byKey} project={project} save={save} />
       {project === undefined && <RealMoney />}
       <OutageSettings byKey={byKey} project={project} save={save} />
-      {GROUPS.map((g) => (
-        <section key={g.title} id={g.id} className="card">
-          <h3>{tx(g.title)}</h3>
-          {g.keys.map((k) => {
-            const s = byKey.get(k);
-            if (!s) return null;
-            return <Row key={k} s={s} project={project} save={save} own={k === "ui.skin" ? byKey.get("ui.skins")?.value : undefined} />;
-          })}
-        </section>
-      ))}
+      {GROUPS.slice(first).map(group)}
     </div>
   );
 }

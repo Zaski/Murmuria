@@ -518,6 +518,7 @@ pub fn notice(body: &str) -> (&'static str, &'static str) {
         "limit" | "lead_limit" | "task_cap" | "lead_cap" | "outage" => ("paused", "usage"),
         "task_blocked" | "integration_failed" | "direction_failed" | "lead_failed"
         | "update_failed" => ("something_failed", "today"),
+        "improved" => ("news", "team"),
         "budget_over" | "usage_event" | "extra_grant" => ("news", "usage"),
         _ => ("news", "chat"),
     }

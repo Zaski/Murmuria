@@ -194,7 +194,7 @@ type ExamineFn = Box<dyn Fn(usize, &ExamineInput) -> Result<ExamineOut, CallErro
 type DebateFn = Box<dyn Fn(usize, &DebateInput) -> Result<DebateOut, CallError> + Send + Sync>;
 type ArbitrateFn =
     Box<dyn Fn(usize, &ArbitrateInput) -> Result<ArbitrateOut, CallError> + Send + Sync>;
-type WriterFn = Box<dyn Fn(&crate::writer::WriteCall) -> Result<Reply, CallError> + Send + Sync>;
+type WriterFn = Box<dyn Fn(&crate::text_call::TextCall) -> Result<Reply, CallError> + Send + Sync>;
 type VigiaFn =
     Box<dyn Fn(usize, &crate::vigia_judge::JudgeCall) -> Result<Reply, CallError> + Send + Sync>;
 
@@ -357,7 +357,7 @@ impl Worker for Scripted {
         let n = self.vigias.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move { (self.vigia)(n, &c) })
     }
-    fn write(&self, c: crate::writer::WriteCall) -> WorkFuture<'_, Reply> {
+    fn text(&self, c: crate::text_call::TextCall) -> WorkFuture<'_, Reply> {
         Box::pin(async move { (self.writer)(&c) })
     }
 }
@@ -594,7 +594,7 @@ async fn setup_with(
 
 /// How long a test waits for a task before it gives up. With the whole suite running at once an integration, some
 /// seventy Git commands, can take over 30 s; a quick task returns at once.
-const PATIENCE: Duration = Duration::from_secs(120);
+const PATIENCE: Duration = Duration::from_secs(300);
 
 /// Run the scheduler until the task leaves the pipeline, for at most [`PATIENCE`]. A piece whose head wrote its work orders
 /// settles with them: it is returned once it is done or cancelled, or else the first of its orders that stopped
@@ -1630,20 +1630,25 @@ async fn a_piece_leaves_its_messages_with_fields_and_the_words_decide_nothing() 
 async fn the_owner_reads_a_finished_piece_in_the_writers_words() {
     let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
     worker.writer = Box::new(|c| {
-        let p = &c.sheet.piece;
+        // What is asked for is in the shape of the answer.
+        let asked = &c.schema["properties"];
         let mut said = json!({"result": "finished"});
-        if p.done {
-            said["now"] = json!("La propina ya se calcula | sola.");
-        } else {
-            said["title"] = json!("Propinas");
-            said["summary"] = json!("Verás la propina de cada mesa.");
-            said["orders"] = c
-                .sheet
-                .orders
-                .iter()
-                .map(|(id, _)| json!({"id": id, "title": "Calcular la propina"}))
-                .collect();
+        for (field, words) in [
+            ("title", "Propinas"),
+            ("summary", "Verás la propina de cada mesa."),
+            ("now", "La propina ya se calcula | sola."),
+        ] {
+            if asked[field].is_object() {
+                said[field] = json!(words);
+            }
         }
+        let ids = &asked["orders"]["items"]["properties"]["id"]["enum"];
+        said["orders"] = ids
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|id| json!({"id": id, "title": "Calcular la propina"}))
+            .collect();
         Ok(Reply {
             structured: said,
             ..Default::default()
@@ -1668,6 +1673,196 @@ async fn the_owner_reads_a_finished_piece_in_the_writers_words() {
     let last = said.iter().rfind(|m| m.kind == "notice").unwrap();
     assert_eq!(last.fields.0["written_by"], "writer");
     assert_eq!(last.fields.0["about"], "feature_done");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Three finished features make the team look at itself, go through its ideas and put the queue in order, with nobody
+/// asking for it.
+#[tokio::test]
+async fn after_three_features_the_team_looks_at_itself() {
+    use crate::improve::ImproveStore;
+    use crate::upkeep::UpkeepStore;
+    let calls = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let seen = calls.clone();
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    worker.writer = Box::new(move |c| {
+        let asked = &c.schema["properties"];
+        let one = |list: &str, field: &str, n: usize| {
+            asked[list]["items"]["properties"][field]["enum"][n].clone()
+        };
+        let (what, said) = if asked["changes"].is_object() {
+            assert_eq!((c.role, c.task), ("improver", None));
+            let departments = asked["changes"]["items"]["properties"]["department"]["enum"]
+                .as_array()
+                .unwrap()
+                .clone();
+            assert!(
+                !departments.contains(&json!("security"))
+                    && !departments.contains(&json!("quality"))
+            );
+            let rule = |title: &str, department: &str| {
+                json!({"title": title, "why": "Se parte de más.", "kind": "rule", "department": department,
+                       "setting": "", "value": "Keep each feature in one order.", "measure": "orders"})
+            };
+            let changes = [
+                rule("Un encargo", "engineering"),
+                rule("Menos Vigía", "security"),
+            ];
+            (
+                "improve",
+                json!({"found": "Se parte de más.", "changes": changes}),
+            )
+        } else if asked["verdicts"].is_object() {
+            (
+                "decide",
+                json!({"verdicts": [{"proposal": 1, "approve": "yes", "why": "ok"}]}),
+            )
+        } else if asked["rulings"].is_object() {
+            let ids = asked["rulings"]["items"]["properties"]["idea"]["enum"]
+                .as_array()
+                .unwrap()
+                .clone();
+            let rulings: Vec<_> = ids
+                .iter()
+                .enumerate()
+                .map(|(n, id)| {
+                    let (verdict, into) = match n {
+                        0 | 1 => ("feature", json!(0)),
+                        2 => ("join", ids[0].clone()),
+                        3 => ("owner", json!(0)),
+                        4 => ("keep", json!(0)),
+                        _ => ("drop", json!(0)),
+                    };
+                    json!({"idea": id, "verdict": verdict, "into": into, "why": "x"})
+                })
+                .collect();
+            let feature = json!({"title": "Tidy tips", "owner_title": "Propinas claras", "gives": "Se leen mejor.",
+                "objective": "Show tips clearly", "done_when": "They read well", "value": "medium",
+                "ideas": [ids[0], ids[1]]});
+            ("ideas", json!({"rulings": rulings, "features": [feature]}))
+        } else if asked["order"].is_object() {
+            let first = one("order", "feature", 1);
+            (
+                "queue",
+                json!({"why": "Lo que más se nota va antes.", "order": [{"feature": first, "value": "high"}]}),
+            )
+        } else {
+            return Err(CallError::NotInstalled);
+        };
+        seen.lock().unwrap().push(what);
+        Ok(Reply {
+            structured: said,
+            ..Default::default()
+        })
+    });
+    let (st, _repo, p, t, dir) = setup("pipe-improve", worker, "normal").await;
+    // Two features done before, two that wait for the owner to start them, and the notes of the team.
+    let piece = |title: &str| NewTask {
+        title: title.into(),
+        objective: "x".into(),
+        done_when: "x".into(),
+        ..NewTask::default()
+    };
+    let more = st
+        .store
+        .file_tasks(
+            p,
+            "",
+            &[piece("A"), piece("B"), piece("C"), piece("D")],
+            false,
+        )
+        .await
+        .unwrap();
+    for (n, id) in more.iter().enumerate() {
+        let sql = if n < 2 {
+            "UPDATE tasks SET state = 'done', state_changed_at = ? WHERE id = ?"
+        } else {
+            "UPDATE tasks SET paused_until = ? + 3600000, pause_reason = 'manual' WHERE id = ?"
+        };
+        sqlx::query(sql)
+            .bind(now_ms())
+            .bind(id)
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+    }
+    for n in 0..9 {
+        let e = crate::work::NewBacklog {
+            kind: "improvement".into(),
+            title: format!("Note {n}"),
+            details: String::new(),
+            trigger_note: String::new(),
+            department: "engineering".into(),
+        };
+        st.store
+            .add_backlog(p, e, "starling", "proposed")
+            .await
+            .unwrap();
+    }
+    assert_eq!(settle(&st, t).await.state, "done");
+    let by = Instant::now() + PATIENCE;
+    while !calls.lock().unwrap().contains(&"queue") && Instant::now() < by {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["improve", "decide", "ideas", "queue"]
+    );
+    while st.store.queue_order(p).await.unwrap().is_none() && Instant::now() < by {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let changes = st.store.changes(p).await.unwrap();
+    assert_eq!(
+        changes.len(),
+        1,
+        "the one about Security never reached its head"
+    );
+    assert_eq!(
+        (changes[0].state.as_str(), changes[0].title.as_str()),
+        ("trying", "Un encargo")
+    );
+    let lessons = active_lessons(&st, p, "engineering").await;
+    assert_eq!(
+        lessons.first().map(String::as_str),
+        Some("Keep each feature in one order.")
+    );
+    assert_eq!(
+        notices_of(&st, p, "improved|").await,
+        ["improved|1|0|0|Se parte de más."]
+    );
+
+    let backlog = st.store.backlog(p).await.unwrap();
+    let count = |state: &str, audience: &str| {
+        backlog
+            .iter()
+            .filter(|b| b.state == state && b.audience == audience)
+            .count()
+    };
+    assert_eq!((count("planned", "team"), count("open", "team")), (2, 1));
+    assert_eq!(
+        (count("dropped", "team"), count("proposed", "owner")),
+        (5, 1)
+    );
+    let made = st
+        .store
+        .tasks(p)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title == "Tidy tips")
+        .unwrap();
+    assert_eq!(
+        (made.owner_title.as_str(), made.department.as_str()),
+        ("Propinas claras", "engineering")
+    );
+    assert_eq!(
+        st.store.queue_order(p).await.unwrap().unwrap().why,
+        "Lo que más se nota va antes."
+    );
+    // Nothing of this belongs to a task, and all of it is written down as usage.
+    let runs = runs_of(&st, p, "improver").await;
+    assert_eq!(runs.len(), 1);
     let _ = std::fs::remove_dir_all(dir);
 }
 

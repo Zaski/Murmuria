@@ -31,6 +31,8 @@ import { Backlog } from "./Backlog";
 const entry = (id: number, state: BacklogEntry["state"], over: Partial<BacklogEntry> = {}): BacklogEntry => ({
   id,
   project_id: 1,
+  audience: "owner",
+  department: "engineering",
   kind: "idea",
   title: `Entry ${id}`,
   details: "",

@@ -122,7 +122,7 @@ export function Docs({ id, doc }: { id: number; doc?: number }) {
 function Author({ a }: { a: string }) {
   return (
     <span className="asker">
-      {a in ROLES && <Avatar role={a as Role} size={22} />}
+      {a in ROLES && a !== "user" && <Avatar role={a as Role} size={22} />}
       {authorName(a)}
     </span>
   );

@@ -181,6 +181,8 @@ pub struct Board {
     pub questions: i64,
     pub pulse: Pulse,
     pub objectives: Vec<Objective>,
+    /// Why the queue goes in this order, once Product has put it.
+    pub ordered: Option<crate::upkeep::QueueOrder>,
     pub cards: Vec<Card>,
 }
 
@@ -648,6 +650,7 @@ impl CardStore for Sqlite {
             questions,
             pulse,
             objectives,
+            ordered: crate::upkeep::UpkeepStore::queue_order(self, project).await?,
             cards: list,
         })
     }

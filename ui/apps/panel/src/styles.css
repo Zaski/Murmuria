@@ -483,10 +483,6 @@
   .decision-card .round { font-size: 0.78rem; }
   .quick { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; padding-top: 0.55rem; border-top: 1px solid var(--border); }
   .quick .report-link { margin-left: auto; }
-  @media (hover: hover) {
-    .decision-card .quick { opacity: 0; translate: 0 4px; transition: opacity 140ms var(--ease-out), translate 140ms var(--ease-out); }
-    .decision-card:hover .quick, .decision-card:focus-within .quick { opacity: 1; translate: 0 0; }
-  }
   .option-preview { list-style: none; display: grid; gap: 0.3rem; font-size: 0.86rem; }
   .option-preview li { display: flex; gap: 0.45rem; align-items: center; }
   .option-preview .dot { width: 6px; height: 6px; margin: 0 4px; border-radius: 50%; background: var(--text-3); flex: none; }
@@ -504,10 +500,6 @@
   .proposal > .icon-svg { color: var(--text-3); margin-top: 2px; }
   .proposal strong { font-weight: 600; }
   .proposal-actions { display: flex; gap: 0.35rem; flex-wrap: wrap; justify-content: flex-end; }
-  @media (hover: hover) {
-    .proposal .quick-idea > button:not(:last-child) { opacity: 0; transition: opacity 140ms var(--ease-out); }
-    .proposal:hover .quick-idea > button, .proposal:focus-within .quick-idea > button { opacity: 1; }
-  }
   .decision-section > h3 button { margin-left: auto; }
   details.more > summary {
     display: inline-flex; gap: 0.3rem; align-items: center; cursor: pointer; list-style: none; font-size: 0.82rem; font-weight: 550;
@@ -626,7 +618,7 @@
   .toggle input { width: auto; }
   .entries { display: grid; gap: 0.6rem; grid-template-columns: repeat(auto-fill, minmax(min(100%, 480px), 1fr)); align-items: start; }
   .comments { display: grid; gap: 0.4rem; justify-items: start; }
-  .comments > button.link { padding-left: 0; color: var(--text-2); font-weight: 550; }
+  .comments > button.link { color: var(--text-2); font-weight: 550; }
   .comment-list { list-style: none; display: grid; gap: 0.5rem; width: 100%; }
   .comment-list li { display: grid; gap: 0.1rem; padding: 0.45rem 0.7rem; background: var(--surface-2); border-radius: var(--r-sm); }
   .comment-list p { margin: 0; font-size: 0.88rem; }
@@ -656,7 +648,7 @@
   .doc-list > .hint { padding: 0 0.5rem; }
   .new-doc { justify-self: start; margin: 0.5rem 0.5rem 0.2rem; }
   .doc-list h3 { font-size: 0.82rem; font-weight: 600; color: var(--text-2); padding: 0.7rem 0.5rem 0.2rem; display: flex; gap: 0.4rem; align-items: center; }
-  .doc-link { display: flex; gap: 0.5rem; align-items: center; padding: 0.45rem 0.6rem; border-radius: var(--r-sm); color: var(--text-3); transition: background 140ms; }
+  .doc-link { display: flex; gap: 0.5rem; align-items: center; justify-content: flex-start; text-align: left; width: 100%; padding: 0.45rem 0.6rem; border-radius: var(--r-sm); color: var(--text-3); transition: background 140ms; }
   .doc-link:hover { background: var(--surface-2); }
   .doc-link.on { background: var(--accent-soft); color: var(--accent-text); }
   .doc-link .title { flex: 1; min-width: 0; font-weight: 550; font-size: 0.88rem; color: var(--text); }

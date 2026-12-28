@@ -4,11 +4,12 @@
 import { useNavigate } from "@tanstack/react-router";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CardState, Department, Objective, OwnerBoard, OwnerCard } from "./api";
+import { Face } from "./Avatar";
 import { CardPanel, type PanelTab } from "./CardPanel";
 import { nowLine, orderState, STATES, useBoard } from "./cards";
 import { Glyph, type GlyphName, Marks, Ring, StateMark, WayMarks } from "./glyphs";
-import { count, fmt, t, tx } from "./i18n";
-import { useDepartments } from "./people";
+import { ago, count, fmt, t, tx } from "./i18n";
+import { deptHue, useDepartments } from "./people";
 
 type View = "list" | "columns" | "map";
 const VIEWS: View[] = ["list", "columns", "map"];
@@ -166,6 +167,12 @@ function BlockHead({ state, title, n, note }: { state?: CardState; title: string
   );
 }
 
+/** Who put the queue in order: the head of Product. */
+function QueueFace({ departments }: { departments: Department[] | undefined }) {
+  const d = departments?.find((x) => x.key === "product");
+  return d ? <Face head={d.head} portrait={d.portrait} hue={deptHue(d.key)} size={28} /> : null;
+}
+
 function NowList({ list, shown, plain }: { list: OwnerCard[]; shown: Shown; plain: boolean }) {
   const of = (s: CardState) => list.filter((c) => c.state === s);
   const group = (s: CardState, cut: number, numbered = false) => {
@@ -174,6 +181,13 @@ function NowList({ list, shown, plain }: { list: OwnerCard[]; shown: Shown; plai
     return (
       <section className="block" key={s}>
         <BlockHead state={s} title={tx(`card.group.${s}`)} n={all.length} note={s === "next" ? t("board.inOrder") : undefined} />
+        {s === "next" && shown.board.ordered?.why && (
+          <p className="queue-why">
+            <QueueFace departments={shown.departments} />
+            <span>{shown.board.ordered.why}</span>
+            <time>{ago(shown.board.ordered.created_at)}</time>
+          </p>
+        )}
         <Cut all={all} at={cut} whole={!plain}>
           {(c) => <Row key={c.id} card={c} shown={shown} numbered={numbered} />}
         </Cut>

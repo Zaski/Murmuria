@@ -54,6 +54,7 @@ pub const OUTAGE_ROLES: &[&str] = &[
     "visto",
     "coach",
     "writer",
+    "improver",
     "vigia",
     "integrator",
 ];
@@ -347,6 +348,17 @@ pub const KNOWN: &[Known] = &[
     Known {
         key: "writer.effort",
         default: || json!("low"),
+        valid: effort,
+    },
+    Known {
+        // The starling that looks at how the last features went and proposes changes (`crate::improve`).
+        key: "improver.model",
+        default: || json!("opus"),
+        valid: |v| providers::valid_for(v, Needs::Text),
+    },
+    Known {
+        key: "improver.effort",
+        default: || json!("medium"),
         valid: effort,
     },
     Known {

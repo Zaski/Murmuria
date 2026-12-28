@@ -190,6 +190,7 @@ impl PhaseStore for Sqlite {
             let Some(first) = piece.first() else { continue };
             let list: Vec<String> = piece.iter().map(|s| format!("- {}", s.text)).collect();
             let entry = NewBacklog {
+                department: String::new(),
                 kind: "improvement".into(),
                 title: first.piece.clone(),
                 details: format!(

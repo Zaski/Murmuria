@@ -190,7 +190,7 @@ describe("what a project inherits", () => {
     await act(async () => {
       await client.invalidateQueries({ queryKey: ["settings"] });
     });
-    expect(order()).toEqual(["extra", "wait", "local", "provider"].map((w) => tx(`out.way.${w}`)));
+    await waitFor(() => expect(order()).toEqual(["extra", "wait", "local", "provider"].map((w) => tx(`out.way.${w}`))));
     expect(way("extra").getAttribute("aria-checked")).toBe("true");
     expect(way("provider").getAttribute("aria-checked")).toBe("false");
   });
@@ -201,7 +201,7 @@ describe("the roles that follow the ways", () => {
     const { put } = show();
     await screen.findByRole("heading", { name: t("out.title") });
     const boxes = screen.getAllByRole("checkbox").filter((b) => b.closest(".out-roles"));
-    expect(boxes).toHaveLength(10);
+    expect(boxes).toHaveLength(11);
     expect(boxes[0]).toBe(screen.getByRole("checkbox", { name: tx("role.starling") }));
     expect((boxes[0] as HTMLInputElement).checked).toBe(true);
     fireEvent.click(screen.getByRole("checkbox", { name: tx("role.integrator") }));
