@@ -1,9 +1,9 @@
+import { useEffect } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { api, type ProjectSummary } from "./api";
 import { ProjectMark } from "./App";
 import { Avatar } from "./Avatar";
-import { AwayDigest } from "./Away";
 import { Backlog } from "./Backlog";
 import { Board } from "./Board";
 import { capText } from "./caps";
@@ -17,12 +17,19 @@ import { roleName, stageRole } from "./people";
 import { PlanPage } from "./Plan";
 import { SettingsPanel } from "./Settings";
 import { Team } from "./Team";
+import { Today } from "./Today";
 import { Usage } from "./Usage";
 import { useUsageVersion } from "./usageVersion";
 
-export type Tab = "chat" | "board" | "team" | "usage" | "decisions" | "backlog" | "docs" | "settings";
-const TABS: Tab[] = ["chat", "decisions", "board", "team", "usage", "backlog", "docs", "settings"];
+export type Tab = "today" | "chat" | "decisions" | "board" | "backlog" | "team" | "docs" | "usage" | "settings";
+/** One row, three groups: the owner's own conversation, the work and the project. */
+const TABS: { group: string; tabs: Tab[] }[] = [
+  { group: "you", tabs: ["today", "chat", "decisions"] },
+  { group: "work", tabs: ["board", "backlog"] },
+  { group: "project", tabs: ["team", "docs", "usage", "settings"] },
+];
 const TAB_ICON: Record<Tab, IconName> = {
+  today: "sun",
   chat: "chat",
   board: "board",
   team: "crew",
@@ -42,9 +49,10 @@ export function ProjectView(props: { id: number; tab: Tab; decision?: number; do
     onSettled: () => client.invalidateQueries({ queryKey: ["projects"] }),
   });
   const p = projects.data?.find((x) => x.id === id);
+  // In a narrow window the row of tabs scrolls: the open one is always in sight.
+  useEffect(() => document.querySelector(".tab.active")?.scrollIntoView?.({ block: "nearest", inline: "center" }), [tab, !p]);
   if (!p) return <div className="empty-state">{projects.isPending ? null : t("app.pick")}</div>;
   const counts: Partial<Record<Tab, number>> = {
-    board: p.todo + p.working + p.waiting + p.blocked,
     decisions: p.pending_decisions,
     backlog: p.open_backlog,
   };
@@ -74,24 +82,28 @@ export function ProjectView(props: { id: number; tab: Tab; decision?: number; do
         </button>
       </header>
       <nav className="tabs" role="tablist">
-        {TABS.map((k) => (
-          <Link
-            key={k}
-            role="tab"
-            aria-selected={tab === k}
-            to="/p/$projectId/$tab"
-            params={{ projectId: String(id), tab: k }}
-            className={`tab ${tab === k ? "active" : ""}`}
-            resetScroll={false}
-          >
-            {k === "chat" ? <Avatar role="lead" size={20} busy={p.lead_busy} /> : <Icon name={TAB_ICON[k]} />}
-            {t(`tab.${k}`)}
-            {!!counts[k] && <span className={`badge ${k === "decisions" ? "warn" : ""}`}>{counts[k]}</span>}
-          </Link>
+        {TABS.map(({ group, tabs }) => (
+          <span key={group} className="tab-group" role="group" aria-label={tx(`tab.group.${group}`)}>
+            {tabs.map((k) => (
+              <Link
+                key={k}
+                role="tab"
+                aria-selected={tab === k}
+                to="/p/$projectId/$tab"
+                params={{ projectId: String(id), tab: k }}
+                className={`tab ${tab === k ? "active" : ""}`}
+                resetScroll={false}
+              >
+                {k === "chat" ? <Avatar role="lead" size={20} busy={p.lead_busy} /> : <Icon name={TAB_ICON[k]} />}
+                {t(`tab.${k}`)}
+                {!!counts[k] && <span className={`badge ${k === "decisions" ? "warn" : ""}`}>{counts[k]}</span>}
+              </Link>
+            ))}
+          </span>
         ))}
       </nav>
-      <AwayDigest project={id} />
       <div className="tab-body" key={tab}>
+        {tab === "today" && <Today id={id} />}
         {tab === "chat" && (request ? <PlanPage project={id} number={request} /> : <Chat id={id} />)}
         {tab === "board" && <Board id={id} task={task} />}
         {tab === "team" && <Team id={id} />}

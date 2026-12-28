@@ -38,7 +38,9 @@ done_when: what can be checked. Hand over as few pieces as you can: one per conv
 the same department only when a different department must deliver something in between. Never cut a department's \
 work into steps, tests or documentation of its own: its head does that. The assignment travels with every piece, so \
 do not repeat it in the objective. size: small for a trivial change with no design choice, large for a broad change \
-across many parts, normal otherwise. after: the earlier pieces of your list (1 is the first) that must be done first.
+across many parts, normal otherwise. gives: one sentence in `owner_language`, without jargon, with what the owner \
+will see or be able to do once the piece is done. value: how much that is worth to the owner, high, medium or low; \
+what is worth more goes first. after: the earlier pieces of your list (1 is the first) that must be done first.
 - summary: two or three English sentences on the plan for the team; owner_summary: the same for the owner, in \
 `owner_language`, plain and without jargon.
 - decisions: in autopilot, settle every open item and every choice a head could make as a decision taken on the \
@@ -309,9 +311,19 @@ pub fn rumbo_schema(keys: &[String], house: &[String]) -> Value {
                 json!({"department": department, "why": text, "owner_why": text}),
             )},
             "tasks": {"type": "array", "minItems": 1, "maxItems": MAX_TASKS, "items": object(
-                &["department", "title", "objective", "done_when", "size", "after"],
+                &[
+                    "department",
+                    "title",
+                    "objective",
+                    "done_when",
+                    "size",
+                    "after",
+                    "gives",
+                    "value",
+                ],
                 json!({"department": department, "title": text, "objective": text, "done_when": text,
-                       "size": {"type": "string", "enum": TASK_SIZES},
+                       "size": {"type": "string", "enum": TASK_SIZES}, "gives": text,
+                       "value": {"type": "string", "enum": ["high", "medium", "low"]},
                        "after": {"type": "array", "items": {"type": "integer"}}}),
             )},
             "decisions": {"type": "array", "maxItems": MAX_DECISIONS, "items": object(

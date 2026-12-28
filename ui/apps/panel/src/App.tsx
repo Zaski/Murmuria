@@ -8,6 +8,7 @@ import { ago, at, fmt, t, tx, usd } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { hueStyle, initials, projectHue } from "./people";
 import { PhasePick } from "./PhasePick";
+import { usePaint } from "./look";
 import { applyTheme, storedTheme, type Theme, THEMES } from "./theme";
 
 export function Layout({ children }: { children: ReactNode }) {
@@ -15,6 +16,8 @@ export function Layout({ children }: { children: ReactNode }) {
   const usage = useQuery({ queryKey: ["usage-now"], queryFn: api.usageNow, refetchInterval: 30_000 });
   const [nav, setNav] = useState(false);
   const path = useRouterState({ select: (s) => s.location.pathname });
+  const { projectId } = useParams({ strict: false }) as { projectId?: string };
+  usePaint(projectId ? Number(projectId) : undefined);
   // On a narrow window the project list is a drawer: going somewhere closes it.
   useEffect(() => setNav(false), [path]);
   return (
@@ -226,6 +229,7 @@ function Sidebar() {
   const byGroup = new Map<Group, ProjectSummary[]>();
   for (const p of projects.data ?? []) byGroup.set(groupOf(p), [...(byGroup.get(groupOf(p)) ?? []), p]);
   return (
+    <>
     <nav className="sidebar" aria-label={t("app.projects")}>
       <button className="primary wide" onClick={() => dialog.current?.showModal()}>
         <Icon name="plus" size={17} /> {t("app.newProject")}
@@ -240,8 +244,9 @@ function Sidebar() {
       {GROUPS.filter((g) => byGroup.has(g)).map((g) => (
         <ProjectGroup key={g} group={g} list={byGroup.get(g)!} active={params.projectId} />
       ))}
-      <NewProject dialog={dialog} />
     </nav>
+    <NewProject dialog={dialog} />
+    </>
   );
 }
 
@@ -282,7 +287,7 @@ function ProjectItem({ p, active }: { p: ProjectSummary; active: boolean }) {
     <li>
       <Link
         to="/p/$projectId/$tab"
-        params={{ projectId: String(p.id), tab: "chat" }}
+        params={{ projectId: String(p.id), tab: "today" }}
         className={`project ${active ? "active" : ""}`}
         aria-current={active ? "page" : undefined}
       >

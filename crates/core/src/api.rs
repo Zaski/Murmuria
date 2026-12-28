@@ -56,6 +56,7 @@ pub trait Store:
     + crate::songs::SongStore
     + crate::outage::ExtraStore
     + crate::phase::PhaseStore
+    + crate::cards::CardStore
 {
 }
 impl<
@@ -75,7 +76,8 @@ impl<
         + crate::vigia_judge::VetoStore
         + crate::songs::SongStore
         + crate::outage::ExtraStore
-        + crate::phase::PhaseStore,
+        + crate::phase::PhaseStore
+        + crate::cards::CardStore,
 > Store for T
 {
 }
@@ -305,6 +307,10 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
             get(list_messages::<S>).post(send_message::<S>),
         )
         .route("/api/projects/{id}/tasks", get(list_tasks::<S>))
+        .route("/api/projects/{id}/cards", get(owner_board::<S>))
+        .route("/api/projects/{id}/objectives", post(add_objective::<S>))
+        .route("/api/tasks/{id}/words", axum::routing::put(task_words::<S>))
+        .route("/api/tasks/{id}/seen", post(task_seen::<S>))
         .route(
             "/api/tasks/{id}",
             patch(update_task::<S>).delete(delete_task::<S>),
@@ -1677,6 +1683,91 @@ async fn list_tasks<S: Store>(
             })
             .collect(),
     ))
+}
+
+#[derive(Deserialize)]
+struct BoardQuery {
+    /// With the done pieces that already left the board.
+    #[serde(default)]
+    all: bool,
+}
+
+async fn owner_board<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Query(q): Query<BoardQuery>,
+) -> Result<Json<crate::cards::Board>, Failure> {
+    must_exist(&st, id).await?;
+    st.store
+        .owner_board(id, q.all)
+        .await
+        .map(Json)
+        .map_err(database)
+}
+
+#[derive(Deserialize)]
+struct NewObjective {
+    title: String,
+    #[serde(default)]
+    icon: String,
+}
+
+async fn add_objective<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(new): Json<NewObjective>,
+) -> Result<Json<crate::cards::Objective>, Failure> {
+    must_exist(&st, id).await?;
+    if new.title.trim().is_empty() {
+        return Err(invalid("title", "An objective needs a title"));
+    }
+    let icon = if new.icon.is_empty() {
+        "house"
+    } else {
+        new.icon.as_str()
+    };
+    if !crate::cards::ICONS.contains(&icon) {
+        return Err(invalid("icon", "Not an icon of an objective"));
+    }
+    let o = st
+        .store
+        .objective(id, &new.title, icon)
+        .await
+        .map_err(database)?;
+    st.emit("tasks", id, json!({}));
+    Ok(Json(o))
+}
+
+async fn task_words<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(w): Json<crate::cards::Words>,
+) -> Result<StatusCode, Failure> {
+    if w.value
+        .as_deref()
+        .is_some_and(|v| !crate::cards::VALUES.contains(&v))
+    {
+        return Err(invalid("value", "Not a value"));
+    }
+    if !st.store.set_words(id, &w).await.map_err(database)? {
+        return Err(not_found());
+    }
+    if let Some(t) = st.store.task(id).await.map_err(database)? {
+        st.emit("tasks", t.project_id, json!({}));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn task_seen<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, Failure> {
+    if st.store.seen(id).await.map_err(database)?
+        && let Some(t) = st.store.task(id).await.map_err(database)?
+    {
+        st.emit("tasks", t.project_id, json!({}));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

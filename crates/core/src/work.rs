@@ -84,6 +84,16 @@ pub struct Task {
     pub touches: String,
     /// The phase this piece is worked in; empty follows its project's.
     pub phase: String,
+    /// Its title and what the owner gets from it, in the owner's words; empty when nobody wrote them.
+    pub owner_title: String,
+    pub owner_summary: String,
+    pub objective_id: Option<i64>,
+    /// How much it is worth to the owner: high, medium, low or empty.
+    pub value: String,
+    /// Its place in the queue: the lower, the sooner.
+    pub rank: Option<i64>,
+    /// When the owner saw it done.
+    pub seen_at: Option<i64>,
 }
 
 impl Task {
@@ -112,6 +122,12 @@ pub struct NewTask {
     /// Tasks earlier in the same list (1 is the first) that must be done first.
     #[serde(default)]
     pub after_new: Vec<i64>,
+    /// What the owner gets from it, in the owner's language.
+    #[serde(default)]
+    pub owner_summary: String,
+    /// high, medium, low or empty.
+    #[serde(default)]
+    pub value: String,
 }
 
 /// The kinds of decision, for filtering.
@@ -754,8 +770,8 @@ pub(crate) async fn insert_tasks(
         };
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO tasks(project_id, title, objective, done_when, request, size, department, created_by, stage,
-                               created_at, updated_at, state_changed_at, request_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                               created_at, updated_at, state_changed_at, request_id, owner_summary, value)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         )
         .bind(project)
         .bind(task.title.trim())
@@ -774,6 +790,12 @@ pub(crate) async fn insert_tasks(
         .bind(now)
         .bind(now)
         .bind(request_id)
+        .bind(task.owner_summary.trim())
+        .bind(if crate::cards::VALUES.contains(&task.value.as_str()) {
+            task.value.as_str()
+        } else {
+            ""
+        })
         .fetch_one(&mut **tx)
         .await?;
         // Only earlier tasks of the same project: no cycles, no reach into another project.

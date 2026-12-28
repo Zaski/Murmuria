@@ -178,6 +178,8 @@ pub struct TaskAnswer {
     pub size: String,
     /// Earlier tasks of the same list (1 is the first) that must be done first.
     pub after: Vec<i64>,
+    pub gives: String,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -273,6 +275,10 @@ pub struct PlannedTask {
     pub size: String,
     /// Earlier tasks of the plan (1 is the first).
     pub after: Vec<usize>,
+    /// What the owner gets from it, in one sentence of theirs.
+    pub gives: String,
+    /// How much it is worth to the owner: high, medium or low.
+    pub value: String,
 }
 
 /// A choice Rumbo made, or proposes, for the owner.
@@ -635,6 +641,8 @@ pub fn fit(a: &Answer, ctx: &FitContext) -> Result<Plan, Unusable> {
             done_when: clip(&t.done_when, TEXT_CHARS),
             size: pick(&t.size, TASK_SIZES, "normal"),
             after,
+            gives: clip(&t.gives, TITLE_CHARS * 2),
+            value: pick(&t.value, crate::cards::VALUES, ""),
         });
         kept.push(Some(tasks.len()));
     }
@@ -834,6 +842,8 @@ pub fn fallback(r: &RequestView, departments: &[DepartmentView]) -> Plan {
             done_when: "Every numbered point of the request is done and checked.".into(),
             size: "normal".into(),
             after: Vec::new(),
+            gives: String::new(),
+            value: String::new(),
         }],
         decisions: Vec::new(),
         consult: Vec::new(),
@@ -881,6 +891,8 @@ pub fn new_tasks(plan: &Plan, r: &RequestView) -> Vec<NewTask> {
             department: t.department.clone(),
             after_tasks: Vec::new(),
             after_new: t.after.iter().map(|n| *n as i64).collect(),
+            owner_summary: t.gives.clone(),
+            value: t.value.clone(),
         })
         .collect()
 }
@@ -1135,6 +1147,8 @@ pub(crate) mod tests {
 
     fn task(d: &str, title: &str, after: &[i64]) -> TaskAnswer {
         TaskAnswer {
+            gives: "The owner sees it".into(),
+            value: "high".into(),
             department: d.into(),
             title: title.into(),
             objective: format!("{title}: objective"),

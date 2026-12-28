@@ -5,7 +5,7 @@ import { Link } from "@tanstack/react-router";
 import { useState } from "react";
 import { api } from "./api";
 import { Avatar } from "./Avatar";
-import { brain } from "./Board";
+import { brain } from "./TaskSheet";
 import { ago, lang, tx } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { AREAS } from "./api";

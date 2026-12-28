@@ -1583,6 +1583,10 @@ impl PipelineStore for Sqlite {
                              WHEN t.parent_id IS NOT NULL
                                OR EXISTS (SELECT 1 FROM work_orders w WHERE w.piece_id = t.id) THEN 1
                              ELSE 2 END,
+                        coalesce((SELECT r.rank FROM tasks r WHERE r.id = coalesce(t.parent_id, t.id)), 9223372036854775807),
+                        -- Without a place given, what is worth more goes first.
+                        (SELECT CASE v.value WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END FROM tasks v
+                          WHERE v.id = coalesce(t.parent_id, t.id)),
                         coalesce(t.parent_id, t.id), t.id LIMIT 1)
              RETURNING *",
         )

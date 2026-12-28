@@ -9,6 +9,9 @@
       try {
         const t = localStorage.getItem("murmuria.theme");
         if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+        // And the colours of the last skin.
+        const css = localStorage.getItem("murmuria.skin.css");
+        if (css) document.head.append(Object.assign(document.createElement("style"), { id: "skin", textContent: css }));
       } catch {}
     </script>
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />

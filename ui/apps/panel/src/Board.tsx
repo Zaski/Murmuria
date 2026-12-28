@@ -1,821 +1,466 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
-import { useEffect, useId, useRef, useState } from "react";
-import { api, type Department, type Graph, type Lesson, type Song, type SongAt, type Task, type TaskRun, type TaskState, type WorkOrder } from "./api";
-import { AuditFold } from "./Audit";
-import { Avatar } from "./Avatar";
-import { waitedDecision, waitingText } from "./blocked";
-import { capText, parseCap } from "./caps";
-import { ago, at, count, est, fmt, t, tx } from "./i18n";
-import { Icon } from "./icons";
-import {
-  deptHue,
-  deptLabel,
-  hueStyle,
-  lane,
-  ROLES,
-  type Role,
-  roleName,
-  specialtyName,
-  stageRole,
-  type Switches,
-  switches,
-  useDepartments,
-} from "./people";
-import { CardControls } from "./CardControls";
-import { Details } from "./Decisions";
-import { Objective } from "./Objective";
-import { Prose } from "./prose";
-import { SongDetails, useSongs } from "./Songs";
-import { useOpenSet } from "./useOpenSet";
-import { modelName, modelWaitText } from "./registry";
-import { actionError, dependentsOf, taskControls } from "./taskControls";
-import { useCostMarks } from "./costMarks";
-import { showCost } from "./usageView";
+// The board: one card per feature. What runs comes first and large, what goes next in its order, and what waits or is
+// paused behind. A card opens where it is and grows into its panel.
 
-type Column = TaskState | "proposed";
-const COLUMNS: Column[] = ["proposed", "todo", "working", "blocked", "paused", "done", "cancelled"];
-/** Columns shown only while they hold a task. Cancelled tasks are listed so they can be redone. */
-const SOMETIMES: Column[] = ["proposed", "blocked", "paused", "cancelled"];
+import { useNavigate } from "@tanstack/react-router";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { CardState, Department, Objective, OwnerBoard, OwnerCard } from "./api";
+import { CardPanel, type PanelTab } from "./CardPanel";
+import { nowLine, orderState, STATES, useBoard } from "./cards";
+import { Glyph, type GlyphName, Marks, Ring, StateMark, WayMarks } from "./glyphs";
+import { count, fmt, t, tx } from "./i18n";
+import { useDepartments } from "./people";
 
-const isProposed = (x: Task) => x.state === "todo" && x.stage === "proposed";
-/**
- * A piece whose head has written its work orders, or asked other departments, has started: it waits in the working
- * column until they are done.
- */
-const isWaiting = (x: Task) => x.state === "todo" && (x.stage === "ordered" || x.stage === "asked");
-const columnOf = (x: Task): Column => (isProposed(x) ? "proposed" : isWaiting(x) ? "working" : x.state);
+type View = "list" | "columns" | "map";
+const VIEWS: View[] = ["list", "columns", "map"];
+const VIEW_KEY = "murmuria.board.view";
 
-/** Who waits for whom, and who was born from whom, as lookups. */
-type Links = { waitsFor: Map<number, number[]>; unblocks: Map<number, number[]>; runs: Map<number, TaskRun[]> };
+type Shown = {
+  board: OwnerBoard;
+  departments?: Department[];
+  title: (id: number) => string;
+  open: (id: number, from: Element | null, tab?: PanelTab) => void;
+};
 
-function links(g: Graph | undefined): Links {
-  const waitsFor = new Map<number, number[]>();
-  const unblocks = new Map<number, number[]>();
-  const runs = new Map<number, TaskRun[]>();
-  for (const [task, before] of g?.dependencies ?? []) {
-    waitsFor.set(task, [...(waitsFor.get(task) ?? []), before]);
-    unblocks.set(before, [...(unblocks.get(before) ?? []), task]);
-  }
-  for (const r of g?.runs ?? []) runs.set(r.task_id, [...(runs.get(r.task_id) ?? []), r]);
-  return { waitsFor, unblocks, runs };
-}
-
-export function Board({ id, task: focus }: { id: number; task?: number }) {
-  const q = useQuery({ queryKey: ["tasks", id], queryFn: () => api.tasks(id) });
-  const risen = useCostMarks(id, q);
-  const g = useQuery({ queryKey: ["graph", id], queryFn: () => api.graph(id) });
+export function Board({ id, task }: { id: number; task?: number }) {
+  const [archive, setArchive] = useState(false);
+  const q = useBoard(id, archive);
   const departments = useDepartments(id).data?.departments;
-  const on = switches(departments);
-  const [view, setView] = useState<"columns" | "graph">("columns");
-  const tasks = q.data ?? [];
-  const l = links(g.data);
-  const byId = new Map(tasks.map((x) => [x.id, x]));
-  // A link to one task (from the usage view) brings its card into view once, when the tasks have loaded.
-  const wrap = useRef<HTMLDivElement>(null);
-  const shown = useRef<number | undefined>(undefined);
-  const loaded = q.isSuccess;
+  const [view, setView] = useState<View>(() => (VIEWS.includes(localStorage.getItem(VIEW_KEY) as View) ? (localStorage.getItem(VIEW_KEY) as View) : "list"));
+  const [by, setBy] = useState<"now" | "objective">("now");
+  const [size, setSize] = useState<"" | "feature" | "small">("");
+  const [find, setFind] = useState("");
+  const [only, setOnly] = useState<CardState | null>(null);
+  const [panel, setPanel] = useState<{ id: number; from: Element | null; tab: PanelTab } | null>(null);
+  const navigate = useNavigate();
+  const open = useCallback<Shown["open"]>((card, from, tab = "summary") => setPanel({ id: card, from, tab }), []);
+  const board = q.data;
+  // A link to a feature, or to one of its orders, opens its panel once the board is here.
+  const followed = useRef<number | undefined>(undefined);
   useEffect(() => {
-    if (!loaded || focus === undefined || shown.current === focus) return;
-    shown.current = focus;
-    wrap.current?.querySelector(`[data-task="${focus}"]`)?.scrollIntoView({ block: "center" });
-  }, [loaded, focus]);
-  // A column that only shows while it holds a task stays once shown, until the board is left: emptying it (the last
-  // cancelled task redone, the last paused one resumed) must not slide the columns after it or the board's scroll.
-  const kept = useRef<{ id: number; cols: Set<Column> }>({ id, cols: new Set() });
-  if (kept.current.id !== id) kept.current = { id, cols: new Set() };
-  const columns = COLUMNS.filter((c) => {
-    if (!SOMETIMES.includes(c) || tasks.some((x) => columnOf(x) === c)) kept.current.cols.add(c);
-    return kept.current.cols.has(c);
-  });
-  if (q.isSuccess && tasks.length === 0) return <p className="empty-line">{t("board.empty")}</p>;
+    if (!board || task === undefined || followed.current === task) return;
+    followed.current = task;
+    const card = board.cards.find((c) => c.id === task || c.orders.some((o) => o.id === task));
+    if (card) open(card.id, null);
+    else if (!archive) {
+      followed.current = undefined;
+      setArchive(true);
+    }
+  }, [board, task, open, archive]);
+  const list = useMemo(() => {
+    const words = find.trim().toLowerCase();
+    return (board?.cards ?? []).filter(
+      (c) =>
+        (!words || `${c.title} ${c.orders.map((o) => o.title).join(" ")} #${c.id}`.toLowerCase().includes(words)) &&
+        (!size || (size === "small") === c.small) &&
+        (!only || c.state === only),
+    );
+  }, [board, find, size, only]);
+  if (!board) return null;
+  const title = (n: number) => board.cards.find((c) => c.id === n)?.title ?? `#${n}`;
+  const shown: Shown = { board, departments, title, open };
+  const plain = !find.trim() && !size && !only;
+  const close = () => {
+    setPanel(null);
+    if (task !== undefined) void navigate({ to: "/p/$projectId/$tab", params: { projectId: String(id), tab: "board" }, search: {}, replace: true, resetScroll: false });
+  };
+  const chosen = panel && board.cards.find((c) => c.id === panel.id);
   return (
-    <div className="board-wrap" ref={wrap}>
-      <div className="board-bar">
-        <div className="segmented" role="radiogroup">
-          {(["columns", "graph"] as const).map((v) => (
-            <button key={v} role="radio" aria-checked={view === v} className={view === v ? "on" : ""} onClick={() => setView(v)}>
-              <Icon name={v === "columns" ? "board" : "graph"} size={16} /> {v === "columns" ? t("board.columns") : t("board.graph")}
+    <div className="work">
+      <div className="work-bar">
+        <div className="segmented" role="radiogroup" aria-label={t("board.view")}>
+          {VIEWS.map((v) => (
+            <button
+              key={v}
+              role="radio"
+              aria-checked={view === v}
+              className={view === v ? "on" : ""}
+              onClick={() => {
+                setView(v);
+                localStorage.setItem(VIEW_KEY, v);
+              }}
+            >
+              {tx(`board.view.${v}`)}
             </button>
           ))}
         </div>
+        <span className="grow" />
+        {view === "list" && (
+          <select value={by} onChange={(e) => setBy(e.target.value as typeof by)} aria-label={t("board.group")}>
+            <option value="now">{t("board.group.now")}</option>
+            <option value="objective">{t("board.group.objective")}</option>
+          </select>
+        )}
+        <select value={size} onChange={(e) => setSize(e.target.value as typeof size)} aria-label={t("board.size")}>
+          <option value="">{t("board.size.all")}</option>
+          <option value="feature">{t("board.size.feature")}</option>
+          <option value="small">{t("board.size.small")}</option>
+        </select>
+        <input type="search" value={find} onChange={(e) => setFind(e.target.value)} placeholder={t("board.find")} aria-label={t("board.find")} />
       </div>
-      {view === "columns" ? (
-        <div className="board">
-          {columns.map((c) => {
-            const list = tasks.filter((x) => columnOf(x) === c);
-            // What finished last comes first; the other columns keep the queue's order.
-            if (c === "done" || c === "cancelled") list.sort((a, b) => b.state_changed_at - a.state_changed_at || b.id - a.id);
-            return (
-              <section key={c} className={`column ${c}`}>
-                <h3>
-                  {c === "proposed" ? t("board.proposed") : tx(`state.${c}`)} <span className="count">{list.length}</span>
-                </h3>
-                {list.map((task) => (
-                  <TaskCard
-                    key={task.id}
-                    task={task}
-                    links={l}
-                    byId={byId}
-                    on={on}
-                    departments={departments}
-                    open={task.id === focus || undefined}
-                    risen={risen.has(task.id)}
-                  />
-                ))}
-              </section>
-            );
-          })}
-        </div>
+      <PulseRow board={board} only={only} onPick={(s) => setOnly(only === s ? null : s)} />
+      {board.cards.length === 0 ? (
+        <p className="block empty-line">{t("board.empty")}</p>
+      ) : list.length === 0 ? (
+        <p className="block empty-line">{t("board.noMatch")}</p>
+      ) : view === "columns" ? (
+        <Columns list={list} shown={shown} plain={plain} />
+      ) : view === "map" ? (
+        <WorkMap list={list.filter((c) => !["done", "dropped"].includes(c.state))} shown={shown} />
+      ) : by === "objective" ? (
+        <ByObjective list={list} shown={shown} plain={plain} />
       ) : (
-        <GraphView tasks={tasks} links={l} byId={byId} on={on} departments={departments} />
+        <NowList list={list} shown={shown} plain={plain} />
       )}
-      <Lessons id={id} departments={departments} />
+      <button className="more on-back" aria-expanded={archive} onClick={() => setArchive(!archive)}>
+        {archive ? t("board.archive.close") : t("board.archive.open")}
+      </button>
+      {panel && chosen && (
+        <CardPanel key={panel.id} project={id} card={chosen} board={board} departments={departments} from={panel.from} start={panel.tab} onOpen={open} onClose={close} />
+      )}
     </div>
   );
 }
 
-/** The team memory: the lessons each department's coach kept for this project, grouped by department, each one switchable. */
-function Lessons({ id, departments }: { id: number; departments?: Department[] }) {
-  const q = useQuery({ queryKey: ["lessons", id], queryFn: () => api.lessons(id) });
-  const client = useQueryClient();
-  const set = useMutation({
-    mutationFn: ({ lesson, active }: { lesson: number; active: boolean }) => api.setLesson(lesson, active),
-    onSettled: () => client.invalidateQueries({ queryKey: ["lessons", id] }),
-  });
-  const all = q.data ?? [];
-  const active = all.filter((l) => l.active).length;
-  const groups = lessonGroups(all, departments);
+/** How everything is at a glance; each count filters the board. */
+function PulseRow({ board, only, onPick }: { board: OwnerBoard; only: CardState | null; onPick: (s: CardState) => void }) {
   return (
-    <details className="card lessons" style={hueStyle(ROLES.coach.hue)}>
-      <summary>
-        <Avatar role="coach" size={20} /> {t("lessons.title")} <span className="count">{active}</span>
-      </summary>
-      <p className="muted small">{t("lessons.hint")}</p>
-      {all.length === 0 ? (
-        <p className="empty-line">{t("lessons.empty")}</p>
-      ) : (
-        groups.map((g) => (
-          <section key={g.key} className="lesson-group" style={hueStyle(deptHue(g.key))}>
-            <h4>{g.name}</h4>
-            <ul>
-              {g.lessons.map((l) => (
-                <li key={l.id} className={l.active ? "" : "off"}>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={l.active}
-                      disabled={set.isPending}
-                      onChange={(e) => set.mutate({ lesson: l.id, active: e.target.checked })}
-                      aria-label={l.active ? t("lessons.on") : t("lessons.off")}
-                    />{" "}
-                    {l.text}
-                  </label>{" "}
-                  <span className="faint" title={new Date(l.created_at).toLocaleString()}>
-                    {l.source_task !== null && fmt("lessons.fromTask", { id: l.source_task })}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </section>
-        ))
-      )}
-    </details>
-  );
-}
-
-/** The lessons by the department they belong to, in the departments' order; a department the project lost still shows by its key. */
-export function lessonGroups(lessons: Lesson[], departments?: Department[]): { key: string; name: string; lessons: Lesson[] }[] {
-  const order = new Map((departments ?? []).map((d, i) => [d.key, i]));
-  const keys = [...new Set(lessons.map((l) => l.department))].sort(
-    (x, y) => (order.get(x) ?? Infinity) - (order.get(y) ?? Infinity) || x.localeCompare(y),
-  );
-  return keys.map((key) => {
-    const d = departments?.find((x) => x.key === key);
-    return { key, name: d ? deptLabel(d) : key, lessons: lessons.filter((l) => l.department === key) };
-  });
-}
-
-/** The model and effort a run used, in words: "sonnet" or "sonnet, high effort". */
-export function brain(model: string, effort: string): string {
-  const name = modelName(model);
-  return effort ? fmt("run.brain", { model: name, effort: tx(`effort.word.${effort}`) }) : name;
-}
-
-/** A dependency or child chip: the other task's number, coloured by its state. */
-function Ref({ id, byId }: { id: number; byId: Map<number, Task> }) {
-  const other = byId.get(id);
-  return (
-    <span className={`ref ${other?.state ?? ""}`} title={other ? `${other.title} (${tx(`state.${other.state}`)})` : undefined}>
-      #{id}
-    </span>
-  );
-}
-
-/** The roles a task goes through, the current one lit and moving, the finished ones solid. */
-function LaneRow({ task, runs, on }: { task: Task; runs: TaskRun[]; on: Switches }) {
-  const now = task.state === "working" ? stageRole(task.stage) : null;
-  const did = new Set(runs.filter((r) => r.note !== "skipped").map((r) => r.role));
-  if (task.state === "done") did.add("lookout");
-  return (
-    <span className="lane" aria-label={t("board.lane")}>
-      <Avatar role={task.created_by in ROLES ? (task.created_by as Role) : "lead"} size={20} />
-      <span className="lane-arrow">→</span>
-      {lane(task, on).map((r) => (
-        <span key={r} className={`lane-step ${now === r ? "now" : did.has(r) ? "did" : "next"}`}>
-          <Avatar role={r} size={20} busy={now === r} />
-        </span>
-      ))}
-    </span>
-  );
-}
-
-/** `risen`: its cost just went up; the cost line takes the text colour for a few seconds (see costMarks.ts). */
-export function TaskCard(props: {
-  task: Task;
-  links: Links;
-  byId: Map<number, Task>;
-  on: Switches;
-  /** The project's departments, to name and colour the card's own. */
-  departments?: Department[];
-  open?: boolean;
-  risen?: boolean;
-}) {
-  const { task, links: l, byId, on } = props;
-  const client = useQueryClient();
-  // The board never asks: a task an agent's question stops is blocked by a decision, answered in Decisions.
-  const waiting = task.state === "blocked" && task.blocked_by_decision !== null;
-  const decisions = useQuery({
-    queryKey: ["decisions", task.project_id],
-    queryFn: () => api.decisions(task.project_id),
-    enabled: waiting,
-  });
-  const ask = waitedDecision(task, decisions.data ?? []);
-  const refresh = () => {
-    for (const key of ["tasks", "graph", "decisions"]) client.invalidateQueries({ queryKey: [key, task.project_id] });
-    client.invalidateQueries({ queryKey: ["projects"] });
-  };
-  const set = useMutation({ mutationFn: (s: TaskState) => api.setTaskState(task.id, s), onSettled: refresh });
-  const [open, setOpen] = useState(props.open ?? false);
-  const findings = useQuery({
-    queryKey: ["findings", task.id, task.updated_at],
-    queryFn: () => api.findings(task.id),
-    enabled: open && (task.state === "blocked" || task.review_round > 0),
-  });
-  const runs = l.runs.get(task.id) ?? [];
-  // Only what still holds it up, and only while it is open: a finished task neither waits nor unblocks.
-  const open_ = (id: number) => !["done", "cancelled"].includes(byId.get(id)?.state ?? "");
-  const finished = task.state === "done" || task.state === "cancelled";
-  const waits = finished ? [] : (l.waitsFor.get(task.id) ?? []).filter(open_);
-  const unblocks = finished ? [] : (l.unblocks.get(task.id) ?? []).filter(open_);
-  const actions: [TaskState, string][] =
-    // A finished task comes back only through «redo» (retry), among the card's controls.
-    finished
-      ? []
-      : task.state === "paused"
-        ? [
-            ["todo", t("task.resume")],
-            ["cancelled", t("task.cancel")],
-          ]
-        : task.state === "working"
-          ? []
-          : [
-              ["paused", t("task.pause")],
-              ["done", t("task.done")],
-              ["cancelled", t("task.cancel")],
-            ];
-  // A piece lists the tasks its head wrote for it, the latest batch last.
-  const orders = task.order ? [] : [...byId.values()].filter((x) => x.parent_id === task.id && x.order).map((x) => x.id);
-  const paused = task.state === "todo" && task.paused_until && task.paused_until > Date.now();
-  const hold = task.state === "todo" ? parseCap(task.pause_reason) : null;
-  const limitUntil = task.pause_reason.startsWith("limit|") ? Number(task.pause_reason.split("|")[1]) : null;
-  const dept = props.departments?.find((d) => d.key === task.department);
-  const hue = dept ? deptHue(dept) : null;
-  const modelWait = task.pause_reason.startsWith("model|") ? modelWaitText(task.pause_reason) : null;
-  const mainWait = task.pause_reason === "main_busy" || task.pause_reason === "main_moved" ? tx(`task.pause.${task.pause_reason}`) : null;
-  const memoryWait = task.state === "todo" && task.pause_reason === "memory";
-  const unreviewed = task.state === "done" && runs.some((r) => r.note === "skipped");
-  const roles = new Map<string, { n: number; model: string; effort: string }>();
-  for (const r of runs.filter((r) => r.note !== "skipped"))
-    roles.set(r.role, { n: (roles.get(r.role)?.n ?? 0) + 1, model: r.model, effort: r.effort ?? "" });
-  return (
-    <details
-      className={`card task ${task.state} ${isProposed(task) ? "proposed" : ""}`}
-      style={hueStyle(hue)}
-      data-task={task.id}
-      open={open}
-      onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}
-    >
-      <summary title={fmt("task.updated", { when: ago(task.updated_at) })}>
-        <span className="task-top">
-          {dept && <span className="dept">{deptLabel(dept)}</span>}
-          {task.size === "small" && <span className="chip">{t("task.small")}</span>}
-          {unreviewed && (
-            <span className="chip" title={t("task.unreviewedHint")}>
-              {t("task.unreviewed")}
-            </span>
-          )}
-          {task.review_round > 0 && task.state !== "done" && <span className="chip">{fmt("task.round", { n: task.review_round })}</span>}
-          <span className="muted small">#{task.id}</span>
-        </span>
-        <span className="title">{task.title}</span>
-        <span className="task-people">
-          <LaneRow task={task} runs={runs} on={on} />
-          {(task.state === "working" || isWaiting(task)) && (
-            <span className="chip busy">
-              <span className="murmur" aria-hidden="true">
-                <i />
-                <i />
-                <i />
-              </span>
-              {tx(`stage.${task.stage}`)}
-            </span>
-          )}
-        </span>
-        {showCost(task) && (
-          <span className={`task-cost${props.risen ? " risen" : ""}`} title={t("money.estimated.hint")}>
-            {fmt("task.cost", { usd: est(task.usage.cost_usd), runs: count("task.runs", task.usage.runs) })}
-          </span>
-        )}
-        {(waits.length > 0 || unblocks.length > 0 || task.parent_id || orders.length > 0) && (
-          <span className="task-links">
-            {task.parent_id && <span className="muted small">{fmt("board.childOf", { id: task.parent_id })}</span>}
-            {orders.length > 0 && (
-              <span className="small">
-                {t("board.orders")} {orders.map((w) => <Ref key={w} id={w} byId={byId} />)}
-              </span>
-            )}
-            {waits.length > 0 && (
-              <span className="small">
-                {t("board.waitsFor")} {waits.map((w) => <Ref key={w} id={w} byId={byId} />)}
-              </span>
-            )}
-            {unblocks.length > 0 && (
-              <span className="small muted">
-                {t("board.blocks")} {unblocks.map((w) => <Ref key={w} id={w} byId={byId} />)}
-              </span>
-            )}
-          </span>
-        )}
-        {waiting && (
-          <Link
-            className="ask-line"
-            to="/p/$projectId/decisions/$decisionId"
-            params={{ projectId: String(task.project_id), decisionId: String(ask?.id ?? task.blocked_by_decision) }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <Icon name="question" size={16} />
-            <span>{waitingText(task, ask)}</span>
-            <span className="link-btn">
-              {t("decisions.answer")} <Icon name="arrow" size={15} />
-            </span>
-          </Link>
-        )}
-        {isProposed(task) && (
-          <Link
-            className="ask-line"
-            to="/p/$projectId/$tab"
-            params={{ projectId: String(task.project_id), tab: "decisions" }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <Icon name="hand" size={16} />
-            <span>{t("task.proposedHint")}</span>
-            <span className="link-btn">
-              {t("decisions.decide")} <Icon name="arrow" size={15} />
-            </span>
-          </Link>
-        )}
-      </summary>
-      {hold && <p className="hint cap-hold">{capText(hold)}</p>}
-      {limitUntil !== null && paused && <p className="hint">{fmt("status.limitHeld", { provider: "Claude", when: at(limitUntil) })}</p>}
-      {modelWait !== null && paused && <p className="hint">{modelWait}</p>}
-      {mainWait !== null && paused && <p className="hint">{mainWait}</p>}
-      {memoryWait && <p className="hint">{t("task.pause.memory")}</p>}
-      {!hold && limitUntil === null && modelWait === null && mainWait === null && paused && <p className="hint">{t("task.cli")}</p>}
-      {task.state === "blocked" && !waiting && task.outcome && (
-        <p className="why">
-          <strong>{t("task.why")}:</strong> {task.outcome}
-        </p>
-      )}
-      {task.state === "done" && task.outcome && <Summary text={task.outcome} />}
-      <dl className="task-facts">
-        <dt>{t("board.createdBy")}</dt>
-        <dd>{roleName(task.created_by)}</dd>
-        <dt>{t("board.lane")}</dt>
-        <dd>{lane(task, on).map(roleName).join(" → ")}</dd>
-        {roles.size > 0 && (
-          <>
-            <dt>{t("board.worked")}</dt>
-            <dd className="worked">
-              {[...roles].map(([r, v]) => (
-                <span key={r} className="chip" title={`${roleName(r)}: ${brain(v.model, v.effort)}`}>
-                  <Avatar role={r as Role} size={16} /> {roleName(r)}
-                  {v.n > 1 && ` ×${v.n}`}
-                  <span className="faint">{brain(v.model, v.effort)}</span>
-                </span>
-              ))}
-            </dd>
-          </>
-        )}
-        {task.integration && (
-          <>
-            <dt>{t("task.integration")}</dt>
-            <dd>
-              {fmt(`task.integration.${task.integration}`, { sha: task.main_sha.slice(0, 7), branch: task.branch })}
-            </dd>
-          </>
-        )}
-      </dl>
-      {task.plan && (
-        <details className="plan">
-          <summary>{task.order ? t("task.plan") : fmt("task.headPlan", { head: dept?.head ?? roleName("head") })}</summary>
-          <p className="pre">{task.plan}</p>
-        </details>
-      )}
-      {task.order && <OrderSheet order={task.order} department={dept} project={task.project_id} state={task.state} runs={runs} active={open} />}
-      {!isProposed(task) && (task.state !== "todo" || isWaiting(task) || runs.length > 0) && <AuditFold task={task} />}
-      {task.branch && (
-        <p className="small">
-          {t("task.branch")}: <code>{task.branch}</code>
-        </p>
-      )}
-      {(findings.data?.length ?? 0) > 0 && (
-        <div className="findings">
-          <strong>{t("task.findings")}</strong>
-          <ul>
-            {findings.data!.map((f, i) => (
-              <li key={i} className={f.severity}>
-                {f.text}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-      {task.state !== "done" && task.objective && <Objective text={task.objective} />}
-      {task.state !== "done" && task.done_when && (
-        <p>
-          <strong>{t("task.doneWhen")}:</strong> {task.done_when}
-        </p>
-      )}
-      {set.isError && <p className="why small">{actionError(set.error)}</p>}
-      <CardControls task={task} controls={taskControls(task)} dependents={dependentsOf(task, l, byId)} refresh={refresh}>
-        {actions.length > 0 &&
-          actions.map(([s, label]) => (
-            <button key={s} className="small" disabled={set.isPending} onClick={() => set.mutate(s)}>
-              {label}
-            </button>
-          ))}
-      </CardControls>
-    </details>
-  );
-}
-
-// ---- Graph -------------------------------------------------------------------------------------------------------
-
-const NODE_W = 210;
-const NODE_H = 58;
-const GAP_X = 70;
-const GAP_Y = 18;
-
-/** Tasks left to right by how many others come before them; a task's column is one past its latest prerequisite. */
-export function layout(tasks: Task[], waitsFor: Map<number, number[]>) {
-  const ids = new Set(tasks.map((x) => x.id));
-  const before = (x: Task) => [
-    ...(waitsFor.get(x.id) ?? []).filter((b) => ids.has(b)),
-    ...(x.parent_id && ids.has(x.parent_id) ? [x.parent_id] : []),
-  ];
-  const depth = new Map<number, number>();
-  const byId = new Map(tasks.map((x) => [x.id, x]));
-  const visit = (x: Task, seen: Set<number>): number => {
-    if (depth.has(x.id)) return depth.get(x.id)!;
-    if (seen.has(x.id)) return 0; // a cycle the data should not have: cut it
-    seen.add(x.id);
-    const d = Math.max(-1, ...before(x).map((b) => visit(byId.get(b)!, seen))) + 1;
-    depth.set(x.id, d);
-    return d;
-  };
-  for (const x of tasks) visit(x, new Set());
-  const columns: Task[][] = [];
-  for (const x of [...tasks].sort((a, b) => a.id - b.id)) (columns[depth.get(x.id)!] ??= []).push(x);
-  const pos = new Map<number, { x: number; y: number }>();
-  columns.forEach((col, c) => col.forEach((x, r) => pos.set(x.id, { x: c * (NODE_W + GAP_X), y: r * (NODE_H + GAP_Y) })));
-  const width = columns.length * (NODE_W + GAP_X) - GAP_X;
-  const height = Math.max(...columns.map((c) => c.length)) * (NODE_H + GAP_Y) - GAP_Y;
-  return { pos, width: Math.max(width, NODE_W), height: Math.max(height, NODE_H) };
-}
-
-function GraphView(props: {
-  tasks: Task[];
-  links: Links;
-  byId: Map<number, Task>;
-  on: Switches;
-  departments?: Department[];
-}) {
-  const { links: l, byId } = props;
-  const tasks = props.tasks.filter((x) => x.state !== "cancelled");
-  const [picked, setPicked] = useState<number | null>(null);
-  const { pos, width, height } = layout(tasks, l.waitsFor);
-  const edges: { from: number; to: number; child: boolean }[] = [];
-  for (const x of tasks) {
-    for (const b of l.waitsFor.get(x.id) ?? []) if (pos.has(b)) edges.push({ from: b, to: x.id, child: false });
-    if (x.parent_id && pos.has(x.parent_id)) edges.push({ from: x.parent_id, to: x.id, child: true });
-  }
-  const pad = 12;
-  const chosen = picked !== null ? byId.get(picked) : undefined;
-  return (
-    <div className="graph-wrap">
-      <div className="graph-canvas">
-        <div className="graph-legend small muted">
-          <span>
-            <svg width="28" height="8" aria-hidden="true">
-              <line x1="0" y1="4" x2="28" y2="4" className="edge" />
-            </svg>{" "}
-            {t("board.graphLegendWait")}
-          </span>
-          <span>
-            <svg width="28" height="8" aria-hidden="true">
-              <line x1="0" y1="4" x2="28" y2="4" className="edge child" />
-            </svg>{" "}
-            {t("board.graphLegendChild")}
-          </span>
-        </div>
-        {edges.length === 0 && <p className="hint">{t("board.graphEmpty")}</p>}
-        <svg width={width + pad * 2} height={height + pad * 2} role="img" aria-label={t("board.graph")}>
-          <defs>
-            <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-              <path d="M0,0 L10,5 L0,10 z" className="arrowhead" />
-            </marker>
-          </defs>
-          <g transform={`translate(${pad},${pad})`}>
-            {edges.map((e) => {
-              const a = pos.get(e.from)!;
-              const b = pos.get(e.to)!;
-              const x1 = a.x + NODE_W;
-              const y1 = a.y + NODE_H / 2;
-              const x2 = b.x;
-              const y2 = b.y + NODE_H / 2;
-              const mid = (x1 + x2) / 2;
-              return (
-                <path
-                  key={`${e.from}-${e.to}-${e.child}`}
-                  d={`M${x1},${y1} C${mid},${y1} ${mid},${y2} ${x2 - 2},${y2}`}
-                  className={`edge ${e.child ? "child" : ""}`}
-                  markerEnd="url(#arrow)"
-                />
-              );
-            })}
-            {tasks.map((x) => {
-              const p = pos.get(x.id)!;
-              const dept = props.departments?.find((d) => d.key === x.department);
-              const hue = dept ? deptHue(dept) : null;
-              const role = x.state === "working" ? stageRole(x.stage) : null;
-              return (
-                <g
-                  key={x.id}
-                  transform={`translate(${p.x},${p.y})`}
-                  className={`node ${x.state} ${isProposed(x) ? "proposed" : ""} ${picked === x.id ? "picked" : ""}`}
-                  style={hueStyle(hue)}
-                  onClick={() => setPicked(x.id)}
-                  tabIndex={0}
-                  role="button"
-                  aria-label={`#${x.id} ${x.title}`}
-                  onKeyDown={(e) => e.key === "Enter" && setPicked(x.id)}
-                >
-                  <rect width={NODE_W} height={NODE_H} rx="10" />
-                  <rect width="5" height={NODE_H} rx="2" className="stripe" />
-                  <text x="14" y="20" className="node-meta">
-                    #{x.id}
-                    <tspan dx="8">{deptLabel(dept)}</tspan>
-                    {role && <tspan dx="8">{roleName(role)}</tspan>}
-                  </text>
-                  <text x="14" y="40" className="node-title">
-                    {x.title.length > 28 ? `${x.title.slice(0, 27)}…` : x.title}
-                  </text>
-                  {x.state === "working" && <circle cx={NODE_W - 14} cy="14" r="4" className="busy-dot" />}
-                </g>
-              );
-            })}
-          </g>
-        </svg>
-      </div>
-      <aside className="graph-side">
-        {chosen ? (
-          <TaskCard key={chosen.id} task={chosen} links={l} byId={byId} on={props.on} departments={props.departments} open />
-        ) : (
-          <p className="hint">{t("board.pick")}</p>
-        )}
-      </aside>
+    <div className="pulse block">
+      {STATES.filter((s) => s !== "dropped").map((s) => {
+        const n = board.pulse[s as keyof OwnerBoard["pulse"]];
+        return (
+          <button key={s} className={`beat ${s} ${n > 0 ? "" : "none"}`} aria-pressed={only === s} title={tx(`pulse.${s}.hint`)} onClick={() => onPick(s)}>
+            <StateMark state={s} />
+            <b>{n}</b>
+            <span>{tx(`pulse.${s}`)}</span>
+          </button>
+        );
+      })}
     </div>
   );
 }
 
-/** A song ref (`<department>.<key>`) as the owner reads it: its name in the songs library, or the ref as it came. */
-export function songName(ref: string, songs?: Song[]): string {
-  return songs?.find((s) => s.reference === ref)?.name ?? ref;
-}
-
-/**
- * Whether a work order's starling already got its songs: once it works, ends or has a run. From then on the core
- * refuses to change them for this order alone (a run to come still reads the project's and every project's texts as
- * they are then). Until then the owner may change them for this order.
- */
-export function songsStarted(state: TaskState, runs: TaskRun[]): boolean {
-  return !["todo", "paused", "blocked"].includes(state) || runs.length > 0;
-}
-
-/** When the order's latest run started (milliseconds): the last time its starling got its songs. Null with no run. */
-export function latestRun(runs: TaskRun[]): number | null {
-  return runs.length === 0 ? null : Math.max(...runs.map((r) => r.started_at));
-}
-
-/** The work order behind a task, folded: who wrote it, who does it and how, what it touches, and what a report said. */
-export function OrderSheet(props: {
-  order: WorkOrder;
-  department?: Department;
-  project: number;
-  state: TaskState;
-  runs?: TaskRun[];
-  /** Whether the card is open: the songs library is read only then, and once the sheet itself is open. */
-  active?: boolean;
-}) {
-  const { order, department: dept } = props;
-  const spec = dept?.specialties.find((s) => s.key === order.specialty);
-  const [unfolded, setUnfolded] = useState(false);
-  return (
-    <details className="plan order-sheet" onToggle={(e) => setUnfolded(e.currentTarget.open)}>
-      <summary>{t("order.title")}</summary>
-      <dl className="task-facts">
-        <dt>{t("order.code")}</dt>
-        <dd>
-          <code>{order.code}</code>
-          <span className="muted small">{fmt("order.from", { head: order.head, specialty: dept && spec ? specialtyName(dept, spec) : order.specialty })}</span>
-        </dd>
-        <dt>{t("order.brain")}</dt>
-        <dd>
-          <span className="chip">{brain(order.model, order.effort)}</span>
-          <span className="chip">{order.location === "local" ? t("order.local") : t("order.remote")}</span>
-          <span className="chip">{order.unrestricted ? t("order.unrestricted") : t("order.restricted")}</span>
-        </dd>
-        <dt>{t("order.formation")}</dt>
-        <dd>
-          {tx(`order.formation.${order.formation}`)}, {count("order.starlings", order.starlings)}, {count("order.rounds", order.rounds)}
-        </dd>
-        {order.files.length > 0 && (
-          <>
-            <dt>{t("order.files")}</dt>
-            <dd>
-              {order.files.map((x) => (
-                <code key={x}>{x}</code>
-              ))}
-            </dd>
-          </>
-        )}
-        {order.songs.length > 0 && (
-          <OrderSongs
-            order={order}
-            project={props.project}
-            started={songsStarted(props.state, props.runs ?? [])}
-            since={latestRun(props.runs ?? [])}
-            active={unfolded && (props.active ?? true)}
-          />
-        )}
-        {order.why && (
-          <>
-            <dt>{t("order.why")}</dt>
-            <dd>{order.why}</dd>
-          </>
-        )}
-        {order.note && (
-          <>
-            <dt>{t("order.note")}</dt>
-            <dd>{order.note}</dd>
-          </>
-        )}
-      </dl>
-      {order.delivery && (
-        <Details label={t("order.delivery")}>
-          <Prose text={order.delivery} />
-        </Details>
-      )}
-    </details>
-  );
-}
-
-/**
- * A work order's songs: each chip opens what its starling gets, and from which layer and version. Until the order
- * starts the owner may change a text for this order alone, take it back to the project's, or veto a song here; once
- * it has started they read the version it got. The names come at once from the library as the project reads it (shared
- * with the Team view); then the library as the order reads it says what is vetoed here alone.
- */
-function OrderSongs(props: { order: WorkOrder; project: number; started: boolean; since: number | null; active: boolean }) {
-  const { order, project } = props;
-  const at: SongAt = { project, task: order.task_id };
-  const [open, toggle] = useOpenSet<string>();
-  const base = useId();
-  const library = useSongs({ project }, props.active);
-  const here = useSongs(at, props.active);
-  const songs = here.data ?? library.data;
-  const frozen = props.started ? { since: props.since } : undefined;
-  const panel = (i: number) => `${base}-song-${i}`;
+/** A list cut at a few, with a button for the rest. */
+function Cut<T>({ all, at, whole, children }: { all: T[]; at: number; whole: boolean; children: (x: T, i: number) => ReactNode }) {
+  const [more, setMore] = useState(false);
+  const list = whole || more ? all : all.slice(0, at);
   return (
     <>
-      <dt>{t("board.songs")}</dt>
-      <dd className="order-songs">
-        {order.songs.map((ref, i) => {
-          const s = songs?.find((x) => x.reference === ref);
-          const name = songName(ref, songs);
-          if (!s) {
-            return (
-              <span key={ref} className="chip song" title={songs ? t("board.songMissing") : undefined}>
-                <Icon name="song" size={14} /> {name}
-              </span>
-            );
-          }
-          const shown = open.has(ref);
-          return (
-            <button
-              key={ref}
-              type="button"
-              className={`chip song${s.vetoed ? " vetoed" : ""}`}
-              aria-expanded={shown}
-              aria-controls={shown ? panel(i) : undefined}
-              onClick={() => toggle(ref)}
-            >
-              <Icon name="song" size={14} />
-              <span>
-                {name}
-                {s.vetoed && <span className="faint">, {t("board.songVetoed")}</span>}
-              </span>
-              <Icon name="down" size={14} />
-            </button>
-          );
-        })}
-      </dd>
-      {open.size > 0 && (
-        <dd className="order-song-panels">
-          {order.songs.map(
-            (ref, i) =>
-              open.has(ref) && (
-                <OrderSong
-                  key={ref}
-                  id={panel(i)}
-                  name={songName(ref, songs)}
-                  song={here.data?.find((x) => x.reference === ref)}
-                  loading={here.isPending}
-                  failed={here.isError}
-                  at={at}
-                  frozen={frozen}
-                />
-              ),
-          )}
-        </dd>
+      {list.map(children)}
+      {list.length < all.length && (
+        <button className="more" onClick={() => setMore(true)}>
+          {fmt("board.more", { n: all.length - list.length })}
+        </button>
       )}
     </>
   );
 }
 
-/** One opened song of a work order: what its starling gets (or got, once it started) and what the owner may do. */
-function OrderSong(props: {
-  id: string;
-  name: string;
-  song?: Song;
-  loading: boolean;
-  failed: boolean;
-  at: SongAt;
-  frozen?: { since: number | null };
-}) {
-  const heading = `${props.id}-name`;
+function BlockHead({ state, title, n, note }: { state?: CardState; title: string; n?: number; note?: ReactNode }) {
   return (
-    <section id={props.id} className="order-song" aria-labelledby={heading}>
-      <h5 id={heading}>{props.name}</h5>
-      {props.frozen && <p className="small muted">{t("board.songFrozen")}</p>}
-      {props.song ? (
-        <SongDetails id={`${props.id}-details`} song={props.song} at={props.at} frozen={props.frozen} />
-      ) : props.failed ? (
-        <p className="small why">{t("songs.err.load")}</p>
-      ) : props.loading ? (
-        <p className="small faint">{t("board.songLoading")}</p>
-      ) : (
-        <p className="small faint">{t("board.songMissing")}</p>
-      )}
-    </section>
+    <header className="block-head">
+      {state && <StateMark state={state} />}
+      <h2>{title}</h2>
+      {n !== undefined && <span className="count">{n}</span>}
+      {note && <span className="note">{note}</span>}
+    </header>
   );
 }
 
-/** What the starling said it did: the first paragraph on the card, the rest folded away, both with their formatting. */
-function Summary({ text }: { text: string }) {
-  const all = text.trim();
-  const cut = all.search(/\n\s*\n/);
-  const head = cut < 0 ? all : all.slice(0, cut);
-  const rest = cut < 0 ? "" : all.slice(cut).trim();
+function NowList({ list, shown, plain }: { list: OwnerCard[]; shown: Shown; plain: boolean }) {
+  const of = (s: CardState) => list.filter((c) => c.state === s);
+  const group = (s: CardState, cut: number, numbered = false) => {
+    const all = of(s);
+    if (all.length === 0) return null;
+    return (
+      <section className="block" key={s}>
+        <BlockHead state={s} title={tx(`card.group.${s}`)} n={all.length} note={s === "next" ? t("board.inOrder") : undefined} />
+        <Cut all={all} at={cut} whole={!plain}>
+          {(c) => <Row key={c.id} card={c} shown={shown} numbered={numbered} />}
+        </Cut>
+      </section>
+    );
+  };
+  const pair = [group("waiting", 3), group("paused", 3)].filter(Boolean);
   return (
-    <div className="outcome">
-      <Prose text={head} />
-      {rest && (
-        <Details label={t("task.fullSummary")}>
-          <Prose text={rest} />
-        </Details>
-      )}
+    <>
+      {of("running").map((c) => (
+        <Live key={c.id} card={c} shown={shown} />
+      ))}
+      {group("needs_you", 9)}
+      {group("next", 5, true)}
+      {pair.length === 2 ? <div className="duo">{pair}</div> : pair}
+      {group("done", 4)}
+      {group("dropped", 4)}
+    </>
+  );
+}
+
+function ObjectiveMark({ card, board }: { card: OwnerCard; board: OwnerBoard }) {
+  const o = board.objectives.find((x) => x.id === card.objective);
+  if (!o) return <StateMark state={card.state} />;
+  const says = fmt("card.objective", { title: o.title });
+  return (
+    <span className="goal" title={says}>
+      <Glyph name={o.icon as GlyphName} />
+      <span className="sr-only">{says}</span>
+    </span>
+  );
+}
+
+const Grow = () => (
+  <span className="grow-mark" aria-hidden="true">
+    <Glyph name="open" size={15} />
+  </span>
+);
+
+/** One feature in a line: what it is, how it goes and what matters of it. */
+function Row({ card: c, shown, numbered }: { card: OwnerCard; shown: Shown; numbered?: boolean }) {
+  const line = numbered ? c.summary || nowLine(c, shown.board, shown.departments) : nowLine(c, shown.board, shown.departments);
+  return (
+    <button className={`row-card ${c.state}`} data-card={c.id} aria-haspopup="dialog" onClick={(e) => shown.open(c.id, e.currentTarget)}>
+      {numbered ? <span className="place">{c.place}</span> : <ObjectiveMark card={c} board={shown.board} />}
+      <span className="row-body">
+        <span className="name">{c.title}</span>
+        <span className="line">{line}</span>
+        <span className="marks">
+          {c.total_orders > 0 && c.state !== "done" && <WayMarks way={c.way} />}
+          <Marks card={c} title={shown.title} />
+        </span>
+      </span>
+      <Ring done={c.done_orders} total={c.total_orders} />
+      <Grow />
+    </button>
+  );
+}
+
+/** What runs now, with its orders in view. */
+function Live({ card: c, shown }: { card: OwnerCard; shown: Shown }) {
+  const done = c.orders.filter((o) => o.state === "done");
+  const left = c.orders.filter((o) => o.state !== "done");
+  const lit = left.findIndex((o) => o.state === "running") + (done.length > 0 ? 1 : 0);
+  const rows = [
+    ...(done.length > 0 ? [{ key: "done", mark: "done", title: count("card.ordersDone", done.length), state: t("card.seeAll") }] : []),
+    ...left.map((o) => ({ key: String(o.id), mark: o.state, title: o.title, state: orderState(o, c, shown.departments) })),
+  ];
+  return (
+    <button className="live block" data-card={c.id} aria-haspopup="dialog" onClick={(e) => shown.open(c.id, e.currentTarget)}>
+      <span className="live-head">
+        <span>
+          <span className="tag">{tx("card.state.running")}</span>
+          <span className="name">{c.title}</span>
+          <span className="line">{nowLine(c, shown.board, shown.departments)}</span>
+        </span>
+        {c.total_orders > 0 && (
+          <span className="figure">
+            <b>{c.done_orders}</b>
+            <span>{fmt("card.ofOrders", { total: c.total_orders })}</span>
+          </span>
+        )}
+      </span>
+      <span className="marks">
+        <WayMarks way={c.way} />
+        <Marks card={c} title={shown.title} />
+      </span>
+      <span className="twigs">
+        {rows.map((r, i) => (
+          <span key={r.key} className={`twig ${i === lit && r.mark === "running" ? "lit" : ""}`}>
+            <span className="leaf">
+              <i className={`dot ${r.mark}`} />
+              <span>{r.title}</span>
+              <span className="line">{r.state}</span>
+            </span>
+          </span>
+        ))}
+      </span>
+    </button>
+  );
+}
+
+function Columns({ list, shown, plain }: { list: OwnerCard[]; shown: Shown; plain: boolean }) {
+  return (
+    <div className="columns">
+      {STATES.map((s) => {
+        const all = list.filter((c) => c.state === s);
+        if (all.length === 0) return null;
+        return (
+          <section key={s} className="block column">
+            <BlockHead state={s} title={tx(`card.group.${s}`)} n={all.length} />
+            <Cut all={all} at={6} whole={!plain}>
+              {(c) => (
+                <button key={c.id} className={`col-card ${s === "running" ? "live" : ""}`} data-card={c.id} aria-haspopup="dialog" onClick={(e) => shown.open(c.id, e.currentTarget)}>
+                  <span className="col-top">
+                    <ObjectiveMark card={c} board={shown.board} />
+                    <span className="name">{c.title}</span>
+                    <Ring done={c.done_orders} total={c.total_orders} />
+                  </span>
+                  <span className="line">{nowLine(c, shown.board, shown.departments)}</span>
+                  <span className="marks">
+                    {c.total_orders > 0 && s !== "done" && <WayMarks way={c.way} />}
+                    <Marks card={c} title={shown.title} />
+                  </span>
+                </button>
+              )}
+            </Cut>
+          </section>
+        );
+      })}
     </div>
   );
 }
+
+function ByObjective({ list, shown, plain }: { list: OwnerCard[]; shown: Shown; plain: boolean }) {
+  const groups: (Objective | null)[] = [...shown.board.objectives, null];
+  return (
+    <>
+      {groups.map((o) => {
+        const all = list.filter((c) => c.objective === (o?.id ?? null) && c.state !== "dropped");
+        if (all.length === 0) return null;
+        const done = all.filter((c) => c.state === "done").length;
+        const lit = all.findIndex((c) => c.state === "running");
+        return (
+          <section key={o?.id ?? 0} className="block">
+            <BlockHead title={o?.title ?? t("board.noObjective")} n={all.length} note={done > 0 ? fmt("board.objectiveDone", { done, total: all.length }) : undefined} />
+            <div className="twigs wide">
+              <Cut all={all} at={5} whole={!plain}>
+                {(c, i) => (
+                  <div key={c.id} className={`twig ${i === lit ? "lit" : ""}`}>
+                    <Row card={c} shown={shown} />
+                  </div>
+                )}
+              </Cut>
+            </div>
+          </section>
+        );
+      })}
+    </>
+  );
+}
+
+// ---- The map: what each feature lets go on --------------------------------------------------------------------------
+
+/** Each feature's column: as far right as its longest chain of earlier ones, and as close as it can be to what follows. */
+export function mapColumns(list: OwnerCard[]): Map<number, number> {
+  const by = new Map(list.map((c) => [c.id, c]));
+  const depth = new Map<number, number>();
+  const before = (c: OwnerCard) => c.waits_for.filter((w) => by.has(w));
+  const visit = (c: OwnerCard, seen: Set<number>): number => {
+    const known = depth.get(c.id);
+    if (known !== undefined) return known;
+    if (seen.has(c.id)) return 0;
+    seen.add(c.id);
+    const d = Math.max(-1, ...before(c).map((w) => visit(by.get(w)!, seen))) + 1;
+    depth.set(c.id, d);
+    return d;
+  };
+  for (const c of list) visit(c, new Set());
+  const after = (id: number) => list.filter((c) => c.waits_for.includes(id));
+  const out = new Map<number, number>();
+  for (const c of [...list].sort((a, b) => depth.get(b.id)! - depth.get(a.id)!)) {
+    const next = after(c.id).map((x) => out.get(x.id) ?? depth.get(x.id)!);
+    out.set(c.id, next.length > 0 ? Math.max(depth.get(c.id)!, Math.min(...next) - 1) : depth.get(c.id)!);
+  }
+  return out;
+}
+
+type Wire = { from: number; to: number; d: string; lit: boolean };
+
+function WorkMap({ list, shown }: { list: OwnerCard[]; shown: Shown }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [wires, setWires] = useState<{ w: number; h: number; list: Wire[] }>({ w: 0, h: 0, list: [] });
+  const [near, setNear] = useState<number | null>(null);
+  const columns = useMemo(() => mapColumns(list), [list]);
+  const linked = (c: OwnerCard) => c.waits_for.some((w) => columns.has(w)) || list.some((x) => x.waits_for.includes(c.id));
+  const wide = Math.max(0, ...columns.values()) + 1;
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const draw = () => {
+      const r = el.getBoundingClientRect();
+      const at = (id: number) => {
+        const b = el.querySelector(`[data-node="${id}"]`)?.getBoundingClientRect();
+        return b && { left: b.left - r.left + el.scrollLeft, right: b.right - r.left + el.scrollLeft, y: b.top - r.top + b.height / 2 };
+      };
+      const next: Wire[] = [];
+      for (const c of list)
+        for (const w of c.waits_for) {
+          const [a, b] = [at(w), at(c.id)];
+          if (!a || !b) continue;
+          const turn = b.left - 22;
+          const down = b.y > a.y ? 1 : -1;
+          const k = Math.min(13, Math.abs(b.y - a.y) / 2);
+          const d =
+            Math.abs(b.y - a.y) < 2
+              ? `M${a.right} ${a.y}H${b.left}`
+              : `M${a.right} ${a.y}H${turn - k}Q${turn} ${a.y} ${turn} ${a.y + down * k}V${b.y - down * k}Q${turn} ${b.y} ${turn + k} ${b.y}H${b.left}`;
+          next.push({ from: w, to: c.id, d, lit: list.find((x) => x.id === w)?.state === "running" });
+        }
+      setWires({ w: el.scrollWidth, h: el.scrollHeight, list: next.sort((x, y) => Number(x.lit) - Number(y.lit)) });
+    };
+    draw();
+    const watch = new ResizeObserver(draw);
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, [list]);
+  const chain = useMemo(() => {
+    if (near === null) return null;
+    const all = new Set([near]);
+    const up = (id: number): void => list.find((c) => c.id === id)?.waits_for.forEach((w) => all.has(w) || (all.add(w), up(w)));
+    const down = (id: number): void => list.forEach((c) => c.waits_for.includes(id) && !all.has(c.id) && (all.add(c.id), down(c.id)));
+    up(near);
+    down(near);
+    return all;
+  }, [near, list]);
+  const node = (c: OwnerCard) => (
+    <button
+      key={c.id}
+      className={`node ${c.state} ${chain && !chain.has(c.id) ? "far" : ""}`}
+      data-node={c.id}
+      data-card={c.id}
+      aria-haspopup="dialog"
+      onMouseEnter={() => setNear(c.id)}
+      onMouseLeave={() => setNear(null)}
+      onFocus={() => setNear(c.id)}
+      onBlur={() => setNear(null)}
+      onClick={(e) => shown.open(c.id, e.currentTarget)}
+    >
+      <StateMark state={c.state} />
+      <span>{c.title}</span>
+    </button>
+  );
+  const groups: (Objective | null)[] = [...shown.board.objectives, null];
+  return (
+    <div className="work-map" ref={box}>
+      <svg width={wires.w} height={wires.h} aria-hidden="true">
+        {wires.list.map((w) => (
+          <path key={`${w.from}-${w.to}`} d={w.d} className={`${w.lit ? "lit" : ""} ${chain ? (chain.has(w.from) && chain.has(w.to) ? "on" : "far") : ""}`} />
+        ))}
+      </svg>
+      {groups.map((o) => {
+        const all = list.filter((c) => c.objective === (o?.id ?? null));
+        if (all.length === 0) return null;
+        const tied = all.filter(linked);
+        const free = all.filter((c) => !linked(c));
+        return (
+          <section key={o?.id ?? 0} className="block lane-block" style={{ minWidth: `${Math.max(1, wide) * 220}px` }}>
+            <BlockHead title={o?.title ?? t("board.noObjective")} n={all.length} />
+            {tied.length > 0 && (
+              <div className="lanes" style={{ gridTemplateColumns: `repeat(${wide}, minmax(0, 1fr))` }}>
+                {Array.from({ length: wide }, (_, i) => (
+                  <div key={i}>{tied.filter((c) => columns.get(c.id) === i).map(node)}</div>
+                ))}
+              </div>
+            )}
+            {free.length > 0 && (
+              <>
+                {tied.length > 0 && <p className="hint">{t("board.map.free")}</p>}
+                <div className="free">{free.map(node)}</div>
+              </>
+            )}
+          </section>
+        );
+      })}
+      <p className="hint block">{t("board.map.hint")}</p>
+    </div>
+  );
+}
+

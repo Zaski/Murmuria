@@ -5,7 +5,7 @@ import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, type Decision, type Task } from "./api";
 import { BlocksTasks, waitedDecision, waitingText } from "./blocked";
-import { Board, TaskCard } from "./Board";
+import { TaskCard } from "./TaskSheet";
 import { count, fmt, t, tx, est } from "./i18n";
 
 const task: Task = {
@@ -232,39 +232,6 @@ describe("the controls on a task card", () => {
     await waitFor(() => expect(retry).toHaveBeenLastCalledWith(2, true));
     expect(retry).toHaveBeenCalledTimes(2);
     retry.mockRestore();
-  });
-});
-
-describe("the cancelled column", () => {
-  it("lists cancelled tasks so they can be redone, and stays once they are gone", async () => {
-    const done: Task = { ...task, id: 7, state: "done", stage: "done", blocked_by_decision: null };
-    const cancelled: Task = { ...done, id: 8, title: "Cancelada", state: "cancelled", stage: "cancelled" };
-    let tasks = [done, cancelled];
-    const spies = [
-      vi.spyOn(api, "tasks").mockImplementation(async () => tasks),
-      vi.spyOn(api, "graph").mockResolvedValue({ dependencies: [], runs: [] }),
-      vi.spyOn(api, "settings").mockResolvedValue([]),
-      vi.spyOn(api, "lessons").mockResolvedValue([]),
-      vi.spyOn(api, "departments").mockResolvedValue({ exposed: false, request: 0, departments: [] }),
-    ];
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const root = createRootRoute({ component: () => <Board id={1} /> });
-    const router = createRouter({ routeTree: root, history: createMemoryHistory({ initialEntries: ["/"] }) });
-    const { container } = render(
-      <QueryClientProvider client={client}>
-        <RouterProvider router={router as never} />
-      </QueryClientProvider>,
-    );
-    await router.load();
-    await waitFor(() => expect(container.querySelector('section.column.cancelled details.task[data-task="8"]')).not.toBeNull());
-    const before = [...container.querySelectorAll("section.column")].map((s) => s.className);
-    // Redone: the column empties but keeps its place, so nothing after it slides.
-    tasks = [done, { ...cancelled, state: "todo", stage: "queued" }];
-    await client.invalidateQueries({ queryKey: ["tasks", 1] });
-    await waitFor(() => expect(container.querySelector('section.column.todo details.task[data-task="8"]')).not.toBeNull());
-    expect([...container.querySelectorAll("section.column")].map((s) => s.className)).toEqual(before);
-    expect(container.querySelector("section.column.cancelled details.task")).toBeNull();
-    for (const s of spies) s.mockRestore();
   });
 });
 

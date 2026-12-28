@@ -116,6 +116,72 @@ export type Task = {
   usage: UsageTotals;
 };
 
+/** The one state of a feature, as the core works it out. */
+export type CardState = "running" | "needs_you" | "next" | "waiting" | "paused" | "done" | "dropped";
+export type CardReason = "none" | "your_answer" | "your_go" | "another_piece" | "usage_limit" | "project_cap" | "you_asked" | "failure";
+export type Leg = "todo" | "part" | "now" | "done";
+export type Way = { plan: Leg; build: Leg; quality: Leg; security: Leg; told: Leg };
+export type OrderCard = {
+  id: number;
+  code: string;
+  title: string;
+  state: CardState;
+  stage: string;
+  specialty: string;
+  starlings: number;
+  model: string;
+  songs: string[];
+  /** How many times each check went over it. */
+  passes: { built: number; head: number; quality: number; security: number };
+  cost_usd: number;
+};
+/** A feature on the owner's board: everything it shows, in the owner's words where somebody wrote them. */
+export type OwnerCard = {
+  id: number;
+  title: string;
+  summary: string;
+  objective: number | null;
+  state: CardState;
+  reason: CardReason;
+  until: number | null;
+  decision: number | null;
+  phase: Phase | "";
+  small: boolean;
+  department: string;
+  value: "" | "high" | "medium" | "low";
+  /** Its place in the queue, from 1. */
+  place: number | null;
+  way: Way;
+  done_orders: number;
+  total_orders: number;
+  orders: OrderCard[];
+  starlings: number;
+  waits_for: number[];
+  unlocks: number[];
+  redone: number;
+  minutes: number;
+  cost_usd: number;
+  paid_usd: number;
+  runs: number;
+  origin: "owner" | "lead" | "direction" | "team";
+  request: { number: number; title: string } | null;
+  branch: string;
+  created_at: number;
+  changed_at: number;
+};
+export type Objective = { id: number; title: string; icon: string; state: "active" | "met" | "dropped" };
+export type OwnerBoard = {
+  /** What the landscape of Today says. */
+  mood: "needs" | "wrong" | "paused" | "well";
+  reason: CardReason;
+  until: number | null;
+  starlings: number;
+  questions: number;
+  pulse: { running: number; needs_you: number; next: number; waiting: number; paused: number; done: number };
+  objectives: Objective[];
+  cards: OwnerCard[];
+};
+
 /** What a set of runs added up to, as the core stored it with each run. */
 export type UsageTotals = {
   runs: number;
@@ -834,6 +900,9 @@ export const api = {
   patchOption: (option: number, patch: { starred?: boolean; note?: string }) =>
     call<DecisionOption>("PATCH", `/api/decision-options/${option}`, patch),
   mediaUrl: (project: number, path: string) => `/api/projects/${project}/media?path=${encodeURIComponent(path)}`,
+  /** The owner's board; `all` brings back the done pieces that left it. */
+  cards: (id: number, all = false) => call<OwnerBoard>("GET", `/api/projects/${id}/cards${all ? "?all=true" : ""}`),
+  taskSeen: (id: number) => call<void>("POST", `/api/tasks/${id}/seen`),
   settings: (project?: number) =>
     call<Setting[]>("GET", project ? `/api/settings?project_id=${project}` : "/api/settings"),
   putSetting: (key: string, value: unknown, project?: number) =>

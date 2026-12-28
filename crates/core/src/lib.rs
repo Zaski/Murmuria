@@ -5,6 +5,7 @@ pub mod api;
 pub mod board;
 pub mod builds;
 pub mod caps;
+pub mod cards;
 pub mod checks;
 pub mod claude;
 pub mod db;

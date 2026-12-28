@@ -480,8 +480,18 @@ async fn file_plan_tasks(
     plan: i64,
     manual: bool,
 ) -> Result<Vec<i64>, sqlx::Error> {
-    let rows: Vec<(i64, String, String, String, String, String, String)> = sqlx::query_as(
-        "SELECT position, department, title, objective, done_when, size, after FROM direction_tasks
+    type Row = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT department, title, objective, done_when, size, after, gives, value FROM direction_tasks
          WHERE plan_id = ? ORDER BY position",
     )
     .bind(plan)
@@ -494,7 +504,7 @@ async fn file_plan_tasks(
     let tasks: Vec<NewTask> = rows
         .iter()
         .map(
-            |(_, department, title, objective, done_when, size, after)| NewTask {
+            |(department, title, objective, done_when, size, after, gives, value)| NewTask {
                 title: title.clone(),
                 objective: objective.clone(),
                 done_when: done_when.clone(),
@@ -505,6 +515,8 @@ async fn file_plan_tasks(
                     .split_whitespace()
                     .filter_map(|n| n.parse().ok())
                     .collect(),
+                owner_summary: gives.clone(),
+                value: value.clone(),
             },
         )
         .collect();
@@ -855,8 +867,8 @@ impl DirectionStore for Sqlite {
         }
         for (i, (t, filed)) in p.tasks.iter().zip(new.tasks).enumerate() {
             sqlx::query(
-                "INSERT INTO direction_tasks(plan_id, position, department, title, objective, done_when, size, after)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO direction_tasks(plan_id, position, department, title, objective, done_when, size, after, gives, value)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(plan_id)
             .bind(i as i64 + 1)
@@ -872,6 +884,8 @@ impl DirectionStore for Sqlite {
                     .collect::<Vec<_>>()
                     .join(" "),
             )
+            .bind(&t.gives)
+            .bind(&t.value)
             .execute(&mut *tx)
             .await?;
         }

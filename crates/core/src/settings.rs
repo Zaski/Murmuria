@@ -135,6 +135,39 @@ fn vetoes(v: &Value) -> bool {
     })
 }
 
+/// A skin's id: short, lower case, nothing that could close a style sheet or a selector.
+fn skin_id(s: &str) -> bool {
+    (1..=40).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The owner's skins: an id and a name each, and every colour a plain `#rrggbb`, since they end up in a style sheet.
+fn skins(v: &Value) -> bool {
+    const COLOURS: &[&str] = &["light", "dark", "live", "sky", "hills", "sun"];
+    fn colours(v: &Value) -> bool {
+        match v {
+            Value::String(s) => {
+                s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+            }
+            Value::Array(a) => !a.is_empty() && a.iter().all(colours),
+            Value::Object(o) => !o.is_empty() && o.values().all(colours),
+            _ => false,
+        }
+    }
+    v.as_array().is_some_and(|a| {
+        a.len() <= 50
+            && a.iter().all(|s| {
+                s["id"].as_str().is_some_and(skin_id)
+                    && s["name"]
+                        .as_str()
+                        .is_some_and(|n| (1..=40).contains(&n.trim().chars().count()))
+                    && one_of(&s["landscape"], &["peaks", "hills", "forest"])
+                    && COLOURS.iter().all(|k| colours(&s[*k]))
+            })
+    })
+}
+
 /// A branch name with no spaces (so no argument can be split in two by it).
 fn branch_name(v: &Value) -> bool {
     v.as_str().is_some_and(|s| {
@@ -191,6 +224,18 @@ pub const KNOWN: &[Known] = &[
         key: "ui.theme",
         default: || json!("system"),
         valid: |v| one_of(v, &["system", "light", "dark"]),
+    },
+    Known {
+        // The panel's skin, by id: its colours and the landscape of Today. A project may have its own.
+        key: "ui.skin",
+        default: || json!("plumage"),
+        valid: |v| v.as_str().is_some_and(skin_id),
+    },
+    Known {
+        // The owner's own skins; the built-in ones live in the panel.
+        key: "ui.skins",
+        default: || json!([]),
+        valid: skins,
     },
     Known {
         // The panel's language choice, kept here so the guardian's tray menu follows it.
@@ -903,5 +948,27 @@ mod tests {
         assert_eq!(get(&all, "tools.installs").source, Source::Default);
         assert_eq!(get(&all, "tools.script_languages").source, Source::Default);
         assert!(known("unknown.key").is_none());
+    }
+
+    #[test]
+    fn a_skin_only_takes_plain_colours() {
+        let check = |key: &str, v: Value| (known(key).expect("known key").valid)(&v);
+        assert!(check("ui.skin", json!("plumage")) && check("ui.skin", json!("my-skin-2")));
+        assert!(!check("ui.skin", json!("</style>")) && !check("ui.skin", json!("")));
+        let shade = json!({"frame": "#1e1b3d", "back": "#e3e0ed"});
+        let good = json!({"id": "sea", "name": "Mar", "landscape": "hills", "light": shade, "dark": shade,
+                          "live": ["#111111"], "sky": ["#111111"], "hills": ["#111111"], "sun": "#ffeeaa"});
+        assert!(check("ui.skins", json!([good])) && check("ui.skins", json!([])));
+        for (key, bad) in [
+            ("sun", json!("red;}")),
+            ("light", json!({"frame": "url(x)"})),
+            ("landscape", json!("sea")),
+            ("id", json!("A B")),
+            ("sky", json!([])),
+        ] {
+            let mut s = good.clone();
+            s[key] = bad;
+            assert!(!check("ui.skins", json!([s])), "{key}");
+        }
     }
 }

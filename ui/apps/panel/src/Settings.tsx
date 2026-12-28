@@ -10,6 +10,7 @@ import type { Role } from "./people";
 import { modelOptions, vetoModelOptions } from "./registry";
 import { OutageSettings } from "./OutageSettings";
 import { PhasePick } from "./PhasePick";
+import { SkinPick } from "./SkinPick";
 import { Providers } from "./Providers";
 import { UsdInput } from "./UsdInput";
 import { useLive } from "./events";
@@ -58,6 +59,7 @@ export function GlobalSettings() {
 }
 
 const GROUPS: { title: string; keys: string[]; id?: string }[] = [
+  { title: "settings.look", keys: ["ui.skin"], id: "look" },
   { title: "settings.phase", keys: ["project.phase"], id: "phase" },
   {
     title: "settings.tools",
@@ -259,7 +261,8 @@ export function SettingsPanel({ project }: { project?: number }) {
           <h3>{tx(g.title)}</h3>
           {g.keys.map((k) => {
             const s = byKey.get(k);
-            return s ? <Row key={k} s={s} project={project} save={save} /> : null;
+            if (!s) return null;
+            return <Row key={k} s={s} project={project} save={save} own={k === "ui.skin" ? byKey.get("ui.skins")?.value : undefined} />;
           })}
         </section>
       ))}
@@ -267,7 +270,7 @@ export function SettingsPanel({ project }: { project?: number }) {
   );
 }
 
-function Row({ s, project, save }: { s: Setting; project?: number; save: (k: string, v: unknown) => void }) {
+function Row({ s, project, save, own }: { s: Setting; project?: number; save: (k: string, v: unknown) => void; own?: unknown }) {
   const label = tx(`settings.${s.key}`);
   const overridden = project !== undefined && s.source === "project";
   return (
@@ -281,7 +284,16 @@ function Row({ s, project, save }: { s: Setting; project?: number; save: (k: str
           </button>
         )}
       </div>
-      <Control s={s} save={save} />
+      {s.key === "ui.skin" ? (
+        <SkinPick
+          value={String(s.value)}
+          own={own}
+          onPick={(v) => save(s.key, v)}
+          onOwn={project === undefined ? (list) => save("ui.skins", list) : undefined}
+        />
+      ) : (
+        <Control s={s} save={save} />
+      )}
     </div>
   );
 }

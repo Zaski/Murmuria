@@ -671,6 +671,7 @@ impl OrderStore for Sqlite {
                 department: ask.to.clone(),
                 after_tasks: Vec::new(),
                 after_new: Vec::new(),
+                ..NewTask::default()
             };
             // One at a time, so each id stays with its ask.
             let Some(&id) = insert_tasks(&mut tx, &filing, std::slice::from_ref(&task))

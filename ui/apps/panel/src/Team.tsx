@@ -10,6 +10,7 @@ import { ago, fmt, t, tx } from "./i18n";
 import { Icon } from "./icons";
 import { deptHue, deptLabel, deptName, specialtyName, useDepartments } from "./people";
 import { Songs } from "./Songs";
+import { Lessons } from "./TaskSheet";
 import { useOpenSet } from "./useOpenSet";
 
 /** The words for an error the core gave back, by its code (and field). */
@@ -118,6 +119,7 @@ export function Team({ id }: { id: number }) {
         </>
       )}
       <DepartmentBoard id={id} />
+      <Lessons id={id} departments={all} />
       {adding && <AddDepartment project={id} close={() => setAdding(false)} />}
     </section>
   );

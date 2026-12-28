@@ -17,9 +17,13 @@ import { chosenLang, lang } from "./i18n";
 import { ProjectView, type Tab } from "./Project";
 import { GlobalSettings } from "./Settings";
 import { HowItWorks } from "./HowItWorks";
+import { applySkin, SKINS } from "./skin";
 import "./styles.css";
+import "./look.css";
 
 document.documentElement.lang = lang;
+// Until the settings say which skin it is, the last one painted (see index.html), or the first of all.
+if (!document.getElementById("skin")) applySkin(SKINS[0]!);
 // The tray menu follows this choice; the core keeps it between runs.
 void api.putSetting("ui.language", chosenLang).catch(() => {});
 
@@ -34,7 +38,7 @@ const project = createRoute({
   getParentRoute: () => root,
   path: "/p/$projectId",
   beforeLoad: ({ params }) => {
-    throw redirect({ to: "/p/$projectId/$tab", params: { projectId: params.projectId, tab: "chat" } });
+    throw redirect({ to: "/p/$projectId/$tab", params: { projectId: params.projectId, tab: "today" } });
   },
 });
 const projectTab = createRoute({
