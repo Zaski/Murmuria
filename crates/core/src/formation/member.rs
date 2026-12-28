@@ -218,7 +218,7 @@ where
     let mut retry = None;
     let mut gate = StarlingGate::new(effort);
     loop {
-        let mut set = Launch::member(cx.p.id, task, slot, role, &seat.model, effort);
+        let mut set = Launch::member(cx.p.id, task, slot, role, &seat.model, effort).for_order(cx);
         set.escalated_from = seat.escalated_from();
         set.rerouted_from = seat.rerouted_from();
         let launch = gate.launch(st, &set).await?;

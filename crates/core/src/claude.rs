@@ -125,6 +125,8 @@ pub struct Reply {
     pub rate: Vec<RateSignal>,
     /// What the call was really charged, in US dollars: nothing for the plan and for local models.
     pub paid_usd: f64,
+    /// How much the call was given; [`crate::runner::run_agent`] sets it on every call it makes.
+    pub context: crate::orders::prompt::Context,
 }
 
 /// One rate-limit signal of the CLI: the state of one usage window.
@@ -245,6 +247,13 @@ pub fn take_spent(procs: &Procs, key: i64) -> Reply {
         .ok()
         .and_then(|mut p| p.spent.remove(&key))
         .unwrap_or_default()
+}
+
+/// Say how much the call under `key` was given, for the run of a call that ends without an answer ([`take_spent`]).
+pub(crate) fn keep_context(procs: &Procs, key: i64, context: crate::orders::prompt::Context) {
+    if let Ok(mut p) = procs.lock() {
+        p.spent.entry(key).or_default().context = context;
+    }
 }
 
 /// The usage in the CLI's JSON result, with the model that did most of the work and the session.

@@ -543,6 +543,122 @@ pub struct TaskUsage {
     pub totals: UsageTotals,
 }
 
+/// The runs of one department (the key of their task's department, empty for none), one model and one request
+/// (None for none), already summed. The request is the run's own, else its task's.
+#[derive(Debug, Clone, Default, PartialEq, sqlx::FromRow)]
+pub struct UsageCell {
+    pub department: String,
+    pub provider: String,
+    pub model: String,
+    pub request_id: Option<i64>,
+    pub request_number: Option<i64>,
+    pub request_title: Option<String>,
+    #[sqlx(flatten)]
+    pub totals: UsageTotals,
+}
+
+/// The seat runs of one order summed by the model the order's seat was given first and the model the runs used.
+#[derive(Debug, Clone, Default, PartialEq, sqlx::FromRow)]
+pub struct ChosenRow {
+    pub department: String,
+    pub task_id: i64,
+    pub chosen_model: String,
+    pub chosen_effort: String,
+    pub provider: String,
+    pub model: String,
+    /// How many of the runs were moved up to a stronger model after a failed round.
+    pub escalated: i64,
+    /// How many of the runs were moved off a restricted model.
+    pub rerouted: i64,
+    #[sqlx(flatten)]
+    pub totals: UsageTotals,
+}
+
+/// What the other queries gave besides the rows by role and task: the runs one by one for the series, the grouped
+/// cells, the chosen rows and the titles of the project's tasks.
+#[derive(Debug, Clone, Copy)]
+pub struct Grouped<'a> {
+    pub points: &'a [UsagePoint],
+    pub cells: &'a [UsageCell],
+    pub chosen: &'a [ChosenRow],
+    pub titles: &'a HashMap<i64, String>,
+}
+
+impl<'a> Grouped<'a> {
+    /// Nothing besides the titles.
+    pub fn titles(titles: &'a HashMap<i64, String>) -> Self {
+        Self {
+            points: &[],
+            cells: &[],
+            chosen: &[],
+            titles,
+        }
+    }
+}
+
+/// The runs of one department; the key is empty for the lead's and the project's calls.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DepartmentUsage {
+    pub department: String,
+    #[serde(flatten)]
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ModelUsage {
+    pub provider: String,
+    pub model: String,
+    #[serde(flatten)]
+    pub totals: UsageTotals,
+}
+
+/// The runs that worked for one request: its direction's own and those of its pieces and orders.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RequestUsage {
+    pub request_id: i64,
+    pub number: i64,
+    pub title: String,
+    #[serde(flatten)]
+    pub totals: UsageTotals,
+}
+
+/// A model the runs of a choice really used.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UsedModel {
+    pub provider: String,
+    pub model: String,
+    pub runs: i64,
+    pub cost_usd: f64,
+}
+
+/// What the head chose for one order (its model per seat and its effort) against what its seats' runs used.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChosenTask {
+    pub task_id: i64,
+    pub title: String,
+    pub effort: String,
+    /// The models the head gave its seats, each once.
+    pub chosen: Vec<String>,
+    pub used: Vec<UsedModel>,
+    pub runs: i64,
+    pub cost_usd: f64,
+    pub escalated: i64,
+    pub rerouted: i64,
+}
+
+/// The same for every order of one department.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChosenDepartment {
+    pub department: String,
+    pub chosen: Vec<String>,
+    pub used: Vec<UsedModel>,
+    pub runs: i64,
+    pub cost_usd: f64,
+    pub escalated: i64,
+    pub rerouted: i64,
+    pub tasks: Vec<ChosenTask>,
+}
+
 /// One run on its own: when it started and what it cost (`runs` is 1), with or without a task.
 #[derive(Debug, Clone, Default, PartialEq, sqlx::FromRow)]
 pub struct UsagePoint {
@@ -680,6 +796,16 @@ pub struct UsageSummary {
     pub totals: UsageTotals,
     pub by_role: Vec<RoleUsage>,
     pub by_task: Vec<TaskUsage>,
+    /// The runs of each request, the costliest first. A run counts for its own request, else for its task's; the
+    /// runs of no request are in `outside_request`, not here.
+    pub by_request: Vec<RequestUsage>,
+    /// The runs that worked for no request (the lead's chat, or work filed by hand).
+    pub outside_request: UsageTotals,
+    /// By the department of the run's task; the lead's and the project's calls are under the empty key.
+    pub by_department: Vec<DepartmentUsage>,
+    pub by_model: Vec<ModelUsage>,
+    /// What each department's heads chose against what the runs used.
+    pub chosen: Vec<ChosenDepartment>,
     /// Whether `series` goes by the hour or by the day.
     pub step: Step,
     /// The range in local hours or days, oldest first, with zeros where nothing ran.
@@ -689,13 +815,120 @@ pub struct UsageSummary {
     pub previous: Option<UsageTotals>,
 }
 
+fn add_used(used: &mut Vec<UsedModel>, provider: &str, model: &str, runs: i64, cost_usd: f64) {
+    match used
+        .iter_mut()
+        .find(|u| u.provider == provider && u.model == model)
+    {
+        Some(u) => {
+            u.runs += runs;
+            u.cost_usd += cost_usd;
+        }
+        None => used.push(UsedModel {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            runs,
+            cost_usd,
+        }),
+    }
+}
+
+fn sort_used(used: &mut [UsedModel]) {
+    used.sort_by(|a, b| {
+        b.cost_usd
+            .total_cmp(&a.cost_usd)
+            .then_with(|| (&a.provider, &a.model).cmp(&(&b.provider, &b.model)))
+    });
+}
+
+/// Puts the chosen rows by department and by task: the models the head gave its seats against the ones the runs
+/// used, with how many runs were escalated or rerouted. The costliest first, ties by key or id.
+fn chosen_departments(rows: &[ChosenRow], titles: &HashMap<i64, String>) -> Vec<ChosenDepartment> {
+    let mut by_task: HashMap<i64, ChosenTask> = HashMap::new();
+    let mut task_department: HashMap<i64, &str> = HashMap::new();
+    for r in rows {
+        task_department.insert(r.task_id, &r.department);
+        let t = by_task.entry(r.task_id).or_insert_with(|| ChosenTask {
+            task_id: r.task_id,
+            title: titles.get(&r.task_id).cloned().unwrap_or_default(),
+            effort: r.chosen_effort.clone(),
+            chosen: Vec::new(),
+            used: Vec::new(),
+            runs: 0,
+            cost_usd: 0.0,
+            escalated: 0,
+            rerouted: 0,
+        });
+        if !r.chosen_model.is_empty() && !t.chosen.contains(&r.chosen_model) {
+            t.chosen.push(r.chosen_model.clone());
+        }
+        add_used(
+            &mut t.used,
+            &r.provider,
+            &r.model,
+            r.totals.runs,
+            r.totals.cost_usd,
+        );
+        t.runs += r.totals.runs;
+        t.cost_usd += r.totals.cost_usd;
+        t.escalated += r.escalated;
+        t.rerouted += r.rerouted;
+    }
+    let mut departments: HashMap<&str, ChosenDepartment> = HashMap::new();
+    for (id, mut t) in by_task {
+        t.chosen.sort();
+        sort_used(&mut t.used);
+        let key = task_department.get(&id).copied().unwrap_or_default();
+        let d = departments.entry(key).or_insert_with(|| ChosenDepartment {
+            department: key.to_owned(),
+            chosen: Vec::new(),
+            used: Vec::new(),
+            runs: 0,
+            cost_usd: 0.0,
+            escalated: 0,
+            rerouted: 0,
+            tasks: Vec::new(),
+        });
+        for m in &t.chosen {
+            if !d.chosen.contains(m) {
+                d.chosen.push(m.clone());
+            }
+        }
+        for u in &t.used {
+            add_used(&mut d.used, &u.provider, &u.model, u.runs, u.cost_usd);
+        }
+        d.runs += t.runs;
+        d.cost_usd += t.cost_usd;
+        d.escalated += t.escalated;
+        d.rerouted += t.rerouted;
+        d.tasks.push(t);
+    }
+    let mut out: Vec<ChosenDepartment> = departments.into_values().collect();
+    for d in &mut out {
+        d.chosen.sort();
+        sort_used(&mut d.used);
+        d.tasks.sort_by(|a, b| {
+            b.cost_usd
+                .total_cmp(&a.cost_usd)
+                .then_with(|| a.task_id.cmp(&b.task_id))
+        });
+    }
+    out.sort_by(|a, b| {
+        b.cost_usd
+            .total_cmp(&a.cost_usd)
+            .then_with(|| a.department.cmp(&b.department))
+    });
+    out
+}
+
 /// Pure part: spreads the summed rows into totals, by role and by task, the costliest first (ties by role or id).
 /// Runs without a task count in the totals and by role, never by task, so the roles always add up to the totals.
-/// The runs one by one (`points`) make the series up to `to`, or up to `now` when `to` is open.
+/// The runs one by one (`grouped.points`) make the series up to `to`, or up to `now` when `to` is open. The grouped
+/// cells spread the same runs by request, department and model, and the chosen rows put what each order's head
+/// chose against what its starlings used.
 pub fn summarize(
     rows: &[UsageRow],
-    points: &[UsagePoint],
-    titles: &HashMap<i64, String>,
+    grouped: Grouped,
     from: Option<i64>,
     to: Option<i64>,
     now: i64,
@@ -728,7 +961,7 @@ pub fn summarize(
         .into_iter()
         .map(|(task_id, totals)| TaskUsage {
             task_id,
-            title: titles.get(&task_id).cloned().unwrap_or_default(),
+            title: grouped.titles.get(&task_id).cloned().unwrap_or_default(),
             totals,
         })
         .collect();
@@ -738,13 +971,86 @@ pub fn summarize(
             .total_cmp(&a.totals.cost_usd)
             .then_with(|| a.task_id.cmp(&b.task_id))
     });
-    let (step, series) = series(points, from, to.unwrap_or(now), tz);
+    let mut departments: HashMap<&str, UsageTotals> = HashMap::new();
+    let mut models: HashMap<(&str, &str), UsageTotals> = HashMap::new();
+    let mut requests: HashMap<i64, (i64, String, UsageTotals)> = HashMap::new();
+    let mut outside_request = UsageTotals::default();
+    for c in grouped.cells {
+        departments.entry(&c.department).or_default().add(&c.totals);
+        models
+            .entry((&c.provider, &c.model))
+            .or_default()
+            .add(&c.totals);
+        match c.request_id {
+            Some(id) => requests
+                .entry(id)
+                .or_insert_with(|| {
+                    (
+                        c.request_number.unwrap_or_default(),
+                        c.request_title.clone().unwrap_or_default(),
+                        UsageTotals::default(),
+                    )
+                })
+                .2
+                .add(&c.totals),
+            None => outside_request.add(&c.totals),
+        }
+    }
+    let mut by_department: Vec<DepartmentUsage> = departments
+        .into_iter()
+        .map(|(department, totals)| DepartmentUsage {
+            department: department.to_owned(),
+            totals,
+        })
+        .collect();
+    by_department.sort_by(|a, b| {
+        b.totals
+            .cost_usd
+            .total_cmp(&a.totals.cost_usd)
+            .then_with(|| a.department.cmp(&b.department))
+    });
+    let mut by_model: Vec<ModelUsage> = models
+        .into_iter()
+        .map(|((provider, model), totals)| ModelUsage {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            totals,
+        })
+        .collect();
+    by_model.sort_by(|a, b| {
+        b.totals
+            .cost_usd
+            .total_cmp(&a.totals.cost_usd)
+            .then_with(|| (&a.provider, &a.model).cmp(&(&b.provider, &b.model)))
+    });
+    let mut by_request: Vec<RequestUsage> = requests
+        .into_iter()
+        .map(|(request_id, (number, title, totals))| RequestUsage {
+            request_id,
+            number,
+            title,
+            totals,
+        })
+        .collect();
+    by_request.sort_by(|a, b| {
+        b.totals
+            .cost_usd
+            .total_cmp(&a.totals.cost_usd)
+            .then_with(|| a.request_id.cmp(&b.request_id))
+    });
+    let chosen = chosen_departments(grouped.chosen, grouped.titles);
+    let (step, series) = series(grouped.points, from, to.unwrap_or(now), tz);
     UsageSummary {
         from,
         to,
         totals,
         by_role,
         by_task,
+        by_request,
+        outside_request,
+        by_department,
+        by_model,
+        chosen,
         step,
         series,
         previous: None,
@@ -780,7 +1086,14 @@ mod tests {
             row("lead", None, 40, 1.0),
         ];
         let titles = HashMap::from([(1, "Logo".to_owned()), (2, "Site".to_owned())]);
-        let s = summarize(&rows, &[], &titles, Some(5), None, 0, &TimeZone::UTC);
+        let s = summarize(
+            &rows,
+            Grouped::titles(&titles),
+            Some(5),
+            None,
+            0,
+            &TimeZone::UTC,
+        );
         assert_eq!((s.from, s.to), (Some(5), None));
         assert_eq!(
             s.totals,
@@ -830,16 +1143,158 @@ mod tests {
     #[test]
     fn ties_go_by_role_and_by_id_and_nothing_gives_zeros() {
         let rows = [row("tester", Some(9), 1, 0.5), row("head", Some(3), 1, 0.5)];
-        let s = summarize(&rows, &[], &HashMap::new(), None, None, 0, &TimeZone::UTC);
+        let none = HashMap::new();
+        let s = summarize(&rows, Grouped::titles(&none), None, None, 0, &TimeZone::UTC);
         let roles: Vec<&str> = s.by_role.iter().map(|r| r.role.as_str()).collect();
         assert_eq!(roles, ["head", "tester"]);
         let ids: Vec<i64> = s.by_task.iter().map(|t| t.task_id).collect();
         assert_eq!(ids, [3, 9]);
         assert_eq!(s.by_task[0].title, "", "a task without a title");
 
-        let empty = summarize(&[], &[], &HashMap::new(), None, None, 0, &TimeZone::UTC);
+        let empty = summarize(&[], Grouped::titles(&none), None, None, 0, &TimeZone::UTC);
         assert_eq!(empty.totals, UsageTotals::default());
         assert!(empty.by_role.is_empty() && empty.by_task.is_empty());
+    }
+
+    fn cell(department: &str, model: &str, request: Option<i64>, cost: f64) -> UsageCell {
+        UsageCell {
+            department: department.into(),
+            provider: "claude".into(),
+            model: model.into(),
+            request_id: request,
+            request_number: request.map(|r| r + 10),
+            request_title: request.map(|r| format!("Request {r}")),
+            totals: UsageTotals {
+                runs: 1,
+                tokens_in: 10,
+                tokens_out: 20,
+                tokens_cache: 1,
+                cost_usd: cost,
+                paid_usd: 0.0,
+                duration_ms: 100,
+            },
+        }
+    }
+
+    fn sum_of<'a>(parts: impl Iterator<Item = &'a UsageTotals>) -> UsageTotals {
+        let mut sum = UsageTotals::default();
+        parts.for_each(|t| sum.add(t));
+        sum
+    }
+
+    #[test]
+    fn departments_and_models_add_up_and_requests_leave_the_rest_out() {
+        // The rows by role and the cells are the same four runs.
+        let rows = [
+            row("starling", Some(1), 10, 1.0),
+            row("head", Some(1), 10, 0.5),
+            row("starling", Some(2), 10, 2.0),
+            row("lead", None, 10, 0.25),
+        ];
+        let cells = [
+            cell("design", "sonnet", Some(1), 1.0),
+            // The direction's own run: it has a request and no task.
+            cell("", "opus", Some(1), 0.5),
+            cell("code", "sonnet", None, 2.0),
+            cell("", "opus", None, 0.25),
+        ];
+        let none = HashMap::new();
+        let grouped = Grouped {
+            cells: &cells,
+            ..Grouped::titles(&none)
+        };
+        let s = summarize(&rows, grouped, None, None, 0, &TimeZone::UTC);
+        assert_eq!(sum_of(s.by_department.iter().map(|d| &d.totals)), s.totals);
+        assert_eq!(sum_of(s.by_model.iter().map(|m| &m.totals)), s.totals);
+        let departments: Vec<(&str, f64)> = s
+            .by_department
+            .iter()
+            .map(|d| (d.department.as_str(), d.totals.cost_usd))
+            .collect();
+        assert_eq!(
+            departments,
+            [("code", 2.0), ("design", 1.0), ("", 0.75)],
+            "the costliest first; the lead's calls under no department"
+        );
+        let models: Vec<(&str, i64)> = s
+            .by_model
+            .iter()
+            .map(|m| (m.model.as_str(), m.totals.runs))
+            .collect();
+        assert_eq!(models, [("sonnet", 2), ("opus", 2)]);
+        // The direction's run counts for the request; the runs of no request are the note, not a row.
+        assert_eq!(s.by_request.len(), 1);
+        assert_eq!(
+            (s.by_request[0].number, s.by_request[0].totals.runs),
+            (11, 2)
+        );
+        assert_eq!(s.by_request[0].title, "Request 1");
+        assert_eq!(s.outside_request.runs, 2);
+        let mut all = s.outside_request.clone();
+        all.add(&s.by_request[0].totals);
+        assert_eq!(all, s.totals, "the requests and the rest are every run");
+    }
+
+    fn chosen(
+        department: &str,
+        task: i64,
+        picked: &str,
+        used: &str,
+        runs: i64,
+        escalated: i64,
+        rerouted: i64,
+    ) -> ChosenRow {
+        let mut c = cell(department, used, None, 0.5 * runs as f64).totals;
+        c.runs = runs;
+        ChosenRow {
+            department: department.into(),
+            task_id: task,
+            chosen_model: picked.into(),
+            chosen_effort: "high".into(),
+            provider: "claude".into(),
+            model: used.into(),
+            escalated,
+            rerouted,
+            totals: c,
+        }
+    }
+
+    #[test]
+    fn chosen_against_launched_counts_what_was_moved() {
+        let rows = [
+            chosen("code", 1, "sonnet", "sonnet", 2, 0, 0),
+            chosen("code", 1, "sonnet", "opus", 1, 1, 0),
+            chosen("code", 2, "haiku", "sonnet", 1, 0, 1),
+            chosen("design", 3, "opus", "opus", 1, 0, 0),
+        ];
+        let titles = HashMap::from([(1, "Api".to_owned())]);
+        let grouped = Grouped {
+            chosen: &rows,
+            ..Grouped::titles(&titles)
+        };
+        let s = summarize(&[], grouped, None, None, 0, &TimeZone::UTC);
+        let names: Vec<&str> = s.chosen.iter().map(|d| d.department.as_str()).collect();
+        assert_eq!(names, ["code", "design"], "the costliest department first");
+        let code = &s.chosen[0];
+        assert_eq!(
+            (code.runs, code.escalated, code.rerouted),
+            (4, 1, 1),
+            "every task of the department counts"
+        );
+        assert_eq!(code.chosen, ["haiku", "sonnet"]);
+        let used: Vec<(&str, i64)> = code
+            .used
+            .iter()
+            .map(|u| (u.model.as_str(), u.runs))
+            .collect();
+        assert_eq!(used, [("sonnet", 3), ("opus", 1)]);
+        let api = code.tasks.iter().find(|t| t.task_id == 1).unwrap();
+        assert_eq!(api.title, "Api");
+        assert_eq!(
+            (api.chosen.as_slice(), api.runs, api.escalated, api.rerouted),
+            (&["sonnet".to_owned()][..], 3, 1, 0)
+        );
+        assert_eq!(api.effort, "high");
     }
 
     #[test]

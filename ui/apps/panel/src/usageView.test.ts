@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { UsageBucket, UsageSummary, UsageTotals } from "./api";
-import { fmt, t } from "./i18n";
-import { direction, hasUsage, meter, rangeFrom, shares, showCost, trendBars, usageError } from "./usageView";
+import { fmt, t, tx } from "./i18n";
+import { modelName } from "./registry";
+import { chosenText, departmentTitle, direction, modelTitle, movedText, requestTitle, usedText, hasUsage, meter, rangeFrom, shares, showCost, trendBars, usageError } from "./usageView";
 
 const zero: UsageTotals = { runs: 0, tokens_in: 0, tokens_out: 0, tokens_cache: 0, cost_usd: 0, paid_usd: 0, duration_ms: 0 };
 
@@ -34,6 +35,11 @@ describe("the usage view's sums", () => {
       totals: { ...zero, runs },
       by_role: [],
       by_task: [],
+      by_request: [],
+      outside_request: zero,
+      by_department: [],
+      by_model: [],
+      chosen: [],
       step: "day",
       series: [],
       previous: null,
@@ -105,5 +111,38 @@ describe("the usage trend", () => {
 
   it("compares tokens when the earlier period cost nothing", () => {
     expect(direction(run(0, { tokens_in: 150 }), run(0, { tokens_in: 100 }))).toEqual({ dir: "rising", pct: 50, by: "tokens" });
+  });
+});
+
+describe("the usage view's names", () => {
+  it("names a department by the owner's words when it is the project's own, by its key when it is the house's, and none for the lead's calls", () => {
+    const list = [
+      { key: "brand", custom: true, name: "Marca" },
+      { key: "engineering", custom: false, name: "" },
+    ];
+    expect(departmentTitle("brand", list)).toBe("Marca");
+    expect(departmentTitle("engineering", list)).toBe(tx("dept.engineering"));
+    expect(departmentTitle("engineering", undefined)).toBe(tx("dept.engineering"));
+    expect(departmentTitle("", list)).toBe(tx("dept.none"));
+  });
+
+  it("names a request by its code and title, and a model by its name with the provider when it is not Claude's", () => {
+    expect(requestTitle({ number: 14, title: "A logo" })).toBe(`${fmt("usage.requestCode", { code: "R-14" })}: A logo`);
+    expect(requestTitle({ number: 14, title: "" })).toBe(fmt("usage.requestCode", { code: "R-14" }));
+    expect(modelTitle({ provider: "claude", model: "sonnet" })).toBe(modelName("sonnet"));
+    expect(modelTitle({ provider: "ollama", model: "llama3" })).toBe(`${modelName("llama3")} (ollama)`);
+  });
+
+  it("tells what was chosen, what ran with how many runs, and what was moved, or that nothing was", () => {
+    expect(chosenText(["haiku"], "high")).toBe(fmt("usage.chosen.with", { models: modelName("haiku"), effort: tx("effort.word.high") }));
+    expect(chosenText(["haiku"], "auto")).toBe(modelName("haiku"));
+    expect(chosenText([])).toBe("-");
+    expect(usedText([{ provider: "claude", model: "sonnet", runs: 3, cost_usd: 1 }], 4)).toBe(
+      fmt("usage.chosen.took", { model: modelName("sonnet"), n: 3, total: 4 }),
+    );
+    expect(movedText({ runs: 4, escalated: 1, rerouted: 2 })).toBe(
+      `${fmt("usage.chosen.escalated", { n: 1, total: 4 })}, ${fmt("usage.chosen.rerouted", { n: 2, total: 4 })}`,
+    );
+    expect(movedText({ runs: 4, escalated: 0, rerouted: 0 })).toBe(t("usage.chosen.kept"));
   });
 });

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::db::{Project, Sqlite, now_ms};
 use crate::protocol::{self, Kind, Msg, Who};
-use crate::usage::{UsagePoint, UsageRow, UsageTotals};
+use crate::usage::{ChosenRow, UsageCell, UsagePoint, UsageRow, UsageTotals};
 
 #[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
 pub struct ProjectSummary {
@@ -565,6 +565,10 @@ pub struct Run {
     pub rerouted_from: String,
     /// The grant of paid extra usage the run spent (`outage::extra`); None for a run within the plan.
     pub extra_grant_id: Option<i64>,
+    /// The size of the whole sealed message the call received, in characters.
+    pub brief_chars: i64,
+    /// The part of it the head chose to pass (`orders::prompt::measure`); 0 for a call with none.
+    pub passed_chars: i64,
 }
 
 /// The unrestricted model that took Trina's turn because she refused to pass the request on.
@@ -1618,6 +1622,24 @@ pub trait WorkStore: Clone + Send + Sync + 'static {
         &self,
         project: i64,
     ) -> impl Future<Output = Result<Vec<(i64, UsageTotals)>, sqlx::Error>> + Send;
+    /// The project's runs started in `[from, to)` summed by the department they worked for
+    /// ([`crate::orders::run_department`]), the model and the request (the run's own, else its task's).
+    fn usage_cells(
+        &self,
+        project: i64,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> impl Future<Output = Result<Vec<UsageCell>, sqlx::Error>> + Send;
+    /// The starling runs of the project's orders started in `[from, to)` (a formation's seats and a lone starling,
+    /// whose runs record no seat and are the order's first seat's), summed by task, the model and effort the head
+    /// chose (the seat's first model, else the order's) and the model the runs used. The department is the one rule
+    /// of [`crate::orders::run_department`].
+    fn usage_chosen(
+        &self,
+        project: i64,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> impl Future<Output = Result<Vec<ChosenRow>, sqlx::Error>> + Send;
 }
 
 /// The sums of a group of runs, as the columns of `UsageTotals`. TOTAL keeps the cost a REAL.
@@ -2267,8 +2289,8 @@ impl WorkStore for Sqlite {
         sqlx::query(
             "INSERT INTO runs(project_id, task_id, role, provider, model, effort, tokens_in, tokens_out, tokens_cache,
                cost_usd, duration_ms, ok, note, started_at, outcome, digest, request_id, escalated_from, member,
-               rerouted_from, paid_usd, extra_grant_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               rerouted_from, paid_usd, extra_grant_id, brief_chars, passed_chars)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(r.project_id)
         .bind(r.task_id)
@@ -2292,6 +2314,8 @@ impl WorkStore for Sqlite {
         .bind(r.rerouted_from)
         .bind(r.paid_usd)
         .bind(r.extra_grant_id)
+        .bind(r.brief_chars)
+        .bind(r.passed_chars)
         .execute(&self.pool)
         .await
         .map(|done| done.last_insert_rowid())
@@ -2356,6 +2380,79 @@ impl WorkStore for Sqlite {
             .into_iter()
             .filter_map(|r| Some((r.task_id?, r.totals)))
             .collect())
+    }
+
+    async fn usage_cells(
+        &self,
+        project: i64,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<Vec<UsageCell>, sqlx::Error> {
+        // The inner select gives the sums the plain column names of `runs`.
+        sqlx::query_as(concat!(
+            "SELECT department, provider, model, request_id, request_number, request_title, ",
+            usage_sums!(),
+            " FROM (
+               SELECT ",
+            crate::orders::run_department!("?4"),
+            " AS department, r.provider, r.model,
+                      q.id AS request_id, q.number AS request_number, q.owner_title AS request_title,
+                      r.tokens_in, r.tokens_out, r.tokens_cache, r.cost_usd, r.paid_usd, r.duration_ms
+               FROM runs r
+               LEFT JOIN tasks t ON t.id = r.task_id
+               LEFT JOIN work_orders w ON w.task_id = r.task_id
+               LEFT JOIN tasks p ON p.id = w.piece_id
+               LEFT JOIN requests q ON q.id = COALESCE(r.request_id, t.request_id)
+               WHERE r.project_id = ?1 AND (?2 IS NULL OR r.started_at >= ?2) AND (?3 IS NULL OR r.started_at < ?3)
+             )
+             GROUP BY department, provider, model, request_id, request_number, request_title"
+        ))
+        .bind(project)
+        .bind(from)
+        .bind(to)
+        .bind(crate::orders::DEFAULT_DEPARTMENT)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    async fn usage_chosen(
+        &self,
+        project: i64,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<Vec<ChosenRow>, sqlx::Error> {
+        sqlx::query_as(concat!(
+            "SELECT department, task_id, chosen_model, chosen_effort, provider, model,
+                    SUM(escalated) AS escalated, SUM(rerouted) AS rerouted, ",
+            usage_sums!(),
+            " FROM (
+               SELECT ",
+            crate::orders::run_department!("?4"),
+            " AS department, r.task_id,
+                      COALESCE(NULLIF(m.first_model, ''), w.model) AS chosen_model, w.effort AS chosen_effort,
+                      r.provider, r.model,
+                      CASE WHEN r.escalated_from <> '' THEN 1 ELSE 0 END AS escalated,
+                      CASE WHEN r.rerouted_from <> '' THEN 1 ELSE 0 END AS rerouted,
+                      r.tokens_in, r.tokens_out, r.tokens_cache, r.cost_usd, r.paid_usd, r.duration_ms
+               FROM runs r
+               JOIN work_orders w ON w.task_id = r.task_id
+               JOIN tasks t ON t.id = r.task_id
+               LEFT JOIN tasks p ON p.id = w.piece_id
+               -- A lone starling's runs (its builds and its fix rounds, where it moves up a model) record no seat:
+               -- they are the order's first seat's.
+               LEFT JOIN order_members m ON m.task_id = r.task_id AND m.slot = COALESCE(r.member,
+                   (SELECT MIN(m2.slot) FROM order_members m2 WHERE m2.task_id = r.task_id))
+               WHERE r.project_id = ?1 AND (r.member IS NOT NULL OR r.role = 'starling')
+                 AND (?2 IS NULL OR r.started_at >= ?2) AND (?3 IS NULL OR r.started_at < ?3)
+             )
+             GROUP BY department, task_id, chosen_model, chosen_effort, provider, model"
+        ))
+        .bind(project)
+        .bind(from)
+        .bind(to)
+        .bind(crate::orders::DEFAULT_DEPARTMENT)
+        .fetch_all(&self.pool)
+        .await
     }
 }
 
@@ -3126,6 +3223,200 @@ mod tests {
         let other = db.add_run(run_in(b)).await.unwrap();
         assert_eq!(db.usage_version(b).await.unwrap(), other);
         assert_eq!(db.usage_version(a).await.unwrap(), second);
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn runs_group_by_department_model_and_request_inside_the_range() {
+        let (db, dir) = store("work-usage-cells").await;
+        let p = project(&db, "A").await;
+        let other = project(&db, "B").await;
+        let request: i64 = sqlx::query_scalar(
+            "INSERT INTO requests(project_id, number, title, owner_title, original, created_at)
+             VALUES (?, 7, 'Request', 'Solicitud', 'Do it', 0) RETURNING id",
+        )
+        .bind(p)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let piece: i64 = sqlx::query_scalar(
+            "INSERT INTO tasks(project_id, title, department, request_id, state, created_at, updated_at, state_changed_at)
+             VALUES (?, 'Piece', 'engineering', ?, 'done', 0, 0, 0) RETURNING id",
+        )
+        .bind(p)
+        .bind(request)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let order: i64 = sqlx::query_scalar(
+            "INSERT INTO tasks(project_id, parent_id, title, department, request_id, state, created_at, updated_at,
+                               state_changed_at)
+             VALUES (?, ?, 'Order', 'engineering', ?, 'done', 0, 0, 0) RETURNING id",
+        )
+        .bind(p)
+        .bind(piece)
+        .bind(request)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO work_orders(task_id, piece_id, batch, position, specialty, starlings, formation, rounds,
+                                     model, effort, location, created_at)
+             VALUES (?, ?, 1, 1, 'implementation', 1, 'solo', 3, 'haiku', 'high', 'remote', 0)",
+        )
+        .bind(order)
+        .bind(piece)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO order_members(task_id, slot, kind, model, first_model, created_at, updated_at)
+             VALUES (?, 1, 'solo', 'sonnet', 'haiku', 0, 0)",
+        )
+        .bind(order)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        // A pair's order that is its own piece and has no department: it counts for engineering.
+        let pair: i64 = sqlx::query_scalar(
+            "INSERT INTO tasks(project_id, title, department, state, created_at, updated_at, state_changed_at)
+             VALUES (?, 'Pair', '', 'done', 0, 0, 0) RETURNING id",
+        )
+        .bind(p)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO work_orders(task_id, piece_id, batch, position, specialty, starlings, formation, rounds,
+                                     model, effort, location, created_at)
+             VALUES (?, ?, 1, 2, 'implementation', 2, 'parallel', 3, 'opus', 'low', 'remote', 0)",
+        )
+        .bind(pair)
+        .bind(pair)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO order_members(task_id, slot, kind, model, first_model, created_at, updated_at)
+             VALUES (?, 1, 'part', 'opus', 'opus', 0, 0), (?, 2, 'part', 'sonnet', 'sonnet', 0, 0)",
+        )
+        .bind(pair)
+        .bind(pair)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let run =
+            |task: Option<i64>, model: &str, at: i64, member: Option<i64>, escalated: &str| Run {
+                project_id: p,
+                task_id: task,
+                provider: "claude".into(),
+                model: model.into(),
+                started_at: at,
+                member,
+                escalated_from: escalated.into(),
+                ..run_in(p)
+            };
+        // The lone starling's run that was moved up and its run on the first model (a lone starling records no
+        // seat), the head's review of the order, the second seat of the pair, the direction's call for the request
+        // and the lead's chat; plus a run outside the range and another project's.
+        for r in [
+            run(Some(order), "sonnet", 10, None, "haiku"),
+            run(Some(order), "haiku", 11, None, ""),
+            Run {
+                role: "head".into(),
+                ..run(Some(order), "sonnet", 12, None, "")
+            },
+            run(Some(pair), "sonnet", 12, Some(2), ""),
+            Run {
+                request_id: Some(request),
+                role: "direction".into(),
+                ..run(None, "opus", 13, None, "")
+            },
+            run(None, "opus", 14, None, ""),
+            run(Some(order), "sonnet", 20, None, ""),
+            Run {
+                project_id: other,
+                ..run(None, "opus", 10, None, "")
+            },
+        ] {
+            db.add_run(r).await.unwrap();
+        }
+
+        let cells = db.usage_cells(p, Some(10), Some(20)).await.unwrap();
+        let rows = db.usage_rows(p, Some(10), Some(20)).await.unwrap();
+        let total = |c: &[UsageCell]| c.iter().map(|c| c.totals.runs).sum::<i64>();
+        assert_eq!(total(&cells), 6, "the range is [from, to) and one project");
+        assert_eq!(
+            total(&cells),
+            rows.iter().map(|r| r.totals.runs).sum::<i64>(),
+            "the same runs as the rows by role"
+        );
+        let find = |department: &str, model: &str, request: Option<i64>| {
+            cells
+                .iter()
+                .find(|c| c.department == department && c.model == model && c.request_id == request)
+        };
+        let sonnet = find("engineering", "sonnet", Some(request)).unwrap();
+        assert_eq!(
+            sonnet.totals.runs, 2,
+            "the task's request, by its seat or its own call"
+        );
+        assert_eq!(
+            (sonnet.request_number, sonnet.request_title.as_deref()),
+            (Some(7), Some("Solicitud"))
+        );
+        assert_eq!(
+            find("engineering", "haiku", Some(request))
+                .unwrap()
+                .totals
+                .runs,
+            1
+        );
+        assert_eq!(
+            find("", "opus", Some(request)).unwrap().totals.runs,
+            1,
+            "the direction's run has the request and no department"
+        );
+        assert_eq!(
+            find("", "opus", None).unwrap().totals.runs,
+            1,
+            "the lead's chat"
+        );
+        assert_eq!(
+            find("engineering", "sonnet", None).unwrap().totals.runs,
+            1,
+            "a piece without a department is engineering's"
+        );
+
+        let chosen = db.usage_chosen(p, Some(10), Some(20)).await.unwrap();
+        assert_eq!(
+            chosen.iter().map(|c| c.totals.runs).sum::<i64>(),
+            3,
+            "the starlings' runs, not the head's review"
+        );
+        let solo: Vec<_> = chosen.iter().filter(|c| c.task_id == order).collect();
+        assert!(solo.iter().all(|c| {
+            c.department == "engineering" && c.chosen_model == "haiku" && c.chosen_effort == "high"
+        }));
+        let moved = solo.iter().find(|c| c.model == "sonnet").unwrap();
+        assert_eq!(
+            (moved.totals.runs, moved.escalated, moved.rerouted),
+            (1, 1, 0)
+        );
+        let kept = solo.iter().find(|c| c.model == "haiku").unwrap();
+        assert_eq!((kept.totals.runs, kept.escalated, kept.rerouted), (1, 0, 0));
+        let second = chosen.iter().find(|c| c.task_id == pair).unwrap();
+        assert_eq!(
+            (
+                second.department.as_str(),
+                second.chosen_model.as_str(),
+                second.chosen_effort.as_str(),
+                second.model.as_str()
+            ),
+            ("engineering", "sonnet", "low", "sonnet"),
+            "the seat's own first model, the order's effort"
+        );
         db.pool.close().await;
         let _ = std::fs::remove_dir_all(dir);
     }

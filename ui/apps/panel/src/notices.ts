@@ -162,6 +162,9 @@ export function noticeText(m: Pick<Message, "body">): string {
       const kind = name && (way === "local" || way === "provider") ? way : "other";
       return fmt(`notice.outage_move.${kind}`, { to: name });
     }
+    // `context_big|<piece>`: Cifra saw an order of the piece that was passed far more context than it needs.
+    case "context_big":
+      return t("notice.context_big");
     case "extra_ask": {
       const cap = Number(rest[1]);
       return Number.isFinite(cap) && cap > 0 ? fmt("notice.extra_ask", { cap: usd(cap) }) : t("notice.extra_ask_plain");
@@ -229,6 +232,7 @@ export function noticeTarget(m: Pick<Message, "body">): NoticeTarget {
     case "task_blocked":
     case "answered":
     case "outage_move":
+    case "context_big":
       return task(rest[0]);
     case "question":
       return decision(positive(rest[1]));

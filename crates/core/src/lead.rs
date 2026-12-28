@@ -65,6 +65,8 @@ pub struct LeadOutput {
     pub cost_usd: f64,
     /// What was really charged.
     pub paid_usd: f64,
+    /// How much the call was given (`crate::orders::prompt::measure`).
+    pub context: crate::orders::prompt::Context,
     pub duration_ms: i64,
     /// What the call said of the plan's usage windows.
     pub rate: Vec<crate::claude::RateSignal>,
@@ -492,6 +494,7 @@ fn reply_to_output(e: crate::claude::Reply) -> LeadOutput {
         tokens_cache: e.tokens_cache,
         cost_usd: e.cost_usd,
         paid_usd: e.paid_usd,
+        context: e.context,
         duration_ms: e.duration_ms,
         rate: e.rate,
     }

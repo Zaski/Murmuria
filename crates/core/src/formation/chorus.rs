@@ -303,7 +303,8 @@ async fn examine<S: Store>(st: &AppState<S>, cx: &OrderCtx, pair: Pair<'_>) -> R
     // An examiner is a starling of the order: out of usage, it goes where `usage.when_out` lets a starling go.
     let mut gate = StarlingGate::new(pair.effort);
     loop {
-        let mut set = Launch::member(cx.p.id, task, e, "examiner", &model, pair.effort);
+        let mut set =
+            Launch::member(cx.p.id, task, e, "examiner", &model, pair.effort).for_order(cx);
         set.rerouted_from = std::mem::take(&mut off);
         let launch = gate.launch(st, &set).await?;
         input.model = launch.model.clone();

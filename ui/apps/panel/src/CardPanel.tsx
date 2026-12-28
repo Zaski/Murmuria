@@ -8,6 +8,7 @@ import { api, type Department, type OwnerBoard, type OwnerCard, type Phase, type
 import { Avatar, Face } from "./Avatar";
 import { nowLine, orderNow, orderState, passes, specialty } from "./cards";
 import { CardControls } from "./CardControls";
+import { Dossier } from "./Dossier";
 import { useCostMarks } from "./costMarks";
 import { Bird, Marks, Ring, WayMarks } from "./glyphs";
 import { ago, count, est, fmt, t, tx, usd } from "./i18n";
@@ -505,6 +506,9 @@ function ForAgents({ card: c, project, departments }: Props) {
             <TaskCard key={x.id} task={x} links={l} byId={byId} on={switches(departments)} departments={departments} risen={risen.has(x.id)} />
           ))}
         </div>
+      </Part>
+      <Part title={t("dossier.title")} note={t("dossier.hint")}>
+        <Dossier project={project} of={{ task: c.id }} />
       </Part>
     </>
   );

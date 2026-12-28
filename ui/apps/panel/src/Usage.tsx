@@ -1,24 +1,31 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useRef, useState } from "react";
-import { api, type UsageEvent, type UsageSummary, type UsageTotals, type WindowUse } from "./api";
+import { api, type ChosenTask, type UsageEvent, type UsageSummary, type UsageTotals, type WindowUse } from "./api";
 import { Avatar } from "./Avatar";
 import { capText, eventText, lastEvents } from "./caps";
 import { at, count, est, fmt, lang, t, tx, usd } from "./i18n";
-import { ROLES, type Role, roleName } from "./people";
+import { Icon } from "./icons";
+import { ROLES, type Role, roleName, useDepartments } from "./people";
 import {
   axisLabel,
   bucketLabel,
+  chosenText,
+  departmentTitle,
   direction,
   hasUsage,
   meter,
+  modelTitle,
+  movedText,
   RANGES,
   type Range,
   rangeFrom,
+  requestTitle,
   shares,
   tokensOf,
   trendBars,
   usageError,
+  usedText,
 } from "./usageView";
 
 const compact = new Intl.NumberFormat(lang, { notation: "compact", maximumFractionDigits: 1 });
@@ -38,6 +45,7 @@ export function Usage({ id }: { id: number }) {
   });
   const usage = useQuery({ queryKey: ["usage", id], queryFn: () => api.usage(id), refetchInterval: 30_000 });
   const caps = useQuery({ queryKey: ["caps", id], queryFn: () => api.caps(id) });
+  const departments = useDepartments(id).data?.departments;
   // While the new range loads and after it lands, the part below keeps at least the height it had: a shorter
   // list never pulls the page up under the reader.
   const body = useRef<HTMLDivElement>(null);
@@ -51,6 +59,9 @@ export function Usage({ id }: { id: number }) {
   const s = summary.data?.summary;
   const roleShares = shares(s?.by_role ?? []);
   const taskShares = shares(s?.by_task ?? []);
+  const departmentShares = shares(s?.by_department ?? []);
+  const modelShares = shares(s?.by_model ?? []);
+  const requestShares = shares(s?.by_request ?? []);
   return (
     <div className="usage">
       <section className="usage-windows" aria-label={t("usage.windows")}>
@@ -91,34 +102,96 @@ export function Usage({ id }: { id: number }) {
               <Breakdown title={t("usage.byRole")} n={s.by_role.length}>
                 <ul className="usage-rows">
                   {s.by_role.map((r, i) => (
-                    <li key={r.role} className="usage-row">
-                      <span className="usage-who">
-                        {r.role in ROLES && <Avatar role={r.role as Role} size={22} />}
-                        {roleName(r.role)}
-                      </span>
-                      <Share pct={roleShares[i]} />
-                      <RowCost totals={r} />
-                    </li>
+                    <UsageLine key={r.role} pct={roleShares[i]} totals={r}>
+                      {r.role in ROLES && <Avatar role={r.role as Role} size={22} />}
+                      {roleName(r.role)}
+                    </UsageLine>
                   ))}
                 </ul>
               </Breakdown>
+              {s.by_department.length > 0 && (
+                <Breakdown title={t("usage.byDepartment")} n={s.by_department.length}>
+                  <ul className="usage-rows">
+                    {s.by_department.map((d, i) => (
+                      <UsageLine key={d.department} pct={departmentShares[i]} totals={d}>
+                        {departmentTitle(d.department, departments)}
+                      </UsageLine>
+                    ))}
+                  </ul>
+                </Breakdown>
+              )}
+              {s.by_model.length > 0 && (
+                <Breakdown title={t("usage.byModel")} n={s.by_model.length}>
+                  <ul className="usage-rows">
+                    {s.by_model.map((m, i) => (
+                      <UsageLine key={`${m.provider}/${m.model}`} pct={modelShares[i]} totals={m}>
+                        {modelTitle(m)}
+                      </UsageLine>
+                    ))}
+                  </ul>
+                </Breakdown>
+              )}
+              {s.by_request.length > 0 && (
+                <Breakdown title={t("usage.byRequest")} n={s.by_request.length}>
+                  <ul className="usage-rows">
+                    {s.by_request.map((r, i) => (
+                      <li key={r.request_id}>
+                        <Link
+                          className="usage-row link"
+                          to="/p/$projectId/requests/$number"
+                          params={{ projectId: String(id), number: String(r.number) }}
+                          resetScroll={false}
+                        >
+                          <span className="usage-who">
+                            <span className="usage-title">{requestTitle(r)}</span>
+                          </span>
+                          <Share pct={requestShares[i]} />
+                          <RowCost totals={r} />
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                  {s.outside_request.runs > 0 && (
+                    <p className="hint">
+                      {fmt("usage.outsideRequest", { cost: est(s.outside_request.cost_usd), runs: count("task.runs", s.outside_request.runs) })}
+                    </p>
+                  )}
+                </Breakdown>
+              )}
               {s.by_task.length > 0 && (
                 <Breakdown title={t("usage.byTask")} n={s.by_task.length}>
                   <ul className="usage-rows">
                     {s.by_task.map((x, i) => (
-                      <li key={x.task_id}>
-                        <Link
-                          className="usage-row link"
-                          to="/p/$projectId/$tab"
-                          params={{ projectId: String(id), tab: "board" }}
-                          search={{ task: x.task_id }}
-                        >
-                          <span className="usage-who">
-                            <span className="faint">#{x.task_id}</span> <span className="usage-title">{x.title || `#${x.task_id}`}</span>
-                          </span>
-                          <Share pct={taskShares[i]} />
-                          <RowCost totals={x} />
-                        </Link>
+                      <TaskLine key={x.task_id} project={id} task={x}>
+                        <Share pct={taskShares[i]} />
+                        <RowCost totals={x} />
+                      </TaskLine>
+                    ))}
+                  </ul>
+                </Breakdown>
+              )}
+              {s.chosen.length > 0 && (
+                <Breakdown title={t("usage.chosen")} n={s.chosen.length}>
+                  <p className="hint">{t("usage.chosen.hint")}</p>
+                  <ul className="usage-rows">
+                    {s.chosen.map((d) => (
+                      <li key={d.department}>
+                        <details className="usage-chosen">
+                          <summary>
+                            <span className="usage-who">
+                              <Icon name="right" size={14} />
+                              {departmentTitle(d.department, departments)}
+                            </span>
+                            <ChosenLine models={d.chosen} used={d.used} group={d} />
+                          </summary>
+                          <ul className="usage-rows">
+                            {d.tasks.map((x) => (
+                              <TaskLine key={x.task_id} project={id} task={x} className="usage-chosen-task">
+                                <ChosenLine models={x.chosen} used={x.used} group={x} effort={x.effort} />
+                              </TaskLine>
+                            ))}
+                          </ul>
+                        </details>
                       </li>
                     ))}
                   </ul>
@@ -333,6 +406,72 @@ function Breakdown({ title, n, children }: { title: string; n: number; children:
       </summary>
       {children}
     </details>
+  );
+}
+
+/** What the head chose for a group of orders against what its seats' runs used, and what was moved. */
+function ChosenLine({
+  models,
+  used,
+  group,
+  effort,
+}: {
+  models: string[];
+  used: ChosenTask["used"];
+  group: Pick<ChosenTask, "runs" | "escalated" | "rerouted">;
+  effort?: string;
+}) {
+  return (
+    <span className="usage-chosen-line">
+      <span>
+        <span className="faint small">{t("usage.chosen.picked")}</span> {chosenText(models, effort)}
+      </span>
+      <span>
+        <span className="faint small">{t("usage.chosen.ran")}</span> {usedText(used, group.runs)}
+      </span>
+      <span className="faint small">{movedText(group)}</span>
+    </span>
+  );
+}
+
+/** One row of a breakdown that opens nothing: who, their share of the range and what they cost. */
+function UsageLine({ pct, totals, children }: { pct: number; totals: UsageTotals; children: React.ReactNode }) {
+  return (
+    <li className="usage-row">
+      <span className="usage-who">{children}</span>
+      <Share pct={pct} />
+      <RowCost totals={totals} />
+    </li>
+  );
+}
+
+/** A row for one task that opens its card on the board without moving the page. */
+function TaskLine({
+  project,
+  task,
+  className = "",
+  children,
+}: {
+  project: number;
+  task: { task_id: number; title: string };
+  className?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <li>
+      <Link
+        className={`usage-row link ${className}`}
+        to="/p/$projectId/$tab"
+        params={{ projectId: String(project), tab: "board" }}
+        search={{ task: task.task_id }}
+        resetScroll={false}
+      >
+        <span className="usage-who">
+          <span className="faint">#{task.task_id}</span> <span className="usage-title">{task.title || `#${task.task_id}`}</span>
+        </span>
+        {children}
+      </Link>
+    </li>
   );
 }
 

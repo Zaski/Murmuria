@@ -379,6 +379,14 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
             get(get_plan::<S>),
         )
         .route(
+            "/api/projects/{id}/tasks/{task}/dossier",
+            get(task_dossier::<S>),
+        )
+        .route(
+            "/api/projects/{id}/requests/{number}/dossier",
+            get(request_dossier::<S>),
+        )
+        .route(
             "/api/projects/{id}/glossary",
             get(list_glossary::<S>).post(add_term::<S>),
         )
@@ -898,6 +906,11 @@ async fn usage_version<S: Store>(
 /// by role and by task, the costliest first. Runs without a task (the lead's chat, or a task that was deleted)
 /// count in the totals and by role, never by task, so the roles always add up to the totals.
 ///
+/// `by_department` and `by_model` spread the same runs by the department of their task (the empty key for the
+/// lead's and the project's calls) and by model, so each adds up to the totals. `by_request` holds the runs of each
+/// request (the run's own, else its task's), and `outside_request` the rest, which `by_request` leaves out. `chosen`
+/// puts, by department and by order, the models and effort the head chose against what the seat runs used.
+///
 /// `series` is the range in local clock hours (spans up to two days) or local days (longer ones), with zeros where
 /// nothing ran, up to `to` or to now. It is empty when there is nothing to draw (no `from` and no runs, or an empty
 /// range): the panel then shows no chart. `previous` holds the totals of the period of the same length right before
@@ -922,6 +935,12 @@ async fn usage_summary<S: Store>(
         .usage_points(id, from, to)
         .await
         .map_err(database)?;
+    let cells = st.store.usage_cells(id, from, to).await.map_err(database)?;
+    let chosen = st
+        .store
+        .usage_chosen(id, from, to)
+        .await
+        .map_err(database)?;
     let titles: HashMap<i64, String> = st
         .store
         .tasks(id)
@@ -932,8 +951,12 @@ async fn usage_summary<S: Store>(
         .collect();
     let mut summary = crate::usage::summarize(
         &rows,
-        &points,
-        &titles,
+        crate::usage::Grouped {
+            points: &points,
+            cells: &cells,
+            chosen: &chosen,
+            titles: &titles,
+        },
         from,
         to,
         now,
@@ -1466,6 +1489,8 @@ async fn lead_turn<S: Store>(
                 tokens_cache: out.tokens_cache,
                 cost_usd: out.cost_usd,
                 paid_usd: out.paid_usd,
+                brief_chars: out.context.brief_chars,
+                passed_chars: out.context.passed_chars,
                 duration_ms: out.duration_ms,
                 ok: true,
                 note: seat.note.clone(),
@@ -1640,6 +1665,8 @@ async fn lead_fallback<S: Store>(
             run.tokens_cache = out.tokens_cache;
             run.cost_usd = out.cost_usd;
             run.paid_usd = out.paid_usd;
+            run.brief_chars = out.context.brief_chars;
+            run.passed_chars = out.context.passed_chars;
             run.duration_ms = out.duration_ms;
             run.ok = true;
             Some(out)
@@ -3642,6 +3669,43 @@ async fn get_plan<S: Store>(
         .ok_or_else(not_found)?;
     let plan = st.store.plan_view(id, number).await.map_err(database)?;
     Ok(Json(json!({"state": r.summary.state, "plan": plan})))
+}
+
+/// Every agent call that worked for a piece (its orders' too) or an order, oldest first, with what each was given.
+async fn task_dossier<S: Store>(
+    State(st): State<AppState<S>>,
+    Path((id, task)): Path<(i64, i64)>,
+) -> Result<Json<Vec<crate::orders::DossierRow>>, Failure> {
+    must_exist(&st, id).await?;
+    st.store
+        .task(task)
+        .await
+        .map_err(database)?
+        .filter(|t| t.project_id == id)
+        .ok_or_else(not_found)?;
+    Ok(Json(
+        st.store.task_dossier(id, task).await.map_err(database)?,
+    ))
+}
+
+/// Every agent call that worked for a request: its direction, its pieces and their orders, oldest first.
+async fn request_dossier<S: Store>(
+    State(st): State<AppState<S>>,
+    Path((id, number)): Path<(i64, i64)>,
+) -> Result<Json<Vec<crate::orders::DossierRow>>, Failure> {
+    must_exist(&st, id).await?;
+    let r = st
+        .store
+        .request(id, number)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    Ok(Json(
+        st.store
+            .request_dossier(id, r.summary.id)
+            .await
+            .map_err(database)?,
+    ))
 }
 
 async fn list_glossary<S: Store>(
@@ -8554,6 +8618,323 @@ mod tests {
         // The order's own audit carries the request it inherited from its piece.
         let (_, one) = call(&app, "GET", &format!("/api/tasks/{order}/audit"), None).await;
         assert_eq!(one["request"]["number"], 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A piece with two orders, the second a parallel formation of two seats, each call with its sizes.
+    async fn dossier_piece(db: &crate::db::Sqlite, app: &Router) -> (i64, i64, Vec<i64>) {
+        use crate::formation::FormationStore;
+        let mut first = audit_order(1, "Cache it", "sonnet");
+        first.songs = vec!["engineering.clean_code".into()];
+        let mut second = audit_order(2, "Two halves", "sonnet");
+        second.formation = "parallel".into();
+        second.starlings = 2;
+        second.models = vec!["sonnet".into(), "opus".into()];
+        second.parts = ["Front", "Back"]
+            .map(|title| crate::orders::fit::Part {
+                title: title.into(),
+                what: format!("Do the {title}"),
+                files: Vec::new(),
+            })
+            .to_vec();
+        let (piece, ids) = planned_piece(db, app, &[first, second]).await;
+        db.seat_members(
+            ids[1],
+            &[
+                seat(1, MemberKind::Part, "sonnet", "Front"),
+                seat(2, MemberKind::Part, "opus", "Back"),
+            ],
+        )
+        .await
+        .unwrap();
+        let project: i64 = sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = ?")
+            .bind(piece)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let sized = |run: Run, at: i64, brief: i64, passed: i64| Run {
+            started_at: at,
+            brief_chars: brief,
+            passed_chars: passed,
+            tokens_in: 10,
+            tokens_cache: 90,
+            tokens_out: 7,
+            ..run
+        };
+        for run in [
+            sized(audit_run(db, piece, "head", "opus").await, 1, 900, 0),
+            sized(
+                audit_run(db, ids[0], "starling", "sonnet").await,
+                2,
+                500,
+                120,
+            ),
+            Run {
+                member: Some(1),
+                ..sized(
+                    audit_run(db, ids[1], "starling", "sonnet").await,
+                    3,
+                    600,
+                    80,
+                )
+            },
+            Run {
+                member: Some(2),
+                ..sized(audit_run(db, ids[1], "starling", "opus").await, 4, 610, 90)
+            },
+            sized(audit_run(db, ids[1], "visto", "opus").await, 5, 300, 0),
+        ] {
+            db.add_run(run).await.unwrap();
+        }
+        (project, piece, ids)
+    }
+
+    #[tokio::test]
+    async fn the_dossier_of_a_piece_lists_every_run_of_it_and_its_orders_with_what_each_was_given()
+    {
+        let (db, dir) = store("api-dossier-piece").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let (project, piece, ids) = dossier_piece(&db, &app).await;
+        // Another piece of the project does not show.
+        let (_, other) = call(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(json!({"name": "Other"})),
+        )
+        .await;
+        let stray = db
+            .add_run(Run {
+                project_id: other["id"].as_i64().unwrap(),
+                ..audit_run(&db, piece, "head", "opus").await
+            })
+            .await
+            .unwrap();
+
+        let (status, body) = call(
+            &app,
+            "GET",
+            &format!("/api/projects/{project}/tasks/{piece}/dossier"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = body.as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().all(|r| r["run_id"] != stray));
+        let seen: Vec<(&str, i64, i64)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r["role"].as_str().unwrap(),
+                    r["brief_chars"].as_i64().unwrap(),
+                    r["passed_chars"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("head", 900, 0),
+                ("starling", 500, 120),
+                ("starling", 600, 80),
+                ("starling", 610, 90),
+                ("visto", 300, 0)
+            ]
+        );
+        // The head's own call belongs to the piece, the rest to its orders.
+        assert_eq!(rows[0]["order_code"], "");
+        assert_eq!(rows[0]["head"], "Bit");
+        assert_eq!(rows[1]["order_code"], format!("W-{piece}.1"));
+        assert_eq!(rows[1]["task_title"], "Cache it");
+        assert_eq!(rows[1]["department"], "engineering");
+        assert_eq!(rows[1]["specialty"], "implementation");
+        assert_eq!(
+            rows[1]["songs"],
+            json!(["Clean code (patterns, standards, maintainable)"])
+        );
+        assert_eq!(rows[1]["model"], "sonnet");
+        assert_eq!(rows[1]["effort"], "high");
+        assert_eq!(rows[1]["tokens_read"], 100);
+        assert_eq!(rows[1]["tokens_out"], 7);
+        assert_eq!(rows[2]["order_code"], format!("W-{piece}.2"));
+        assert_eq!(
+            (rows[2]["member"].as_i64(), rows[3]["member"].as_i64()),
+            (Some(1), Some(2))
+        );
+        assert_eq!(
+            (rows[2]["model"].as_str(), rows[3]["model"].as_str()),
+            (Some("sonnet"), Some("opus"))
+        );
+        assert_eq!(rows[2]["songs"], json!([]));
+
+        // One order alone gives its own calls.
+        let (_, one) = call(
+            &app,
+            "GET",
+            &format!("/api/projects/{project}/tasks/{}/dossier", ids[1]),
+            None,
+        )
+        .await;
+        assert_eq!(one.as_array().unwrap().len(), 3);
+
+        // A task of another project, or none, is not found.
+        let (status, _) = call(
+            &app,
+            "GET",
+            &format!("/api/projects/{}/tasks/{piece}/dossier", other["id"]),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(
+            &app,
+            "GET",
+            &format!("/api/projects/{project}/tasks/99999/dossier"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_dossier_marks_the_starling_calls_that_passed_more_than_cifra_warned_about() {
+        use crate::orders::warning::{KIND, Warning};
+        use crate::pipeline::PipelineStore;
+        let (db, dir) = store("api-dossier-warning").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let (project, piece, ids) = dossier_piece(&db, &app).await;
+        let warned = |threshold: i64| Warning {
+            chars: 999,
+            threshold,
+            block: "input".into(),
+            name: "O-3 Notes".into(),
+            block_chars: 110,
+        };
+        let tags = || async {
+            let (_, body) = call(
+                &app,
+                "GET",
+                &format!("/api/projects/{project}/tasks/{piece}/dossier"),
+                None,
+            )
+            .await;
+            body.as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["context_warning"].clone())
+                .collect::<Vec<_>>()
+        };
+        // Nothing warned: no row carries a tag.
+        assert!(tags().await.iter().all(Value::is_null));
+
+        // The first order was warned at 100: its call passed 120, and the tag says so with the call's own size.
+        db.add_task_event(ids[0], KIND, &warned(100).note())
+            .await
+            .unwrap();
+        let seen = tags().await;
+        assert_eq!(
+            seen[1],
+            json!({"chars": 120, "threshold": 100, "block": "input", "name": "O-3 Notes", "block_chars": 110})
+        );
+        // The head's call, the other order's calls and Visto's carry none.
+        for (i, tag) in seen.iter().enumerate() {
+            assert_eq!(tag.is_null(), i != 1, "row {i}: {tag}");
+        }
+
+        // A threshold above what the call passed leaves it unmarked, as does another round that passed less.
+        let (db2, dir2) = store("api-dossier-warning-above").await;
+        let app2 = router(AppState::new(db2.clone(), Arc::new(Silent)));
+        let (project2, piece2, ids2) = dossier_piece(&db2, &app2).await;
+        db2.add_task_event(ids2[0], KIND, &warned(150).note())
+            .await
+            .unwrap();
+        let (_, body) = call(
+            &app2,
+            "GET",
+            &format!("/api/projects/{project2}/tasks/{piece2}/dossier"),
+            None,
+        )
+        .await;
+        assert!(
+            body.as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["context_warning"].is_null())
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[tokio::test]
+    async fn the_dossier_of_a_request_has_the_direction_runs_and_those_of_its_tasks() {
+        let (db, dir) = store("api-dossier-request").await;
+        let app = router(AppState::new(db.clone(), Arc::new(Silent)));
+        let (project, piece, _) = dossier_piece(&db, &app).await;
+        let request: i64 = sqlx::query_scalar(
+            "INSERT INTO requests(project_id, number, title, owner_title, original, created_at)
+             VALUES (?, 3, 'Cache', 'Caché', 'Cache it', 0) RETURNING id",
+        )
+        .bind(project)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE tasks SET request_id = ? WHERE id = ?")
+            .bind(request)
+            .bind(piece)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.add_run(Run {
+            project_id: project,
+            role: "rumbo".into(),
+            model: "opus".into(),
+            effort: "high".into(),
+            ok: true,
+            request_id: Some(request),
+            started_at: 0,
+            brief_chars: 1200,
+            ..Run::default()
+        })
+        .await
+        .unwrap();
+        // A run of the same project that works for nothing of the request does not show.
+        db.add_run(Run {
+            project_id: project,
+            role: "lead".into(),
+            model: "opus".into(),
+            ok: true,
+            started_at: 9,
+            ..Run::default()
+        })
+        .await
+        .unwrap();
+
+        let (status, body) = call(
+            &app,
+            "GET",
+            &format!("/api/projects/{project}/requests/3/dossier"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = body.as_array().unwrap();
+        let roles: Vec<&str> = rows.iter().map(|r| r["role"].as_str().unwrap()).collect();
+        assert_eq!(
+            roles,
+            ["rumbo", "head", "starling", "starling", "starling", "visto"]
+        );
+        assert_eq!(rows[0]["brief_chars"], 1200);
+        assert_eq!(rows[0]["task_id"], Value::Null);
+        let (status, _) = call(
+            &app,
+            "GET",
+            &format!("/api/projects/{project}/requests/9/dossier"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(dir);
     }
 

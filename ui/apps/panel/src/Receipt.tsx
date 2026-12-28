@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
+import { Dossier } from "./Dossier";
 import { planLine } from "./Plan";
 import { api, type RequestPoint, type RequestSummary, type RequestView } from "./api";
 import { t } from "./i18n";
@@ -88,6 +89,7 @@ function ReceiptDetail({ project, number }: { project: number; number: number })
           {r.brief}
         </pre>
       </details>
+      <DossierFold project={project} number={number} />
       {r.terms.length > 0 && (
         <details className="more">
           <summary>
@@ -104,6 +106,19 @@ function ReceiptDetail({ project, number }: { project: number; number: number })
         </details>
       )}
     </div>
+  );
+}
+
+/** Every agent call of the request, behind its own fold: it is only asked for once the fold is opened. */
+function DossierFold({ project, number }: { project: number; number: number }) {
+  const [seen, setSeen] = useState(false);
+  return (
+    <details className="more" onToggle={(e) => e.currentTarget.open && setSeen(true)}>
+      <summary>
+        <Icon name="right" /> {t("dossier.title")}
+      </summary>
+      {seen && <Dossier project={project} of={{ request: number }} />}
+    </details>
   );
 }
 

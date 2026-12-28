@@ -523,6 +523,8 @@ async fn ask<S: Store>(
         tokens_cache: reply.tokens_cache,
         cost_usd: reply.cost_usd,
         paid_usd: reply.paid_usd,
+        brief_chars: reply.context.brief_chars,
+        passed_chars: reply.context.passed_chars,
         duration_ms: if reply.duration_ms > 0 {
             reply.duration_ms
         } else {

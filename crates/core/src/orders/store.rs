@@ -548,6 +548,18 @@ fn asked_objective(ask: &fit::Ask, asker: &str, piece_title: &str) -> String {
 }
 
 pub trait OrderStore: Clone + Send + Sync + 'static {
+    /// Every call that worked for a task (a piece or an order; a piece takes its orders' too), oldest first.
+    fn task_dossier(
+        &self,
+        project: i64,
+        task_id: i64,
+    ) -> impl Future<Output = Result<Vec<super::DossierRow>, sqlx::Error>> + Send;
+    /// Every call that worked for a request (its direction and its pieces' with their orders), oldest first.
+    fn request_dossier(
+        &self,
+        project: i64,
+        request_id: i64,
+    ) -> impl Future<Output = Result<Vec<super::DossierRow>, sqlx::Error>> + Send;
     /// Store a head's asks in one transaction: per ask a new piece of the asked department (filed by the head, for
     /// the same request; a proposal in manual mode), its ask post and the asker's dependency on it; the head's
     /// summary as a batch without orders; the asker waiting at stage `asked` and an `asked` event. None, and nothing
@@ -589,6 +601,15 @@ pub trait OrderStore: Clone + Send + Sync + 'static {
         piece_id: i64,
         department: &str,
     ) -> impl Future<Output = Result<HeadBoard, sqlx::Error>> + Send;
+    /// The newest orders of the department in the project that Cifra warned about, newest first, at most `limit`:
+    /// (order code, the warning as its event keeps it). `fallback` is the department of a task that names none.
+    fn context_warnings(
+        &self,
+        project: i64,
+        department: &str,
+        fallback: &str,
+        limit: i64,
+    ) -> impl Future<Output = Result<Vec<(String, String)>, sqlx::Error>> + Send;
     fn set_delivery(
         &self,
         task_id: i64,
@@ -692,6 +713,22 @@ pub struct PieceRequest {
 }
 
 impl OrderStore for Sqlite {
+    async fn task_dossier(
+        &self,
+        project: i64,
+        task_id: i64,
+    ) -> Result<Vec<super::DossierRow>, sqlx::Error> {
+        self.dossier_rows(project, Some(task_id), None).await
+    }
+
+    async fn request_dossier(
+        &self,
+        project: i64,
+        request_id: i64,
+    ) -> Result<Vec<super::DossierRow>, sqlx::Error> {
+        self.dossier_rows(project, None, Some(request_id)).await
+    }
+
     async fn save_asks(&self, new: NewAsks<'_>, now: i64) -> Result<Option<Vec<i64>>, sqlx::Error> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let piece: Option<Task> =
@@ -1034,6 +1071,33 @@ impl OrderStore for Sqlite {
             .into_iter()
             .map(|(piece, position, title, text)| (fit::code(piece, position), title, text))
             .collect())
+    }
+
+    async fn context_warnings(
+        &self,
+        project: i64,
+        department: &str,
+        fallback: &str,
+        limit: i64,
+    ) -> Result<Vec<(String, String)>, sqlx::Error> {
+        sqlx::query_as(concat!(
+            "SELECT 'W-' || w.piece_id || '.' || w.position, e.note
+             FROM task_events e
+             JOIN tasks t ON t.id = e.task_id
+             JOIN work_orders w ON w.task_id = t.id
+             JOIN tasks p ON p.id = w.piece_id
+             WHERE e.kind = ?4 AND t.project_id = ?1 AND ",
+            super::run_department!("?3"),
+            " = ?2
+             ORDER BY e.id DESC LIMIT ?5"
+        ))
+        .bind(project)
+        .bind(department)
+        .bind(fallback)
+        .bind(super::warning::KIND)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
     }
 
     async fn head_board(&self, piece_id: i64, department: &str) -> Result<HeadBoard, sqlx::Error> {

@@ -1430,6 +1430,14 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         kind: &str,
         note: &str,
     ) -> impl Future<Output = Result<bool, sqlx::Error>> + Send;
+    /// [`Self::add_task_event`] unless the task already has an event of `kind`, in one statement so two calls at once
+    /// add one. False when it was not added: the task is gone or it already had one.
+    fn add_task_event_once(
+        &self,
+        task: i64,
+        kind: &str,
+        note: &str,
+    ) -> impl Future<Output = Result<bool, sqlx::Error>> + Send;
     /// A task cut short by a provider limit or a usage cap goes back to the queue with `reason` (and paused until
     /// `paused_until`, when given), and its history gets a `kind` event with `note` that says which limit and when it
     /// lifts. When the cut came while a builder was at work (building or fixing), an `interrupted` event too, so the
@@ -1863,6 +1871,26 @@ impl PipelineStore for Sqlite {
         let done = sqlx::query(
             "INSERT INTO task_events(task_id, kind, note, created_at)
              SELECT id, ?2, ?3, ?4 FROM tasks WHERE id = ?1",
+        )
+        .bind(task)
+        .bind(kind)
+        .bind(note)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    async fn add_task_event_once(
+        &self,
+        task: i64,
+        kind: &str,
+        note: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let done = sqlx::query(
+            "INSERT INTO task_events(task_id, kind, note, created_at)
+             SELECT id, ?2, ?3, ?4 FROM tasks WHERE id = ?1
+               AND NOT EXISTS (SELECT 1 FROM task_events WHERE task_id = ?1 AND kind = ?2)",
         )
         .bind(task)
         .bind(kind)
@@ -3603,7 +3631,7 @@ pub(crate) async fn task_notice<S: crate::api::Store>(
 }
 
 /// What posting a task's notice came to, told to the panel when it was posted.
-fn announce<S: crate::api::Store>(
+pub(crate) fn announce<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     project: i64,
     task: i64,
@@ -3639,6 +3667,9 @@ pub(crate) struct Launch {
     pub(crate) key: i64,
     /// `outage|<way>|<from>|<to>` when its provider was out and the call moved; empty when it runs as set.
     pub(crate) outage: String,
+    /// The order's `analytics.context_warn_chars`, from the settings it already read; 0 when the call has no order,
+    /// and [`crate::orders::warning::check`] reads it then.
+    pub(crate) warn_chars: i64,
 }
 
 impl Launch {
@@ -3676,6 +3707,15 @@ impl Launch {
             member: None,
             key: task,
             outage: String::new(),
+            warn_chars: 0,
+        }
+    }
+
+    /// The same call, carrying the context threshold of the order `cx` it works for.
+    pub(crate) fn for_order(self, cx: &OrderCtx) -> Self {
+        Self {
+            warn_chars: crate::settings::context_warn_chars(&cx.eff),
+            ..self
         }
     }
 
@@ -3880,8 +3920,13 @@ pub(crate) async fn record<S: crate::api::Store>(
         member: l.member,
         rerouted_from: l.rerouted_from.clone(),
         extra_grant_id: None,
+        brief_chars: env.context.brief_chars,
+        passed_chars: env.context.passed_chars,
     };
     st.record_run(run).await;
+    if l.role == "starling" {
+        crate::orders::warning::check(st, l, &env.context).await;
+    }
 }
 
 /// The note of a run that ended in an error other than a stall, short enough for the task's history.
@@ -5720,7 +5765,7 @@ async fn after_review<S: crate::api::Store>(
 
 /// The order's starling call as its seat has it, before [`StarlingGate`] places it.
 fn starling_launch(cx: &OrderCtx, seat: &mut Seat, effort: &str) -> Launch {
-    let mut set = Launch::new(cx.p.id, cx.task.id, "starling", &seat.model, effort);
+    let mut set = Launch::new(cx.p.id, cx.task.id, "starling", &seat.model, effort).for_order(cx);
     set.escalated_from = seat.escalated_from();
     set.rerouted_from = seat.rerouted_from();
     set

@@ -1,7 +1,9 @@
 // What the usage view shows, worked out without the DOM: ranges, meters and the bars of the breakdowns.
 
-import type { Task, UsageBucket, UsageSummary, UsageTotals } from "./api";
+import type { Department, ModelUsage, RequestUsage, Task, UsageBucket, UsageSummary, UsageTotals, UsedModel } from "./api";
 import { fmt, lang, t, tx } from "./i18n";
+import { deptName } from "./people";
+import { modelName } from "./registry";
 
 export type Range = "day" | "week" | "month" | "all";
 export const RANGES: Range[] = ["day", "week", "month", "all"];
@@ -119,4 +121,42 @@ export function axisLabel(ms: number, step: "hour" | "day"): string {
 /** A board card shows its cost only when there is one: never a zero. */
 export function showCost(task: Pick<Task, "usage">): boolean {
   return (task.usage?.cost_usd ?? 0) > 0;
+}
+
+/** A department's name for the usage rows: the project's own as the owner wrote it, the house's by key; none for the
+ *  lead's and the project's calls. A department the list no longer has keeps its key. */
+export function departmentTitle(key: string, departments: Pick<Department, "key" | "name" | "custom">[] | undefined): string {
+  if (!key) return tx("dept.none");
+  const d = departments?.find((x) => x.key === key);
+  return d ? deptName(d) : tx(`dept.${key}`);
+}
+
+/** «Request R-14: Title» for a request's row. */
+export function requestTitle(r: Pick<RequestUsage, "number" | "title">): string {
+  const name = fmt("usage.requestCode", { code: `R-${r.number}` });
+  return r.title ? `${name}: ${r.title}` : name;
+}
+
+/** A model as a row names it: its name and, when it is not Claude's, its provider. */
+export function modelTitle(m: Pick<ModelUsage, "provider" | "model">): string {
+  return m.provider && m.provider !== "claude" ? `${modelName(m.model)} (${m.provider})` : modelName(m.model);
+}
+
+/** What the heads chose for a group of orders: its models and, when one effort was chosen, that effort. */
+export function chosenText(models: string[], effort?: string): string {
+  const names = models.map(modelName).join(", ") || "-";
+  return effort && effort !== "auto" ? fmt("usage.chosen.with", { models: names, effort: tx(`effort.word.${effort}`) }) : names;
+}
+
+/** What the runs used, with how many of the group's runs each model took: «Sonnet 5.5, 3 of 4». */
+export function usedText(used: UsedModel[], runs: number): string {
+  return used.map((u) => fmt("usage.chosen.took", { model: modelName(u.model), n: u.runs, total: runs })).join(", ");
+}
+
+/** Which runs were moved off the model chosen, with the sample size; empty when none was. */
+export function movedText(g: { runs: number; escalated: number; rerouted: number }): string {
+  const parts: string[] = [];
+  if (g.escalated > 0) parts.push(fmt("usage.chosen.escalated", { n: g.escalated, total: g.runs }));
+  if (g.rerouted > 0) parts.push(fmt("usage.chosen.rerouted", { n: g.rerouted, total: g.runs }));
+  return parts.join(", ") || t("usage.chosen.kept");
 }

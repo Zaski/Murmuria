@@ -138,6 +138,7 @@ describe("the fidelity receipt", () => {
     expect(folds.map((d) => d.querySelector("summary")!.textContent!.trim())).toEqual([
       t("receipt.whole"),
       t("receipt.brief"),
+      t("dossier.title"),
       t("receipt.terms"),
     ]);
     expect(folds.every((d) => !d.open)).toBe(true);
@@ -146,7 +147,21 @@ describe("the fidelity receipt", () => {
     const brief = folds[1].querySelector("pre")!;
     expect(brief.textContent).toContain("R14.1 add an online shop to the existing site");
     expect(brief.getAttribute("lang")).toBe("en");
-    expect(folds[2].textContent).toContain("la tienda online de la panadería");
+    expect(folds[3].textContent).toContain("la tienda online de la panadería");
+  });
+
+  it("asks for the request's calls only once the dossier fold is opened", async () => {
+    vi.spyOn(api, "request").mockResolvedValue(view());
+    vi.spyOn(api, "departments").mockResolvedValue({ exposed: true, request: 0, departments: [] });
+    const dossier = vi.spyOn(api, "requestDossier").mockResolvedValue([]);
+    const { container } = show(<Receipt project={1} summary={summary()} />);
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    await screen.findByText("Añadir una tienda a la web");
+    expect(dossier).not.toHaveBeenCalled();
+    const fold = [...container.querySelectorAll("details")].find((d) => d.querySelector("summary")!.textContent!.includes(t("dossier.title")))!;
+    fold.open = true;
+    fireEvent(fold, new Event("toggle"));
+    await waitFor(() => expect(dossier).toHaveBeenCalledWith(1, 14));
   });
 
   it("shows under the reply that carried the request, and nowhere else", async () => {

@@ -247,6 +247,31 @@ export type UsageTotals = {
 export type RoleUsage = UsageTotals & { role: string };
 /** A task's runs; its title is empty when the task was deleted. */
 export type TaskUsage = UsageTotals & { task_id: number; title: string };
+/** The runs of one department; the key is empty for the lead's and the project's calls. */
+export type DepartmentUsage = UsageTotals & { department: string };
+export type ModelUsage = UsageTotals & { provider: string; model: string };
+/** The runs that worked for one request: the direction's own and those of its pieces and orders. */
+export type RequestUsage = UsageTotals & { request_id: number; number: number; title: string };
+/** A model the runs of a choice really used. */
+export type UsedModel = { provider: string; model: string; runs: number; cost_usd: number };
+/** What the head chose for an order (a model per seat, one effort) against what its seat runs used. */
+export type ChosenTask = {
+  task_id: number;
+  title: string;
+  effort: string;
+  chosen: string[];
+  used: UsedModel[];
+  runs: number;
+  cost_usd: number;
+  /** How many of the runs were moved up to a stronger model after a failed round. */
+  escalated: number;
+  /** How many of the runs were moved off a restricted model. */
+  rerouted: number;
+};
+export type ChosenDepartment = Omit<ChosenTask, "task_id" | "title" | "effort"> & {
+  department: string;
+  tasks: ChosenTask[];
+};
 /** A project's usage over a range (`from` inclusive, `to` exclusive, both optional), the costliest first. */
 export type UsageSummary = {
   from: number | null;
@@ -254,6 +279,13 @@ export type UsageSummary = {
   totals: UsageTotals;
   by_role: RoleUsage[];
   by_task: TaskUsage[];
+  /** The runs of each request; the runs of no request are in `outside_request`, not here. */
+  by_request: RequestUsage[];
+  outside_request: UsageTotals;
+  by_department: DepartmentUsage[];
+  by_model: ModelUsage[];
+  /** What each department's heads chose against what the runs used. */
+  chosen: ChosenDepartment[];
   /** Whether `series` goes by local clock hours or local days. */
   step: "hour" | "day";
   /** The range bucket by bucket, oldest first, with zeros where nothing ran; empty when there is nothing to draw. */
@@ -566,6 +598,45 @@ export type Specialty = {
   decision_id: number | null;
   /** The piece that created it. */
   task_id: number | null;
+};
+
+/** What Cifra measured of a starling call that passed more than the threshold: sizes in characters, and the biggest block (its label, what it comes from). */
+export type ContextWarning = { chars: number; threshold: number; block: string; name: string; block_chars: number };
+
+/** One agent call of a dossier: who, with what, how much it was given and what it came to. */
+export type DossierRow = {
+  run_id: number;
+  started_at: number;
+  task_id: number | null;
+  task_title: string;
+  /** `W-<piece>.<position>` for a work order's calls, else empty. */
+  order_code: string;
+  role: string;
+  member: number | null;
+  department: string;
+  head: string;
+  specialty: string;
+  specialty_name: string;
+  provider: string;
+  model: string;
+  effort: string;
+  /** The order's songs by name. */
+  songs: string[];
+  /** The whole message the call received, in characters. */
+  brief_chars: number;
+  /** The part of it the head chose to pass, in characters. */
+  passed_chars: number;
+  tokens_read: number;
+  tokens_out: number;
+  cost_usd: number;
+  paid_usd: number;
+  duration_ms: number;
+  ok: boolean;
+  outcome: string;
+  escalated_from: string;
+  rerouted_from: string;
+  /** Cifra's warning that this call was passed more context than it needs; null when it was not. */
+  context_warning: ContextWarning | null;
 };
 
 /** A department with its head, its specialties and its state in a project (or one of its requests). */
@@ -1046,6 +1117,10 @@ export const api = {
     call<ResolvedSong>("PUT", `/api/songs/${song}/veto`, { project: at.project, task: at.task, vetoed }),
   requests: (project: number) => call<RequestSummary[]>("GET", `/api/projects/${project}/requests`),
   request: (project: number, n: number) => call<RequestView>("GET", `/api/projects/${project}/requests/${n}`),
+  /** Every agent call of a piece (its own and its orders'), oldest first. */
+  taskDossier: (project: number, task: number) => call<DossierRow[]>("GET", `/api/projects/${project}/tasks/${task}/dossier`),
+  /** Every agent call of R-n: Project direction's and its pieces'. */
+  requestDossier: (project: number, n: number) => call<DossierRow[]>("GET", `/api/projects/${project}/requests/${n}/dossier`),
   /** Project direction's latest plan of R-n (null while the first is being made). 404 for no such request. */
   plan: (project: number, n: number) =>
     call<{ state: RequestState; plan: PlanView | null }>("GET", `/api/projects/${project}/requests/${n}/plan`),

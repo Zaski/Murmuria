@@ -8,17 +8,20 @@
 //! A head organises; it never does the work. It runs read-only in the piece's worktree, on `head.model` and
 //! `head.effort`.
 
+pub mod dossier;
 pub mod fit;
 pub mod prompt;
 pub mod review;
 pub mod store;
 #[cfg(test)]
 mod tests;
+pub mod warning;
 
 use std::path::PathBuf;
 
 use serde_json::json;
 
+pub use dossier::DossierRow;
 pub use store::OVERSPENT;
 pub use store::{
     AskTrail, AuditRun, Cascaded, EarlierOrder, HeadBoard, NewAsks, NewOrders, OrderStore,
@@ -38,6 +41,21 @@ use crate::work::{NewBacklog, NewDecision, Task};
 
 /// The department a piece with none, or an unknown one, belongs to: the old pipeline was all code work.
 pub const DEFAULT_DEPARTMENT: &str = "engineering";
+
+/// SQL for the department a run worked for, the one rule every query of runs keeps: its task's own, else the
+/// department of the piece its order belongs to, else the parameter `$fallback` (bind [`DEFAULT_DEPARTMENT`]). A run
+/// without a task (the lead's or the direction's call) has none, the empty key. `t` is the run's task and `p` the
+/// piece of its order, both joined with LEFT JOIN.
+macro_rules! run_department {
+    ($fallback:literal) => {
+        concat!(
+            "(CASE WHEN t.id IS NULL THEN '' ELSE coalesce(nullif(t.department, ''), nullif(p.department, ''), ",
+            $fallback,
+            ") END)"
+        )
+    };
+}
+pub(crate) use run_department;
 
 /// What a head answered.
 #[derive(Debug, Clone, Default)]
@@ -485,6 +503,7 @@ async fn head_stage<S: Store>(
         .into_iter()
         .map(|f| f.text)
         .collect();
+    let context_warnings = warning::head_lines(st, p.id, &dept.key).await;
     let (earlier, dropped) = earlier(st, piece.id, &cwd).await;
     let replanning = !dropped.is_empty() || !earlier.overspent.is_empty();
     let manual = setting(eff, "project.mode").as_str() == Some("manual");
@@ -547,6 +566,7 @@ async fn head_stage<S: Store>(
         findings,
         earlier,
         unusable: Vec::new(),
+        context_warnings,
         retry: None,
         cwd,
         effort: {

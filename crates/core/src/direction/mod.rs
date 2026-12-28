@@ -92,6 +92,8 @@ pub struct DirectorReply {
     pub cost_usd: f64,
     /// What was really charged.
     pub paid_usd: f64,
+    /// How much the call was given (`crate::orders::prompt::measure`).
+    pub context: crate::orders::prompt::Context,
     pub duration_ms: i64,
     /// What the call said of the plan's usage windows.
     pub rate: Vec<crate::claude::RateSignal>,
@@ -163,6 +165,7 @@ impl Director for ClaudeDirector {
                 tokens_cache: r.tokens_cache,
                 cost_usd: r.cost_usd,
                 paid_usd: r.paid_usd,
+                context: r.context,
                 duration_ms: r.duration_ms,
                 rate: r.rate,
             })
@@ -541,6 +544,8 @@ impl<S: Store> Ctx<S> {
                 run.tokens_cache = r.tokens_cache;
                 run.cost_usd = r.cost_usd;
                 run.paid_usd = r.paid_usd;
+                run.brief_chars = r.context.brief_chars;
+                run.passed_chars = r.context.passed_chars;
                 run.duration_ms = r.duration_ms;
                 run.ok = true;
                 run.note = on.noted(note).chars().take(300).collect();

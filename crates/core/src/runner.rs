@@ -353,7 +353,29 @@ impl Drop for Waiting<'_> {
 
 /// Run one agent call and, when its answer comes without some of the fields it must have, ask for those once more in
 /// the same session: only them, never the work again. An answer still without them is returned as it is.
+///
+/// Every call passes here, so this is where its size is measured: on the answer, or, for a call that made one and
+/// gave none, on what it spent ([`claude::take_spent`]).
 pub async fn run_agent(models: &Models, c: AgentCall<'_>) -> Result<Reply, CallError> {
+    let context = crate::orders::prompt::measure(&c.message);
+    let track = c.track;
+    match ask_for_gaps(models, c).await {
+        Ok(reply) => Ok(Reply { context, ..reply }),
+        Err(e) => {
+            // A call that never started has no run to measure, and leaves nothing behind for another to take.
+            if let (Some((procs, key)), false) = (
+                track,
+                matches!(e, CallError::NotInstalled | CallError::Unavailable(_)),
+            ) {
+                claude::keep_context(procs, key, context);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// The call, and the one more for the fields its answer left out.
+async fn ask_for_gaps(models: &Models, c: AgentCall<'_>) -> Result<Reply, CallError> {
     let Some(schema) = c.schema.clone() else {
         return one_call(models, c).await;
     };

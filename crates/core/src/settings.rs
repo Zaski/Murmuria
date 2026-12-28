@@ -197,6 +197,23 @@ pub const PERMISSIVE_LICENCES: &[&str] = &[
     "BSL-1.0",
 ];
 
+/// The characters of a head's order past which Cifra warns that it passed a starling more context than it needs.
+const CONTEXT_WARN_CHARS: i64 = 12_000;
+const CONTEXT_WARN_KEY: &str = "analytics.context_warn_chars";
+
+fn positive_whole(v: &Value) -> bool {
+    v.as_i64().is_some_and(|n| n > 0)
+}
+
+/// `analytics.context_warn_chars` from a project's effective settings: the one place that reads it.
+pub fn context_warn_chars(all: &[Effective]) -> i64 {
+    all.iter()
+        .find(|e| e.key == CONTEXT_WARN_KEY)
+        .filter(|e| positive_whole(&e.value))
+        .and_then(|e| e.value.as_i64())
+        .unwrap_or(CONTEXT_WARN_CHARS)
+}
+
 /// Every setting, in the order the interface shows them (record 0007 for the tools).
 pub const KNOWN: &[Known] = &[
     Known {
@@ -511,6 +528,12 @@ pub const KNOWN: &[Known] = &[
         default: || json!("medium"),
         valid: effort,
     },
+    Known {
+        // Cifra warns the head, the card and the chat when the part of a starling's message the head chose passes this.
+        key: CONTEXT_WARN_KEY,
+        default: || json!(CONTEXT_WARN_CHARS),
+        valid: positive_whole,
+    },
 ];
 
 pub fn known(key: &str) -> Option<&'static Known> {
@@ -576,6 +599,21 @@ mod tests {
 
     fn get<'a>(all: &'a [Effective], key: &str) -> &'a Effective {
         all.iter().find(|e| e.key == key).expect("known key")
+    }
+
+    #[test]
+    fn the_context_warning_threshold_is_a_positive_whole_number() {
+        let k = known(CONTEXT_WARN_KEY).expect("known key");
+        assert_eq!((k.default)(), json!(12_000));
+        assert!((k.valid)(&json!(500)));
+        assert!(!(k.valid)(&json!(0)));
+        assert!(!(k.valid)(&json!(-3)));
+        assert!(!(k.valid)(&json!("big")));
+        assert_eq!(context_warn_chars(&effective(&[], &[])), 12_000);
+        let own = [(CONTEXT_WARN_KEY.to_owned(), json!(800))];
+        assert_eq!(context_warn_chars(&effective(&[], &own)), 800);
+        let bad = [(CONTEXT_WARN_KEY.to_owned(), json!(-1))];
+        assert_eq!(context_warn_chars(&effective(&bad, &[])), 12_000);
     }
 
     #[test]

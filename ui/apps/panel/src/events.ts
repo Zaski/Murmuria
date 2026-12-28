@@ -91,6 +91,7 @@ export function connect(client: QueryClient): () => void {
           client.invalidateQueries({ queryKey: ["usage-now"] });
           client.invalidateQueries({ queryKey: ["usage", p] });
           client.invalidateQueries({ queryKey: ["usage-summary", p] });
+          client.invalidateQueries({ queryKey: ["dossier", p] });
           client.invalidateQueries({ queryKey: ["tasks", p] });
           client.invalidateQueries({ queryKey: ["cards", p] });
           break;

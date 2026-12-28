@@ -3940,3 +3940,294 @@ fn an_order_carries_its_own_songs_first_and_its_specialties_within_the_songs_cap
     assert!(c.made_songs.is_empty());
     assert_eq!(c.specialty.map(|m| m.name), Some("Tuner".to_owned()));
 }
+
+#[test]
+fn the_size_of_a_message_counts_its_text_and_what_the_head_passed() {
+    use super::prompt::{Context, StarlingInput, measure};
+    let i = StarlingInput {
+        order: super::WorkOrderView {
+            files: vec!["a.rs".into(), "dir/bb.rs".into()],
+            why: "Because of the cache".into(),
+            ..Default::default()
+        },
+        title: "Do it".into(),
+        what: "Change the cache so it expires".into(),
+        done_when: "The test passes".into(),
+        inputs: vec![("W-1.1".into(), "Earlier".into(), "It delivered this".into())],
+        rules: vec!["A rule of the project".into()],
+        ..Default::default()
+    };
+    let message = starling_message(&i);
+    let o = open(message.text()).unwrap();
+    let of = |labels: &[&str]| -> i64 {
+        labels
+            .iter()
+            .flat_map(|l| o.all(l))
+            .map(|v| v.chars().count() as i64)
+            .sum()
+    };
+    let got = measure(&message);
+    assert_eq!(got.brief_chars, message.text().chars().count() as i64);
+    assert_eq!(got.passed_chars, of(&["do", "why", "file", "input"]));
+    assert_eq!(
+        got.passed_chars,
+        (i.what.len() + i.order.why.len() + "a.rs".len() + "dir/bb.rs".len()) as i64
+            + o.all("input")[0].chars().count() as i64
+    );
+    assert!(got.passed_chars < got.brief_chars);
+
+    // A message the head put nothing into passes nothing.
+    let none = crate::envelope::Envelope::new("role")
+        .data("rules", "A rule")
+        .seal();
+    assert_eq!(
+        measure(&none),
+        Context {
+            brief_chars: none.text().chars().count() as i64,
+            passed_chars: 0,
+            largest: None,
+        }
+    );
+
+    // The biggest block of what was passed says where it comes from when it is an input.
+    let big = got.largest.expect("something was passed");
+    assert_eq!(big.label, "input");
+    assert_eq!(big.name, "W-1.1 Earlier");
+    assert_eq!(big.chars, o.all("input")[0].chars().count() as i64);
+}
+
+/// What a head passed, as `run_agent` would have measured it: `chars` in one `input` block of order O-3.
+fn passed(chars: i64) -> super::prompt::Context {
+    super::prompt::Context {
+        brief_chars: chars + 800,
+        passed_chars: chars,
+        largest: Some(super::prompt::Largest {
+            label: "input".into(),
+            name: "O-3 Notes".into(),
+            chars,
+        }),
+    }
+}
+
+/// A worker whose starlings are handed `chars` characters (the scripted worker bypasses `run_agent`, which is what
+/// measures a real call, so it sets the measure itself), whose reviews reject the first try of every order and whose
+/// head answers `orders`; each build writes a file of its own.
+fn heavy(chars: i64, orders: Vec<OrderAnswer>) -> Scripted {
+    let tried = Mutex::new(Vec::<String>::new());
+    let mut worker = Scripted::new(
+        Box::new(move |n, i| {
+            let file = i.title.to_lowercase().replace(' ', "-");
+            std::fs::write(i.cwd.join(format!("{file}.txt")), format!("{n}\n")).unwrap();
+            std::fs::write(i.cwd.join("tip.cr"), format!("puts {n}\n")).unwrap();
+            // The summary changes with every try: a run that repeats the last one blocks its order.
+            let mut out = built(
+                &format!("Did {}, try {n}", i.title),
+                &format!("Do {}", i.title),
+            );
+            out.reply.context = passed(chars);
+            Ok(out)
+        }),
+        Box::new(move |_, i| {
+            let mut tried = tried.lock().unwrap();
+            if tried.contains(&i.title) {
+                return approve();
+            }
+            tried.push(i.title.clone());
+            Ok(ReviewOut {
+                approve: false,
+                findings: vec![proven_finding("major", "round to cents")],
+                summary: "no".into(),
+                reply: Reply::default(),
+            })
+        }),
+    );
+    worker.head = Box::new(move |_, i| {
+        if i.earlier.dropped.is_empty() && i.earlier.done.is_empty() {
+            Ok(answer("Plan", orders.clone()))
+        } else {
+            Ok(answer("Nothing more", Vec::new()))
+        }
+    });
+    worker
+}
+
+/// The kinds of an order's history that are Cifra's warnings: checked by what they hold, never by where they stand.
+async fn warnings_of(
+    st: &crate::api::AppState<crate::db::Sqlite>,
+    order: i64,
+) -> Vec<super::warning::Warning> {
+    st.store
+        .task_events(order)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == super::warning::KIND)
+        .map(|e| super::warning::Warning::from_note(&e.note).expect("a warning"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_message_under_the_threshold_leaves_no_warning() {
+    let worker = heavy(11_000, vec![roomy("Tip", &[])]);
+    let (st, _repo, p, t, dir) = setup("orders-warn-under", worker, "normal").await;
+    settle(&st, t).await;
+    let order = first_order(&st, t).await;
+    assert!(warnings_of(&st, order.id).await.is_empty());
+    assert_eq!(
+        starling_runs(&st, p).await.len(),
+        2,
+        "the first review sent it back"
+    );
+    assert!(
+        task_notices(&st, t)
+            .await
+            .iter()
+            .all(|n| !n.starts_with("context_big"))
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_message_over_the_threshold_leaves_one_warning_however_many_rounds_it_takes() {
+    let worker = heavy(15_000, vec![roomy("Tip", &[])]);
+    let (st, _repo, p, t, dir) = setup("orders-warn-over", worker, "normal").await;
+    settle(&st, t).await;
+    let order = first_order(&st, t).await;
+    assert_eq!(
+        starling_runs(&st, p).await.len(),
+        2,
+        "the first review sent it back for a second round"
+    );
+    assert_eq!(
+        warnings_of(&st, order.id).await,
+        [super::warning::Warning {
+            chars: 15_000,
+            threshold: 12_000,
+            block: "input".into(),
+            name: "O-3 Notes".into(),
+            block_chars: 15_000,
+        }]
+    );
+    // Over the threshold but under twice of it: the owner is not told.
+    assert!(
+        task_notices(&st, t)
+            .await
+            .iter()
+            .all(|n| !n.starts_with("context_big"))
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn twice_the_threshold_tells_the_owner_once_per_piece_even_with_another_order() {
+    let worker = heavy(30_000, vec![roomy("Tip", &[]), roomy("Rounding", &[1])]);
+    let (st, _repo, _p, t, dir) = setup("orders-warn-twice", worker, "normal").await;
+    settle(&st, t).await;
+    let orders = orders_of(&st, t).await;
+    assert_eq!(orders.len(), 2);
+    for o in &orders {
+        assert_eq!(warnings_of(&st, o.id).await.len(), 1, "{}", o.title);
+    }
+    let big: Vec<String> = task_notices(&st, t)
+        .await
+        .into_iter()
+        .filter(|n| n.starts_with("context_big"))
+        .collect();
+    assert_eq!(big, [format!("context_big|{t}")]);
+    for o in &orders {
+        assert!(task_notices(&st, o.id).await.is_empty(), "{}", o.title);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_project_setting_moves_the_threshold() {
+    let worker = heavy(1_000, vec![roomy("Tip", &[])]);
+    let (st, _repo, p, t, dir) = setup("orders-warn-setting", worker, "normal").await;
+    st.store
+        .set_setting(
+            Some(p),
+            "analytics.context_warn_chars",
+            Some(&serde_json::json!(800)),
+        )
+        .await
+        .unwrap();
+    settle(&st, t).await;
+    let order = first_order(&st, t).await;
+    let seen = warnings_of(&st, order.id).await;
+    assert_eq!(seen.len(), 1);
+    assert_eq!((seen[0].chars, seen[0].threshold), (1_000, 800));
+    // 1,000 is not twice 800: no notice.
+    assert!(
+        task_notices(&st, t)
+            .await
+            .iter()
+            .all(|n| !n.starts_with("context_big"))
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_next_head_of_the_department_reads_the_warnings_of_the_orders_before() {
+    let worker = heavy(15_000, vec![roomy("Tip", &[])]);
+    let seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let mut worker = worker;
+    let plan = std::mem::replace(&mut worker.head, Box::new(|_, _| unreachable!()));
+    let heads = seen.clone();
+    worker.head = Box::new(move |n, i| {
+        heads.lock().unwrap().push(i.context_warnings.clone());
+        plan(n, i)
+    });
+    let (st, _repo, p, t, dir) = setup("orders-warn-head", worker, "normal").await;
+    settle(&st, t).await;
+    let second = add_task(&st, p, "Rounding", vec![]).await;
+    settle(&st, second).await;
+    let read = seen.lock().unwrap().clone();
+    assert!(
+        read[0].is_empty(),
+        "nothing was warned before the first head"
+    );
+    let lines = read.last().unwrap();
+    assert_eq!(lines.len(), 1, "{read:?}");
+    assert!(
+        lines[0].starts_with(&format!("W-{t}.1: 15000 characters passed, over 12000")),
+        "{}",
+        lines[0]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_head_prompt_carries_the_warnings_and_what_to_do_about_them() {
+    let sealed = head_message(&HeadInput {
+        context_warnings: vec!["W-7.1: 15000 characters passed, over 12000".into()],
+        ..Default::default()
+    });
+    let o = open(sealed.text()).expect("sealed");
+    assert_eq!(
+        o.all("context_warning"),
+        ["W-7.1: 15000 characters passed, over 12000"]
+    );
+    assert!(
+        sealed
+            .text()
+            .contains("Cut the order, or pass only the section")
+    );
+    let quiet = head_message(&HeadInput::default());
+    assert!(
+        open(quiet.text())
+            .unwrap()
+            .all("context_warning")
+            .is_empty()
+    );
+    assert!(!quiet.text().contains("Cut the order"));
+}
+
+/// An order of up to three rounds, after the ones at `after`.
+fn roomy(title: &str, after: &[i64]) -> OrderAnswer {
+    OrderAnswer {
+        rounds: 3,
+        after: after.to_vec(),
+        ..change(title, &format!("Do «{title}»"))
+    }
+}

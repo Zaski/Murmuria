@@ -224,6 +224,8 @@ pub struct HeadInput {
     pub earlier: Earlier,
     /// Why its last orders could not be used, on a corrective call.
     pub unusable: Vec<String>,
+    /// One line each about the latest orders of its department that Cifra saw with more context than they need.
+    pub context_warnings: Vec<String>,
     pub retry: Option<detect::Retry>,
     pub cwd: PathBuf,
     pub model: String,
@@ -446,6 +448,11 @@ const EARLIER_SAY: &str = "You planned this piece before, and an order of it was
     piece is finished (documentation, a changelog) goes last. `after` counts only the orders you write now. Write no \
     orders only when the assignment is already done without the dropped work, and say why in summary.";
 
+/// What a head is told when Cifra saw an order of its department given more context than the starling needs.
+const CONTEXT_SAY: &str = "Each `context_warning` is an order of your department that passed a starling more \
+    context than it needs, as Cifra measured it. Cut the order, or pass only the section the starling needs, and let \
+    the starling read the rest itself in the project's files.";
+
 /// What a head is told when it plans a piece again because it cost far more than expected.
 const OVERSPENT_SAY: &str = "You planned this piece before, and it was stopped because it cost far more than expected: \
     `overspent` says how much. Each `order_done` is committed in this folder already: never order it again. Each \
@@ -534,7 +541,12 @@ pub fn head_message(i: &HeadInput) -> Sealed {
             !i.unusable.is_empty(),
             "Your previous orders could not be used; each `unusable` says why. Write them again so they can.",
         )
-        .items("unusable", i.unusable.iter().map(String::as_str));
+        .items("unusable", i.unusable.iter().map(String::as_str))
+        .say_if(!i.context_warnings.is_empty(), CONTEXT_SAY)
+        .items(
+            "context_warning",
+            i.context_warnings.iter().map(String::as_str),
+        );
     with_retry(e, &i.retry).seal()
 }
 
@@ -689,8 +701,75 @@ pub const HEAD_BLOCKS: &[&str] = &[
     "order_waiting",
     "overspent",
     "unusable",
+    "context_warning",
     "retry_reason",
 ];
+
+/// The labels of what a head chose to pass to a call: the order's `do`, `why` and files, the text of its parts,
+/// positions and legs, and the deliveries of the orders it follows (`input`). The rest of a message is the studio's.
+const PASSED_BLOCKS: &[&str] = &[
+    "do",
+    "why",
+    "file",
+    "part",
+    "part_file",
+    "position",
+    "leg",
+    "input",
+];
+
+/// How much a call was given, in characters: the whole sealed message, and the part of it a head chose.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Context {
+    pub brief_chars: i64,
+    pub passed_chars: i64,
+    /// The biggest block of the passed part, for Cifra to say what made it big; none when nothing was passed.
+    pub largest: Option<Largest>,
+}
+
+/// One block of what a head passed: its label, where it comes from when it says so (the order an `input` is the
+/// delivery of) and its size in characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Largest {
+    pub label: String,
+    pub name: String,
+    pub chars: i64,
+}
+
+/// How much of an `input` block's first line («O-3 Title:») names where it comes from.
+const NAME_CHARS: usize = 60;
+
+fn largest_of(label: &str, value: &str) -> Largest {
+    // Only an input starts with its origin; the other blocks are the head's own words.
+    let name = if label == "input" {
+        let first = value.lines().next().unwrap_or("").trim_end_matches(':');
+        first.chars().take(NAME_CHARS).collect()
+    } else {
+        String::new()
+    };
+    Largest {
+        label: label.to_owned(),
+        name,
+        chars: value.chars().count() as i64,
+    }
+}
+
+/// The size of `message`: its text as the call receives it, and the values of the blocks in [`PASSED_BLOCKS`]
+/// (what is between their markers, which the seal makes). A message with none of them passes nothing.
+pub fn measure(message: &Sealed) -> Context {
+    let passed: Vec<Largest> = crate::envelope::open(message.text()).map_or_else(Vec::new, |o| {
+        o.blocks
+            .iter()
+            .filter(|(label, _)| PASSED_BLOCKS.contains(&label.as_str()))
+            .map(|(label, value)| largest_of(label, value))
+            .collect()
+    });
+    Context {
+        brief_chars: message.text().chars().count() as i64,
+        passed_chars: passed.iter().map(|b| b.chars).sum(),
+        largest: passed.into_iter().max_by_key(|b| b.chars),
+    }
+}
 
 /// «parallel, 3 starlings; you are part 2 of 3».
 fn formation_line(o: &WorkOrderView, member: Option<&MemberBrief>) -> String {

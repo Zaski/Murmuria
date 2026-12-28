@@ -136,6 +136,7 @@ function samples({ i }: Mods) {
       target: { to: "task", id: TASK },
     },
     { body: `outage_move|${TASK}|local||`, line: i.t("notice.outage_move.other"), target: { to: "task", id: TASK } },
+    { body: `context_big|${TASK}`, line: i.t("notice.context_big"), target: { to: "task", id: TASK } },
     {
       body: `extra_ask|${DECISION}|5.00`,
       line: i.fmt("notice.extra_ask", { cap: i.usd(5) }),
@@ -389,6 +390,7 @@ describe("a notice's button", () => {
     expect(await hrefs(`usage_reset|reset_used|five_hour|${until}|2`)).toEqual(["/p/1/board"]);
     expect(await hrefs("task_cap|weekly|91|80|0")).toEqual(["/p/1/usage"]);
     expect(await hrefs(`outage_move|${TASK}|local|claude:sonnet|ollama:qwen3:27b`)).toEqual([`/p/1/board?task=${TASK}`]);
+    expect(await hrefs(`context_big|${TASK}`)).toEqual([`/p/1/board?task=${TASK}`]);
     expect(await hrefs(`extra_ask|${DECISION}|5.00`)).toEqual([`/p/1/decisions/${DECISION}`]);
     expect(await hrefs("extra_spent|40|4.97|5.00")).toEqual(["/p/1/usage"]);
     expect(await hrefs(`report|${DOC}|head|Plan`)).toEqual([`/p/1/docs/${DOC}`]);

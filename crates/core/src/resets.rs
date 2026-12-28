@@ -410,6 +410,8 @@ pub async fn probe_once<S: Store>(st: &AppState<S>, last: &mut Option<i64>, now:
         tokens_cache: reply.tokens_cache,
         cost_usd: reply.cost_usd,
         paid_usd: reply.paid_usd,
+        brief_chars: reply.context.brief_chars,
+        passed_chars: reply.context.passed_chars,
         duration_ms: reply.duration_ms,
         ok,
         note: note.chars().take(300).collect(),

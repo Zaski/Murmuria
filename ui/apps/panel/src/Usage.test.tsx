@@ -3,13 +3,25 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UsageSummary, UsageTotals, WindowUse } from "./api";
-import { fmt, lang, t, tx, txIn, est, usd } from "./i18n";
+import { modelName } from "./registry";
+import { count, fmt, lang, t, tx, txIn, est, usd } from "./i18n";
 
-const { api } = vi.hoisted(() => ({ api: { usageSummary: vi.fn(), usage: vi.fn(), caps: vi.fn() } }));
+const { api } = vi.hoisted(() => ({ api: { usageSummary: vi.fn(), usage: vi.fn(), caps: vi.fn(), departments: vi.fn() } }));
 vi.mock("./api", () => ({ api }));
 vi.mock("@tanstack/react-router", () => ({
-  Link: (p: { params: Record<string, string>; search?: { task?: number }; className: string; children: ReactNode }) => (
-    <a href={`/p/${p.params.projectId}/${p.params.tab}${p.search?.task ? `?task=${p.search.task}` : ""}`} className={p.className}>
+  Link: (p: {
+    to: string;
+    params: Record<string, string>;
+    search?: { task?: number };
+    resetScroll?: boolean;
+    className: string;
+    children: ReactNode;
+  }) => (
+    <a
+      href={`${p.to.replace(/\$(\w+)/g, (_, k: string) => p.params[k])}${p.search?.task ? `?task=${p.search.task}` : ""}`}
+      data-reset-scroll={String(p.resetScroll)}
+      className={p.className}
+    >
       {p.children}
     </a>
   ),
@@ -43,6 +55,47 @@ const seeded: UsageSummary = {
     { task_id: 7, title: "Usage view", ...totals({ runs: 4, cost_usd: 3 }) },
     { task_id: 9, title: "", ...totals({ runs: 1, cost_usd: 0.5 }) },
   ],
+  by_request: [{ request_id: 4, number: 3, title: "A logo", ...totals({ runs: 3, cost_usd: 2.9 }) }],
+  outside_request: totals({ runs: 2, cost_usd: 0.6 }),
+  by_department: [
+    { department: "engineering", ...totals({ runs: 3, cost_usd: 2.75 }) },
+    { department: "brand", ...totals({ runs: 1, cost_usd: 0.5 }) },
+    { department: "", ...totals({ runs: 1, cost_usd: 0.25 }) },
+  ],
+  by_model: [
+    { provider: "claude", model: "sonnet", ...totals({ runs: 4, cost_usd: 2.8 }) },
+    { provider: "ollama", model: "llama3", ...totals({ runs: 1, cost_usd: 0.7 }) },
+  ],
+  chosen: [
+    {
+      department: "engineering",
+      chosen: ["haiku"],
+      used: [
+        { provider: "claude", model: "sonnet", runs: 2, cost_usd: 1.2 },
+        { provider: "claude", model: "haiku", runs: 1, cost_usd: 0.7 },
+      ],
+      runs: 3,
+      cost_usd: 1.9,
+      escalated: 2,
+      rerouted: 0,
+      tasks: [
+        {
+          task_id: 7,
+          title: "Usage view",
+          effort: "high",
+          chosen: ["haiku"],
+          used: [
+            { provider: "claude", model: "sonnet", runs: 2, cost_usd: 1.2 },
+            { provider: "claude", model: "haiku", runs: 1, cost_usd: 0.7 },
+          ],
+          runs: 3,
+          cost_usd: 1.9,
+          escalated: 2,
+          rerouted: 0,
+        },
+      ],
+    },
+  ],
   step: "day",
   series: [
     { start: DAY0, end: DAY0 + DAY, ...totals({ runs: 2, cost_usd: 1, tokens_in: 1_000 }) },
@@ -58,6 +111,11 @@ const empty: UsageSummary = {
   totals: totals(),
   by_role: [],
   by_task: [],
+  by_request: [],
+  outside_request: totals(),
+  by_department: [],
+  by_model: [],
+  chosen: [],
   step: "day",
   series: [],
   previous: null,
@@ -85,6 +143,11 @@ function show() {
 }
 
 beforeEach(() => {
+  api.departments.mockResolvedValue({
+    exposed: true,
+    request: 0,
+    departments: [{ key: "brand", custom: true, name: "Marca", head: "Ana", specialties: [] }],
+  });
   api.usage.mockResolvedValue({ five_hour: window("five_hour", 30, 60), weekly: window("weekly", 88, 80, true) });
   api.caps.mockResolvedValue({
     five_hour: { pct: 60, source: { kind: "product_default" }, above_global: false, clamped: false },
@@ -130,6 +193,43 @@ describe("the usage view", () => {
     // A deleted task has no title: its number stands in.
     expect(within(links[1]).getAllByText("#9")).toHaveLength(2);
     expect(screen.queryByText(t("usage.empty"))).toBeNull();
+  });
+
+  it("spreads the same runs by department, model, request and chosen against launched, each row keeping the reader's place", async () => {
+    api.usageSummary.mockResolvedValue(seeded);
+    show();
+    await screen.findByText(est(3.5));
+    const group = (title: string) => screen.getByText(title).closest("details")!;
+
+    // A project's own department by the name the owner wrote, the house's by key, the lead's calls under none.
+    const byDepartment = within(group(t("usage.byDepartment")));
+    await byDepartment.findByText("Marca");
+    expect(byDepartment.getByText(tx("dept.engineering"))).toBeTruthy();
+    expect(byDepartment.getByText(tx("dept.none"))).toBeTruthy();
+    expect(byDepartment.getAllByRole("listitem")).toHaveLength(3);
+
+    const byModel = within(group(t("usage.byModel")));
+    expect(byModel.getByText(modelName("sonnet"))).toBeTruthy();
+    expect(byModel.getByText(`${modelName("llama3")} (ollama)`)).toBeTruthy();
+
+    // A request opens its receipt; the runs of no request are said, not listed.
+    const byRequest = group(t("usage.byRequest"));
+    const link = within(byRequest).getByRole("link");
+    expect(link.getAttribute("href")).toBe("/p/1/requests/3");
+    expect(link.getAttribute("data-reset-scroll")).toBe("false");
+    expect(within(link).getByText(`${fmt("usage.requestCode", { code: "R-3" })}: A logo`)).toBeTruthy();
+    expect(within(byRequest).getByText(fmt("usage.outsideRequest", { cost: est(0.6), runs: count("task.runs", 2) }))).toBeTruthy();
+
+    // Chosen against launched, with the sample size, and the orders behind the department.
+    const chosen = group(t("usage.chosen"));
+    const department = chosen.querySelector("details.usage-chosen")!;
+    expect(within(department as HTMLElement).getAllByText(tx("dept.engineering"))).toHaveLength(1);
+    expect(within(department as HTMLElement).getAllByText(/Haiku/).length).toBeGreaterThan(0);
+    expect(within(department as HTMLElement).getAllByText(fmt("usage.chosen.escalated", { n: 2, total: 3 })).length).toBe(2);
+    const task = within(department as HTMLElement).getByRole("link");
+    expect(task.getAttribute("href")).toBe("/p/1/board?task=7");
+    expect(task.getAttribute("data-reset-scroll")).toBe("false");
+    expect(within(task).getByText(fmt("usage.chosen.with", { models: "Haiku", effort: tx("effort.word.high") }))).toBeTruthy();
   });
 
   it("says nothing ran when the range has no runs, and still shows the windows", async () => {
@@ -258,6 +358,20 @@ describe("the usage view's words", () => {
       "usage.tokens",
       "usage.byRole",
       "usage.byTask",
+      "usage.byDepartment",
+      "usage.byModel",
+      "usage.byRequest",
+      "usage.requestCode",
+      "usage.outsideRequest",
+      "usage.chosen",
+      "usage.chosen.hint",
+      "usage.chosen.picked",
+      "usage.chosen.ran",
+      "usage.chosen.with",
+      "usage.chosen.took",
+      "usage.chosen.escalated",
+      "usage.chosen.rerouted",
+      "usage.chosen.kept",
       "usage.empty",
       "usage.err.not_found",
       "usage.err.invalid",
