@@ -99,6 +99,12 @@ pub trait SongStore: Clone + Send + Sync + 'static {
         &self,
         task: i64,
     ) -> impl Future<Output = Result<Vec<Resolved>, sqlx::Error>> + Send;
+    /// The song references a work order was written with and the project it belongs to, unread; None for a task that
+    /// is no work order.
+    fn order_song_refs(
+        &self,
+        task: i64,
+    ) -> impl Future<Output = Result<Option<(i64, Vec<String>)>, sqlx::Error>> + Send;
     /// A house song (no project) or a project's own, with its first version.
     fn add_song(
         &self,
@@ -868,21 +874,29 @@ impl SongStore for Sqlite {
     }
 
     async fn order_songs(&self, task: i64) -> Result<Vec<Resolved>, sqlx::Error> {
+        let Some((project, refs)) = self.order_song_refs(task).await? else {
+            return Ok(Vec::new());
+        };
+        if refs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let library = self.songs(At::Order(project, task)).await?;
+        Ok(super::order_songs(&refs, &library))
+    }
+
+    async fn order_song_refs(&self, task: i64) -> Result<Option<(i64, Vec<String>)>, sqlx::Error> {
         let row: Option<(i64, String)> = sqlx::query_as(
             "SELECT t.project_id, w.songs FROM work_orders w JOIN tasks t ON t.id = w.task_id WHERE w.task_id = ?",
         )
         .bind(task)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((project, refs)) = row else {
-            return Ok(Vec::new());
-        };
-        let refs: Vec<&str> = refs.split_whitespace().collect();
-        if refs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let library = self.songs(At::Order(project, task)).await?;
-        Ok(super::order_songs(&refs, &library))
+        Ok(row.map(|(project, refs)| {
+            (
+                project,
+                refs.split_whitespace().map(str::to_owned).collect(),
+            )
+        }))
     }
 
     async fn add_song(

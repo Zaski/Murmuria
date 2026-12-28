@@ -102,9 +102,9 @@ export function deptLabel(d: Pick<Department, "key" | "name" | "custom" | "head"
   return d ? `${d.head} (${deptName(d)})` : tx("dept.none");
 }
 
-/** A specialty's name in the owner's language: the house's by key, a project's own as written. */
-export function specialtyName(d: Pick<Department, "key" | "custom">, s: Specialty): string {
-  return d.custom ? s.name : tx(`spec.${d.key}.${s.key}`);
+/** A specialty's name in the owner's language: the house's by key; a project's own or a head's made-to-measure one as written. */
+export function specialtyName(d: Pick<Department, "key" | "custom">, s: Pick<Specialty, "key" | "name" | "state">): string {
+  return d.custom || s.state !== "permanent" ? s.name : tx(`spec.${d.key}.${s.key}`);
 }
 
 /** The project's departments with their state, refreshed when the core says they changed. */

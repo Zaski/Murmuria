@@ -542,7 +542,19 @@ export const AREAS: Area[] = ["coordinate", "create", "care", "operate"];
 export type Activation = "always" | "on_demand" | "per_project" | "exposed" | "scheduled";
 
 /** A specialty: a starling of its own in its department. Songs live in the songs library. */
-export type Specialty = { key: string; name: string };
+export type Specialty = {
+  key: string;
+  name: string;
+  /** The house's are permanent; a head's made-to-measure ones are temporary until Silbo keeps or drops them. */
+  state: "permanent" | "temporary" | "kept";
+  kind: "starling" | "song";
+  /** What a made-to-measure one does; empty for the house's. */
+  description: string;
+  /** The decision where Silbo kept or dropped it. */
+  decision_id: number | null;
+  /** The piece that created it. */
+  task_id: number | null;
+};
 
 /** A department with its head, its specialties and its state in a project (or one of its requests). */
 export type Department = {

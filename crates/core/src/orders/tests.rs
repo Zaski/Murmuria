@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::fit::{self, HeadAnswer, MAX_ORDERS, Order, OrderAnswer};
+use super::fit::{self, HeadAnswer, MAX_ORDERS, NewSpecialtyAnswer, Order, OrderAnswer};
 use super::prompt::{HEAD_BLOCKS, HeadInput, STARLING_BLOCKS, head_message, starling_message};
 use super::{Cascaded, HeadOut, NewOrders, OrderStore, ReportOut};
 use crate::board::testing::post;
@@ -566,6 +566,7 @@ async fn an_order_is_stored_only_while_its_piece_is_working_and_with_its_limits(
                     settled: &[],
                     plan_text: "Plan",
                     orders: &orders,
+                    specialties: &[],
                 })
                 .await
         }
@@ -635,6 +636,7 @@ async fn a_piece_waiting_for_its_orders_is_not_claimed_and_ends_with_the_last_of
             settled: &["Chose the plain way".to_owned()],
             plan_text: "Two orders",
             orders: &[stored(1, "First"), stored(2, "Second")],
+            specialties: &[],
         })
         .await
         .unwrap()
@@ -733,6 +735,7 @@ async fn the_owner_pausing_or_cancelling_a_piece_reaches_its_open_orders() {
             settled: &[],
             plan_text: "Three",
             orders: &[stored(1, "A"), stored(2, "B"), stored(3, "C")],
+            specialties: &[],
         })
         .await
         .unwrap()
@@ -2905,6 +2908,7 @@ async fn cancelling_a_piece_cancels_the_open_pieces_it_asked_for_down_the_chain(
             settled: &[],
             plan_text: "Two",
             orders: &[stored(1, "Draw"), stored(2, "Polish")],
+            specialties: &[],
         })
         .await
         .unwrap()
@@ -3337,4 +3341,602 @@ async fn a_prototype_piece_has_three_orders_at_most_and_one_review_of_the_whole_
     assert_eq!(kept.len(), 3);
     assert!(kept.iter().all(|s| s.piece_id == t));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_refused_list_creates_none_of_its_new_specialties() {
+    use crate::specialties::Kind;
+    let worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    let (st, _repo, p, t, dir) = setup("made-refused", worker, "small").await;
+    st.store
+        .claim_task(p, now_ms(), Some(t), &[])
+        .await
+        .unwrap()
+        .unwrap();
+    let tuner = [fit::MadeToMeasure {
+        name: "Loom tuner".into(),
+        kind: Kind::Starling,
+        what: "Tunes looms.".into(),
+        songs: vec![OPT.into()],
+    }];
+    let save = |orders: Vec<Order>| {
+        let store = st.store.clone();
+        let tuner = tuner.clone();
+        async move {
+            store
+                .save_orders(NewOrders {
+                    piece_id: t,
+                    department: "engineering",
+                    summary: "Plan",
+                    settled: &[],
+                    plan_text: "Plan",
+                    orders: &orders,
+                    specialties: &tuner,
+                })
+                .await
+        }
+    };
+    // The database refuses an order, or an order names a specialty the list does not create.
+    let mut bad = stored(2, "B");
+    bad.rounds = 4;
+    let mut tuned = stored(1, "A");
+    tuned.made_specialty = Some("Loom tuner".into());
+    assert!(save(vec![tuned.clone(), bad]).await.is_err());
+    let mut ghost = stored(1, "A");
+    ghost.made_songs = vec!["Ghost".into()];
+    assert!(save(vec![ghost]).await.is_err());
+    for sql in [
+        "SELECT count(*) FROM custom_specialties WHERE task_id = ?",
+        "SELECT count(*) FROM tasks WHERE parent_id = ?",
+    ] {
+        assert_eq!(count(&st, sql, t).await, 0, "{sql}");
+    }
+    // The same list with a good order is stored whole.
+    assert!(save(vec![tuned]).await.unwrap().is_some());
+    assert_eq!(
+        count(
+            &st,
+            "SELECT count(*) FROM custom_specialties WHERE task_id = ?",
+            t
+        )
+        .await,
+        1
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn new_specialty(name: &str, kind: &str, what: &str, songs: &[&str]) -> NewSpecialtyAnswer {
+    NewSpecialtyAnswer {
+        name: name.into(),
+        kind: kind.into(),
+        what: what.into(),
+        songs: songs.iter().map(|s| (*s).to_owned()).collect(),
+    }
+}
+
+/// What a piece left whose head answered with new specialties.
+struct MadePiece {
+    st: crate::api::AppState<crate::db::Sqlite>,
+    p: i64,
+    t: i64,
+    /// The specialty keys and lines each head call was offered.
+    offered: Vec<(Vec<String>, Vec<String>)>,
+    /// The kept song specialties each head call was offered.
+    kept_offered: Vec<Vec<String>>,
+    /// Each starling prompt with its order.
+    prompts: Vec<(i64, String)>,
+    dir: std::path::PathBuf,
+}
+
+impl MadePiece {
+    fn prompt_of(&self, order: i64) -> &str {
+        &self
+            .prompts
+            .iter()
+            .find(|(o, _)| *o == order)
+            .expect("the order's starling ran")
+            .1
+    }
+
+    async fn work_order(&self, order: i64) -> super::WorkOrderView {
+        self.st.store.work_order(order).await.unwrap().unwrap()
+    }
+
+    async fn created(&self) -> Vec<crate::specialties::CustomSpecialty> {
+        use crate::specialties::SpecialtyStore;
+        self.st.store.specialties_by_task(self.t).await.unwrap()
+    }
+
+    async fn custom_songs(&self, order: i64) -> String {
+        sqlx::query_scalar("SELECT custom_songs FROM work_orders WHERE task_id = ?")
+            .bind(order)
+            .fetch_one(&self.st.store.pool)
+            .await
+            .unwrap()
+    }
+
+    fn finish(self) {
+        let _ = std::fs::remove_dir_all(self.dir);
+    }
+}
+
+/// A piece whose head answers with `new` and `orders`, run to its end. `before` runs before the head does.
+async fn made_piece<F>(
+    tag: &str,
+    new: Vec<NewSpecialtyAnswer>,
+    orders: Vec<OrderAnswer>,
+    before: F,
+) -> MadePiece
+where
+    F: AsyncFnOnce(&crate::api::AppState<crate::db::Sqlite>, i64, i64),
+{
+    let prompts = Arc::new(Mutex::new(Vec::<(i64, String)>::new()));
+    let (built, reported) = (prompts.clone(), prompts.clone());
+    let offered = Arc::new(Mutex::new(Vec::new()));
+    let seen = offered.clone();
+    let kept_seen = Arc::new(Mutex::new(Vec::new()));
+    let kept_offered = kept_seen.clone();
+    let mut worker = Scripted::new(
+        Box::new(move |n, i| {
+            built
+                .lock()
+                .unwrap()
+                .push((i.task_id, starling_message(i).text().to_owned()));
+            writes_tip(n, i)
+        }),
+        Box::new(|_, _| approve()),
+    );
+    worker.report = Box::new(move |_, i| {
+        reported
+            .lock()
+            .unwrap()
+            .push((i.task_id, starling_message(i).text().to_owned()));
+        Ok(ReportOut {
+            summary: "Read the code".into(),
+            delivery: "The plan".into(),
+            reply: reply(),
+            ..Default::default()
+        })
+    });
+    worker.head = Box::new(move |_, i| {
+        seen.lock()
+            .unwrap()
+            .push((i.specialty_keys.clone(), i.specialties.clone()));
+        kept_seen.lock().unwrap().push(i.kept_songs.clone());
+        let mut h = answer("Made to measure", orders.clone());
+        h.answer.new_specialties = new.clone();
+        Ok(h)
+    });
+    let (st, _repo, p, t, dir) = setup(tag, worker, "normal").await;
+    before(&st, p, t).await;
+    let done = settle(&st, t).await;
+    assert_eq!(done.state, "done", "{}", done.outcome);
+    let prompts = prompts.lock().unwrap().clone();
+    let offered = offered.lock().unwrap().clone();
+    let kept_offered = kept_offered.lock().unwrap().clone();
+    MadePiece {
+        st,
+        p,
+        t,
+        offered,
+        kept_offered,
+        prompts,
+        dir,
+    }
+}
+
+const TUNER_WHAT: &str = "Tunes looms through a weaver's eyes.";
+
+#[tokio::test]
+async fn a_head_answer_creates_one_specialty_of_each_kind_and_its_orders_carry_them() {
+    use crate::songs::{At, SongStore};
+    use crate::specialties::{Kind, State};
+    let m = made_piece(
+        "made-both",
+        vec![
+            new_specialty("Loom tuner", "starling", TUNER_WHAT, &[OPT]),
+            new_specialty(
+                "Quiet weaving",
+                "song",
+                "Works without a sound.",
+                &[SECRETS],
+            ),
+        ],
+        vec![
+            OrderAnswer {
+                specialty: "implementation".into(),
+                songs: vec![CLEAN.into()],
+                made_to_measure: vec!["Loom tuner".into()],
+                ..change("Tune it", "Tune the tip calculator")
+            },
+            OrderAnswer {
+                delivers: "report".into(),
+                made_to_measure: vec!["Quiet weaving".into()],
+                ..change("Read it", "Read the code quietly")
+            },
+        ],
+        // Silbo would settle them as soon as the piece ends; with improvement off they stay as they were made.
+        async |st, p, _| {
+            use crate::departments::DepartmentStore;
+            st.store
+                .set_activation(
+                    p,
+                    0,
+                    "improvement",
+                    Some(false),
+                    crate::departments::By::Owner,
+                )
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+
+    // Both are created with the piece, temporary, in its project and department.
+    let rows = m.created().await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let department: i64 =
+        sqlx::query_scalar("SELECT id FROM departments WHERE key = 'engineering'")
+            .fetch_one(&m.st.store.pool)
+            .await
+            .unwrap();
+    for (row, name, kind, what, song) in [
+        (&rows[0], "Loom tuner", Kind::Starling, TUNER_WHAT, OPT),
+        (
+            &rows[1],
+            "Quiet weaving",
+            Kind::Song,
+            "Works without a sound.",
+            SECRETS,
+        ),
+    ] {
+        assert_eq!(
+            (row.name.as_str(), row.kind, row.description.as_str()),
+            (name, kind, what)
+        );
+        assert_eq!(row.songs, [song]);
+        assert_eq!(
+            (row.project_id, row.department_id, row.state),
+            (m.p, department, State::Temporary)
+        );
+    }
+    let (tuner, quiet) = (&rows[0], &rows[1]);
+
+    // The change has the starling one as its specialty, its name, description and songs in its prompt.
+    let orders = orders_of(&m.st, m.t).await;
+    assert_eq!(orders.len(), 2);
+    let (change, report) = (orders[0].id, orders[1].id);
+    let wo = m.work_order(change).await;
+    assert_eq!(wo.specialty, tuner.key);
+    assert_eq!(wo.songs, [CLEAN]);
+    assert!(
+        wo.note
+            .contains("specialty «implementation» replaced by the new specialty «Loom tuner»"),
+        "{}",
+        wo.note
+    );
+    assert_eq!(m.custom_songs(change).await, "[]");
+    let prompt = m.prompt_of(change);
+    let sealed = open(prompt).unwrap();
+    assert_eq!(
+        sealed.block("specialty"),
+        Some(format!("Loom tuner\n{TUNER_WHAT}\nIts songs here: {OPT}").as_str())
+    );
+    assert!(
+        sealed.block("work_order").unwrap().contains("(Loom tuner)"),
+        "{prompt}"
+    );
+    let mut wanted = Vec::new();
+    for r in [CLEAN, OPT] {
+        wanted.push(song_block(
+            &m.st.store.song(At::Order(m.p, change), r).await.unwrap(),
+        ));
+    }
+    assert_eq!(songs_in(prompt), wanted, "its own songs first");
+
+    // The report lists the song one: it keeps a specialty of its department and gets it as a song.
+    let wr = m.work_order(report).await;
+    assert_ne!(wr.specialty, tuner.key);
+    assert_eq!(m.custom_songs(report).await, format!("[{}]", quiet.id));
+    let prompt = m.prompt_of(report);
+    assert!(open(prompt).unwrap().block("specialty").is_none());
+    let secrets =
+        m.st.store
+            .song(At::Order(m.p, report), SECRETS)
+            .await
+            .unwrap();
+    assert_eq!(
+        songs_in(prompt),
+        [
+            song_block(&secrets),
+            format!(
+                "Quiet weaving (made by your head for this piece)\nWorks without a sound.\n\
+                 Its songs here: {SECRETS}"
+            ),
+        ]
+    );
+    m.finish();
+}
+
+#[tokio::test]
+async fn an_unknown_made_to_measure_name_is_dropped_with_a_note() {
+    let m = made_piece(
+        "made-unknown",
+        vec![new_specialty("Loom tuner", "starling", TUNER_WHAT, &[])],
+        vec![OrderAnswer {
+            specialty: "implementation".into(),
+            made_to_measure: vec!["Loom tunr".into()],
+            ..change("Build it", "Write the tip calculator")
+        }],
+        async |_, _, _| {},
+    )
+    .await;
+    let order = first_order(&m.st, m.t).await.id;
+    let wo = m.work_order(order).await;
+    assert_eq!(wo.specialty, "implementation");
+    assert!(
+        wo.note
+            .contains("made-to-measure «Loom tunr» is not a new or kept specialty: dropped"),
+        "{}",
+        wo.note
+    );
+    assert_eq!(m.custom_songs(order).await, "[]");
+    assert!(
+        open(m.prompt_of(order))
+            .unwrap()
+            .block("specialty")
+            .is_none()
+    );
+    // A starling one no order uses is still created.
+    let names: Vec<String> = m.created().await.into_iter().map(|s| s.name).collect();
+    assert_eq!(names, ["Loom tuner"]);
+    m.finish();
+}
+
+#[tokio::test]
+async fn two_starling_specialties_on_one_order_keep_the_first() {
+    let m = made_piece(
+        "made-two-starlings",
+        vec![
+            new_specialty("Loom tuner", "starling", TUNER_WHAT, &[]),
+            new_specialty("Thread counter", "starling", "Counts every thread.", &[]),
+        ],
+        vec![OrderAnswer {
+            made_to_measure: vec!["Loom tuner".into(), "Thread counter".into()],
+            ..change("Build it", "Write the tip calculator")
+        }],
+        async |_, _, _| {},
+    )
+    .await;
+    let rows = m.created().await;
+    assert_eq!(rows.len(), 2, "both are created: {rows:?}");
+    let order = first_order(&m.st, m.t).await.id;
+    let wo = m.work_order(order).await;
+    assert_eq!(wo.specialty, rows[0].key);
+    assert!(
+        wo.note
+            .contains("made-to-measure «Thread counter» is a second starling specialty: dropped"),
+        "{}",
+        wo.note
+    );
+    assert_eq!(m.custom_songs(order).await, "[]");
+    let sealed = open(m.prompt_of(order)).unwrap();
+    assert!(
+        sealed
+            .block("specialty")
+            .is_some_and(|b| b.starts_with("Loom tuner\n")),
+        "{:?}",
+        sealed.block("specialty")
+    );
+    m.finish();
+}
+
+#[tokio::test]
+async fn a_kept_specialty_from_an_earlier_piece_is_offered_and_accepted() {
+    use crate::specialties::{Kind, NewCustom, SpecialtyStore, State};
+    const KEEPER: &str = "Keeps the looms as an old weaver would.";
+    let m = made_piece(
+        "made-kept",
+        Vec::new(),
+        vec![OrderAnswer {
+            specialty: "loom_keeper".into(),
+            ..change("Build it", "Write the tip calculator")
+        }],
+        async |st, p, _| {
+            let earlier: i64 = sqlx::query_scalar(
+                "INSERT INTO tasks(project_id, title, department, state, created_at, updated_at,
+                                   state_changed_at)
+                 VALUES (?, 'Earlier', 'engineering', 'done', 0, 0, 0) RETURNING id",
+            )
+            .bind(p)
+            .fetch_one(&st.store.pool)
+            .await
+            .unwrap();
+            let department: i64 =
+                sqlx::query_scalar("SELECT id FROM departments WHERE key = 'engineering'")
+                    .fetch_one(&st.store.pool)
+                    .await
+                    .unwrap();
+            let kept = st
+                .store
+                .create_specialty(NewCustom {
+                    project_id: p,
+                    department_id: department,
+                    task_id: earlier,
+                    name: "Loom keeper".into(),
+                    kind: Kind::Starling,
+                    description: KEEPER.into(),
+                    songs: vec![OPT.into()],
+                })
+                .await
+                .unwrap();
+            assert_eq!(kept.key, "loom_keeper");
+            st.store
+                .set_specialty_state(kept.id, State::Kept, "", None)
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+    let (keys, lines) = &m.offered[0];
+    assert!(keys.iter().any(|k| k == "loom_keeper"), "{keys:?}");
+    assert!(
+        lines.iter().any(|l| l == "loom_keeper: Loom keeper"),
+        "{lines:?}"
+    );
+    let order = first_order(&m.st, m.t).await.id;
+    let wo = m.work_order(order).await;
+    assert_eq!(wo.specialty, "loom_keeper");
+    assert!(!wo.note.contains("specialty «"), "{}", wo.note);
+    assert_eq!(
+        open(m.prompt_of(order)).unwrap().block("specialty"),
+        Some(format!("Loom keeper\n{KEEPER}\nIts songs here: {OPT}").as_str())
+    );
+    let prompt = m.prompt_of(order);
+    assert!(
+        prompt.contains("`specialty` is the specialty this order is assigned to"),
+        "{prompt}"
+    );
+    assert!(
+        !prompt.contains("(made by your head for this piece)"),
+        "{prompt}"
+    );
+    assert!(m.created().await.is_empty(), "the piece made none");
+    m.finish();
+}
+
+#[tokio::test]
+async fn a_kept_song_specialty_is_offered_to_the_head_and_an_order_carries_it_without_a_new_one() {
+    use crate::specialties::{Kind, NewCustom, SpecialtyStore, State};
+    let m = made_piece(
+        "made-kept-song",
+        Vec::new(),
+        vec![OrderAnswer {
+            made_to_measure: vec!["Quiet weaving".into()],
+            ..change("Build it", "Write the tip calculator")
+        }],
+        async |st, p, _| {
+            let earlier: i64 = sqlx::query_scalar(
+                "INSERT INTO tasks(project_id, title, department, state, created_at, updated_at,
+                                   state_changed_at)
+                 VALUES (?, 'Earlier', 'engineering', 'done', 0, 0, 0) RETURNING id",
+            )
+            .bind(p)
+            .fetch_one(&st.store.pool)
+            .await
+            .unwrap();
+            let department: i64 =
+                sqlx::query_scalar("SELECT id FROM departments WHERE key = 'engineering'")
+                    .fetch_one(&st.store.pool)
+                    .await
+                    .unwrap();
+            let kept = st
+                .store
+                .create_specialty(NewCustom {
+                    project_id: p,
+                    department_id: department,
+                    task_id: earlier,
+                    name: "Quiet weaving".into(),
+                    kind: Kind::Song,
+                    description: "Works without a sound.".into(),
+                    songs: vec![SECRETS.into()],
+                })
+                .await
+                .unwrap();
+            st.store
+                .set_specialty_state(kept.id, State::Kept, "", None)
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+    assert_eq!(
+        m.kept_offered[0],
+        vec!["Quiet weaving: Works without a sound.".to_owned()]
+    );
+    let kept: i64 =
+        sqlx::query_scalar("SELECT id FROM custom_specialties WHERE name = 'Quiet weaving'")
+            .fetch_one(&m.st.store.pool)
+            .await
+            .unwrap();
+    let order = first_order(&m.st, m.t).await.id;
+    assert_eq!(m.custom_songs(order).await, format!("[{kept}]"));
+    let all: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM custom_specialties WHERE project_id = ?")
+            .bind(m.p)
+            .fetch_one(&m.st.store.pool)
+            .await
+            .unwrap();
+    assert_eq!(all, 1, "the piece made no new one");
+    assert!(m.created().await.is_empty());
+    m.finish();
+}
+
+#[test]
+fn an_order_carries_its_own_songs_first_and_its_specialties_within_the_songs_cap() {
+    use crate::specialties::{CustomSpecialty, Kind, OrderSpecialties, State};
+    let song = |n: usize| crate::songs::Resolved {
+        id: n as i64,
+        reference: format!("engineering.s{n}"),
+        name: format!("Song {n}"),
+        department: "engineering".into(),
+        custom: false,
+        origin: crate::songs::Author::Seed,
+        layer: crate::songs::Layer::Global,
+        version: 1,
+        body: format!("Song {n} text."),
+        vetoed: None,
+    };
+    let refs =
+        |ns: &[usize]| -> Vec<String> { ns.iter().map(|n| format!("engineering.s{n}")).collect() };
+    let custom = |name: &str, kind: Kind, songs: Vec<String>| CustomSpecialty {
+        id: 0,
+        project_id: 1,
+        department_id: 1,
+        task_id: 1,
+        key: name.to_lowercase(),
+        name: name.into(),
+        kind,
+        description: format!("{name} works its way."),
+        songs,
+        state: State::Temporary,
+        reason: String::new(),
+        decision_id: None,
+        created_at: 0,
+    };
+    let library: Vec<_> = (1..=7).map(song).collect();
+    let mut tuner = refs(&[1, 2]);
+    tuner.push("engineering.unknown".into());
+    let made = OrderSpecialties {
+        specialty: Some(custom("Tuner", Kind::Starling, tuner)),
+        songs: vec![
+            custom("Quiet", Kind::Song, refs(&[3, 4])),
+            custom("Loud", Kind::Song, refs(&[5])),
+        ],
+    };
+    let c = super::prompt::carried(vec![song(1)], &made, &library);
+    let carried: Vec<&str> = c.songs.iter().map(|s| s.reference.as_str()).collect();
+    assert_eq!(
+        carried,
+        refs(&[1, 2, 3, 4]),
+        "its own song first, each once"
+    );
+    let tuner = c.specialty.expect("its specialty");
+    assert_eq!(
+        (tuner.name.as_str(), tuner.songs),
+        ("Tuner", refs(&[1, 2])),
+        "an unknown ref is skipped"
+    );
+    let names: Vec<&str> = c.made_songs.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["Quiet"], "the cap leaves the last one out");
+    assert_eq!(c.made_songs[0].songs, refs(&[3, 4]));
+    assert_eq!(c.songs.len() + c.made_songs.len(), super::fit::MAX_SONGS);
+
+    // Its own songs fill the cap: nothing of its specialties fits but the starling one's name.
+    let own: Vec<_> = (1..=7).map(song).collect();
+    let c = super::prompt::carried(own, &made, &library);
+    assert_eq!(c.songs.len(), super::fit::MAX_SONGS);
+    assert_eq!(c.songs[0].reference, "engineering.s1");
+    assert!(c.made_songs.is_empty());
+    assert_eq!(c.specialty.map(|m| m.name), Some("Tuner".to_owned()));
 }

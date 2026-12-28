@@ -83,6 +83,14 @@ fn head_gist(a: &fit::HeadAnswer) -> String {
             o.model.trim()
         ));
     }
+    for s in &a.new_specialties {
+        gist.push_str(&format!(
+            "\nnew {} {} | {}",
+            s.kind.trim(),
+            s.name.trim(),
+            s.what.trim()
+        ));
+    }
     for ask in &a.asks {
         gist.push_str(&format!(
             "\nask {} | {} | {}",
@@ -165,6 +173,38 @@ fn department_of<'a>(all: &'a [DepartmentView], key: &str) -> Option<&'a Departm
     all.iter()
         .find(|d| d.key == key)
         .or_else(|| all.iter().find(|d| d.key == DEFAULT_DEPARTMENT))
+}
+
+/// What a work order's starlings carry: its own songs, then the custom specialties it was written with and their
+/// songs (see [`prompt::carried`]). What cannot be read is noted and left out.
+pub async fn carried_by<S: Store>(store: &S, project: i64, task: i64) -> prompt::Carried {
+    use crate::songs::At;
+    let read = |what: &str, e: sqlx::Error| {
+        crate::steps::note(format!("task {task}: {what} not read: {e}"));
+    };
+    let refs = match store.order_song_refs(task).await {
+        Ok(found) => found.map(|(_, refs)| refs).unwrap_or_default(),
+        Err(e) => {
+            read("its songs", e);
+            Vec::new()
+        }
+    };
+    let made = store.order_specialties(task).await.unwrap_or_else(|e| {
+        read("its custom specialties", e);
+        Default::default()
+    });
+    if refs.is_empty() && made.specialty.is_none() && made.songs.is_empty() {
+        return prompt::Carried::default();
+    }
+    // One read of the library at the order's layer serves its own songs and its specialties' songs.
+    let library = store
+        .songs(At::Order(project, task))
+        .await
+        .unwrap_or_else(|e| {
+            read("its song library", e);
+            Vec::new()
+        });
+    prompt::carried(crate::songs::order_songs(&refs, &library), &made, &library)
 }
 
 /// The piece whose head may ask other departments, and what keeping and storing its asks needs.
@@ -422,7 +462,7 @@ async fn head_stage<S: Store>(
     let models = fit::offered_for(eff);
     let vetoes = crate::vigia::vetoes(&setting(eff, "vigia.vetoes"));
     let songs = crate::songs::head_songs_or_none(&st.store, p.id).await;
-    let specialties = &dept.specialties;
+    let specialties = crate::departments::assignable(&dept);
     let request = st
         .store
         .piece_request(piece.id)
@@ -481,6 +521,10 @@ async fn head_stage<S: Store>(
         songs: songs
             .iter()
             .map(|s| format!("{}: {}", s.reference, s.name))
+            .collect(),
+        kept_songs: crate::departments::kept_songs(&dept)
+            .iter()
+            .map(|s| format!("{}: {}", s.name, s.description))
             .collect(),
         models: models.iter().map(fit::Offered::line).collect(),
         starling_default: format!("{starling_model}, {starling_effort} effort"),
@@ -556,8 +600,8 @@ async fn head_stage<S: Store>(
         go_on_without(st, piece.id, &fit::summary(&answer.summary)).await;
         return Ok(());
     }
-    let orders = match fit::fit(&answer, &ctx) {
-        Ok(orders) => orders,
+    let fitted = match fit::fit(&answer, &ctx) {
+        Ok(fitted) => fitted,
         Err(mut why) => {
             crate::steps::note(format!(
                 "task {}: the head's work orders cannot be used: {}",
@@ -574,10 +618,10 @@ async fn head_stage<S: Store>(
                 take_asks(st, &asking, &ctx, &again, &call.settled).await?;
             }
             match fit::fit(&again, &ctx) {
-                Ok(orders) if call.ask.is_empty() => {
+                Ok(fitted) if call.ask.is_empty() => {
                     settled = call.settled;
                     answer = again;
-                    orders
+                    fitted
                 }
                 _ if replanning => {
                     // One order for the whole piece would do again what is done: it ends with what it has.
@@ -589,20 +633,27 @@ async fn head_stage<S: Store>(
                     go_on_without(st, piece.id, why).await;
                     return Ok(());
                 }
+                // The order for the whole piece uses none of the head's new specialties: none is made.
                 _ => {
                     crate::steps::note(format!(
                         "task {}: the head gave no usable work order twice: one for the whole piece",
                         piece.id
                     ));
-                    vec![fit::fallback_order(&piece, &ctx)]
+                    fit::Fitted {
+                        orders: vec![fit::fallback_order(&piece, &ctx)],
+                        ..Default::default()
+                    }
                 }
             }
         }
     };
+    for note in &fitted.specialty_notes {
+        crate::steps::note(format!("task {}: {note}", piece.id));
+    }
     let summary = fit::summary(&answer.summary);
     // Their codes go on from the ones the piece already had.
     let before = st.store.last_position(piece.id).await.unwrap_or(0);
-    let plan = fit::render_plan(piece.id, before, &summary, &settled, &orders);
+    let plan = fit::render_plan(piece.id, before, &summary, &settled, &fitted);
     let saved = st
         .store
         .save_orders(NewOrders {
@@ -611,7 +662,8 @@ async fn head_stage<S: Store>(
             summary: &summary,
             settled: &settled,
             plan_text: &plan,
-            orders: &orders,
+            orders: &fitted.orders,
+            specialties: &fitted.specialties,
         })
         .await;
     match saved {
@@ -629,6 +681,10 @@ async fn head_stage<S: Store>(
             ));
             for kind in ["tasks", "projects"] {
                 st.emit(kind, p.id, json!({}));
+            }
+            // New specialties show in the Team view at once.
+            if !fitted.specialties.is_empty() {
+                st.emit("departments", p.id, json!({}));
             }
             Ok(())
         }

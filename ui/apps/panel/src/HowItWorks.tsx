@@ -54,7 +54,7 @@ const ES = {
   board: [
     ["chat", "Trina", "Tu conversación con el equipo."],
     ["board", "Tablero", "Las tareas, por estado y departamento."],
-    ["crew", "Equipo", "Los departamentos del proyecto, sus jefes y especialidades, y cuáles trabajan."],
+    ["crew", "Equipo", "Los departamentos del proyecto, sus jefes y especialidades (también las que los jefes crean a medida y Silbo conserva), y cuáles trabajan."],
     ["decisions", "Decisiones", "Lo que necesita tu respuesta y lo que el equipo decidió solo."],
     ["ideas", "Backlog", "Ideas, mejoras y fallos conocidos; tú y el equipo proponéis."],
     ["docs", "Docs", "Máximas, reglas e informes; el equipo los recibe en cada tarea."],
@@ -110,7 +110,7 @@ const EN: Words = {
   board: [
     ["chat", "Trina", "Your conversation with the team."],
     ["board", "Board", "The tasks, by state and department."],
-    ["crew", "Team", "The project's departments, their heads and specialties, and which ones work."],
+    ["crew", "Team", "The project's departments, their heads and specialties (including the ones heads made to measure and Silbo kept), and which ones work."],
     ["decisions", "Decisions", "What needs your answer and what the team decided alone."],
     ["ideas", "Backlog", "Ideas, improvements and known bugs; you and the team propose."],
     ["docs", "Docs", "Maxims, rules and reports; the team gets them with every task."],

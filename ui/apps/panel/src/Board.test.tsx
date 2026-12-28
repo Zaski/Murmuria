@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from "@tanstack/react-router";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { api, type OwnerBoard, type OwnerCard } from "./api";
+import { api, type Department, type OwnerBoard, type OwnerCard } from "./api";
 import { Board, mapColumns } from "./Board";
 import { nowLine, STATES } from "./cards";
 import { fmt, keysIn, t, tx } from "./i18n";
@@ -165,6 +165,26 @@ describe("what a card says", () => {
     expect(nowLine(all.cards[2]!, all)).toBe(fmt("now.waits", { title: "F1" }));
     const limited = card(9, { state: "paused", reason: "usage_limit" });
     expect(nowLine(limited, all)).toBe(tx("reason.usage_limit"));
+  });
+
+  it("names a head's made-to-measure specialty as written, not by a key", () => {
+    const engineering = {
+      key: "engineering",
+      head: "Bit",
+      custom: false,
+      name: "engineering",
+      specialties: [
+        { key: "backend", name: "Backend", state: "permanent" },
+        { key: "loom_tuner", name: "Loom tuner", state: "temporary" },
+      ],
+    } as unknown as Department;
+    const at = (specialty: string) =>
+      card(5, { state: "running", department: "engineering", total_orders: 1, orders: [{ ...order(51, "running", "building"), specialty }] });
+    const made = nowLine(at("loom_tuner"), all, [engineering]);
+    expect(made).toBe(fmt("now.starling", { who: "Loom tuner", title: "O51" }));
+    expect(made).not.toContain("spec.engineering.loom_tuner");
+    // The house's keep their name in the owner's language.
+    expect(nowLine(at("backend"), all, [engineering])).toBe(fmt("now.starling", { who: tx("spec.engineering.backend"), title: "O51" }));
   });
 
   it("has words in both languages for every state, reason and mood", () => {

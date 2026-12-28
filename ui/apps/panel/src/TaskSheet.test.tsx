@@ -35,17 +35,20 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const dept = (key: string, head: string, specialties: [string, string][]): Department =>
+const dept = (key: string, head: string, specialties: [string, string, string?][]): Department =>
   ({
     key,
     head,
     custom: false,
     name: key,
-    specialties: specialties.map(([k, name]) => ({ key: k, name })),
+    specialties: specialties.map(([k, name, state = "permanent"]) => ({ key: k, name, state })),
   }) as unknown as Department;
 
 const DEPTS = [
-  dept("engineering", "Bit", [["backend", "Backend"]]),
+  dept("engineering", "Bit", [
+    ["backend", "Backend"],
+    ["loom_tuner", "Loom tuner", "temporary"],
+  ]),
   dept("uiux", "Clic", [["accessibility", "Accessibility"]]),
 ];
 
@@ -187,6 +190,13 @@ describe("a work order's sheet", () => {
     const chip = await screen.findByRole("button", { name: `Accesibilidad web, ${t("board.songVetoed")}` });
     expect(chip.getAttribute("aria-expanded")).toBe("false");
     expect(chip.className).toContain("vetoed");
+  });
+
+  it("names a head's made-to-measure specialty as written, not by a key", () => {
+    library();
+    const { container } = mountSheet({ order: { ...ORDER, specialty: "loom_tuner", songs: [] } });
+    expect(within(container).getByText(fmt("order.from", { head: "Bit", specialty: "Loom tuner" }))).toBeTruthy();
+    expect(container.textContent).not.toContain("spec.engineering.loom_tuner");
   });
 
   it("shows a report's delivery behind its own fold, formatted", () => {

@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use super::fit::{
-    DELIVERS, MAX_ASKS, MAX_FILES, MAX_SETTLED, MAX_SONGS, MAX_STARLINGS, RUNNABLE_FORMATIONS,
-    SIZES,
+    DELIVERS, MAX_ASKS, MAX_FILES, MAX_MADE_TO_MEASURE, MAX_NEW_SPECIALTIES, MAX_SETTLED,
+    MAX_SONGS, MAX_STARLINGS, RUNNABLE_FORMATIONS, SIZES,
 };
 use super::store::{EarlierOrder, HeadBoard, WorkOrderView};
 use crate::detect;
@@ -17,6 +17,7 @@ use crate::formation::MemberKind;
 use crate::phase::Phase;
 use crate::pipeline::{MAX_ROUNDS, SAY_KEEP, SAY_NOT_GIT, SAY_RESUMED_FILES, SAY_RESUMED_GIT};
 use crate::songs::Resolved;
+use crate::specialties::{Kind, OrderSpecialties};
 use crate::work::Task;
 
 pub const HEAD_ORDERS: &str = "You are the head of a department in Murmuria, a studio where a team of AI agents \
@@ -42,6 +43,11 @@ or your assignment, so put in the order everything it needs. delivers: report wh
 orders or heads build on (a plan, a design, a brief), and change when it edits the project. after: the positions (1 \
 is the first) of earlier orders whose delivery this one needs. title: in the language in `owner_language`; \
 everything else in English.
+- new_specialties: usually empty. Create a specialty only when no listed `specialty` fits the work, at most 2 per \
+answer: its name, its kind, what it does and the songs it carries. Kind starling is for a starling that delivers or \
+reviews through its own lens; kind song is for when only the way of working changes. An order names the ones it uses \
+in made_to_measure: a starling one replaces the order's specialty (one per order), a song one joins its songs. After \
+the piece, Silbo decides whether it stays.
 - settled: the choices you made yourself, one line each with what you chose and why.
 - needs_user and question: a choice only the user can make, the way the rules for asking below say; otherwise empty.
 The working mode is in the prompt. Autopilot: settle yourself what a department head can settle (reversible, small, \
@@ -196,6 +202,8 @@ pub struct HeadInput {
     pub specialties: Vec<String>,
     /// One line each: `ref: name`.
     pub songs: Vec<String>,
+    /// One line each: `name: what it does`, a song-kind specialty kept from an earlier piece.
+    pub kept_songs: Vec<String>,
     /// One line each about a model it may choose.
     pub models: Vec<String>,
     /// The owner's default model and effort for starlings, where the head's choice starts.
@@ -222,6 +230,73 @@ pub struct HeadInput {
     pub effort: String,
 }
 
+/// A custom specialty an order carries, made for this piece or kept from an earlier one, as a starling reads it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Made {
+    pub name: String,
+    /// What it does.
+    pub what: String,
+    /// The refs of its songs the starling carries.
+    pub songs: Vec<String>,
+}
+
+/// What an order carries of its songs and the custom specialties it was written with.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Carried {
+    pub songs: Vec<Resolved>,
+    pub specialty: Option<Made>,
+    pub made_songs: Vec<Made>,
+}
+
+/// The order's own songs first, then the songs of its custom specialty, then each song-kind custom it lists (one
+/// place) followed by its songs, while the whole stays within [`MAX_SONGS`]. A ref is carried once, and one the
+/// library does not have or vetoes is skipped, like the order's own.
+pub fn carried(own: Vec<Resolved>, os: &OrderSpecialties, library: &[Resolved]) -> Carried {
+    let mut c = Carried {
+        songs: own,
+        ..Carried::default()
+    };
+    c.songs.truncate(MAX_SONGS);
+    let room = |c: &Carried| c.songs.len() + c.made_songs.len() < MAX_SONGS;
+    // Adds what fits of `refs` and gives the refs carried, those already there included.
+    let add = |c: &mut Carried, refs: &[String]| -> Vec<String> {
+        let mut carried = Vec::new();
+        for s in crate::songs::order_songs(refs, library) {
+            if !c.songs.iter().any(|k| k.reference == s.reference) {
+                if !room(c) {
+                    continue;
+                }
+                c.songs.push(s.clone());
+            }
+            carried.push(s.reference);
+        }
+        carried
+    };
+    if let Some(s) = &os.specialty {
+        let songs = add(&mut c, &s.songs);
+        c.specialty = Some(Made {
+            name: s.name.clone(),
+            what: s.description.clone(),
+            songs,
+        });
+    }
+    for s in &os.songs {
+        if !room(&c) {
+            break;
+        }
+        c.made_songs.push(Made {
+            name: s.name.clone(),
+            what: s.description.clone(),
+            songs: Vec::new(),
+        });
+        let songs = add(&mut c, &s.songs);
+        if let Some(m) = c.made_songs.last_mut() {
+            m.songs = songs;
+        }
+    }
+    c
+}
+
 /// Everything a starling reads: its work order and what the order carries.
 #[derive(Debug, Clone, Default)]
 pub struct StarlingInput {
@@ -231,8 +306,13 @@ pub struct StarlingInput {
     pub title: String,
     pub what: String,
     pub done_when: String,
-    /// The order's songs, read at its layer.
+    /// The order's songs, read at its layer, with those of the custom specialties it uses (see [`carried`]).
     pub songs: Vec<Resolved>,
+    /// The custom specialty the order is assigned to, when its specialty is a custom one: made for this piece or kept
+    /// from an earlier one.
+    pub specialty: Option<Made>,
+    /// The song-kind custom specialties it carries.
+    pub made_songs: Vec<Made>,
     /// What the earlier orders it waits for gave: (code, title, text).
     pub inputs: Vec<(String, String, String)>,
     pub rules: Vec<String>,
@@ -418,6 +498,11 @@ pub fn head_message(i: &HeadInput) -> Sealed {
     let e = assigned(e, &i.piece, &i.board)
         .items("specialty", i.specialties.iter().map(String::as_str))
         .items("song", i.songs.iter().map(String::as_str))
+        .say_if(
+            !i.kept_songs.is_empty(),
+            "Each `kept_song` is a song-kind specialty kept from an earlier piece: name it in made_to_measure to give it to an order; it is not created again.",
+        )
+        .items("kept_song", i.kept_songs.iter().map(String::as_str))
         .items("model", i.models.iter().map(String::as_str))
         .data_opt("starling_default", i.starling_default.as_str())
         .data_opt("preferences", i.preferences.as_str());
@@ -507,6 +592,21 @@ pub fn head_schema(
     if let (Some(all), Value::Object(crew)) = (properties.as_object_mut(), crew) {
         all.extend(crew);
     }
+    if let Some(all) = properties.as_object_mut() {
+        all.insert(
+            "made_to_measure".into(),
+            json!({"type": "array", "maxItems": MAX_MADE_TO_MEASURE, "items": text}),
+        );
+    }
+    let new_specialties = json!({"type": "array", "maxItems": MAX_NEW_SPECIALTIES, "items": {
+    "type": "object", "additionalProperties": false,
+    "required": ["name", "kind", "what", "songs"],
+    "properties": {
+        "name": text,
+        "kind": {"type": "string", "enum": [Kind::Starling.as_str(), Kind::Song.as_str()]},
+        "what": text,
+        "songs": songs
+    }}});
     let asks = if ask_keys.is_empty() {
         json!({"type": "array", "maxItems": 0, "items": {"type": "string"}})
     } else {
@@ -522,16 +622,17 @@ pub fn head_schema(
     // A head with nobody to ask answers with orders; one that may ask can answer with asks alone.
     let min_orders = usize::from(ask_keys.is_empty() && !replanning);
     json!({"type": "object", "additionalProperties": false,
-    "required": ["summary", "settled", "needs_user", "asks", "orders"],
+    "required": ["summary", "settled", "needs_user", "asks", "new_specialties", "orders"],
     "properties": {
         "summary": text, "needs_user": text, "question": crate::work::ask_schema(),
         "settled": {"type": "array", "maxItems": MAX_SETTLED, "items": text},
         "asks": asks,
+        "new_specialties": new_specialties,
         "orders": {"type": "array", "minItems": min_orders, "maxItems": max_orders, "items": {
             "type": "object", "additionalProperties": false,
             "required": ["title", "specialty", "starlings", "formation", "rounds", "model", "effort", "location",
                 "unrestricted", "songs", "what", "done_when", "files", "why", "delivers", "size", "after", "parts",
-                "models", "positions", "legs"],
+                "models", "positions", "legs", "made_to_measure"],
             "properties": properties
         }}
     }})
@@ -540,6 +641,7 @@ pub fn head_schema(
 /// The labels a starling's message may carry: its work order and nothing else.
 pub const STARLING_BLOCKS: &[&str] = &[
     "work_order",
+    "specialty",
     "do",
     "done_when",
     "file",
@@ -654,6 +756,15 @@ fn seat(e: Envelope, member: Option<&MemberBrief>, report: bool) -> Envelope {
     }
 }
 
+/// A made specialty as a block: its name and `tag`, what it does, and the refs of its songs the starling carries.
+fn made_text(m: &Made, tag: &str) -> String {
+    let mut text = format!("{}{tag}\n{}", m.name, m.what.trim());
+    if !m.songs.is_empty() {
+        text.push_str(&format!("\nIts songs here: {}", m.songs.join(", ")));
+    }
+    text
+}
+
 pub fn starling_message(i: &StarlingInput) -> Sealed {
     let o = &i.order;
     let report = o.delivers == "report";
@@ -683,21 +794,47 @@ pub fn starling_message(i: &StarlingInput) -> Sealed {
     } else {
         o.head.trim()
     };
+    let specialty = i
+        .specialty
+        .as_ref()
+        .map_or(o.specialty.as_str(), |m| m.name.as_str());
     let e = e
+        .say_if(
+            i.specialty.is_some(),
+            "`specialty` is the specialty this order is assigned to: its name, what it does and its songs. Do the \
+             order through its lens.",
+        )
+        .say_if(
+            !i.made_songs.is_empty(),
+            "A `song` your head made for this piece has no ref: its name, what it changes in the way you work, \
+             and which of the other songs are its own.",
+        )
         .data(
             "work_order",
             format!(
-                "{} from {head} to a starling ({}): {}",
+                "{} from {head} to a starling ({specialty}): {}",
                 o.code,
-                o.specialty,
                 i.title.trim()
             ),
+        )
+        .data_opt(
+            "specialty",
+            i.specialty
+                .as_ref()
+                .map(|m| made_text(m, ""))
+                .unwrap_or_default(),
         )
         .data("do", i.what.as_str())
         .data("done_when", i.done_when.as_str())
         .items("file", o.files.iter().map(String::as_str))
         .data_opt("why", o.why.as_str());
     let e = sing(e, &i.songs)
+        .items(
+            "song",
+            i.made_songs
+                .iter()
+                .map(|m| made_text(m, " (made by your head for this piece)")),
+        )
         .data("formation", formation_line(o, i.member.as_ref()))
         .data(
             "rounds",

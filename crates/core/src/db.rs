@@ -1496,6 +1496,97 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Migration 0056 on a database at 0055: the options and the owner-only triggers survive the rebuild, and an
+    /// option may now keep or drop a temporary specialty.
+    #[tokio::test]
+    async fn migration_0056_keeps_the_options_and_their_triggers_and_adds_the_specialty_effects() {
+        let dir = temp_dir("migrate-0056");
+        let options = SqliteConnectOptions::new()
+            .filename(dir.join("old.db"))
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        for m in MIGRATOR.iter().filter(|m| m.version < 56) {
+            sqlx::raw_sql(m.sql.as_ref()).execute(&pool).await.unwrap();
+        }
+        sqlx::raw_sql(
+            "INSERT INTO projects(id, name, created_at, updated_at) VALUES (1, 'A', 0, 0);
+             INSERT INTO decisions(id, project_id, title, created_at, updated_at) VALUES (1, 1, 'd', 0, 0);
+             INSERT INTO decision_options(id, decision_id, label, pros, recommended, effect) VALUES
+               (1, 1, 'keep', 'fast', 1, 'keep_work'), (2, 1, 'yes', '', 0, 'extra_yes');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let before = sqlx::query(
+            "INSERT INTO decision_options(decision_id, label, effect) VALUES (1, 'k', 'keep_specialty')",
+        )
+        .execute(&pool)
+        .await;
+        assert!(before.is_err());
+        let migration = MIGRATOR
+            .iter()
+            .find(|m| m.version == 56)
+            .expect("migration 0056");
+        sqlx::raw_sql(migration.sql.as_ref())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let kept: Vec<(i64, String, String, bool, String)> = sqlx::query_as(
+            "SELECT id, label, pros, recommended, effect FROM decision_options WHERE decision_id = 1 ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            kept,
+            [
+                (1, "keep".into(), "fast".into(), true, "keep_work".into()),
+                (2, "yes".into(), String::new(), false, "extra_yes".into())
+            ]
+        );
+        let index_and_triggers: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master
+             WHERE name IN ('decision_options_by_decision', 'extra_yes_is_the_owners', 'extra_grants_need_the_owner')
+             ORDER BY name",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            index_and_triggers,
+            [
+                "decision_options_by_decision",
+                "extra_grants_need_the_owner",
+                "extra_yes_is_the_owners"
+            ]
+        );
+        // The rebuilt table still feeds the trigger: only the owner may choose a yes to extra usage.
+        let not_owner = sqlx::query(
+            "UPDATE decisions SET state = 'decided', decided_by = 'lead', chosen = 2 WHERE id = 1",
+        )
+        .execute(&pool)
+        .await;
+        assert!(not_owner.is_err());
+        for effect in ["keep_specialty", "drop_specialty", "extra_no", "reroute"] {
+            sqlx::query(
+                "INSERT INTO decision_options(decision_id, label, effect) VALUES (1, 'o', ?)",
+            )
+            .bind(effect)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let unknown = sqlx::query(
+            "INSERT INTO decision_options(decision_id, label, effect) VALUES (1, 'o', 'elsewhere')",
+        )
+        .execute(&pool)
+        .await;
+        assert!(unknown.is_err());
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The keys of the house departments that migration 0019 creates, read from its departments list.
     fn departments_of_0019() -> Vec<&'static str> {
         let sql = include_str!("../migrations/0019_departments.sql");

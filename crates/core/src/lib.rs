@@ -38,6 +38,7 @@ pub mod runner;
 pub mod self_update;
 pub mod settings;
 pub mod songs;
+pub mod specialties;
 pub mod steps;
 pub mod text_call;
 pub mod upkeep;

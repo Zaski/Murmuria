@@ -2,8 +2,9 @@
 // works in this project. The owner switches departments here; their choice wins over Rumbo's. Starlings stay
 // anonymous: only the heads have a name and a face. Each department also shows its songs as this project sees them.
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { useEffect, useId, useRef, useState } from "react";
-import { ApiFailure, api, AREAS, type Area, type Department, type DepartmentList, type NewDepartment } from "./api";
+import { ApiFailure, api, AREAS, type Area, type Department, type DepartmentList, type NewDepartment, type Specialty } from "./api";
 import { Face } from "./Avatar";
 import { DepartmentBoard } from "./DepartmentBoard";
 import { ago, fmt, t, tx } from "./i18n";
@@ -139,6 +140,9 @@ function DepartmentRow(props: {
   const [confirm, setConfirm] = useState(false);
   const details = useId();
   const label = deptLabel(d);
+  // The house's specialties are named by key; the ones heads made are named as written and have their own state.
+  const house = d.specialties.filter((s) => s.state === "permanent");
+  const made = d.specialties.filter((s) => s.state !== "permanent");
   return (
     <li className={`orgchart-dept${d.active ? "" : " off"}${open ? " open" : ""}`} data-dept={d.key}>
       <div className="orgchart-row">
@@ -184,17 +188,17 @@ function DepartmentRow(props: {
               <p className="small faint">{d.provisional ? t("org.provisional") : t("org.own")}</p>
             )}
             <h4>{t("org.specialties")}</h4>
-            {d.specialties.length === 0 ? (
-              <p className="small faint">{t("org.noSpecialties")}</p>
-            ) : (
+            {house.length === 0 && made.length === 0 && <p className="small faint">{t("org.noSpecialties")}</p>}
+            {house.length > 0 && (
               <ul className="chips orgchart-specs">
-                {d.specialties.map((s) => (
+                {house.map((s) => (
                   <li key={s.key} className="chip">
                     {specialtyName(d, s)}
                   </li>
                 ))}
               </ul>
             )}
+            {made.length > 0 && <MadeToMeasure project={props.project} list={made} />}
             <Songs project={props.project} department={d.key} name={deptName(d)} custom={d.custom} />
             <p className="small">
               {changedBy(d)}{" "}
@@ -227,6 +231,52 @@ function DepartmentRow(props: {
         )}
       </div>
     </li>
+  );
+}
+
+/** The specialties heads made for a piece: their state, kind and description, and where they came from. */
+function MadeToMeasure({ project, list }: { project: number; list: Specialty[] }) {
+  const pid = String(project);
+  const heading = useId();
+  return (
+    <section className="orgchart-made" aria-labelledby={heading}>
+      <h4 id={heading}>{t("org.made")}</h4>
+      <p className="small faint">{t("org.made.hint")}</p>
+      <ul className="orgchart-made-list">
+        {list.map((s) => (
+          <li key={s.key}>
+            <details className="more orgchart-made-item">
+              <summary>
+                <span className="orgchart-made-name">{s.name}</span>
+                <span className={`chip ${s.state === "kept" ? "ok" : "warn"}`}>{tx(`org.made.${s.state}`)}</span>
+                {s.kind === "song" && <span className="chip song">{t("org.made.song")}</span>}
+                <Icon name="down" size={15} />
+              </summary>
+              <div className="more-body orgchart-made-body">
+                <p>{s.description || t("org.made.noDescription")}</p>
+                <p className="muted">{s.state === "kept" ? t("org.made.keptNote") : t("org.made.temporaryNote")}</p>
+                <p className="orgchart-made-links">
+                  {s.task_id !== null && (
+                    <Link className="link-btn" to="/p/$projectId/$tab" params={{ projectId: pid, tab: "board" }} search={{ task: s.task_id }}>
+                      {fmt("org.made.piece", { id: s.task_id })}
+                    </Link>
+                  )}
+                  {s.state === "kept" && s.decision_id !== null && (
+                    <Link
+                      className="link-btn"
+                      to="/p/$projectId/decisions/$decisionId"
+                      params={{ projectId: pid, decisionId: String(s.decision_id) }}
+                    >
+                      {t("org.made.decision")}
+                    </Link>
+                  )}
+                </p>
+              </div>
+            </details>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
 

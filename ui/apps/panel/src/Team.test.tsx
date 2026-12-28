@@ -1,7 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Department, DepartmentList } from "./api";
+import type { Department, DepartmentList, Specialty } from "./api";
 import { fmt, t, tx } from "./i18n";
 
 const { api } = vi.hoisted(() => ({
@@ -28,7 +29,25 @@ vi.mock("./api", () => ({
   },
 }));
 
+vi.mock("@tanstack/react-router", () => ({
+  Link: (p: { to: string; params: Record<string, string>; search?: { task?: number }; className?: string; children: ReactNode }) => (
+    <a
+      href={
+        p.to
+          .replace("$projectId", p.params.projectId)
+          .replace("$decisionId", p.params.decisionId)
+          .replace("$tab", p.params.tab) + (p.search?.task ? `?task=${p.search.task}` : "")
+      }
+      className={p.className}
+    >
+      {p.children}
+    </a>
+  ),
+}));
+
 import { Team } from "./Team";
+
+const house1 = (key: string): Specialty => ({ key, name: key, state: "permanent", kind: "starling", description: "", decision_id: null, task_id: null });
 
 /** The house's organisation as the core seeds it: key, area, head, portrait, activation, specialties. */
 const SEED: [string, Department["area"], string, string, Department["activation"], string[]][] = [
@@ -61,7 +80,7 @@ const house = (): Department[] =>
     portrait: portrait || null,
     provisional: !portrait,
     activation,
-    specialties: specs.map((k) => ({ key: k, name: k })),
+    specialties: specs.map(house1),
     active: true,
     locked: activation === "always",
     source: activation === "always" ? "fixed" : "default",
@@ -80,7 +99,7 @@ const legal: Department = {
   portrait: null,
   provisional: false,
   activation: "on_demand",
-  specialties: [{ key: "contratos", name: "Contratos" }],
+  specialties: [house1("contratos")],
   active: true,
   locked: false,
   source: "default",
@@ -292,5 +311,57 @@ describe("the Team view", () => {
     // It comes after the last area, and the areas' count is not changed by it.
     expect(container.querySelectorAll("section.card[class*=orgchart-] h3")).toHaveLength(4);
     expect(section.compareDocumentPosition(container.querySelector(".orgchart-operate")!) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+  });
+
+  it("shows the made-to-measure specialties below the house's, with their state, kind and links", async () => {
+    const eng = list.departments.find((d) => d.key === "engineering")!;
+    eng.specialties = [
+      ...eng.specialties,
+      { key: "rust-fmt", name: "Formato Rust", state: "temporary", kind: "starling", description: "Pone orden al código Rust.", decision_id: null, task_id: 12 },
+      { key: "tono", name: "Tono de marca", state: "kept", kind: "song", description: "Cómo suena el producto.", decision_id: 34, task_id: 9 },
+    ];
+    const { container } = show();
+    await waitFor(() => expect(rows(container)).toHaveLength(17));
+    fireEvent.click(within(row(container, "engineering")).getByRole("button", { name: fmt("org.open", { name: label(eng) }) }));
+    const made = within(row(container, "engineering")).getByRole("region", { name: t("org.made") });
+    // The house's chips are unchanged and the made ones are not among them.
+    expect(row(container, "engineering").querySelectorAll(".orgchart-specs .chip")).toHaveLength(7);
+    const items = [...made.querySelectorAll<HTMLElement>("details")];
+    expect(items).toHaveLength(2);
+    const [temp, kept] = items;
+    expect(temp.querySelector("summary")?.textContent).toContain("Formato Rust");
+    expect(temp.querySelector("summary")?.textContent).toContain(t("org.made.temporary"));
+    expect(temp.querySelector("summary")?.textContent).not.toContain(t("org.made.song"));
+    expect(temp.textContent).toContain("Pone orden al código Rust.");
+    expect(temp.textContent).toContain(t("org.made.temporaryNote"));
+    expect(within(temp).getByRole("link", { name: fmt("org.made.piece", { id: 12 }) }).getAttribute("href")).toBe("/p/1/board?task=12");
+    expect(within(temp).queryByRole("link", { name: t("org.made.decision") })).toBeNull();
+    expect(kept.querySelector("summary")?.textContent).toContain("Tono de marca");
+    expect(kept.querySelector("summary")?.textContent).toContain(t("org.made.kept"));
+    expect(kept.querySelector("summary")?.textContent).toContain(t("org.made.song"));
+    expect(kept.textContent).toContain(t("org.made.keptNote"));
+    expect(within(kept).getByRole("link", { name: fmt("org.made.piece", { id: 9 }) }).getAttribute("href")).toBe("/p/1/board?task=9");
+    expect(within(kept).getByRole("link", { name: t("org.made.decision") }).getAttribute("href")).toBe("/p/1/decisions/34");
+  });
+
+  it("shows no made-to-measure group when a department has only the house's specialties", async () => {
+    const { container } = show();
+    await waitFor(() => expect(rows(container)).toHaveLength(17));
+    const eng = list.departments.find((d) => d.key === "engineering")!;
+    fireEvent.click(within(row(container, "engineering")).getByRole("button", { name: fmt("org.open", { name: label(eng) }) }));
+    expect(within(row(container, "engineering")).queryByRole("region", { name: t("org.made") })).toBeNull();
+    expect(row(container, "engineering").textContent).not.toContain(t("org.made"));
+  });
+
+  it("leaves out the house list, and says nothing is missing, when a department has only made-to-measure specialties", async () => {
+    const made = { key: "nda", name: "Acuerdos de confidencialidad", state: "temporary", kind: "starling", description: "", decision_id: null, task_id: 5 } as const;
+    list.departments = list.departments.map((d) => (d.key === "legal" ? { ...legal, specialties: [made] } : d));
+    const { container } = show();
+    await waitFor(() => expect(rows(container)).toHaveLength(17));
+    fireEvent.click(within(row(container, "legal")).getByRole("button", { name: fmt("org.open", { name: label(legal) }) }));
+    const open = row(container, "legal");
+    expect(within(open).getByRole("region", { name: t("org.made") }).textContent).toContain("Acuerdos de confidencialidad");
+    expect(open.querySelector(".orgchart-specs")).toBeNull();
+    expect(open.textContent).not.toContain(t("org.noSpecialties"));
   });
 });

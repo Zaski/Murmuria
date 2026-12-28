@@ -204,6 +204,11 @@ pub const KEPT_ASKER: &str = "integrator";
 pub const SONG_EFFECTS: &[&str] = &["add_song_project", "add_song_global", "drop_song"];
 /// Who asks the decision about a proposed song.
 pub const SONG_ASKER: &str = "coach";
+/// What an option of the decision about a temporary specialty Silbo settles does: keep it for the department, or let
+/// it go. The order is the draft's, as for kept work.
+pub const SPECIALTY_EFFECTS: &[&str] = &["keep_specialty", "drop_specialty"];
+/// Who asks the decision about a temporary specialty (the improvement department, where Silbo works).
+pub const SPECIALTY_ASKER: &str = "improvement";
 /// What an option of the two questions about paid extra usage does: say no (on either), say yes to the first, or
 /// confirm on the second (see `outage::extra`).
 pub const EXTRA_EFFECTS: &[&str] = &["extra_no", "extra_yes", "extra_confirm"];
@@ -217,6 +222,7 @@ pub fn asker_effects(asked_by: &str) -> Option<&'static [&'static str]> {
     match asked_by {
         KEPT_ASKER => Some(KEPT_EFFECTS),
         SONG_ASKER => Some(SONG_EFFECTS),
+        SPECIALTY_ASKER => Some(SPECIALTY_EFFECTS),
         EXTRA_ASKER => Some(EXTRA_EFFECTS),
         _ => None,
     }

@@ -197,6 +197,8 @@ type ArbitrateFn =
 type WriterFn = Box<dyn Fn(&crate::text_call::TextCall) -> Result<Reply, CallError> + Send + Sync>;
 type VigiaFn =
     Box<dyn Fn(usize, &crate::vigia_judge::JudgeCall) -> Result<Reply, CallError> + Send + Sync>;
+type SpecialtyFn =
+    Box<dyn Fn(usize, &SpecialtyInput) -> Result<SpecialtyOut, CallError> + Send + Sync>;
 
 /// A worker that follows a script; `slow` makes builds and heads take a moment, to stop them midway. The head writes one
 /// change order that mirrors its piece, every Visto lens approves and the coach keeps nothing unless a test says
@@ -228,6 +230,9 @@ pub(crate) struct Scripted {
     pub(crate) vigias: AtomicUsize,
     /// Communication's writer: no CLI, unless a test says otherwise.
     pub(crate) writer: WriterFn,
+    /// Silbo deciding on a temporary specialty: keep it, unless a test says otherwise.
+    pub(crate) specialty: SpecialtyFn,
+    pub(crate) specialties: AtomicUsize,
     pub(crate) heads: AtomicUsize,
     pub(crate) reports: AtomicUsize,
     pub(crate) builds: AtomicUsize,
@@ -279,6 +284,8 @@ impl Scripted {
             vigia: Box::new(|_, _| Err(CallError::NotInstalled)),
             vigias: AtomicUsize::new(0),
             writer: Box::new(|_| Err(CallError::NotInstalled)),
+            specialty: Box::new(|_, _| Ok(silbo_said(true, "It served the piece well."))),
+            specialties: AtomicUsize::new(0),
             heads: AtomicUsize::new(0),
             reports: AtomicUsize::new(0),
             builds: AtomicUsize::new(0),
@@ -359,6 +366,19 @@ impl Worker for Scripted {
     }
     fn text(&self, c: crate::text_call::TextCall) -> WorkFuture<'_, Reply> {
         Box::pin(async move { (self.writer)(&c) })
+    }
+    fn judge_specialty(&self, i: SpecialtyInput) -> WorkFuture<'_, SpecialtyOut> {
+        let n = self.specialties.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { (self.specialty)(n, &i) })
+    }
+}
+
+/// Silbo's answer on a specialty.
+pub(crate) fn silbo_said(keep: bool, reason: &str) -> SpecialtyOut {
+    SpecialtyOut {
+        keep,
+        reason: reason.into(),
+        reply: Reply::default(),
     }
 }
 
@@ -743,6 +763,7 @@ pub(crate) async fn write_order_as(
             settled: &[],
             plan_text: "One order",
             orders: &[order],
+            specialties: &[],
         })
         .await
         .unwrap()
@@ -5792,10 +5813,12 @@ async fn a_model_still_downloading_pauses_the_task_once_and_it_runs_when_ready()
         o.effort = "high".into();
         Ok(h)
     });
+    let before = now_ms();
     let (st, _repo, p, t, dir) = setup("model-wait", worker, "small").await;
     let t_piece = t;
     let t = order_of(&st, t_piece).await;
-    let before = now_ms();
+    // The order is claimed only once the piece has handed it over: until then it is still in the queue, not idle.
+    until_idle(&st, t_piece).await;
     let waiting = until_idle(&st, t).await;
     assert_eq!(
         (waiting.state.as_str(), waiting.stage.as_str()),
@@ -12529,6 +12552,292 @@ async fn a_song_gap_answered_in_words_or_left_out_adds_no_song_and_an_idle_impro
         )
         .await,
         1
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Two song specialties made for piece `t`, which then ends: «Loom keeper» and «Loom burner».
+async fn ended_specialties(st: &AppState<Sqlite>, p: i64, t: i64) -> (i64, i64) {
+    use crate::specialties::{Kind, NewCustom, SpecialtyStore};
+    let department: i64 =
+        sqlx::query_scalar("SELECT id FROM departments WHERE key = 'engineering'")
+            .fetch_one(&st.store.pool)
+            .await
+            .unwrap();
+    let mut made = Vec::new();
+    for name in ["Loom keeper", "Loom burner"] {
+        made.push(
+            st.store
+                .create_specialty(NewCustom {
+                    project_id: p,
+                    department_id: department,
+                    task_id: t,
+                    name: name.into(),
+                    kind: Kind::Song,
+                    description: format!("{name} works its way."),
+                    songs: Vec::new(),
+                })
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    sqlx::query("UPDATE tasks SET state = 'done' WHERE id = ?")
+        .bind(t)
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+    (made[0], made[1])
+}
+
+/// A worker whose Silbo keeps «Loom keeper» and lets the rest go.
+fn silbo_keeps_the_keeper() -> Scripted {
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    worker.specialty = Box::new(|_, i| {
+        let keep = i.specialty.name == "Loom keeper";
+        Ok(silbo_said(
+            keep,
+            &format!("Verdict on {}.", i.specialty.name),
+        ))
+    });
+    worker
+}
+
+async fn specialty_of(st: &AppState<Sqlite>, id: i64) -> crate::specialties::CustomSpecialty {
+    use crate::specialties::SpecialtyStore;
+    let task: i64 = sqlx::query_scalar("SELECT task_id FROM custom_specialties WHERE id = ?")
+        .bind(id)
+        .fetch_one(&st.store.pool)
+        .await
+        .unwrap();
+    st.store
+        .specialties_by_task(task)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == id)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn silbo_keeps_or_drops_each_ended_specialty_and_records_it_as_decided() {
+    use crate::specialties::State;
+    let (st, _repo, p, t, dir) = setup("silbo-sweep", silbo_keeps_the_keeper(), "normal").await;
+    let (keep, drop) = ended_specialties(&st, p, t).await;
+    crate::specialties::sweep(&st).await;
+    for (id, state, effect) in [
+        (keep, State::Kept, "keep_specialty"),
+        (drop, State::Dropped, "drop_specialty"),
+    ] {
+        let c = specialty_of(&st, id).await;
+        assert_eq!(c.state, state);
+        assert_eq!(c.reason, format!("Verdict on {}.", c.name));
+        let d = st
+            .store
+            .decision(c.decision_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.project_id, p);
+        assert_eq!(d.state, "decided");
+        assert_eq!(d.decided_by.as_deref(), Some("murmuria"));
+        assert_eq!(d.asked_by, "improvement");
+        assert!(d.recommendation.contains(&c.reason), "{}", d.recommendation);
+        let chosen = d.options.iter().find(|o| Some(o.id) == d.chosen).unwrap();
+        assert_eq!(chosen.effect, effect);
+        assert!(chosen.recommended);
+        assert_eq!(d.options.len(), 2);
+    }
+    assert_eq!(
+        count(
+            &st,
+            "SELECT count(*) FROM runs WHERE project_id = ? AND role = 'coach'",
+            p
+        )
+        .await,
+        2
+    );
+    // Asked once: a second pass finds nothing temporary and calls nobody.
+    crate::specialties::sweep(&st).await;
+    assert_eq!(
+        count(
+            &st,
+            "SELECT count(*) FROM runs WHERE project_id = ? AND role = 'coach'",
+            p
+        )
+        .await,
+        2
+    );
+    assert_eq!(
+        count(
+            &st,
+            "SELECT count(*) FROM decisions WHERE project_id = ?",
+            p
+        )
+        .await,
+        2
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_owner_switches_a_specialty_by_picking_the_other_option() {
+    use crate::specialties::State;
+    let (st, _repo, p, t, dir) = setup("silbo-owner", silbo_keeps_the_keeper(), "normal").await;
+    let (keep, drop) = ended_specialties(&st, p, t).await;
+    crate::specialties::sweep(&st).await;
+    let choose = async |id: i64, effect: &str| {
+        let c = specialty_of(&st, id).await;
+        let d = st
+            .store
+            .decision(c.decision_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let option = d.options.iter().find(|o| o.effect == effect).unwrap().id;
+        let (status, _) = http_body(
+            &st,
+            "POST",
+            &format!("/api/decisions/{}/choose", d.id),
+            json!({"option_id": option}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        (specialty_of(&st, id).await, d.id)
+    };
+    // Kept → dropped, with Silbo's reason still on it.
+    let (c, did) = choose(keep, "drop_specialty").await;
+    assert_eq!(c.state, State::Dropped);
+    assert_eq!(c.reason, "Verdict on Loom keeper.");
+    assert_eq!(c.decision_id, Some(did));
+    // Picking the same option again changes nothing.
+    let (c, _) = choose(keep, "drop_specialty").await;
+    assert_eq!(c.state, State::Dropped);
+    // Dropped → kept.
+    let (c, _) = choose(drop, "keep_specialty").await;
+    assert_eq!(c.state, State::Kept);
+    assert_eq!(c.reason, "Verdict on Loom burner.");
+    // And back.
+    let (c, _) = choose(keep, "keep_specialty").await;
+    assert_eq!(c.state, State::Kept);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_specialty_stays_temporary_while_improvement_is_off_and_is_asked_once_it_is_on() {
+    use crate::specialties::State;
+    let (st, _repo, p, t, dir) = setup("silbo-off", silbo_keeps_the_keeper(), "normal").await;
+    let (keep, drop) = ended_specialties(&st, p, t).await;
+    st.store
+        .set_activation(
+            p,
+            0,
+            "improvement",
+            Some(false),
+            crate::departments::By::Owner,
+        )
+        .await
+        .unwrap();
+    crate::specialties::sweep(&st).await;
+    for id in [keep, drop] {
+        assert_eq!(specialty_of(&st, id).await.state, State::Temporary);
+    }
+    assert_eq!(
+        count(
+            &st,
+            "SELECT count(*) FROM runs WHERE project_id = ? AND role = 'coach'",
+            p
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &st,
+            "SELECT count(*) FROM decisions WHERE project_id = ?",
+            p
+        )
+        .await,
+        0
+    );
+    st.store
+        .set_activation(
+            p,
+            0,
+            "improvement",
+            Some(true),
+            crate::departments::By::Owner,
+        )
+        .await
+        .unwrap();
+    crate::specialties::sweep(&st).await;
+    assert_eq!(specialty_of(&st, keep).await.state, State::Kept);
+    assert_eq!(specialty_of(&st, drop).await.state, State::Dropped);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn silbo_is_not_called_under_a_usage_cap() {
+    use crate::specialties::State;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let mut worker = silbo_keeps_the_keeper();
+    worker.specialty = Box::new(move |_, _| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        Ok(silbo_said(true, "Never read."))
+    });
+    let (st, _repo, p, t, dir) = setup("silbo-cap", worker, "normal").await;
+    let (keep, drop) = ended_specialties(&st, p, t).await;
+    let (_limit, _) = usage::hit(&st.limits, "claude", "rate limit", now_ms());
+    crate::specialties::sweep(&st).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "under the cap nobody is called"
+    );
+    for id in [keep, drop] {
+        assert_eq!(specialty_of(&st, id).await.state, State::Temporary);
+    }
+    assert_eq!(
+        count(
+            &st,
+            "SELECT count(*) FROM decisions WHERE project_id = ?",
+            p
+        )
+        .await,
+        0
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_failed_call_leaves_the_specialty_temporary_and_waits_before_trying_again() {
+    use crate::specialties::State;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let mut worker = silbo_keeps_the_keeper();
+    worker.specialty = Box::new(move |_, _| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        Err(CallError::Stalled("no output".into()))
+    });
+    let (st, _repo, p, t, dir) = setup("silbo-failed", worker, "normal").await;
+    let (keep, drop) = ended_specialties(&st, p, t).await;
+    crate::specialties::sweep(&st).await;
+    let tried = calls.load(Ordering::SeqCst);
+    assert!(tried >= 1, "{tried}");
+    crate::specialties::sweep(&st).await;
+    assert_eq!(calls.load(Ordering::SeqCst), tried, "a failed one waits");
+    for id in [keep, drop] {
+        assert_eq!(specialty_of(&st, id).await.state, State::Temporary);
+    }
+    assert_eq!(
+        count(
+            &st,
+            "SELECT count(*) FROM decisions WHERE project_id = ?",
+            p
+        )
+        .await,
+        0
     );
     let _ = std::fs::remove_dir_all(dir);
 }

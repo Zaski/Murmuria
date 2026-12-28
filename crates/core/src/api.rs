@@ -54,6 +54,7 @@ pub trait Store:
     + crate::formation::FormationStore
     + crate::vigia_judge::VetoStore
     + crate::songs::SongStore
+    + crate::specialties::SpecialtyStore
     + crate::outage::ExtraStore
     + crate::phase::PhaseStore
     + crate::cards::CardStore
@@ -79,6 +80,7 @@ impl<
         + crate::formation::FormationStore
         + crate::vigia_judge::VetoStore
         + crate::songs::SongStore
+        + crate::specialties::SpecialtyStore
         + crate::outage::ExtraStore
         + crate::phase::PhaseStore
         + crate::cards::CardStore
@@ -2777,6 +2779,8 @@ async fn choose<S: Store>(
         // What to do with a cancelled task's kept work: the branch stays or goes; Trina is not called.
     } else if crate::songs::owner_chose(&st, &d).await {
         // Where a song the coach proposed goes: the library takes it or leaves it; Trina is not called.
+    } else if crate::specialties::owner_chose(&st, &d).await {
+        // Silbo's call on a temporary specialty: it stays or goes as the owner chose; Trina is not called.
     } else if released.is_empty() {
         let label = d
             .options
@@ -5608,7 +5612,8 @@ mod tests {
             (
                 &json!("ventas"),
                 &json!(true),
-                &json!({"key": "ofertas", "name": "Ofertas"})
+                &json!({"key": "ofertas", "name": "Ofertas", "state": "permanent", "kind": "starling",
+                            "description": "", "decision_id": null, "task_id": null})
             )
         );
         // A specialty is a starling: one that says a kind is refused, whatever the kind.
@@ -8110,6 +8115,7 @@ mod tests {
                 settled: &[],
                 plan_text: "Plan",
                 orders,
+                specialties: &[],
             })
             .await
             .unwrap()

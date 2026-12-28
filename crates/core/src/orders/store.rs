@@ -11,6 +11,7 @@ use super::fit::{self, Order, Part};
 use crate::board::{BoardPostView, BoardStore, PieceRef};
 use crate::db::{Sqlite, now_ms};
 use crate::protocol::{self, Kind, Msg, Who};
+use crate::specialties::{CustomSpecialty, NewCustom, insert_custom};
 use crate::work::{Filing, NewTask, Task, insert_tasks};
 
 /// How much of a board post's body a head reads, per entry.
@@ -321,6 +322,53 @@ pub struct NewOrders<'a> {
     pub settled: &'a [String],
     pub plan_text: &'a str,
     pub orders: &'a [Order],
+    /// The specialties the head made for this piece; the orders name them.
+    pub specialties: &'a [fit::MadeToMeasure],
+}
+
+/// Create the specialties a head made, as temporary ones of the piece in its project and the department it is
+/// filed to, inside the transaction that saves the orders. Keyed by lowercase name, the way fit matched them; the
+/// department's kept song specialties come first, so an order naming one carries the existing row and none is made.
+async fn save_specialties(
+    tx: &mut sqlx::SqliteConnection,
+    piece: &Task,
+    department: &str,
+    specialties: &[fit::MadeToMeasure],
+) -> Result<HashMap<String, CustomSpecialty>, sqlx::Error> {
+    let mut made = HashMap::new();
+    // The project's own department of that key first, else the house one; none fails the whole save.
+    // A subquery always gives one row: NULL when there is no such department.
+    let department_id: Option<i64> = sqlx::query_scalar(concat!(
+        "SELECT ",
+        crate::departments::project_department!("?1", "?2")
+    ))
+    .bind(department)
+    .bind(piece.project_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let Some(department_id) = department_id else {
+        return if specialties.is_empty() {
+            Ok(made)
+        } else {
+            Err(sqlx::Error::RowNotFound)
+        };
+    };
+    for kept in crate::specialties::kept_songs_of(tx, piece.project_id, department_id).await? {
+        made.insert(kept.name.to_lowercase(), kept);
+    }
+    for s in specialties {
+        let new = NewCustom {
+            project_id: piece.project_id,
+            department_id,
+            task_id: piece.id,
+            name: s.name.clone(),
+            kind: s.kind,
+            description: s.what.clone(),
+            songs: s.songs.clone(),
+        };
+        made.insert(s.name.to_lowercase(), insert_custom(tx, &new).await?);
+    }
+    Ok(made)
 }
 
 /// The asks a head made of other departments, to store.
@@ -818,8 +866,27 @@ impl OrderStore for Sqlite {
         };
         let batch = next_batch(&mut tx, piece.id).await?;
         let base = last_position(&mut tx, piece.id).await?;
+        let made = save_specialties(&mut tx, &piece, new.department, new.specialties).await?;
         let mut ids: Vec<i64> = Vec::new();
         for o in new.orders {
+            // fit names only specialties of the same answer; a name missing here is a caller's bug, and the whole
+            // save fails rather than store an order without its specialty.
+            let named = |name: &String| {
+                made.get(&name.to_lowercase()).ok_or_else(|| {
+                    sqlx::Error::Protocol(format!(
+                        "an order names an unknown new specialty «{name}»"
+                    ))
+                })
+            };
+            let specialty = match &o.made_specialty {
+                Some(name) => named(name)?.key.as_str(),
+                None => o.specialty.as_str(),
+            };
+            let custom_songs = o
+                .made_songs
+                .iter()
+                .map(|name| named(name).map(|c| c.id))
+                .collect::<Result<Vec<i64>, _>>()?;
             let id: i64 = sqlx::query_scalar(
                 "INSERT INTO tasks(project_id, parent_id, title, objective, done_when, request, size, department,
                                    created_by, stage, created_at, updated_at, state_changed_at, request_id)
@@ -853,14 +920,14 @@ impl OrderStore for Sqlite {
             sqlx::query(
                 "INSERT INTO work_orders(task_id, piece_id, batch, position, specialty, starlings, formation, rounds,
                                          model, effort, location, unrestricted, songs, files, why, delivers, note,
-                                         created_at, bar, parts, models, positions, legs)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                         created_at, bar, parts, models, positions, legs, custom_songs)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(id)
             .bind(piece.id)
             .bind(batch)
             .bind(base + o.position)
-            .bind(&o.specialty)
+            .bind(specialty)
             .bind(o.starlings)
             .bind(&o.formation)
             .bind(o.rounds)
@@ -879,6 +946,7 @@ impl OrderStore for Sqlite {
             .bind(to_list(&o.models))
             .bind(to_list(&o.positions))
             .bind(to_list(&o.legs))
+            .bind(to_list(&custom_songs))
             .execute(&mut *tx)
             .await?;
             let order = Msg::new(

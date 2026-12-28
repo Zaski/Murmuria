@@ -1099,6 +1099,7 @@ pub(crate) mod tests {
         owner: Option<bool>,
     ) -> DepartmentView {
         DepartmentView {
+            id: 0,
             key: key.into(),
             area: "create".into(),
             position: 1,

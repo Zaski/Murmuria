@@ -9,6 +9,7 @@ use crate::phase::Phase;
 use crate::pipeline::{MAX_ROUNDS, setting};
 use crate::providers::{self, Cost, Location};
 use crate::settings::Effective;
+use crate::specialties::Kind;
 use crate::vigia::{self, Veto};
 use crate::work::{NewDecision, Task};
 
@@ -38,6 +39,11 @@ const LINE_CHARS: usize = 300;
 const PART_CHARS: usize = 4000;
 const POSITION_CHARS: usize = 1500;
 const LEG_CHARS: usize = 1500;
+/// The most specialties one head answer may create, and the most of them one order may list.
+pub const MAX_NEW_SPECIALTIES: usize = 2;
+pub const MAX_MADE_TO_MEASURE: usize = 2;
+const SPECIALTY_NAME_CHARS: usize = 80;
+const SPECIALTY_WHAT_CHARS: usize = 600;
 
 /// One part of a parallel order as the head wrote it.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -78,6 +84,29 @@ pub struct OrderAnswer {
     pub positions: Vec<String>,
     /// Relay: what each leg does, optional.
     pub legs: Vec<String>,
+    /// The names of the answer's new specialties this order uses.
+    pub made_to_measure: Vec<String>,
+}
+
+/// A specialty the head creates for its piece, as it wrote it.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct NewSpecialtyAnswer {
+    pub name: String,
+    /// `starling` or `song`.
+    pub kind: String,
+    pub what: String,
+    /// Song refs it carries.
+    pub songs: Vec<String>,
+}
+
+/// A checked new specialty, ready to be stored with the orders.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MadeToMeasure {
+    pub name: String,
+    pub kind: Kind,
+    pub what: String,
+    pub songs: Vec<String>,
 }
 
 /// The head's whole answer.
@@ -94,6 +123,8 @@ pub struct HeadAnswer {
     pub orders: Vec<OrderAnswer>,
     /// The work it asks other departments for.
     pub asks: Vec<Ask>,
+    /// Specialties it creates for this piece when none of its department's fits.
+    pub new_specialties: Vec<NewSpecialtyAnswer>,
 }
 
 /// A request for work the head makes of another department, as the head wrote it and as it is kept.
@@ -142,6 +173,11 @@ pub struct Order {
     pub positions: Vec<String>,
     /// Relay: at most one text per leg.
     pub legs: Vec<String>,
+    /// The name of the new starling specialty the order is assigned to, in place of `specialty`; the store gives
+    /// the order its key.
+    pub made_specialty: Option<String>,
+    /// The names of the new song specialties the order carries.
+    pub made_songs: Vec<String>,
     /// What the order is judged against: its done_when as it was written.
     pub bar: String,
     /// What the code changed in the head's order, one sentence each, joined by «; ».
@@ -667,19 +703,158 @@ pub fn fit_asks(a: &HeadAnswer, ctx: &FitContext) -> (Vec<Ask>, Vec<String>) {
     (kept, notes)
 }
 
+/// Check the head's new specialties. The ones kept, each with a name, a kind and only songs the head may pick, and a
+/// note for each fix: a specialty is dropped when it has no name, repeats an earlier name (whatever the case), has an
+/// unknown kind or is past the limit; a song is dropped when it is unknown, repeated or past the limit.
+fn fit_specialties(a: &HeadAnswer, ctx: &FitContext) -> (Vec<MadeToMeasure>, Vec<String>) {
+    let mut kept: Vec<MadeToMeasure> = Vec::new();
+    let mut notes = Vec::new();
+    for (i, s) in a.new_specialties.iter().enumerate() {
+        let name = clip(&one_line(&s.name), SPECIALTY_NAME_CHARS);
+        let kind = Kind::parse(&s.kind.trim().to_ascii_lowercase());
+        if name.is_empty() {
+            notes.push(format!("new specialty {} has no name: dropped", i + 1));
+            continue;
+        }
+        if kept
+            .iter()
+            .any(|k| k.name.to_lowercase() == name.to_lowercase())
+        {
+            notes.push(format!("new specialty «{name}» is a repeat: dropped"));
+            continue;
+        }
+        let Some(kind) = kind else {
+            notes.push(format!(
+                "new specialty «{name}» has an unknown kind «{}»: dropped",
+                one_line(&s.kind)
+            ));
+            continue;
+        };
+        if kept.len() >= MAX_NEW_SPECIALTIES {
+            notes.push(format!(
+                "new specialty «{name}» is past the limit of {MAX_NEW_SPECIALTIES}: dropped"
+            ));
+            continue;
+        }
+        let songs = fit_songs(
+            &s.songs,
+            ctx,
+            &mut notes,
+            &format!(" of new specialty «{name}»"),
+        );
+        kept.push(MadeToMeasure {
+            name,
+            kind,
+            what: clip(&s.what, SPECIALTY_WHAT_CHARS),
+            songs,
+        });
+    }
+    (kept, notes)
+}
+
+/// The song refs of `refs` the head may pick, trimmed, each once and at most [`MAX_SONGS`], with a note for each one
+/// dropped; `whose` follows the song in the note (empty for an order's own).
+fn fit_songs(
+    refs: &[String],
+    ctx: &FitContext,
+    note: &mut Vec<String>,
+    whose: &str,
+) -> Vec<String> {
+    let mut songs: Vec<String> = Vec::new();
+    for r in refs {
+        let r = r.trim();
+        if !ctx.songs.iter().any(|k| k.reference == r) {
+            note.push(format!("song «{}»{whose} is unknown: dropped", one_line(r)));
+        } else if !songs.iter().any(|k| k == r) {
+            if songs.len() >= MAX_SONGS {
+                note.push(format!("more than {MAX_SONGS} songs{whose}: {r} dropped"));
+            } else {
+                songs.push(r.to_owned());
+            }
+        }
+    }
+    songs
+}
+
+/// The specialties an order uses, among `made` (the answer's new ones) and `kept` (the department's kept song ones, by
+/// name): the first starling one it lists, and the song ones. An unknown name, a repeat, a second starling one or one
+/// past the limit is dropped with a note.
+fn made_for(
+    o: &OrderAnswer,
+    made: &[MadeToMeasure],
+    kept: &[MadeToMeasure],
+    note: &mut Vec<String>,
+) -> (Option<String>, Vec<String>) {
+    let mut specialty: Option<String> = None;
+    let mut songs: Vec<String> = Vec::new();
+    for asked in &o.made_to_measure {
+        let asked = one_line(asked);
+        let Some(m) = made
+            .iter()
+            .chain(kept)
+            .find(|m| m.name.to_lowercase() == asked.to_lowercase())
+        else {
+            if !asked.is_empty() {
+                note.push(format!(
+                    "made-to-measure «{asked}» is not a new or kept specialty: dropped"
+                ));
+            }
+            continue;
+        };
+        if specialty.as_ref() == Some(&m.name) || songs.contains(&m.name) {
+            continue;
+        }
+        if usize::from(specialty.is_some()) + songs.len() >= MAX_MADE_TO_MEASURE {
+            note.push(format!(
+                "made-to-measure «{}» is past the limit of {MAX_MADE_TO_MEASURE}: dropped",
+                m.name
+            ));
+            continue;
+        }
+        match m.kind {
+            Kind::Starling if specialty.is_some() => note.push(format!(
+                "made-to-measure «{}» is a second starling specialty: dropped",
+                m.name
+            )),
+            Kind::Starling => specialty = Some(m.name.clone()),
+            Kind::Song => songs.push(m.name.clone()),
+        }
+    }
+    (specialty, songs)
+}
+
 /// Whether an answer can go on: it has at least one order or one ask that fit.
 pub fn usable(orders: &[Order], asks: &[Ask]) -> bool {
     !orders.is_empty() || !asks.is_empty()
 }
 
-/// Check the head's orders. Ok with the orders kept, each with a note of what was changed; Err with the reasons when
-/// none can be used.
-pub fn fit(a: &HeadAnswer, ctx: &FitContext) -> Result<Vec<Order>, Vec<String>> {
+/// What the code keeps of a head's answer: its orders, and the new specialties they are stored with.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Fitted {
+    pub orders: Vec<Order>,
+    pub specialties: Vec<MadeToMeasure>,
+    /// What the code changed in the new specialties, one sentence each.
+    pub specialty_notes: Vec<String>,
+}
+
+/// Check the head's orders and new specialties. Ok with what is kept, each order with a note of what was changed;
+/// Err with the reasons when no order can be used.
+pub fn fit(a: &HeadAnswer, ctx: &FitContext) -> Result<Fitted, Vec<String>> {
     let mut reasons = Vec::new();
     let mut kept: Vec<Order> = Vec::new();
     // The head's position of each kept order, to map `after`.
     let mut from: Vec<(i64, i64)> = Vec::new();
-    let specialties = &ctx.department.specialties;
+    let specialties = crate::departments::assignable(ctx.department);
+    let (made, specialty_notes) = fit_specialties(a, ctx);
+    let kept_songs: Vec<MadeToMeasure> = crate::departments::kept_songs(ctx.department)
+        .into_iter()
+        .map(|s| MadeToMeasure {
+            name: s.name.clone(),
+            kind: Kind::Song,
+            what: s.description.clone(),
+            songs: Vec::new(),
+        })
+        .collect();
     let models = allowed(ctx);
     if a.orders.is_empty() {
         reasons.push("the answer has no work orders".to_owned());
@@ -703,24 +878,34 @@ pub fn fit(a: &HeadAnswer, ctx: &FitContext) -> Result<Vec<Order>, Vec<String>> 
         if title.is_empty() {
             title = clip(&one_line(&what), TITLE_CHARS);
         }
-        // The specialty: one of the department's own a starling can have.
-        let asked = o.specialty.trim().to_ascii_lowercase();
-        let specialty = match specialties
-            .iter()
-            .find(|s| s.key == asked || s.name.eq_ignore_ascii_case(o.specialty.trim()))
-        {
-            Some(s) => s.key.clone(),
-            None => {
-                let fallback = specialties
-                    .first()
-                    .map(|s| s.key.clone())
-                    .unwrap_or_else(|| ctx.department.key.clone());
-                note.push(format!(
-                    "specialty «{}» is not one of {}'s specialties: {fallback}",
-                    one_line(&o.specialty),
-                    ctx.department.key
-                ));
-                fallback
+        // The specialty: a new starling one the order lists, else one of the department's own a starling can have.
+        let (made_specialty, made_songs) = made_for(o, &made, &kept_songs, &mut note);
+        let specialty = if let Some(made) = &made_specialty {
+            note.push(format!(
+                "specialty «{}» replaced by the new specialty «{made}»",
+                one_line(&o.specialty)
+            ));
+            // The store writes the new one's key once it has one.
+            String::new()
+        } else {
+            let asked = o.specialty.trim().to_ascii_lowercase();
+            match specialties
+                .iter()
+                .find(|s| s.key == asked || s.name.eq_ignore_ascii_case(o.specialty.trim()))
+            {
+                Some(s) => s.key.clone(),
+                None => {
+                    let fallback = specialties
+                        .first()
+                        .map(|s| s.key.clone())
+                        .unwrap_or_else(|| ctx.department.key.clone());
+                    note.push(format!(
+                        "specialty «{}» is not one of {}'s specialties: {fallback}",
+                        one_line(&o.specialty),
+                        ctx.department.key
+                    ));
+                    fallback
+                }
             }
         };
         // The formation: only one that runs, with the starlings and the texts it needs.
@@ -804,19 +989,7 @@ pub fn fit(a: &HeadAnswer, ctx: &FitContext) -> Result<Vec<Order>, Vec<String>> 
             }
             "auto".to_owned()
         };
-        let mut songs: Vec<String> = Vec::new();
-        for s in &o.songs {
-            let s = s.trim();
-            if !ctx.songs.iter().any(|k| k.reference == s) {
-                note.push(format!("song «{}» is unknown: dropped", one_line(s)));
-            } else if !songs.iter().any(|k| k == s) {
-                if songs.len() >= MAX_SONGS {
-                    note.push(format!("more than {MAX_SONGS} songs: {s} dropped"));
-                } else {
-                    songs.push(s.to_owned());
-                }
-            }
-        }
+        let songs = fit_songs(&o.songs, ctx, &mut note, "");
         let seats = crew_models(o, &crew, model, &models, ctx.vetoes, &location, &mut note);
         let files = clean_files(&o.files, &mut note);
         let asked = o.delivers.trim().to_ascii_lowercase();
@@ -871,13 +1044,19 @@ pub fn fit(a: &HeadAnswer, ctx: &FitContext) -> Result<Vec<Order>, Vec<String>> 
             models: seats,
             positions: crew.positions,
             legs: crew.legs,
+            made_specialty,
+            made_songs,
             note: note.join("; "),
         });
     }
     if kept.is_empty() {
         Err(reasons)
     } else {
-        Ok(kept)
+        Ok(Fitted {
+            orders: kept,
+            specialties: made,
+            specialty_notes,
+        })
     }
 }
 
@@ -892,9 +1071,7 @@ pub fn own_objective(piece: &Task) -> &str {
 
 /// The order the code writes when the head gives none it can use: the whole piece, solo, on the starling settings.
 pub fn fallback_order(piece: &Task, ctx: &FitContext) -> Order {
-    let specialty = ctx
-        .department
-        .specialties
+    let specialty = crate::departments::assignable(ctx.department)
         .first()
         .map(|s| s.key.clone())
         .unwrap_or_else(|| ctx.department.key.clone());
@@ -952,6 +1129,8 @@ pub fn fallback_order(piece: &Task, ctx: &FitContext) -> Order {
         parts: Vec::new(),
         positions: Vec::new(),
         legs: Vec::new(),
+        made_specialty: None,
+        made_songs: Vec::new(),
         note,
     }
 }
@@ -975,14 +1154,15 @@ pub fn settled_lines(v: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The piece's plan as the panel shows it: the summary, what was settled and one line per order. `before` is the last
-/// position of the piece's earlier orders, which these go on from; 0 for its first plan.
+/// The piece's plan as the panel shows it: the summary, what was settled, one line per order, and the new
+/// specialties with what the code changed in them. `before` is the last position of the piece's earlier orders,
+/// which these go on from; 0 for its first plan.
 pub fn render_plan(
     piece_id: i64,
     before: i64,
     summary: &str,
     settled: &[String],
-    orders: &[Order],
+    fitted: &Fitted,
 ) -> String {
     let mut out = String::new();
     if !summary.trim().is_empty() {
@@ -997,7 +1177,7 @@ pub fn render_plan(
         out.push('\n');
     }
     out.push_str("Work orders:\n");
-    for o in orders {
+    for o in &fitted.orders {
         let after = if o.after.is_empty() {
             String::new()
         } else {
@@ -1023,7 +1203,7 @@ pub fn render_plan(
         out.push_str(&format!(
             "- {} {} ({}, {}, {}/{}, {}{parts}{models}{after}): {}\n",
             code(piece_id, before + o.position),
-            o.specialty,
+            o.made_specialty.as_deref().unwrap_or(&o.specialty),
             o.delivers,
             o.formation,
             o.model,
@@ -1031,6 +1211,23 @@ pub fn render_plan(
             o.location,
             o.title
         ));
+    }
+    if !fitted.specialties.is_empty() {
+        out.push_str("\nNew specialties:\n");
+        for s in &fitted.specialties {
+            out.push_str(&format!(
+                "- {} ({}): {}\n",
+                s.name,
+                s.kind.as_str(),
+                one_line(&s.what)
+            ));
+        }
+    }
+    if !fitted.specialty_notes.is_empty() {
+        out.push_str("\nChanged in the new specialties:\n");
+        for n in &fitted.specialty_notes {
+            out.push_str(&format!("- {n}\n"));
+        }
     }
     out.trim_end().to_owned()
 }
@@ -1086,11 +1283,9 @@ mod tests {
     }
 
     fn dept() -> DepartmentView {
-        let sp = |key: &str, name: &str| SpecialtyView {
-            key: key.into(),
-            name: name.into(),
-        };
+        let sp = SpecialtyView::permanent;
         DepartmentView {
+            id: 0,
             key: "engineering".into(),
             area: "create".into(),
             position: 1,
@@ -1186,6 +1381,7 @@ mod tests {
             },
             &ctx,
         )
+        .map(|f| f.orders)
     }
 
     fn one(o: OrderAnswer) -> Order {
@@ -1368,7 +1564,7 @@ mod tests {
             orders: vec![order("x")],
             ..Default::default()
         };
-        assert_eq!(fit(&a, &ctx).unwrap()[0].specialty, "engineering");
+        assert_eq!(fit(&a, &ctx).unwrap().orders[0].specialty, "engineering");
         assert_eq!(
             fallback_order(&Task::default(), &ctx).specialty,
             "engineering"
@@ -2009,7 +2205,8 @@ mod tests {
             },
             &ctx,
         )
-        .unwrap();
+        .unwrap()
+        .orders;
         assert_eq!(got[0].songs.len(), MAX_SONGS);
     }
 
@@ -2124,7 +2321,10 @@ mod tests {
         let mut b = order("b");
         b.title = "Build".into();
         b.after = vec![1];
-        let got = run(vec![a, b], "sonnet").unwrap();
+        let got = Fitted {
+            orders: run(vec![a, b], "sonnet").unwrap(),
+            ..Default::default()
+        };
         let text = render_plan(12, 0, "Two steps", &["chose sonnet".into()], &got);
         assert!(text.starts_with("Two steps\n\nSettled:\n- chose sonnet\n\nWork orders:\n"));
         assert!(
@@ -2137,7 +2337,10 @@ mod tests {
 
         let mut split = formed("parallel", 2);
         split.parts = vec![part("A", "a", &[]), part("B", "b", &[])];
-        let got = run(vec![split, formed("chorus", 2)], "sonnet").unwrap();
+        let got = Fitted {
+            orders: run(vec![split, formed("chorus", 2)], "sonnet").unwrap(),
+            ..Default::default()
+        };
         let text = render_plan(12, 0, "", &[], &got);
         assert!(
             text.contains("(change, parallel, sonnet/medium, remote, parts 2): Do it"),
@@ -2145,6 +2348,52 @@ mod tests {
         );
         assert!(
             text.contains("(change, chorus, sonnet/medium, remote, models sonnet opus): Do it"),
+            "{text}"
+        );
+        assert!(!text.contains("New specialties"), "{text}");
+    }
+
+    #[test]
+    fn the_plan_text_shows_the_new_specialties_and_what_was_changed_in_them() {
+        let d = dept();
+        let s = songs();
+        let m = offered_models("sonnet", &outside());
+        let ctx = FitContext {
+            department: &d,
+            songs: &s,
+            models: &m,
+            vetoes: &[],
+            fallback_model: "sonnet",
+            fallback_effort: "auto",
+            piece_size: "normal",
+            askable: &[],
+            ask_chain: &[],
+            phase: Phase::Product,
+        };
+        let mut o = order("x");
+        o.made_to_measure = vec!["Loom tuner".into()];
+        let a = HeadAnswer {
+            orders: vec![o],
+            new_specialties: vec![NewSpecialtyAnswer {
+                name: "Loom tuner".into(),
+                kind: "starling".into(),
+                what: "Tunes\nlooms".into(),
+                songs: vec!["engineering.clean_code".into(), "nope.song".into()],
+            }],
+            ..Default::default()
+        };
+        let got = fit(&a, &ctx).unwrap();
+        assert_eq!(got.specialties.len(), 1);
+        let text = render_plan(12, 0, "", &[], &got);
+        assert!(text.contains("- W-12.1 Loom tuner ("), "{text}");
+        assert!(
+            text.contains("New specialties:\n- Loom tuner (starling): Tunes looms"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "Changed in the new specialties:\n- song «nope.song» of new specialty «Loom tuner» is unknown: dropped"
+            ),
             "{text}"
         );
     }

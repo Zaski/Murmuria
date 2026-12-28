@@ -53,6 +53,7 @@ use crate::orders::review::{HeadReviewInput, head_review_message};
 use crate::orders::{HeadOut, ReportOut};
 use crate::phase::Phase;
 use crate::protocol::{self, Kind, Msg, Who};
+use crate::specialties::silbo::{Asked, SpecialtyInput, SpecialtyOut};
 use crate::text_call::TextCall;
 use crate::usage;
 use crate::visto::{Lens, VistoInput, VistoOut};
@@ -278,6 +279,11 @@ pub trait Worker: Send + Sync + 'static {
     /// nothing.
     fn visto(&self, input: VistoInput) -> WorkFuture<'_, VistoOut>;
     fn remember(&self, input: RememberInput) -> WorkFuture<'_, RememberOut>;
+    /// Silbo decides whether a temporary specialty stays once its piece has ended. Read-only, on `coach.model` and
+    /// `coach.effort`. A worker without one says the CLI is missing, and the specialty waits.
+    fn judge_specialty(&self, _input: SpecialtyInput) -> WorkFuture<'_, SpecialtyOut> {
+        Box::pin(async { Err(CallError::NotInstalled) })
+    }
     /// The integrator: resolve the conflicts of a rebase with judgement, with write tools inside the worktree. A
     /// worker without one says the CLI is missing.
     fn resolve(&self, _input: ResolveInput) -> WorkFuture<'_, ResolveOut> {
@@ -1031,6 +1037,25 @@ impl Worker for ClaudeWorker {
                     .unwrap_or_default(),
                 reply: env,
             })
+        })
+    }
+
+    fn judge_specialty(&self, i: SpecialtyInput) -> WorkFuture<'_, SpecialtyOut> {
+        Box::pin(async move {
+            let env = self
+                .read_only_call(
+                    "coach",
+                    crate::specialties::silbo::schema(),
+                    &i.cwd,
+                    (&i.model, &i.effort),
+                    crate::specialties::silbo::prompt(&i),
+                    i.piece.id,
+                    true,
+                    self.review_timeout,
+                )
+                .await?;
+            crate::specialties::silbo::parse(env)
+                .ok_or_else(|| CallError::Failed("Silbo's answer has no keep and reason".into()))
         })
     }
 
@@ -2876,6 +2901,14 @@ pub(crate) async fn staged_diff(wt: &Path, folder: &Path, since: &str) -> Result
 
 // ------------------------------------------------------------------------------------------------- the scheduler
 
+/// What the specialty sweep remembers between ticks.
+#[derive(Default)]
+struct Sweeping {
+    running: bool,
+    /// Specialty id -> (failed calls so far, when its call may be tried again).
+    retry: HashMap<i64, (u32, i64)>,
+}
+
 /// The pipeline's running state, shared with the API.
 #[derive(Clone)]
 pub struct Pipeline {
@@ -2903,6 +2936,9 @@ pub struct Pipeline {
     /// Project id -> the cap ([`cap_fingerprint`]) past which the scheduler last found its starlings' way open and
     /// released what waited on the cap ([`hold_for_caps`]).
     capped_open: Arc<Mutex<HashMap<i64, String>>>,
+    /// The sweep of the ended temporary specialties: whether one runs (one at a time, so none is asked twice) and
+    /// the specialties whose call failed, each with when it may be asked again.
+    sweep: Arc<Mutex<Sweeping>>,
 }
 
 impl Pipeline {
@@ -2921,6 +2957,7 @@ impl Pipeline {
             draining: Arc::default(),
             opened: Arc::default(),
             capped_open: Arc::default(),
+            sweep: Arc::default(),
         }
     }
 
@@ -2960,6 +2997,50 @@ impl Pipeline {
     pub fn stop_claiming(&self) {
         self.draining
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Start a sweep of the ended temporary specialties; false when one is already running.
+    pub(crate) fn begin_sweep(&self) -> bool {
+        match self.sweep.lock() {
+            Ok(mut s) if !s.running => {
+                s.running = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn end_sweep(&self) {
+        if let Ok(mut s) = self.sweep.lock() {
+            s.running = false;
+        }
+    }
+
+    /// Whether a specialty whose call failed must still wait before it is asked again.
+    pub(crate) fn sweep_waits(&self, specialty: i64, now: i64) -> bool {
+        self.sweep
+            .lock()
+            .map(|s| {
+                s.retry
+                    .get(&specialty)
+                    .is_some_and(|(_, until)| *until > now)
+            })
+            .unwrap_or(true)
+    }
+
+    /// A specialty's call failed once more: leave it alone for `delay(failures so far)` from `now`.
+    pub(crate) fn sweep_failed(&self, specialty: i64, now: i64, delay: fn(u32) -> i64) {
+        if let Ok(mut s) = self.sweep.lock() {
+            let failed = s.retry.get(&specialty).map_or(0, |(n, _)| *n) + 1;
+            s.retry.insert(specialty, (failed, now + delay(failed)));
+        }
+    }
+
+    /// Forget the failures of the specialties that are no longer waiting for a call (settled by anyone).
+    pub(crate) fn sweep_forget_except(&self, waiting: &std::collections::HashSet<i64>) {
+        if let Ok(mut s) = self.sweep.lock() {
+            s.retry.retain(|id, _| waiting.contains(id));
+        }
     }
 
     pub fn is_closing(&self) -> bool {
@@ -3049,6 +3130,7 @@ pub async fn tick<S: crate::api::Store>(st: &crate::api::AppState<S>) {
     }
     crate::money::refresh(st).await;
     crate::builds::refresh(st).await;
+    crate::specialties::spawn_sweep(st);
     // While Claude is out, or a project is over its cap, a project's work starts only where it would not stop again at
     // once: where its starlings' calls go on by `usage.when_out`, or, held because Claude began to charge extra usage,
     // where the owner armed it.
@@ -4504,6 +4586,80 @@ async fn coach<S: crate::api::Store>(
     }
 }
 
+/// Where Silbo's calls of a project sit now, on `coach.model`: None when the provider's limits or, for a seat on
+/// Claude, the project's cap let no call start ([`crate::outage::gather::plan`] checks both). Checked once before a
+/// sweep builds any input for the project. `eff` is the project's effective settings, read once by the caller.
+pub(crate) async fn silbo_seat<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    eff: &[crate::settings::Effective],
+) -> Option<crate::outage::gather::Seat> {
+    let model = setting(eff, "coach.model")
+        .as_str()
+        .unwrap_or("sonnet")
+        .to_owned();
+    let call = crate::outage::gather::Call {
+        project,
+        role: "coach",
+        model: &model,
+        tools: false,
+    };
+    let crate::outage::gather::Plan::Run(seat) = crate::outage::gather::plan(st, call).await else {
+        return None;
+    };
+    Some(seat)
+}
+
+/// Silbo's call on one temporary specialty, on the seat [`silbo_seat`] gave and recorded like the coach's, with
+/// `coach.effort`. A cap reached since the seat was taken makes no call on Claude; the cap stops only work on Claude.
+/// The answer, or no call, or a failed one (the specialty then stays temporary for a later pass).
+pub(crate) async fn ask_silbo<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    eff: &[crate::settings::Effective],
+    seat: &crate::outage::gather::Seat,
+    mut input: SpecialtyInput,
+) -> Asked {
+    let provider = crate::providers::run_identity(&seat.model).0;
+    if provider == "claude" && usage::check(st, project, now_ms()).await.is_some() {
+        return Asked::NoCall;
+    }
+    let launch = Launch::seated(
+        project,
+        input.piece.id,
+        "coach",
+        seat,
+        &crate::settings::effort_flag(&setting(eff, "coach.effort")),
+    );
+    input.model = launch.model.clone();
+    input.effort = launch.effort.clone();
+    let out = st.pipeline.worker.judge_specialty(input).await;
+    // A model not ready yet made no call: nothing to record.
+    if let Err(e) = &out
+        && !matches!(e, CallError::NotInstalled | CallError::Unavailable(_))
+    {
+        let end = Ending {
+            note: error_note(e),
+            ..Default::default()
+        };
+        let spent = claude::take_spent(&st.pipeline.procs, launch.key);
+        record(st, &launch, &spent, false, end).await;
+    }
+    match out {
+        Ok(o) => {
+            record(st, &launch, &o.reply, true, Ending::default()).await;
+            Asked::Answer(Box::new(o))
+        }
+        Err(CallError::Limit(text)) => {
+            usage::hit(&st.limits, &provider, &text, now_ms());
+            st.emit("usage", project, json!({}));
+            Asked::NoCall
+        }
+        Err(CallError::NotInstalled | CallError::Unavailable(_)) => Asked::NoCall,
+        Err(_) => Asked::Failed,
+    }
+}
+
 /// Whether the work must stop after a call on `model`: the owner moved the task out of working, turned the project's
 /// autorun off, or, for a call on Claude, the project is over its cap. The cap stops only work on Claude, so a call
 /// that runs off Claude goes on over it.
@@ -4815,6 +4971,7 @@ async fn work<S: crate::api::Store>(
     };
     let phase = Phase::of(&eff, &piece);
     // What the starling reads: its order and what the order carries, nothing of the piece or the request.
+    let carried = crate::orders::carried_by(&st.store, p.id, task.id).await;
     let base = StarlingInput {
         task_id: task.id,
         project_id: p.id,
@@ -4822,7 +4979,9 @@ async fn work<S: crate::api::Store>(
         title: task.title.clone(),
         what: task.objective.clone(),
         done_when: task.done_when.clone(),
-        songs: st.store.order_songs(task.id).await.unwrap_or_default(),
+        songs: carried.songs,
+        specialty: carried.specialty,
+        made_songs: carried.made_songs,
         inputs: st.store.order_inputs(task.id).await.unwrap_or_default(),
         rules: crate::work::owner_rules(&st.store, p.id).await,
         lessons: active_lessons(st, p.id, &department).await,

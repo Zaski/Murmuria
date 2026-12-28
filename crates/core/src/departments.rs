@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{Sqlite, now_ms};
 use crate::songs::Resolved as Song;
+use crate::specialties::{CustomSpecialty, Kind, SpecialtyStore, State};
 
 /// The areas, in the order the organisation shows them.
 pub const AREAS: &[&str] = &["coordinate", "create", "care", "operate"];
@@ -26,11 +27,84 @@ const SPECIALTIES_MAX: usize = 30;
 /// Longest key.
 const KEY_MAX: usize = 40;
 
+/// The id of a project's department of a key, as a SQL subquery: the project's own one first, else the house's.
+/// `$key` and `$project` are SQL expressions (a column or a parameter).
+macro_rules! project_department {
+    ($key:literal, $project:literal) => {
+        concat!(
+            "(SELECT d.id FROM departments d WHERE d.key = ",
+            $key,
+            " AND (d.project_id IS NULL OR d.project_id = ",
+            $project,
+            ") ORDER BY d.project_id IS NULL LIMIT 1)"
+        )
+    };
+}
+pub(crate) use project_department;
+
+/// The state of a house specialty; a custom one has its own (`specialties::State`).
+pub const PERMANENT: &str = "permanent";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SpecialtyView {
     pub key: String,
     /// English; the panel shows house specialties in the owner's language by key.
     pub name: String,
+    /// `permanent` (the house's), `temporary` or `kept`.
+    pub state: String,
+    /// `starling` or `song`; a house specialty is a starling.
+    pub kind: String,
+    /// What a custom specialty does; empty for a house one.
+    pub description: String,
+    /// The decision where Silbo kept or dropped it (the owner can reverse it there).
+    pub decision_id: Option<i64>,
+    /// The piece that created it.
+    pub task_id: Option<i64>,
+}
+
+impl SpecialtyView {
+    pub fn permanent(key: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            name: name.into(),
+            state: PERMANENT.into(),
+            kind: Kind::Starling.as_str().into(),
+            description: String::new(),
+            decision_id: None,
+            task_id: None,
+        }
+    }
+
+    fn custom(c: CustomSpecialty) -> Self {
+        Self {
+            key: c.key,
+            name: c.name,
+            state: c.state.as_str().into(),
+            kind: c.kind.as_str().into(),
+            description: c.description,
+            decision_id: c.decision_id,
+            task_id: Some(c.task_id),
+        }
+    }
+
+    /// Whether a head may assign an order to it: the house's or a kept one, and a starling.
+    fn assignable(&self) -> bool {
+        (self.state == PERMANENT || self.state == State::Kept.as_str())
+            && self.kind == Kind::Starling.as_str()
+    }
+}
+
+/// The specialties a department's head may assign orders to.
+pub fn assignable(d: &DepartmentView) -> Vec<&SpecialtyView> {
+    d.specialties.iter().filter(|s| s.assignable()).collect()
+}
+
+/// The song-kind specialties of a department that were kept, which a head may give to an order like a song.
+pub fn kept_songs(d: &DepartmentView) -> Vec<&SpecialtyView> {
+    d.specialties
+        .iter()
+        .filter(|s| s.state == State::Kept.as_str() && s.kind == Kind::Song.as_str())
+        .collect()
 }
 
 /// Where a department's state comes from.
@@ -46,6 +120,9 @@ pub enum Source {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DepartmentView {
+    /// The row's id; not sent to the panel.
+    #[serde(skip)]
+    pub id: i64,
     pub key: String,
     pub area: String,
     pub position: i64,
@@ -267,10 +344,10 @@ pub(crate) fn free_key(base: &str, taken: &[String]) -> String {
         .unwrap_or_else(|| base.to_owned())
 }
 
-/// One line about a department for an agent's prompt, in English: its key, name, head and specialties, then apart
-/// the names of its songs among `songs` (the project's pickable songs; none leaves them out).
+/// One line about a department for an agent's prompt, in English: its key, name, head and the specialties a head
+/// may assign, then apart the names of its songs among `songs` (the project's pickable songs; none leaves them out).
 pub fn prompt_line(d: &DepartmentView, songs: &[Song]) -> String {
-    let specialties: Vec<&str> = d.specialties.iter().map(|s| s.name.as_str()).collect();
+    let specialties: Vec<&str> = assignable(d).iter().map(|s| s.name.as_str()).collect();
     let mut line = format!("{}: {}, head {}", d.key, d.name, d.head);
     if !specialties.is_empty() {
         line.push_str(&format!("; {}", specialties.join(", ")));
@@ -415,7 +492,15 @@ impl Sqlite {
             by_dept
                 .entry(d)
                 .or_default()
-                .push(SpecialtyView { key, name });
+                .push(SpecialtyView::permanent(key, name));
+        }
+        if let Some(p) = project {
+            for c in self.specialties_by_project(p).await? {
+                by_dept
+                    .entry(c.department_id)
+                    .or_default()
+                    .push(SpecialtyView::custom(c));
+            }
         }
         let acts: Vec<(i64, i64, String, bool, i64)> = sqlx::query_as(
             "SELECT department_id, request, changed_by, active, changed_at FROM department_activations
@@ -451,6 +536,7 @@ impl Sqlite {
                     (c.project_owner, c.project_rumbo)
                 };
                 DepartmentView {
+                    id: r.id,
                     specialties: by_dept.remove(&r.id).unwrap_or_default(),
                     key: r.key,
                     area: r.area,
