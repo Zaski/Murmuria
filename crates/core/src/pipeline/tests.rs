@@ -2196,16 +2196,16 @@ fn a_question_becomes_a_decision_the_owner_can_read_at_a_glance() {
         ["O0", "O2", "O3", "O4"]
     );
     for schema in [
-        crate::orders::prompt::head_schema(&[], &[], &[], &[], false),
-        build_schema(false),
+        crate::orders::prompt::head_schema(&[], &[], &[], &[], false, 12),
+        build_schema(false, false),
         crate::orders::prompt::report_schema(false),
     ] {
         assert_eq!(schema["properties"]["question"], crate::work::ask_schema());
     }
     // A relay leg that hands over must write its handoff; the others never see the field.
     for (schema, handoff) in [
-        (build_schema(false), false),
-        (build_schema(true), true),
+        (build_schema(false, false), false),
+        (build_schema(true, false), true),
         (crate::orders::prompt::report_schema(false), false),
         (crate::orders::prompt::report_schema(true), true),
     ] {
@@ -2224,7 +2224,7 @@ fn a_question_becomes_a_decision_the_owner_can_read_at_a_glance() {
 #[test]
 fn a_building_starling_has_no_field_to_ask_another_department_with() {
     for handoff in [false, true] {
-        assert!(!build_schema(handoff).to_string().contains("asks"));
+        assert!(!build_schema(handoff, false).to_string().contains("asks"));
     }
 }
 

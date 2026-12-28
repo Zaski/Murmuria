@@ -79,6 +79,7 @@ the owner.";
 pub struct RumboInput<'a> {
     pub project: &'a str,
     pub autopilot: bool,
+    pub prototype: bool,
     pub rules: &'a [String],
     /// One line per department: its key, name, head, specialties and whether it is available.
     pub departments: &'a [String],
@@ -114,6 +115,7 @@ pub fn rumbo_message(i: &RumboInput) -> Sealed {
         } else {
             "Working mode: manual."
         })
+        .say_if(i.prototype, crate::phase::RUMBO_SAY)
         .say("`project` names the project. `owner_language` is the owner's language tag.")
         .say_if(
             !i.rules.is_empty(),
@@ -377,6 +379,7 @@ mod tests {
         RumboInput {
             project: one,
             autopilot: true,
+            prototype: false,
             rules: many,
             departments: texts,
             request: Some(r),
@@ -410,6 +413,7 @@ mod tests {
         let first = rumbo_message(&RumboInput {
             project: "Panadería",
             autopilot: true,
+            prototype: false,
             departments: &lines,
             request: Some(&r),
             terms: &terms,

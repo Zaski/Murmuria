@@ -26,6 +26,7 @@ pub mod ollama;
 pub mod openai;
 pub mod orders;
 pub mod outage;
+pub mod phase;
 pub mod pipeline;
 pub mod providers;
 pub mod requests;

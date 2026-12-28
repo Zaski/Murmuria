@@ -250,6 +250,12 @@
   .card {
     background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); padding: 1rem 1.1rem; box-shadow: var(--shadow-1);
   }
+  .pick-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 0.6rem; }
+  .pick { display: grid; gap: 0.25rem; align-content: start; padding: 0.8rem 0.9rem; text-align: left; white-space: normal; background: var(--surface-2); border: 2px solid transparent; border-radius: var(--r); color: var(--text); font-weight: 400; }
+  .pick span { color: var(--text-2); font-size: 0.86rem; line-height: 1.4; }
+  .pick:hover:not(.on) { background: var(--surface-3); }
+  .pick.on { border-color: var(--accent); background: var(--accent-soft); }
+  .phase-pick { display: grid; gap: 0.5rem; }
   .segmented { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 3px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; }
   .segmented button {
     min-height: 28px; background: transparent; border: none; box-shadow: none; padding: 0.2rem 0.7rem; border-radius: 7px;

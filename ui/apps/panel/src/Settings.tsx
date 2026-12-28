@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
-import { api, type Setting } from "./api";
+import { api, type Phase, type Setting } from "./api";
 import { Avatar } from "./Avatar";
 import { chosenLang, fmt, t, tx } from "./i18n";
 import { RealMoney } from "./RealMoney";
@@ -9,6 +9,7 @@ import { Icon } from "./icons";
 import type { Role } from "./people";
 import { modelOptions, vetoModelOptions } from "./registry";
 import { OutageSettings } from "./OutageSettings";
+import { PhasePick } from "./PhasePick";
 import { Providers } from "./Providers";
 import { UsdInput } from "./UsdInput";
 import { useLive } from "./events";
@@ -57,6 +58,7 @@ export function GlobalSettings() {
 }
 
 const GROUPS: { title: string; keys: string[]; id?: string }[] = [
+  { title: "settings.phase", keys: ["project.phase"], id: "phase" },
   {
     title: "settings.tools",
     keys: ["tools.script_languages", "tools.prefer_installed", "tools.installs", "tools.heads_may_choose"],
@@ -293,6 +295,7 @@ function Control({ s, save }: { s: Setting; save: (k: string, v: unknown) => voi
         <span aria-hidden="true" />
       </label>
     );
+  if (s.key === "project.phase") return <PhasePick value={s.value as Phase} onPick={(v) => save(s.key, v)} />;
   if (s.key === "models.refusals") return <Refusals s={s} save={save} />;
   if (s.key === "tools.installs")
     return (

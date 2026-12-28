@@ -93,6 +93,8 @@ pub struct VistoInput {
     pub delivery: String,
     pub round: i64,
     pub rounds: i64,
+    /// The whole piece of a prototype is under review, not one order of a product.
+    pub prototype: bool,
     pub retry: Option<detect::Retry>,
     pub cwd: std::path::PathBuf,
     pub model: String,
@@ -128,6 +130,7 @@ pub fn visto_message(i: &VistoInput) -> Sealed {
             i.diff.trim().is_empty() && i.delivery.trim().is_empty(),
             "There is no change to show: read the files the starling names.",
         )
+        .say_if(i.prototype, crate::phase::VISTO_SAY)
         .say("`round` is this review's round, out of the most there can be.")
         .data("lens", format!("{}: {}", i.lens.key(), i.lens.instruction()))
         .data("work_order", work_order)

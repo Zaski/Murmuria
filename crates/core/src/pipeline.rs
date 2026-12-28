@@ -50,6 +50,7 @@ use crate::orders::fit::clip;
 use crate::orders::prompt::{HeadInput, StarlingInput};
 use crate::orders::review::{HeadReviewInput, head_review_message};
 use crate::orders::{HeadOut, ReportOut};
+use crate::phase::Phase;
 use crate::usage;
 use crate::visto::{Lens, VistoInput, VistoOut};
 use crate::work::{NewDecision, Run, Task, insert_decision};
@@ -166,6 +167,8 @@ pub struct BuildOut {
     pub commit_message: String,
     /// A relay leg's handoff to the next: what is done and what is left.
     pub handoff: String,
+    /// What the starling simplified, left out or fixed to one value.
+    pub shortcuts: Vec<String>,
     pub reply: Reply,
 }
 
@@ -356,7 +359,7 @@ know-how a starling should follow, 80 to 250 words, in English, with no secrets,
 none, leave title, song_name and song_text empty and repeat_of 0.";
 
 /// A building starling's answer; a relay leg that is not the last also writes its `handoff`.
-fn build_schema(handoff: bool) -> Value {
+fn build_schema(handoff: bool, prototype: bool) -> Value {
     let text = json!({"type": "string"});
     let mut s = json!({"type": "object", "additionalProperties": false,
         "required": ["summary", "needs_user", "checks", "commit_message", "backlog"],
@@ -368,6 +371,12 @@ fn build_schema(handoff: bool) -> Value {
                     "title": text, "details": text}}}}});
     if handoff {
         crate::orders::prompt::with_handoff(&mut s);
+    }
+    if prototype {
+        s["properties"]["shortcuts"] = json!({"type": "array", "items": text});
+        if let Some(required) = s["required"].as_array_mut() {
+            required.push(json!("shortcuts"));
+        }
     }
     s
 }
@@ -789,6 +798,7 @@ impl Worker for ClaudeWorker {
                 &i.model_refs,
                 &i.ask_keys,
                 !i.earlier.dropped.is_empty(),
+                i.phase.max_orders(),
             );
             let env = self
                 .read_only_call(
@@ -923,7 +933,7 @@ impl Worker for ClaudeWorker {
                     cwd: &i.cwd,
                     model: &i.model,
                     effort: &i.effort,
-                    schema: Some(build_schema(i.hands_over())),
+                    schema: Some(build_schema(i.hands_over(), i.prototype)),
                     args,
                     message: crate::orders::prompt::starling_message(&i),
                     what: format!("starling for task {}", i.task_id),
@@ -950,6 +960,14 @@ impl Worker for ClaudeWorker {
                 backlog: backlog_of(s),
                 commit_message: field(s, "commit_message"),
                 handoff: field(s, "handoff"),
+                shortcuts: s["shortcuts"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 reply: env,
             })
         })
@@ -4228,6 +4246,7 @@ async fn work<S: crate::api::Store>(
     } else {
         task.department.clone()
     };
+    let phase = Phase::of(&eff, &piece);
     // What the starling reads: its order and what the order carries, nothing of the piece or the request.
     let base = StarlingInput {
         task_id: task.id,
@@ -4245,6 +4264,7 @@ async fn work<S: crate::api::Store>(
             .as_str()
             .unwrap_or("ask")
             .to_owned(),
+        prototype: phase.is_prototype(),
         git,
         deps_note,
         cwd: cwd.clone(),
@@ -4259,6 +4279,7 @@ async fn work<S: crate::api::Store>(
         order: order.clone(),
         offered: crate::orders::fit::offered_for(&eff),
         manual: setting(&eff, "project.mode").as_str() == Some("manual"),
+        phase,
         eff,
         folder,
         cwd,
@@ -4813,13 +4834,24 @@ async fn visto<S: crate::api::Store>(
 ) -> Result<bool, Stop> {
     let task = &cx.task;
     patch(st, task.id, stage("visto")).await;
+    let prototype = cx.phase.is_prototype();
+    // Brake 5: the order's bar, never a done_when changed since. In a prototype it judges the whole piece.
+    let asked = if prototype { &cx.piece } else { task };
     let base = VistoInput {
         task: task.id,
-        title: task.title.clone(),
-        what: task.objective.clone(),
-        // Brake 5: the order's bar, never a done_when changed since.
-        done_when: cx.bar().to_owned(),
-        files: cx.order.files.clone(),
+        title: asked.title.clone(),
+        what: asked.objective.clone(),
+        done_when: if prototype {
+            asked.done_when.clone()
+        } else {
+            cx.bar().to_owned()
+        },
+        files: if prototype {
+            Vec::new()
+        } else {
+            cx.order.files.clone()
+        },
+        prototype,
         summary: summary.to_owned(),
         diff: diff.to_owned(),
         delivery: delivery.to_owned(),
@@ -4833,7 +4865,10 @@ async fn visto<S: crate::api::Store>(
         effort: crate::settings::effort_flag(&setting(&cx.eff, "visto.effort")),
         ..VistoInput::default()
     };
-    let outs = run_lenses(st, cx, base, lenses, round).await?;
+    let mut outs = run_lenses(st, cx, base, lenses, round).await?;
+    if prototype {
+        crate::phase::ease(&mut outs);
+    }
     let review = crate::visto::merge(&outs);
     let settled = settled_for(st, task.id).await;
     let sifted = crate::visto::settle(&review, &settled);
@@ -4843,6 +4878,56 @@ async fn visto<S: crate::api::Store>(
         *round, review.summary
     );
     after_review(st, cx, seat, sifted, *round, cap).await
+}
+
+/// A prototype's only review: Visto, once per piece, when the order that ends it is done, over everything the piece
+/// changed. Ok(true) when it takes another round of fixes; an order with others still to run is not reviewed.
+async fn whole_piece_review<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    cx: &OrderCtx,
+    seat: &mut Seat,
+    round: &mut i64,
+    (summary, delivery): (&str, &str),
+) -> Result<bool, Stop> {
+    let orders = st
+        .store
+        .orders_so_far(cx.piece.id)
+        .await
+        .unwrap_or_default();
+    let ends = orders
+        .iter()
+        .all(|o| o.task_id == cx.task.id || matches!(o.state.as_str(), "done" | "cancelled"));
+    if !ends {
+        return Ok(false);
+    }
+    if !department_on(st, cx.p.id, "quality").await {
+        skipped(st, cx.p.id, cx.task.id, crate::visto::SOURCE).await;
+        return Ok(false);
+    }
+    // The worktree's first commit is where the piece started: each order's own base is later.
+    let since = if cx.piece.base_sha.trim().is_empty() {
+        &cx.task.base_sha
+    } else {
+        &cx.piece.base_sha
+    };
+    let diff = if cx.git {
+        stage_change(&cx.cwd, &cx.folder, since, &cx.links).await?.0
+    } else {
+        String::new()
+    };
+    // A small request with nothing risky in it needs one look, not four.
+    let lenses: &[Lens] = if cx.piece.size == "small" || diff.trim().is_empty() {
+        &[Lens::FreshEyes]
+    } else {
+        &Lens::ALL
+    };
+    *round += 1;
+    let at = TaskPatch {
+        review_round: Some((*round).min(cx.limit)),
+        ..Default::default()
+    };
+    patch(st, cx.task.id, at).await;
+    visto(st, cx, seat, round, (summary, &diff, delivery), lenses).await
 }
 
 /// The head's review of what the order's starling delivered in this round: a change (`diff`, empty outside Git) or a
@@ -5053,6 +5138,12 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
             continue;
         }
         propose(st, p.id, &built.backlog).await;
+        if !built.shortcuts.is_empty() {
+            let _ = st
+                .store
+                .add_shortcuts(p.id, task.id, &built.shortcuts)
+                .await;
+        }
         if !built.needs_user.is_empty() {
             return Err(Stop::Waiting(
                 "starling",
@@ -5151,7 +5242,11 @@ async fn review_and_commit<S: crate::api::Store>(
     } else {
         String::new()
     };
-    if task.size != "small" {
+    if cx.phase.is_prototype() {
+        if whole_piece_review(st, cx, seat, round, (&summary, "")).await? {
+            return Ok(None);
+        }
+    } else if task.size != "small" {
         let said = (summary.as_str(), built.checks.as_str());
         if head_review(st, cx, seat, round, said, &diff, "").await? {
             return Ok(None);
@@ -5259,7 +5354,13 @@ pub(crate) async fn report<S: crate::api::Store>(
         if delivery.is_empty() {
             return Err(Stop::AtCap("The report order delivered nothing.".into()));
         }
-        if task.size != "small" {
+        if cx.phase.is_prototype() {
+            let said = (out.summary.trim(), delivery);
+            if whole_piece_review(st, cx, seat, &mut round, said).await? {
+                input.retry = None;
+                continue;
+            }
+        } else if task.size != "small" {
             let said = (out.summary.trim(), "");
             let again = if head_review(st, cx, seat, &mut round, said, "", delivery).await? {
                 true

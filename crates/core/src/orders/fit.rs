@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::departments::DepartmentView;
+use crate::phase::Phase;
 use crate::pipeline::{MAX_ROUNDS, setting};
 use crate::providers::{self, Cost, Location};
 use crate::settings::Effective;
@@ -270,6 +271,8 @@ pub struct FitContext<'a> {
     /// The starling model and effort settings: what the code's own order uses.
     pub fallback_model: &'a str,
     pub fallback_effort: &'a str,
+    /// A prototype has fewer orders, and each starts on the owner's default model.
+    pub phase: Phase,
     pub piece_size: &'a str,
     /// The keys of the departments the head may ask: the other ones of the project that are on.
     pub askable: &'a [String],
@@ -688,9 +691,10 @@ pub fn fit(a: &HeadAnswer, ctx: &FitContext) -> Result<Vec<Order>, Vec<String>> 
             reasons.push(format!("order {theirs} says nothing to do"));
             continue;
         }
-        if kept.len() >= MAX_ORDERS {
+        if kept.len() >= ctx.phase.max_orders() {
             reasons.push(format!(
-                "order {theirs} is past the limit of {MAX_ORDERS} orders"
+                "order {theirs} is past the limit of {} orders",
+                ctx.phase.max_orders()
             ));
             continue;
         }
@@ -769,7 +773,14 @@ pub fn fit(a: &HeadAnswer, ctx: &FitContext) -> Result<Vec<Order>, Vec<String>> 
             location = "local".to_owned();
         }
         let model_vetoed = vetoed(&o.model, ctx.vetoes, &mut note);
-        let Some(model) = pick_model(&models, &o.model, &location, o.unrestricted) else {
+        // A prototype starts cheap: only work no remote model accepts, or a local order, keeps the head's choice.
+        let starts_cheap = ctx.phase.is_prototype() && !o.unrestricted && location == "remote";
+        let wanted = if starts_cheap {
+            ctx.fallback_model
+        } else {
+            o.model.as_str()
+        };
+        let Some(model) = pick_model(&models, wanted, &location, o.unrestricted) else {
             reasons.push(format!(
                 "order {theirs} needs a {location}{} model and there is none",
                 if o.unrestricted { " unrestricted" } else { "" }
@@ -1163,6 +1174,7 @@ mod tests {
             vetoes,
             fallback_model: "sonnet",
             fallback_effort: "auto",
+            phase: Phase::Product,
             piece_size: "normal",
             askable: &[],
             ask_chain: &[],
@@ -1203,6 +1215,7 @@ mod tests {
             vetoes: &[],
             fallback_model: "sonnet",
             fallback_effort: "auto",
+            phase: Phase::Product,
             piece_size: "normal",
             askable: &askable,
             ask_chain: &chain,
@@ -1346,6 +1359,7 @@ mod tests {
             vetoes: &[],
             fallback_model: "sonnet",
             fallback_effort: "auto",
+            phase: Phase::Product,
             piece_size: "normal",
             askable: &[],
             ask_chain: &[],
@@ -1937,6 +1951,7 @@ mod tests {
             vetoes: &vetoes,
             fallback_model: "sonnet",
             fallback_effort: "auto",
+            phase: Phase::Product,
             piece_size: "normal",
             askable: &[],
             ask_chain: &[],
@@ -1980,6 +1995,7 @@ mod tests {
             vetoes: &[],
             fallback_model: "sonnet",
             fallback_effort: "auto",
+            phase: Phase::Product,
             piece_size: "normal",
             askable: &[],
             ask_chain: &[],
@@ -2069,6 +2085,7 @@ mod tests {
             vetoes: &[],
             fallback_model: "ollama:qwen3.8:27b",
             fallback_effort: "high",
+            phase: Phase::Product,
             piece_size: "large",
             askable: &[],
             ask_chain: &[],

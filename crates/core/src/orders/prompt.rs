@@ -7,13 +7,14 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use super::fit::{
-    DELIVERS, MAX_ASKS, MAX_FILES, MAX_ORDERS, MAX_SETTLED, MAX_SONGS, MAX_STARLINGS,
-    RUNNABLE_FORMATIONS, SIZES,
+    DELIVERS, MAX_ASKS, MAX_FILES, MAX_SETTLED, MAX_SONGS, MAX_STARLINGS, RUNNABLE_FORMATIONS,
+    SIZES,
 };
 use super::store::{EarlierOrder, HeadBoard, WorkOrderView};
 use crate::detect;
 use crate::envelope::{Envelope, Sealed};
 use crate::formation::MemberKind;
+use crate::phase::Phase;
 use crate::pipeline::{MAX_ROUNDS, SAY_KEEP, SAY_NOT_GIT, SAY_RESUMED_FILES, SAY_RESUMED_GIT};
 use crate::songs::Resolved;
 use crate::work::Task;
@@ -203,6 +204,7 @@ pub struct HeadInput {
     /// The departments the head may ask for work: the other ones of the project that are on.
     pub ask_keys: Vec<String>,
     pub manual: bool,
+    pub phase: Phase,
     pub may_choose: bool,
     /// One line each about a kind of work the owner forbids (their vetoes of work), with the owner's note.
     pub veto: Vec<String>,
@@ -235,6 +237,8 @@ pub struct StarlingInput {
     pub lessons: Vec<String>,
     pub preferences: String,
     pub installs: String,
+    /// The order is part of a prototype.
+    pub prototype: bool,
     pub findings: Vec<String>,
     pub git: bool,
     pub resumed: bool,
@@ -393,6 +397,7 @@ pub fn head_message(i: &HeadInput) -> Sealed {
         } else {
             "Working mode: autopilot."
         })
+        .say_if(i.phase.is_prototype(), crate::phase::HEAD_SAY)
         .say(if i.may_choose {
             "Your orders may use tools outside the owner's list when the work needs it, saying why."
         } else {
@@ -445,6 +450,7 @@ pub fn head_schema(
     models: &[String],
     ask_keys: &[String],
     replanning: bool,
+    max_orders: usize,
 ) -> Value {
     let text = json!({"type": "string"});
     let one_of = |list: &[String]| {
@@ -509,7 +515,7 @@ pub fn head_schema(
         "summary": text, "needs_user": text, "question": crate::work::ask_schema(),
         "settled": {"type": "array", "maxItems": MAX_SETTLED, "items": text},
         "asks": asks,
-        "orders": {"type": "array", "minItems": min_orders, "maxItems": MAX_ORDERS, "items": {
+        "orders": {"type": "array", "minItems": min_orders, "maxItems": max_orders, "items": {
             "type": "object", "additionalProperties": false,
             "required": ["title", "specialty", "starlings", "formation", "rounds", "model", "effort", "location",
                 "unrestricted", "songs", "what", "done_when", "files", "why", "delivers", "size", "after", "parts",
@@ -653,7 +659,7 @@ pub fn starling_message(i: &StarlingInput) -> Sealed {
     let e = if report {
         e.say("You cannot change files: the whole delivery goes in `delivery`.")
     } else {
-        e.say(match i.installs.as_str() {
+        e.say_if(i.prototype, crate::phase::STARLING_SAY).say(match i.installs.as_str() {
             "allowed" => "New tools: you may install what the order needs.",
             "never" => "New tools: never install anything; use what is installed.",
             _ => "New tools: do not install anything yourself; if the order needs a new tool, ask in needs_user.",

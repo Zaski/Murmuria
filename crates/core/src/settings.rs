@@ -206,6 +206,12 @@ pub const KNOWN: &[Known] = &[
         default: || json!("auto"),
         valid: |v| matches!(v.as_str(), Some("auto" | "manual")),
     },
+    // Prototype: features to see and use soon, reviewed once each. Product: every order with the whole care.
+    Known {
+        key: crate::phase::KEY,
+        default: || json!("product"),
+        valid: |v| one_of(v, crate::phase::PHASES),
+    },
     Known {
         key: "lead.model",
         default: || json!("opus"),

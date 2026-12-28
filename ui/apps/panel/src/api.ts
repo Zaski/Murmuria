@@ -11,6 +11,9 @@ export type Project = {
   updated_at: number;
 };
 
+/** A prototype gets features to see and use soon, reviewed once each; a product, every order with the whole care. */
+export type Phase = "prototype" | "product";
+
 export type ProjectSummary = Project & {
   todo: number;
   /** Waiting for the owner's go-ahead (manual mode). */
@@ -102,6 +105,8 @@ export type Task = {
   integration: "" | "pending" | "integrated" | "failed" | "kept";
   /** The commit that moved the main branch, once integrated. */
   main_sha: string;
+  /** The phase this piece is worked in; empty follows its project's. */
+  phase: Phase | "";
   created_at: number;
   updated_at: number;
   state_changed_at: number;
@@ -780,7 +785,7 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 
 export const api = {
   projects: () => call<ProjectSummary[]>("GET", "/api/projects"),
-  createProject: (p: { name: string; description?: string; folder?: string | null }) =>
+  createProject: (p: { name: string; description?: string; folder?: string | null; phase?: Phase }) =>
     call<Project>("POST", "/api/projects", p),
   messages: (id: number) => call<{ messages: Message[]; lead_busy: boolean }>("GET", `/api/projects/${id}/messages`),
   send: (id: number, text: string) => call<Message>("POST", `/api/projects/${id}/messages`, { text }),
@@ -789,6 +794,7 @@ export const api = {
   setTaskState: (id: number, state: TaskState) => call<Task>("PATCH", `/api/tasks/${id}`, { state }),
   findings: (id: number) => call<Finding[]>("GET", `/api/tasks/${id}/findings`),
   audit: (id: number) => call<TaskAudit>("GET", `/api/tasks/${id}/audit`),
+  setTaskPhase: (id: number, phase: Phase | "") => call<Task>("PUT", `/api/tasks/${id}/phase`, { phase }),
   setAutorun: (id: number, autorun: boolean) => call<Project>("PATCH", `/api/projects/${id}`, { autorun }),
   setArchived: (id: number, archived: boolean) => call<Project>("PATCH", `/api/projects/${id}`, { archived }),
   approveTask: (id: number) => call<Task>("POST", `/api/tasks/${id}/approve`),

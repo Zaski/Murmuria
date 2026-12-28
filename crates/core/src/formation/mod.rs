@@ -557,6 +557,8 @@ pub(crate) struct OrderCtx {
     pub offered: Vec<Offered>,
     /// The project is in manual mode: the owner rules at the cap.
     pub manual: bool,
+    /// A prototype is reviewed once per piece; a product, every order.
+    pub phase: crate::phase::Phase,
     pub rules: Vec<String>,
     pub lessons: Vec<String>,
     /// The seats moved off a restricted model the owner agreed to leave, with the model each left: the first run of

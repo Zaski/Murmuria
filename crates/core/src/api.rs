@@ -55,6 +55,7 @@ pub trait Store:
     + crate::vigia_judge::VetoStore
     + crate::songs::SongStore
     + crate::outage::ExtraStore
+    + crate::phase::PhaseStore
 {
 }
 impl<
@@ -73,7 +74,8 @@ impl<
         + crate::formation::FormationStore
         + crate::vigia_judge::VetoStore
         + crate::songs::SongStore
-        + crate::outage::ExtraStore,
+        + crate::outage::ExtraStore
+        + crate::phase::PhaseStore,
 > Store for T
 {
 }
@@ -307,6 +309,7 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
             "/api/tasks/{id}",
             patch(update_task::<S>).delete(delete_task::<S>),
         )
+        .route("/api/tasks/{id}/phase", axum::routing::put(task_phase::<S>))
         .route("/api/tasks/{id}/run", post(run_task_now::<S>))
         .route("/api/tasks/{id}/findings", get(task_findings::<S>))
         .route("/api/tasks/{id}/audit", get(task_audit::<S>))
@@ -730,9 +733,18 @@ async fn requeued<S: Store>(st: &AppState<S>, done: Reopened) -> Result<Json<Tas
     Ok(Json(task))
 }
 
+/// A new project, and the phase the owner chose for it when they said one.
+#[derive(Deserialize)]
+struct CreateProject {
+    #[serde(flatten)]
+    new: NewProject,
+    #[serde(default)]
+    phase: Option<String>,
+}
+
 async fn create_project<S: Store>(
     State(st): State<AppState<S>>,
-    Json(new): Json<NewProject>,
+    Json(CreateProject { new, phase }): Json<CreateProject>,
 ) -> Result<(StatusCode, Json<Project>), Failure> {
     if new.name.trim().is_empty() {
         return Err(fail(
@@ -742,7 +754,19 @@ async fn create_project<S: Store>(
             Some("name"),
         ));
     }
+    if phase
+        .as_deref()
+        .is_some_and(|p| crate::phase::Phase::parse(p).is_none())
+    {
+        return Err(invalid("phase", "Not a phase"));
+    }
     let p = st.store.create_project(new).await.map_err(database)?;
+    if let Some(phase) = phase {
+        st.store
+            .set_setting(Some(p.id), crate::phase::KEY, Some(&json!(phase)))
+            .await
+            .map_err(database)?;
+    }
     st.emit("projects", p.id, json!({}));
     Ok((StatusCode::CREATED, Json(p)))
 }
@@ -1643,6 +1667,38 @@ async fn list_tasks<S: Store>(
             })
             .collect(),
     ))
+}
+
+#[derive(Deserialize)]
+struct PhasePut {
+    phase: String,
+}
+
+/// The phase one piece is worked in, whatever its project's is; empty follows the project again.
+async fn task_phase<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+    Json(p): Json<PhasePut>,
+) -> Result<Json<Task>, Failure> {
+    if !p.phase.is_empty() && crate::phase::Phase::parse(&p.phase).is_none() {
+        return Err(invalid("phase", "Not a phase"));
+    }
+    if !st
+        .store
+        .set_task_phase(id, &p.phase)
+        .await
+        .map_err(database)?
+    {
+        return Err(not_found());
+    }
+    let t = st
+        .store
+        .task(id)
+        .await
+        .map_err(database)?
+        .ok_or_else(not_found)?;
+    st.emit("tasks", t.project_id, json!({}));
+    Ok(Json(t))
 }
 
 #[derive(Deserialize)]
@@ -3532,6 +3588,15 @@ async fn put_setting<S: Store>(
         st.emit("usage", p.project_id.unwrap_or(0), json!({}));
     }
     st.emit("settings", p.project_id.unwrap_or(0), json!({}));
+    // A prototype that becomes a product owes what it left out: each shortcut is work now.
+    if p.key == crate::phase::KEY
+        && p.value.as_str() == Some("product")
+        && let Some(id) = p.project_id
+        && st.store.plan_shortcuts(id).await.map_err(database)? > 0
+    {
+        st.emit("backlog", id, json!({}));
+        st.emit("projects", id, json!({}));
+    }
     // Back to autopilot: what waited for a go-ahead goes ahead.
     if p.key == "project.mode"
         && p.value.as_str() == Some("auto")

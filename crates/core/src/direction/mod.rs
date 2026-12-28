@@ -314,6 +314,7 @@ pub async fn run_pending<S: Store>(st: &AppState<S>, project: i64) -> Gate {
 /// The settings a job runs with.
 struct Conf {
     autopilot: bool,
+    prototype: bool,
     rumbo: (String, String),
     head: (String, String),
     specialist: (String, String),
@@ -341,6 +342,7 @@ async fn conf<S: Store>(st: &AppState<S>, project: i64) -> Conf {
     };
     Conf {
         autopilot: text("project.mode", "auto") != "manual",
+        prototype: text(crate::phase::KEY, "product") == "prototype",
         rumbo: (text("direction.model", "opus"), effort("direction.effort")),
         head: (text("head.model", "opus"), effort("head.effort")),
         specialist: (
@@ -828,6 +830,7 @@ async fn run_job<S: Store>(
     let base = prompt::RumboInput {
         project: &p.name,
         autopilot: conf.autopilot,
+        prototype: conf.prototype,
         rules: &rules,
         departments: &lines,
         request: Some(r),

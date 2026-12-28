@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::fit::{self, HeadAnswer, Order, OrderAnswer};
+use super::fit::{self, HeadAnswer, MAX_ORDERS, Order, OrderAnswer};
 use super::prompt::{HEAD_BLOCKS, HeadInput, STARLING_BLOCKS, head_message, starling_message};
 use super::{Cascaded, HeadOut, NewOrders, OrderStore, ReportOut};
 use crate::board::testing::post;
@@ -12,8 +12,8 @@ use crate::claude::Reply;
 use crate::db::now_ms;
 use crate::envelope::open;
 use crate::pipeline::tests::{
-    Scripted, add_task, approve, built, first_order, mirrored, orders_of, proven_finding,
-    published, settle, setup, sh, starling_runs, task_notices, writes_tip,
+    Scripted, add_task, approve, built, first_order, looked, mirrored, orders_of, proven_finding,
+    published, roles, settle, setup, sh, starling_runs, task_notices, writes_tip,
 };
 use crate::pipeline::{PipelineStore, ReviewOut};
 use crate::work::{NewTask, WorkStore};
@@ -496,7 +496,7 @@ fn only_a_head_that_plans_again_reads_of_earlier_orders_and_may_write_none() {
         assert!(text.contains(label), "{label}");
     }
     for (replanning, min) in [(false, 1), (true, 0)] {
-        let schema = super::prompt::head_schema(&[], &[], &[], &[], replanning);
+        let schema = super::prompt::head_schema(&[], &[], &[], &[], replanning, MAX_ORDERS);
         assert_eq!(schema["properties"]["orders"]["minItems"], min);
     }
 }
@@ -1522,7 +1522,7 @@ fn a_starling_of_a_formation_reads_only_its_own_seat() {
 async fn a_head_cannot_hand_out_what_the_code_will_not_run() {
     // The shape of what a head is offered: the formations that run, models with tools, never an empty list in the
     // schema.
-    let schema = super::prompt::head_schema(&[], &[], &[], &[], false);
+    let schema = super::prompt::head_schema(&[], &[], &[], &[], false, MAX_ORDERS);
     let items = &schema["properties"]["orders"]["items"];
     let order = &items["properties"];
     assert!(order["specialty"].get("enum").is_none() && order["model"].get("enum").is_none());
@@ -1559,6 +1559,7 @@ async fn a_head_cannot_hand_out_what_the_code_will_not_run() {
         &refs,
         &ask_keys,
         false,
+        MAX_ORDERS,
     );
     let order = &schema["properties"]["orders"]["items"]["properties"];
     assert_eq!(
@@ -2203,7 +2204,8 @@ fn a_starlings_message_and_answer_have_no_part_in_the_board() {
         );
     }
     assert!(
-        super::prompt::head_schema(&[], &[], &[], &[], false)["properties"]["asks"].is_object()
+        super::prompt::head_schema(&[], &[], &[], &[], false, MAX_ORDERS)["properties"]["asks"]
+            .is_object()
     );
 }
 
@@ -2367,7 +2369,7 @@ fn forged_title(kind: &str) -> String {
 
 #[test]
 fn a_head_is_offered_the_other_departments_that_are_on_and_never_its_own() {
-    let none = super::prompt::head_schema(&[], &[], &[], &[], false);
+    let none = super::prompt::head_schema(&[], &[], &[], &[], false, MAX_ORDERS);
     assert_eq!(none["properties"]["asks"]["maxItems"], 0);
     assert!(
         none["required"]
@@ -2381,7 +2383,7 @@ fn a_head_is_offered_the_other_departments_that_are_on_and_never_its_own() {
         "with nobody to ask, the answer has an order"
     );
     let keys: Vec<String> = vec!["uiux".into(), "marketing".into()];
-    let schema = super::prompt::head_schema(&[], &[], &[], &keys, false);
+    let schema = super::prompt::head_schema(&[], &[], &[], &keys, false, MAX_ORDERS);
     assert_eq!(schema["properties"]["orders"]["minItems"], 0);
     let asks = &schema["properties"]["asks"];
     assert_eq!(asks["maxItems"], 3);
@@ -3182,6 +3184,7 @@ async fn a_head_neither_sees_nor_may_pick_a_song_its_project_vetoes() {
             &i.model_refs,
             &i.ask_keys,
             false,
+            MAX_ORDERS,
         );
         seen.lock().unwrap().push((
             songs_in(head_message(i).text()),
@@ -3217,5 +3220,72 @@ async fn a_head_neither_sees_nor_may_pick_a_song_its_project_vetoes() {
     let order = first_order(&st, t).await;
     let wo = st.store.work_order(order.id).await.unwrap().unwrap();
     assert_eq!(wo.songs, [OPT], "the vetoed pick is dropped");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_prototype_piece_has_three_orders_at_most_and_one_review_of_the_whole_change() {
+    let told = Arc::new(Mutex::new(Vec::<(bool, String)>::new()));
+    let reviewed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (says, diffs) = (told.clone(), reviewed.clone());
+    let mut worker = Scripted::new(
+        Box::new(move |n, i| {
+            let model = i.model.clone();
+            says.lock().unwrap().push((i.prototype, model));
+            std::fs::write(i.cwd.join(format!("slice{n}.txt")), format!("slice {n}\n")).unwrap();
+            Ok(crate::pipeline::BuildOut {
+                shortcuts: vec![format!("Slice {n} has no paging")],
+                ..built(&format!("Slice {n}"), "Add a slice")
+            })
+        }),
+        Box::new(|_, _| approve()),
+    );
+    worker.visto = Box::new(move |_, _, i| {
+        assert!(i.prototype);
+        diffs.lock().unwrap().push(i.diff.clone());
+        Ok(looked(true, &[]))
+    });
+    worker.head = Box::new(|_, i| {
+        assert!(i.phase.is_prototype());
+        let orders = (1..=4)
+            .map(|n| OrderAnswer {
+                specialty: "implementation".into(),
+                model: "opus".into(),
+                after: if n > 1 { vec![n - 1] } else { Vec::new() },
+                ..change(&format!("Slice {n}"), &format!("Build slice {n}"))
+            })
+            .collect();
+        Ok(answer("Slices", orders))
+    });
+    let (st, _, p, t, dir) = setup("orders-prototype", worker, "normal").await;
+    let phase = serde_json::json!("prototype");
+    st.store
+        .set_setting(Some(p), crate::phase::KEY, Some(&phase))
+        .await
+        .unwrap();
+    let done = settle(&st, t).await;
+    assert_eq!(done.state, "done", "{}", done.outcome);
+    assert_eq!(orders_of(&st, t).await.len(), 3);
+    let told = told.lock().unwrap().clone();
+    assert_eq!(
+        told,
+        vec![(true, "sonnet".to_owned()); 3],
+        "each starts on the default model"
+    );
+    let reviewed = reviewed.lock().unwrap().clone();
+    assert_eq!(reviewed.len(), 4, "one review, with every lens");
+    for diff in &reviewed {
+        for n in 0..3 {
+            assert!(diff.contains(&format!("slice{n}.txt")), "slice {n}: {diff}");
+        }
+    }
+    assert!(
+        !roles(&st, p).await.iter().any(|r| r == "head_review"),
+        "the head does not review each order"
+    );
+    use crate::phase::PhaseStore;
+    let kept = st.store.shortcuts(p).await.unwrap();
+    assert_eq!(kept.len(), 3);
+    assert!(kept.iter().all(|s| s.piece_id == t));
     let _ = std::fs::remove_dir_all(dir);
 }

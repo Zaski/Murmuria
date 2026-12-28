@@ -1,12 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import { ApiFailure, api, type Money, type ProjectSummary, type Spend, type Usage } from "./api";
+import { ApiFailure, api, type Money, type Phase, type ProjectSummary, type Spend, type Usage } from "./api";
 import { useLive } from "./events";
 import { GROUPS, type Group, groupOf, needs, starlings } from "./groups";
 import { ago, at, fmt, t, tx, usd } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { hueStyle, initials, projectHue } from "./people";
+import { PhasePick } from "./PhasePick";
 import { applyTheme, storedTheme, type Theme, THEMES } from "./theme";
 
 export function Layout({ children }: { children: ReactNode }) {
@@ -316,8 +317,9 @@ function NewProject({ dialog }: { dialog: React.RefObject<HTMLDialogElement | nu
   const [name, setName] = useState("");
   const [folder, setFolder] = useState("");
   const [description, setDescription] = useState("");
+  const [phase, setPhase] = useState<Phase>("prototype");
   const create = useMutation({
-    mutationFn: () => api.createProject({ name, folder: folder.trim() || null, description }),
+    mutationFn: () => api.createProject({ name, folder: folder.trim() || null, description, phase }),
     onSuccess: (p) => {
       client.invalidateQueries({ queryKey: ["projects"] });
       dialog.current?.close();
@@ -353,6 +355,7 @@ function NewProject({ dialog }: { dialog: React.RefObject<HTMLDialogElement | nu
           {t("new.description")}
           <textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={2} />
         </label>
+        <PhasePick value={phase} onPick={setPhase} />
         <div className="actions">
           <button type="button" className="ghost" onClick={() => dialog.current?.close()}>
             {t("new.cancel")}

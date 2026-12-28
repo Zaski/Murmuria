@@ -26,6 +26,7 @@ const base: Task = {
   blocked_by_decision: null,
   integration: "",
   main_sha: "",
+  phase: "",
   created_at: 0,
   updated_at: 0,
   state_changed_at: 0,

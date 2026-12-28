@@ -436,6 +436,7 @@ async fn head_stage<S: Store>(
     let (earlier, dropped) = earlier(st, piece.id, &cwd).await;
     let replanning = !dropped.is_empty();
     let manual = setting(eff, "project.mode").as_str() == Some("manual");
+    let phase = crate::phase::Phase::of(eff, &piece);
     let trail = st.store.ask_trail(piece.id).await.unwrap_or_default();
     // A head deep in a chain of asks, or that asked its rounds already, is offered no department to ask; nor ever
     // one up its chain, nor a coordinating one (service, direction), which writes no work orders.
@@ -476,6 +477,7 @@ async fn head_stage<S: Store>(
         model_refs: models.iter().map(|m| m.model_ref.clone()).collect(),
         ask_keys: ask_keys.clone(),
         manual,
+        phase,
         may_choose: setting(eff, "tools.heads_may_choose")
             .as_bool()
             .unwrap_or(false),
@@ -507,6 +509,7 @@ async fn head_stage<S: Store>(
         vetoes: &vetoes,
         fallback_model: &starling_model,
         fallback_effort: &starling_effort,
+        phase,
         piece_size: &piece.size,
         askable: &ask_keys,
         ask_chain: &trail.chain,

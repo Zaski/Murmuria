@@ -82,6 +82,8 @@ pub struct Task {
     pub integrated_at: Option<i64>,
     /// The paths its branch changes, as a JSON list (`touches()` reads it).
     pub touches: String,
+    /// The phase this piece is worked in; empty follows its project's.
+    pub phase: String,
 }
 
 impl Task {
