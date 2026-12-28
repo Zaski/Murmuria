@@ -3725,6 +3725,50 @@ async fn a_linked_repositorys_change_followed_by_blank_lines_still_applies() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The real notes moved on while the work was under way: `theirs` is what they say by then.
+async fn delivered_over(tag: &str, theirs: &str) -> (Result<(), String>, String, String) {
+    let (_st, repo, _p, _t, dir) = with_notes(tag).await;
+    let notes = repo.join("notes");
+    let lines = |third: &str, last: &str| format!("1\n2\n{third}\n4\n5\n{last}\n");
+    std::fs::write(notes.join("a.md"), lines("3", "6")).unwrap();
+    std::fs::write(notes.join("b.md"), "b\n").unwrap();
+    sh(&notes, &["add", "-A"]);
+    sh(&notes, &["commit", "-q", "-m", "Six lines"]);
+    let wt = dir.join("copy");
+    std::fs::create_dir_all(&wt).unwrap();
+    refresh_shared(&repo, &wt, "notes");
+    std::fs::write(wt.join("notes").join("a.md"), lines("3", "six")).unwrap();
+    let change = shared_changes(&wt, "notes").await.unwrap();
+    std::fs::write(notes.join("a.md"), theirs).unwrap();
+    sh(&notes, &["commit", "-q", "-a", "-m", "Meanwhile"]);
+    // Something of the owner's, not staged, in another file.
+    std::fs::write(notes.join("b.md"), "mine\n").unwrap();
+    let pass = crate::vigia::pass_if_clean(&[]).unwrap();
+    let done = deliver_shared(&repo, &wt, "notes", &change, "Say six", &pass).await;
+    let text = lf(std::fs::read_to_string(notes.join("a.md")).unwrap());
+    assert_eq!(
+        lf(std::fs::read_to_string(notes.join("b.md")).unwrap()),
+        "mine\n",
+        "the owner's own change is never touched"
+    );
+    let state = sh(&notes, &["status", "--porcelain"]).trim().to_owned();
+    let _ = std::fs::remove_dir_all(dir);
+    (done, text, state)
+}
+
+#[tokio::test]
+async fn a_change_next_to_somebody_elses_is_joined_and_a_clash_leaves_no_trace() {
+    let (done, text, state) = delivered_over("pipe-notes-near", "1\n2\n3\nfour\n5\n6\n").await;
+    assert_eq!(done, Ok(()));
+    assert_eq!(text, "1\n2\n3\nfour\n5\nsix\n");
+    assert_eq!(state, "M b.md");
+    let theirs = "1\n2\n3\n4\n5\nseis\n";
+    let (done, text, state) = delivered_over("pipe-notes-clash", theirs).await;
+    assert!(done.is_err());
+    assert_eq!(text, theirs, "no conflict marks are left");
+    assert_eq!(state, "M b.md", "nothing staged nor half merged");
+}
+
 #[tokio::test]
 async fn a_change_that_is_only_in_a_linked_repository_is_done_too() {
     let worker = Scripted::new(
@@ -3820,6 +3864,9 @@ async fn a_change_that_cannot_be_applied_is_left_for_the_owner_untouched() {
             "shared_left|{t}|{}|notes|Calculadora de propinas",
             docs[0].id
         )));
+    // The team is asked to join it, not the owner.
+    let left = st.store.backlog(p).await.unwrap();
+    assert_eq!((left.len(), left[0].audience.as_str()), (1, "team"));
     // A notice of the task, so it is never repeated right after itself.
     assert_eq!(
         task_notices(&st, t).await,

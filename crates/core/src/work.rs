@@ -1852,7 +1852,7 @@ impl WorkStore for Sqlite {
             "INSERT INTO backlog(project_id, kind, title, details, state, trigger_note, author, created_at, updated_at,
                                  audience, department)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
-               iif(?7 IN ('user', 'lead') OR ?2 = 'feature', 'owner', 'team'), coalesce(nullif(?10, ''), 'engineering'))
+               iif(?7 IN ('user', 'lead'), 'owner', 'team'), coalesce(nullif(?10, ''), 'engineering'))
              RETURNING id",
         )
         .bind(project)

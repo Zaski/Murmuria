@@ -2697,11 +2697,19 @@ pub(crate) async fn deliver_shared(
         patch_file.to_string_lossy().to_string(),
         msg_file.to_string_lossy().to_string(),
     );
-    git(&real, &["apply", "--check", "--index", &pf]).await?;
-    git(&real, &["apply", "--index", &pf]).await?;
+    if git(&real, &["apply", "--check", "--index", &pf])
+        .await
+        .is_ok()
+    {
+        git(&real, &["apply", "--index", &pf]).await?;
+    } else if let Err(e) = git(&real, &["apply", "--index", "--3way", &pf]).await {
+        // Somebody else wrote on the same lines: everything goes back to how it was.
+        let _ = git(&real, &["reset", "-q", "--merge", "HEAD"]).await;
+        return Err(e);
+    }
     if let Err(e) = git(&real, &["commit", "-q", "-F", &mf]).await {
         // A hook refused it (the secrets lookout, say): take the change back out so the real one stays as it was.
-        let _ = git(&real, &["apply", "-R", "--index", &pf]).await;
+        let _ = git(&real, &["reset", "-q", "--merge", "HEAD"]).await;
         return Err(e);
     }
     let _ = std::fs::remove_file(&patch_file);
@@ -5963,8 +5971,8 @@ pub(crate) async fn leave_shared<S: crate::api::Store>(
 ) {
     use crate::work::NewDoc;
     let body = format!(
-        "Task #{} «{}» changed `{rel}/`, but the change could not be applied there on its own ({why}). Apply it \
-         by hand, for example with `git apply`, from the folder `{rel}`:\n\n```diff\n{change}\n```",
+        "Task #{} «{}» changed `{rel}/`, but the change could not be applied there on its own ({why}). It \
+         goes in the folder `{rel}`:\n\n```diff\n{change}\n```",
         task.id, task.title
     );
     let doc = st
@@ -5989,11 +5997,34 @@ pub(crate) async fn leave_shared<S: crate::api::Store>(
                 "shared_left|{}|{}|{rel}|{}",
                 task.id,
                 d.id,
-                notice_part(&task.title)
+                crate::writer::shown_title(task)
             ),
             "",
         )
         .await;
+        // The team joins it later: nobody waits for the owner to do it by hand.
+        let entry = crate::work::NewBacklog {
+            kind: "bug".into(),
+            title: format!(
+                "Join the change to {rel}/ that task #{} could not leave there",
+                task.id
+            ),
+            details: format!(
+                "Documentation page #{} holds the change. Put into `{rel}/` what is still true and missing, then \
+                 remove the page. Never drop it unread: it is work already done.",
+                d.id
+            ),
+            trigger_note: String::new(),
+            department: task.department.clone(),
+        };
+        if st
+            .store
+            .add_backlog(project, entry, "starling", "proposed")
+            .await
+            .is_ok()
+        {
+            st.emit("backlog", project, json!({}));
+        }
     }
 }
 

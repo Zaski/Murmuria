@@ -460,7 +460,7 @@ const es = {
   "author.lead": "Trina",
   "settings.title": "Ajustes",
   "settings.global": "Para todos los proyectos",
-  "settings.project": "Solo este proyecto",
+  "settings.project": "Lo que cambies aquí vale solo para este proyecto.",
   "settings.tools": "Herramientas",
   "settings.lead": "Jefe de proyecto",
   "settings.source.default": "Por defecto",
@@ -711,6 +711,7 @@ const es = {
   "improve.first": "Todavía no hay ninguna revisión.",
   "improve.next": "La siguiente, al terminar {n} funciones.",
   "improve.nextOne": "La siguiente, al terminar una función.",
+  "improve.nextNow": "La siguiente, en cuanto acabe la función que está en marcha.",
   "improve.trying": "A prueba, {n} de {of}",
   "improve.kept": "Se queda",
   "improve.undone": "Deshecho",
@@ -847,7 +848,7 @@ const es = {
   "order.delivery": "Lo que entregó",
   "notice.report": "{who} te ha dejado un informe: «{title}».",
   "notice.readReport": "Leer el informe",
-  "notice.shared_left": "Los cambios de «{title}» en {folder}/ no se han podido aplicar solos; te los he dejado para que los apliques a mano.",
+  "notice.shared_left": "Un cambio de «{title}» en la carpeta {folder} choca con otro. Queda guardado y el equipo lo unirá; tú no tienes que hacer nada.",
   "notice.seeChanges": "Ver los cambios",
   "dept.none": "Sin departamento",
   "dept.service": "Atención al cliente",
@@ -1253,7 +1254,7 @@ const es = {
   "notice.answered": "Le he pasado tu respuesta, «{label}», a «{title}»; sigue con ella.",
   "notice.answeredNotes": "Le he pasado tus notas a «{title}»; sigue con ellas.",
   "notice.decisionWaiting": "Te he dejado una decisión: «{title}».",
-  "notice.shared_left_plain": "Los cambios de una tarea en {folder}/ no se han podido aplicar solos; te los he dejado para que los apliques a mano.",
+  "notice.shared_left_plain": "Un cambio en la carpeta {folder} choca con otro. Queda guardado y el equipo lo unirá; tú no tienes que hacer nada.",
   "notice.answeredPlain": "Le he pasado tu respuesta, «{label}», a la tarea; sigue con ella.",
   "notice.answeredNotesPlain": "Le he pasado tus notas a la tarea; sigue con ellas.",
   "notice.task_cap.until": "Has llegado a tu tope de uso {window} de Claude ({cap} %). Los roles que siguen «Cuando se acaba el uso» continúan por otra vía; el resto espera hasta {when}.",
@@ -1516,7 +1517,7 @@ const es = {
   "usage.tokens": "Tokens",
   "usage.tokensSplit": "{in} de entrada, {out} de salida, {cache} de caché",
   "usage.byRole": "Por estornino",
-  "usage.byTask": "Por tarea",
+  "usage.byTask": "Por función y encargo",
   "usage.empty": "Nada ha trabajado en este periodo, así que no hay uso.",
   "usage.trend": "Cómo evoluciona el coste estimado",
   "usage.trend.chart.hour": "Coste estimado por hora. Las flechas recorren las horas.",
@@ -2065,7 +2066,7 @@ const en: Record<Key, string> = {
   "author.lead": "Trina",
   "settings.title": "Settings",
   "settings.global": "For every project",
-  "settings.project": "This project only",
+  "settings.project": "What you change here is only for this project.",
   "settings.tools": "Tools",
   "settings.lead": "Project lead",
   "settings.source.default": "Default",
@@ -2307,6 +2308,7 @@ const en: Record<Key, string> = {
   "improve.first": "There has been no look yet.",
   "improve.next": "The next one, after {n} finished features.",
   "improve.nextOne": "The next one, after one finished feature.",
+  "improve.nextNow": "The next one, as soon as the feature under way ends.",
   "improve.trying": "On trial, {n} of {of}",
   "improve.kept": "Kept",
   "improve.undone": "Undone",
@@ -2452,7 +2454,7 @@ const en: Record<Key, string> = {
   "order.delivery": "What it delivered",
   "notice.report": "{who} left you a report: “{title}”.",
   "notice.readReport": "Read the report",
-  "notice.shared_left": "The changes of “{title}” to {folder}/ could not be applied on their own; I left them for you to apply by hand.",
+  "notice.shared_left": "A change of “{title}” in the folder {folder} clashes with another. It is kept and the team will join it; there is nothing for you to do.",
   "notice.seeChanges": "See the changes",
   "dept.none": "No department",
   "dept.service": "Customer service",
@@ -2858,7 +2860,7 @@ const en: Record<Key, string> = {
   "notice.answered": "I passed your answer, “{label}”, on to “{title}”; it carries on with it.",
   "notice.answeredNotes": "I passed your notes on to “{title}”; it carries on with them.",
   "notice.decisionWaiting": "I left you a decision: “{title}”.",
-  "notice.shared_left_plain": "A task's changes to {folder}/ could not be applied on their own; I left them for you to apply by hand.",
+  "notice.shared_left_plain": "A change in the folder {folder} clashes with another. It is kept and the team will join it; there is nothing for you to do.",
   "notice.answeredPlain": "I passed your answer, “{label}”, on to the task; it carries on with it.",
   "notice.answeredNotesPlain": "I passed your notes on to the task; it carries on with them.",
   "notice.task_cap.until": "You reached your {window} Claude usage cap ({cap} %). The roles that follow “When usage runs out” go on another way; the rest wait until {when}.",
@@ -3121,7 +3123,7 @@ const en: Record<Key, string> = {
   "usage.tokens": "Tokens",
   "usage.tokensSplit": "{in} in, {out} out, {cache} cache",
   "usage.byRole": "By starling",
-  "usage.byTask": "By task",
+  "usage.byTask": "By feature and order",
   "usage.empty": "Nothing ran in this period, so nothing was used.",
   "usage.trend": "How the estimated cost moves",
   "usage.trend.chart.hour": "Estimated cost per hour. Arrow keys move between hours.",
@@ -3274,7 +3276,7 @@ export function at(ms: number): string {
   const mins = Math.round((ms - Date.now()) / 60_000);
   // What is over needs no «now».
   if (mins < -1) return when;
-  const rel = mins <= 0 ? t("time.now") : mins < 90 ? rtf.format(mins, "minute") : rtf.format(Math.round(mins / 60), "hour");
+  const rel = mins <= 0 ? t("time.now") : mins < 90 ? rtf.format(mins, "minute") : mins < 48 * 60 ? rtf.format(Math.round(mins / 60), "hour") : rtf.format(Math.round(mins / 1440), "day");
   return `${when} (${rel})`;
 }
 

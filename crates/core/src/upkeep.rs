@@ -54,13 +54,15 @@ pub trait UpkeepStore: Send + Sync {
         &self,
         project: i64,
     ) -> impl Future<Output = Result<(String, Vec<Idea>), sqlx::Error>> + Send;
-    /// Leave an idea in this state, for the owner or the team, with why.
+    /// Leave an idea in this state, for the owner or the team, with why. `words` are the title and text the owner reads,
+    /// for one that goes to them.
     fn settle_idea(
         &self,
         id: i64,
         state: &str,
         audience: &str,
         why: &str,
+        words: (&str, &str),
     ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
     fn queued(&self, project: i64)
     -> impl Future<Output = Result<Vec<Queued>, sqlx::Error>> + Send;
@@ -113,16 +115,25 @@ impl UpkeepStore for Sqlite {
         state: &str,
         audience: &str,
         why: &str,
+        words: (&str, &str),
     ) -> Result<(), sqlx::Error> {
         let now = now_ms();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query("UPDATE backlog SET state = ?, audience = ?, updated_at = ? WHERE id = ?")
-            .bind(state)
-            .bind(audience)
-            .bind(now)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        // What goes on to the owner is said in the owner's words.
+        sqlx::query(
+            "UPDATE backlog SET state = ?1, audience = ?2, updated_at = ?3,
+               title = iif(?2 = 'owner' AND ?5 <> '', ?5, title),
+               details = iif(?2 = 'owner' AND ?5 <> '', ?6, details)
+             WHERE id = ?4",
+        )
+        .bind(state)
+        .bind(audience)
+        .bind(now)
+        .bind(id)
+        .bind(words.0)
+        .bind(words.1)
+        .execute(&mut *tx)
+        .await?;
         if !why.trim().is_empty() {
             sqlx::query(
                 "INSERT INTO backlog_comments(backlog_id, body, author, created_at) VALUES (?, ?, 'head', ?)",
@@ -211,6 +222,8 @@ struct Ruling {
     verdict: String,
     into: i64,
     why: String,
+    owner_title: String,
+    owner_text: String,
 }
 
 /// A feature a head makes out of several ideas.
@@ -233,8 +246,10 @@ fn ideas_message(ideas: &[Idea], department: &str, prototype: bool, language: &s
             "One ruling for each, in verdict. drop: it is not worth doing, it is out of date or it says nothing \
              concrete. join: another idea of the list says the same or covers it, and into is that one's number. keep: \
              it is worth doing some day, on its own. feature: it goes into one of your features. owner: only for what \
-             changes what the owner sees or can do and only the owner can choose. into is 0 except for join. why: a \
-             few words.",
+             changes what the owner sees or can do and only the owner can choose; it needs owner_title (at most eight \
+             words) and owner_text (one or two sentences: what they would have and what it costs them), both in \
+             `owner_language`, without jargon, names of files or code. Leave both empty in every other verdict. into \
+             is 0 except for join. why: a few words.",
         )
         .say_if(
             prototype,
@@ -264,11 +279,11 @@ fn ideas_schema(ideas: &[Idea]) -> Value {
     let ids: Vec<i64> = ideas.iter().map(|i| i.id).collect();
     json!({"type": "object", "additionalProperties": false, "required": ["rulings", "features"], "properties": {
         "rulings": {"type": "array", "minItems": ids.len(), "maxItems": ids.len(), "items": {
-            "type": "object", "additionalProperties": false, "required": ["idea", "verdict", "into", "why"],
+            "type": "object", "additionalProperties": false, "required": ["idea", "verdict", "into", "why", "owner_title", "owner_text"],
             "properties": {
                 "idea": {"type": "integer", "enum": ids},
                 "verdict": {"type": "string", "enum": ["drop", "join", "keep", "feature", "owner"]},
-                "into": {"type": "integer"}, "why": text}}},
+                "into": {"type": "integer"}, "why": text, "owner_title": text, "owner_text": text}}},
         "features": {"type": "array", "maxItems": MAX_FEATURES, "items": {
             "type": "object", "additionalProperties": false,
             "required": ["title", "owner_title", "gives", "objective", "done_when", "value", "ideas"],
@@ -350,12 +365,21 @@ pub async fn ideas<S: crate::api::Store>(
                     ("dropped", "team", format!("→ {}. {}", r.into, r.why))
                 }
                 ("drop", _) => ("dropped", "team", r.why.clone()),
-                ("owner", _) => ("proposed", "owner", r.why.clone()),
+                // Without words the owner understands it stays with the team.
+                ("owner", _) if !r.owner_title.trim().is_empty() => {
+                    ("proposed", "owner", r.why.clone())
+                }
                 _ => ("open", "team", r.why.clone()),
             };
             if st
                 .store
-                .settle_idea(r.idea, state, audience, &notice_part(&why))
+                .settle_idea(
+                    r.idea,
+                    state,
+                    audience,
+                    &notice_part(&why),
+                    (r.owner_title.trim(), r.owner_text.trim()),
+                )
                 .await
                 .is_ok()
             {
@@ -576,7 +600,25 @@ mod tests {
         assert_eq!(tidy.audience, "team");
         assert_eq!(
             (product.audience.as_str(), mine.audience.as_str()),
-            ("owner", "owner")
+            ("team", "owner")
+        );
+        db.settle_idea(
+            product.id,
+            "proposed",
+            "owner",
+            "a choice",
+            ("Modo tele", "Se ve en la tele."),
+        )
+        .await
+        .unwrap();
+        let passed = db.backlog_entry(product.id).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                passed.audience.as_str(),
+                passed.title.as_str(),
+                passed.details.as_str()
+            ),
+            ("owner", "Modo tele", "Se ve en la tele.")
         );
         let (department, ideas) = db.team_ideas(p).await.unwrap();
         assert_eq!(
@@ -591,7 +633,7 @@ mod tests {
             ideas_schema(&ideas)["properties"]["rulings"]["maxItems"],
             json!(1)
         );
-        db.settle_idea(tidy.id, "dropped", "team", "out of date")
+        db.settle_idea(tidy.id, "dropped", "team", "out of date", ("", ""))
             .await
             .unwrap();
         assert!(db.team_ideas(p).await.unwrap().1.is_empty());

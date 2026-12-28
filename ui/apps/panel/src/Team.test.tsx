@@ -137,7 +137,7 @@ describe("the Team view", () => {
   it("draws the house's departments by area, in order, named after their heads", async () => {
     const { container } = show();
     await waitFor(() => expect(rows(container)).toHaveLength(17));
-    const areas = [...container.querySelectorAll("section.card h3")].map((h) => h.textContent);
+    const areas = [...container.querySelectorAll("section.card[class*=orgchart-] h3")].map((h) => h.textContent);
     expect(areas).toEqual(["coordinate", "create", "care", "operate"].map((a) => tx(`area.${a}`)));
     expect(rows(container)).toEqual([...SEED.slice(0, 14).map((s) => s[0]), "legal", ...SEED.slice(14).map((s) => s[0])]);
     for (const d of list.departments) {
@@ -146,7 +146,7 @@ describe("the Team view", () => {
     }
     expect(tx("dept.art")).not.toBe("dept.art");
     expect(row(container, "art").textContent).toContain(`Paleta (${tx("dept.art")})`);
-    expect(container.querySelector(".orgchart-foot")?.textContent).toContain(t("org.starlings"));
+    expect(container.querySelector(".orgchart-head")?.textContent).toContain(t("org.starlings"));
   });
 
   it("shows portraits where there is art and initials where there is none", async () => {
@@ -290,7 +290,7 @@ describe("the Team view", () => {
     await waitFor(() => expect(section.textContent).toContain(t("deptboard.empty")));
     expect(api.getBoard).toHaveBeenCalledWith(1);
     // It comes after the last area, and the areas' count is not changed by it.
-    expect(container.querySelectorAll("section.card h3")).toHaveLength(4);
-    expect(section.compareDocumentPosition(container.querySelector(".orgchart-foot")!) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    expect(container.querySelectorAll("section.card[class*=orgchart-] h3")).toHaveLength(4);
+    expect(section.compareDocumentPosition(container.querySelector(".orgchart-operate")!) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
   });
 });

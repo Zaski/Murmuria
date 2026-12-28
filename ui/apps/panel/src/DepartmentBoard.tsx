@@ -55,7 +55,7 @@ export function DepartmentBoard({ id }: { id: number }) {
   }, [q.data]);
   const title = useId();
   return (
-    <section className="deptboard" aria-labelledby={title}>
+    <section className="card deptboard" aria-labelledby={title}>
       <header className="deptboard-head">
         <h3 id={title}>{t("deptboard.title")}</h3>
         <p className="hint">{t("deptboard.intro")}</p>

@@ -314,6 +314,15 @@
   .backlog > .segmented { justify-self: start; background: var(--surface); }
   .backlog-team { padding: 0.9rem 1.1rem; color: var(--text-2); max-width: none; }
   .orgchart-head.card { padding: 0.9rem 1.1rem; }
+  .orgchart-details[hidden] { display: none; }
+  .deptboard .empty-line { padding-block: 0.8rem 1.2rem; }
+  .orgchart-head > div { flex: 1; min-width: 16rem; display: grid; gap: 0.2rem; }
+  .orgchart-head .hint { max-width: none; }
+  /* What departments ask each other: one container, each request a tile on it. */
+  .deptboard .deptboard-group { background: var(--surface-2); }
+  .deptboard :is(.deptboard-post.open, .deptboard-open:hover:not(:disabled)) { background: var(--surface-3); }
+  .backlog > .filters { padding: 0.55rem 0.7rem; background: var(--surface); border-radius: var(--r); }
+  .pick { justify-items: start; justify-content: stretch; }
   /* One container per subject; what is inside are plain rows and tiles on it. */
   .decision-section, .all-clear, .usage-spent, .doc-list, .docs > .doc { background: var(--surface); border-radius: var(--r-lg); padding: 1.1rem; }
   .all-clear { font-size: 1.05rem; color: var(--text); }

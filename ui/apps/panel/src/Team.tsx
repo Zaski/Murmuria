@@ -95,7 +95,10 @@ export function Team({ id }: { id: number }) {
     <section className="orgchart">
       <Improve id={id} />
       <header className="card orgchart-head">
-        <p className="hint">{t("org.intro")}</p>
+        <div>
+          <p className="hint">{t("org.intro")}</p>
+          <p className="hint">{t("org.starlings")}</p>
+        </div>
         <button className="primary" onClick={() => setAdding(true)}>
           <Icon name="plus" size={16} /> {t("org.add")}
         </button>
@@ -112,12 +115,6 @@ export function Team({ id }: { id: number }) {
               <ul className="orgchart-rows">{area(a).map(row)}</ul>
             </section>
           ))}
-          <p className="faint orgchart-foot">
-            <span className="orgchart-birds" aria-hidden="true">
-              <Icon name="crew" size={16} />
-            </span>
-            {t("org.starlings")}
-          </p>
         </>
       )}
       <DepartmentBoard id={id} />

@@ -2250,7 +2250,7 @@ async fn say_answered<S: Store>(st: &AppState<S>, d: &Decision, released: &[Task
             t.id,
             d.id,
             pipeline::notice_part(label),
-            pipeline::notice_part(&t.title)
+            crate::writer::shown_title(t)
         );
         let fingerprint = pipeline::notice_fingerprint(&body, "");
         posted |= matches!(

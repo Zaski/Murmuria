@@ -52,7 +52,7 @@ export function Improve({ id }: { id: number }) {
       )}
       <p className="improve-when">
         {v.last ? fmt("improve.last", { when: ago(v.last) }) : t("improve.first")}{" "}
-        {fmt(v.next_in === 1 ? "improve.nextOne" : "improve.next", { n: v.next_in })}
+        {v.next_in < 1 ? t("improve.nextNow") : fmt(v.next_in === 1 ? "improve.nextOne" : "improve.next", { n: v.next_in })}
       </p>
       {v.changes.length > 0 && (
         <ul className="improve-changes">
