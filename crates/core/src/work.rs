@@ -1148,7 +1148,7 @@ impl DecisionStore for Sqlite {
     }
 
     async fn add_decision(&self, project: i64, d: NewDecision) -> Result<Decision, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let id = insert_decision(&mut tx, project, &d, now_ms()).await?;
         tx.commit().await?;
         self.decision(id).await?.ok_or(sqlx::Error::RowNotFound)
@@ -1189,7 +1189,7 @@ impl DecisionStore for Sqlite {
 
     async fn answer_freely(&self, id: i64) -> Result<(), sqlx::Error> {
         let now = now_ms();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let project: Option<i64> = sqlx::query_scalar(
             "UPDATE decisions SET state = 'decided', decided_by = 'owner', chosen = NULL, feedback_sent_at = ?,
                updated_at = ? WHERE id = ? RETURNING project_id",
@@ -1963,7 +1963,7 @@ impl WorkStore for Sqlite {
         by: &'static str,
     ) -> Result<Option<Decision>, sqlx::Error> {
         let now = now_ms();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         // Where the option chosen before (if any) left the entry.
         let before: Option<String> = sqlx::query_scalar(
             "SELECT CASE o.effect WHEN '' THEN 'proposed' ELSE o.effect END
@@ -2046,7 +2046,7 @@ impl WorkStore for Sqlite {
         key: &str,
         value: Option<&Value>,
     ) -> Result<(), sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "DELETE FROM settings WHERE coalesce(project_id, 0) = coalesce(?, 0) AND key = ?",
         )
@@ -2099,7 +2099,7 @@ impl WorkStore for Sqlite {
 
     async fn record_lead_turn(&self, t: LeadTurn) -> Result<(Message, Option<i64>), sqlx::Error> {
         let now = now_ms();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         for e in &t.backlog {
             if !BACKLOG_KINDS.contains(&e.kind.as_str()) || e.title.trim().is_empty() {
                 continue;

@@ -673,7 +673,7 @@ impl DraftStore for Sqlite {
     }
 
     async fn count_draft_attempt(&self, drafts: &[Draft]) -> Result<(), sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         for d in drafts {
             let sql = match d.kind {
                 DraftKind::Decision => {
@@ -694,7 +694,7 @@ impl DraftStore for Sqlite {
         written: Option<&Fitted>,
     ) -> Result<Option<Decision>, sqlx::Error> {
         let now = now_ms();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let changed = match written {
             Some(f) => {
                 let d = &f.decision;

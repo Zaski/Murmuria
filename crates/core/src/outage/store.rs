@@ -108,7 +108,7 @@ impl ExtraStore for Sqlite {
         first: NewDecision,
         now: i64,
     ) -> Result<Option<ExtraGrant>, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let current: Option<i64> = sqlx::query_scalar(
             "SELECT id FROM extra_grants WHERE project_id = ? AND state <> 'ended'",
         )
@@ -166,7 +166,7 @@ impl ExtraStore for Sqlite {
         to: Shift,
         now: i64,
     ) -> Result<Option<ExtraGrant>, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let project: Option<i64> =
             sqlx::query_scalar("SELECT project_id FROM extra_grants WHERE id = ? AND state = ?")
                 .bind(grant)
@@ -248,7 +248,7 @@ impl ExtraStore for Sqlite {
         note: &str,
         now: i64,
     ) -> Result<Vec<i64>, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let paused: Vec<(i64, String)> = sqlx::query_as(
             "SELECT id, pause_reason FROM tasks
              WHERE project_id = ? AND state = 'todo' AND pause_reason LIKE 'limit|%' ORDER BY id",

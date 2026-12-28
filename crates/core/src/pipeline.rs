@@ -1711,7 +1711,7 @@ impl PipelineStore for Sqlite {
 
     async fn add_kept_decision(&self, task: &Task, d: NewDecision) -> Result<i64, sqlx::Error> {
         let now = now_ms();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let id = insert_decision(&mut tx, task.project_id, &d, now).await?;
         // A hidden draft until the lead has written it for the owner (`crate::drafts`). Unlike a starling's question
         // it blocks nothing: the task is cancelled, and the decision only says what happens to its branch.
@@ -1778,7 +1778,7 @@ impl PipelineStore for Sqlite {
 
     async fn requeue_working(&self) -> Result<Vec<i64>, sqlx::Error> {
         let now = now_ms();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut ids: Vec<i64> = sqlx::query_scalar(
             "UPDATE tasks SET state = 'todo', stage = 'queued', updated_at = ?1, state_changed_at = ?1
              WHERE state = 'working' RETURNING id",
@@ -1965,7 +1965,7 @@ impl PipelineStore for Sqlite {
         found: &[NewFinding],
     ) -> Result<(), sqlx::Error> {
         let now = now_ms();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         for f in found {
             let sev = if ["blocking", "major", "minor"].contains(&f.severity.as_str()) {
                 f.severity.as_str()
@@ -2287,7 +2287,7 @@ impl PipelineStore for Sqlite {
             ));
         }
         let now = now_ms();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut out = Vec::new();
         for l in lessons.iter().filter(|l| !l.text.trim().is_empty()) {
             let text = l.text.trim();
@@ -2341,7 +2341,7 @@ impl PipelineStore for Sqlite {
         q: &Question,
     ) -> Result<i64, sqlx::Error> {
         let now = now_ms();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut d = q.decision(task, asked_by);
         d.for_task = Some(task.id);
         let id = insert_decision(&mut tx, task.project_id, &d, now).await?;

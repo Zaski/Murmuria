@@ -603,7 +603,7 @@ impl DepartmentStore for Sqlite {
         {
             return Err(AddError::Invalid("specialties"));
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let same: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM departments WHERE project_id = ? AND lower(trim(name)) = lower(?))",
         )
@@ -661,7 +661,7 @@ impl DepartmentStore for Sqlite {
     }
 
     async fn delete_department(&self, project: i64, key: &str) -> Result<(), DeleteError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let gone = sqlx::query("DELETE FROM departments WHERE project_id = ? AND key = ?")
             .bind(project)
             .bind(key)

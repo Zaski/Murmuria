@@ -549,7 +549,7 @@ impl DirectionStore for Sqlite {
         note: &str,
         decision: Option<i64>,
     ) -> Result<i64, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let id = enqueue_in(&mut tx, request_id, kind, note, decision).await?;
         tx.commit().await?;
         Ok(id)
@@ -1055,7 +1055,7 @@ impl DirectionStore for Sqlite {
     }
 
     async fn drop_plan(&self, plan: i64) -> Result<bool, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let request: Option<i64> = sqlx::query_scalar(
             "UPDATE direction_plans SET state = 'dropped', updated_at = ? WHERE id = ? AND state = 'kickoff'
              RETURNING request_id",
@@ -1329,7 +1329,7 @@ impl DirectionStore for Sqlite {
 
     async fn after_task(&self, task: i64) -> Result<Option<AfterTask>, sqlx::Error> {
         let now = now_ms();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let found: Option<AfterTask> = sqlx::query_as(
             "SELECT p.id AS plan_id, p.version, r.project_id AS project, r.id AS request_id, r.number, r.owner_title,
                     p.estimate_usd, p.over_warned

@@ -346,7 +346,7 @@ impl CapStore for Sqlite {
     }
 
     async fn see_plan(&self, seen: &[PlanWindow]) -> Result<(), sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         for w in seen {
             sqlx::query(
                 "INSERT INTO plan_windows(provider, usage_window, used_pct, resets_at, seen_at) VALUES (?, ?, ?, ?, ?)

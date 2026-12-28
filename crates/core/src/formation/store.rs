@@ -407,7 +407,7 @@ impl FormationStore for Sqlite {
         seats: &[NewMember],
     ) -> Result<Vec<Member>, sqlx::Error> {
         let now = now_ms();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         for s in seats {
             sqlx::query(
                 "INSERT OR IGNORE INTO order_members(task_id, slot, kind, model, first_model, title, brief, files,
@@ -448,7 +448,7 @@ impl FormationStore for Sqlite {
     ) -> Result<(), sqlx::Error> {
         let now = now_ms();
         let line = format!("escalated from {from} → {to}: {why}");
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "UPDATE order_members SET model = ?3, updated_at = ?4 WHERE task_id = ?1 AND slot = ?2",
         )
@@ -483,7 +483,7 @@ impl FormationStore for Sqlite {
     ) -> Result<(), sqlx::Error> {
         let now = now_ms();
         let line = format!("refused by {from}: moved to {}", seat.model);
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "INSERT INTO order_members(task_id, slot, kind, model, first_model, title, brief, files, rerouted_from,
                                        reroute_reason, created_at, updated_at)
@@ -718,7 +718,7 @@ impl FormationStore for Sqlite {
         faults: &[NewFinding],
     ) -> Result<(), sqlx::Error> {
         let now = now_ms();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let fresh = sqlx::query(
             "INSERT OR IGNORE INTO member_exams(task_id, candidate, examiner, created_at) VALUES (?, ?, ?, ?)",
         )
@@ -791,7 +791,7 @@ impl FormationStore for Sqlite {
     }
 
     async fn keep_attempt(&self, task: i64, keep: KeepAttempt<'_>) -> Result<(), sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "UPDATE work_orders SET kept_slot = ?2, phase = coalesce(?3, phase) WHERE task_id = ?1",
         )

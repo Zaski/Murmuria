@@ -1757,7 +1757,7 @@ open: payment provider (ask only if it blocks)"
 
     async fn save(db: &Sqlite, p: i64, f: &Fitted, used: &[i64], terms: &[NewTerm]) -> (i64, i64) {
         let m = db.add_message(p, "lead", "text", "Vale").await.unwrap();
-        let mut tx = db.pool.begin().await.unwrap();
+        let mut tx = db.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
         let (_, n) = insert_request(&mut tx, p, f, Some(m.id), used)
             .await
             .unwrap();
