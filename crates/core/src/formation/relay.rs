@@ -8,7 +8,7 @@ use super::member::{MemberEnd, finish, work_seat};
 use super::{Member, MemberKind, MemberState, OrderCtx, Seat, Shape, merged_build};
 use crate::api::{AppState, Store};
 use crate::orders::prompt::{MemberBrief, StarlingInput};
-use crate::pipeline::{Done, Stop, change_loop, halt, patch, stage};
+use crate::pipeline::{Done, Stop, change_loop, halt_off_cap, patch, stage};
 
 /// The legs of the order, in order.
 async fn legs<S: Store>(st: &AppState<S>, cx: &OrderCtx) -> Result<Vec<Member>, Stop> {
@@ -96,7 +96,7 @@ pub(crate) async fn run<S: Store>(
     }
     super::phase(st, cx, "reviewing").await;
     // A small order goes from here straight to its commit: one stopped meanwhile stops here.
-    if let Some(stop) = halt(st, cx.p.id, task).await {
+    if let Some(stop) = halt_off_cap(st, cx.p.id, task).await {
         return Err(stop);
     }
     let whole = merged_build(Shape::Relay, &all);

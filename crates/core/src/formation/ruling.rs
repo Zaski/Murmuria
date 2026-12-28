@@ -103,7 +103,9 @@ pub(crate) async fn at_cap<S: Store>(
         model: &model,
         tools: true,
     };
-    let seat = crate::outage::gather::seat(st, call).await;
+    let seat = crate::outage::gather::seat(st, call)
+        .await
+        .map_err(Stop::Cap)?;
     let mut tries = 0;
     let out = loop {
         tries += 1;

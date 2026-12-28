@@ -306,6 +306,10 @@ fn provider(s: &Snapshot) -> Result<String, String> {
 /// Extra usage: asked for with two yeses, spent only under the cap. The checks that no yes can change come first, so
 /// nobody is asked for money that could not be spent.
 fn extra(out: &Out, e: &ExtraState) -> Result<Pick, String> {
+    // A cap the owner set is never crossed by paying more: nothing about extra usage is asked or spent under it.
+    if out.why == Cause::Cap {
+        return Err("extra usage never crosses a cap the owner set".to_owned());
+    }
     if e.cap_usd <= 0.0 {
         return Err("the extra usage cap is 0".to_owned());
     }

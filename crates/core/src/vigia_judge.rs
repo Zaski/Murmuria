@@ -360,13 +360,19 @@ enum Asked {
 /// verdict on the same text and vetoes is reused; else `vigia.model` judges it (once more when its answer cannot be
 /// read), then, when it refuses or fails, the first unrestricted model the vetoes allow. When no model judges it,
 /// it is unjudged, which blocks. Every new verdict is kept with the model that gave it.
-pub async fn judge<S: Store>(st: &AppState<S>, work: Work<'_>) -> Verdict {
+///
+/// Over the project's cap, a Claude `vigia.model` is not called: the unrestricted model judges alone, and when it
+/// cannot, there is no verdict yet but the cap, kept nowhere, so the work is judged again once the cap lets it.
+pub async fn judge<S: Store>(
+    st: &AppState<S>,
+    work: Work<'_>,
+) -> Result<Verdict, crate::usage::Over> {
     let eff = match effective_settings(&st.store, work.project).await {
         Ok(eff) => eff,
         Err(e) => {
-            return Verdict::Unjudged {
+            return Ok(Verdict::Unjudged {
                 reason: format!("the owner's vetoes cannot be read: {e}"),
-            };
+            });
         }
     };
     let all = vigia::vetoes(&crate::pipeline::setting(&eff, "vigia.vetoes"));
@@ -375,11 +381,11 @@ pub async fn judge<S: Store>(st: &AppState<S>, work: Work<'_>) -> Verdict {
         vetoes: vigia::work_vetoes(&all).into_iter().cloned().collect(),
     };
     if input.vetoes.is_empty() {
-        return Verdict::Clear;
+        return Ok(Verdict::Clear);
     }
     let digest = digest(&input.subject, &input.vetoes);
     if let Ok(Some((kept, _))) = st.store.veto_check(work.project, &digest).await {
-        return kept;
+        return Ok(kept);
     }
     let primary = crate::pipeline::setting(&eff, "vigia.model")
         .as_str()
@@ -388,6 +394,7 @@ pub async fn judge<S: Store>(st: &AppState<S>, work: Work<'_>) -> Verdict {
     let effort = crate::settings::effort_flag(&crate::pipeline::setting(&eff, "vigia.effort"));
     let mut why = String::new();
     let mut ruled: Option<(Vec<Broken>, String)> = None;
+    let mut capped = None;
     if vigia::model_vetoed(&primary, &all) {
         why = format!("the owner vetoes Vigía's model {primary}");
     } else {
@@ -398,18 +405,25 @@ pub async fn judge<S: Store>(st: &AppState<S>, work: Work<'_>) -> Verdict {
             model: &primary,
             tools: false,
         };
-        let seat = crate::outage::gather::seat(st, call).await;
-        for _ in 0..2 {
-            match ask(st, &work, &input, &seat, &effort).await {
-                Asked::Ruled(b) => {
-                    ruled = Some((b, seat.model.clone()));
-                    break;
+        match crate::outage::gather::seat(st, call).await {
+            Ok(seat) => {
+                for _ in 0..2 {
+                    match ask(st, &work, &input, &seat, &effort).await {
+                        Asked::Ruled(b) => {
+                            ruled = Some((b, seat.model.clone()));
+                            break;
+                        }
+                        Asked::Refused(r) => {
+                            why = r;
+                            break;
+                        }
+                        Asked::Unusable(r) => why = r,
+                    }
                 }
-                Asked::Refused(r) => {
-                    why = r;
-                    break;
-                }
-                Asked::Unusable(r) => why = r,
+            }
+            Err(over) => {
+                why = format!("{primary} waits for the project's cap");
+                capped = Some(over);
             }
         }
     }
@@ -417,7 +431,11 @@ pub async fn judge<S: Store>(st: &AppState<S>, work: Work<'_>) -> Verdict {
         let fallback = crate::providers::unrestricted_models(false)
             .into_iter()
             .map(|m| m.model_ref)
-            .find(|r| *r != primary && !vigia::model_vetoed(r, &all));
+            .find(|r| {
+                *r != primary
+                    && !vigia::model_vetoed(r, &all)
+                    && (capped.is_none() || crate::providers::run_identity(r).0 != "claude")
+            });
         match fallback {
             Some(f) => match ask(
                 st,
@@ -434,9 +452,10 @@ pub async fn judge<S: Store>(st: &AppState<S>, work: Work<'_>) -> Verdict {
             None => why = format!("{why}; no unrestricted model the vetoes allow"),
         }
     }
-    let (verdict, model) = match ruled {
-        Some((broken, model)) => (verdict_of(&broken, &input.vetoes), model),
-        None => (Verdict::Unjudged { reason: why }, String::new()),
+    let (verdict, model) = match (ruled, capped) {
+        (Some((broken, model)), _) => (verdict_of(&broken, &input.vetoes), model),
+        (None, Some(over)) => return Err(over),
+        (None, None) => (Verdict::Unjudged { reason: why }, String::new()),
     };
     let check = VetoCheck {
         project_id: work.project,
@@ -449,7 +468,7 @@ pub async fn judge<S: Store>(st: &AppState<S>, work: Work<'_>) -> Verdict {
     };
     // A verdict that could not be kept is still the verdict: the next look judges again.
     let _ = st.store.add_veto_check(&check, now_ms()).await;
-    verdict
+    Ok(verdict)
 }
 
 /// One call of the judge on `seat`, recorded as a run of the work's task or request with the seat's note.
@@ -562,22 +581,41 @@ pub fn order_text(task: &Task, order: &WorkOrderView) -> String {
     text
 }
 
+/// Why a work order's text has no verdict now.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NoVerdict {
+    /// The order could not be read.
+    Unread(String),
+    /// The project is over its cap and no model off Claude judged it: it is judged once the cap lets it.
+    Cap(crate::usage::Over),
+}
+
+impl std::fmt::Display for NoVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NoVerdict::Unread(why) => f.write_str(why),
+            NoVerdict::Cap(over) => write!(f, "the project is over its cap ({})", over.detail()),
+        }
+    }
+}
+
 /// Vigía's verdict on a work order's text. Cheap when it was judged before: the verdict is kept.
-pub async fn order_verdict<S: Store>(st: &AppState<S>, task_id: i64) -> Result<Verdict, String> {
+pub async fn order_verdict<S: Store>(st: &AppState<S>, task_id: i64) -> Result<Verdict, NoVerdict> {
+    let unread = |why: String| NoVerdict::Unread(why);
     let task = st
         .store
         .task(task_id)
         .await
-        .map_err(|e| e.to_string())?
-        .ok_or("the work order is gone")?;
+        .map_err(|e| unread(e.to_string()))?
+        .ok_or_else(|| unread("the work order is gone".into()))?;
     let order = st
         .store
         .work_order(task_id)
         .await
-        .map_err(|e| e.to_string())?
-        .ok_or("work order missing")?;
+        .map_err(|e| unread(e.to_string()))?
+        .ok_or_else(|| unread("work order missing".into()))?;
     let text = order_text(&task, &order);
-    Ok(judge(
+    judge(
         st,
         Work {
             project: task.project_id,
@@ -587,12 +625,16 @@ pub async fn order_verdict<S: Store>(st: &AppState<S>, task_id: i64) -> Result<V
             text: &text,
         },
     )
-    .await)
+    .await
+    .map_err(NoVerdict::Cap)
 }
 
 /// Whether a work order may be worked: its text breaks no veto of work, as Vigía judged it.
 pub async fn order_clear<S: Store>(st: &AppState<S>, task_id: i64) -> Result<bool, String> {
-    order_verdict(st, task_id).await.map(|v| v.clear())
+    order_verdict(st, task_id)
+        .await
+        .map(|v| v.clear())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

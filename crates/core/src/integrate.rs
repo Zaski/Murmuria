@@ -606,7 +606,7 @@ async fn pass<S: Store>(
         },
     )
     .await;
-    if let Some(stop) = pipeline::halt(st, p.id, task.id).await {
+    if let Some(stop) = pipeline::halt_off_cap(st, p.id, task.id).await {
         return Err(stop);
     }
     let ahead = git(cwd, &["rev-list", "--count", &format!("{main}..HEAD")])
@@ -655,7 +655,7 @@ async fn pass<S: Store>(
             return Err(Stop::Unintegrated("checks", why));
         }
         event(st, task.id, format!("{} checks passed", cfg.checks.len())).await;
-        if let Some(stop) = pipeline::halt(st, p.id, task.id).await {
+        if let Some(stop) = pipeline::halt_off_cap(st, p.id, task.id).await {
             return Err(stop);
         }
     }
@@ -895,7 +895,9 @@ pub(crate) async fn resolve_once<S: Store>(
         model,
         tools: true,
     };
-    let seat = crate::outage::gather::seat(st, call).await;
+    let seat = crate::outage::gather::seat(st, call)
+        .await
+        .map_err(Stop::Cap)?;
     let launch = Launch::seated(p.id, task.id, "integrator", &seat, effort);
     let input = ResolveInput {
         task: task.clone(),
@@ -931,7 +933,7 @@ pub(crate) async fn resolve_once<S: Store>(
                 ..Default::default()
             };
             pipeline::record(st, &launch, &out.reply, out.resolved, end).await;
-            if let Some(stop) = pipeline::halt(st, p.id, task.id).await {
+            if let Some(stop) = pipeline::halt_on(st, p.id, task.id, &launch.model).await {
                 return Err(stop);
             }
             let marked = files_with_markers(cwd, files);
@@ -954,7 +956,7 @@ pub(crate) async fn resolve_once<S: Store>(
             };
             let spent = crate::claude::take_spent(&st.pipeline.procs, launch.key);
             pipeline::record(st, &launch, &spent, false, end).await;
-            if let Some(stop) = pipeline::halt(st, p.id, task.id).await {
+            if let Some(stop) = pipeline::halt_on(st, p.id, task.id, &launch.model).await {
                 return Err(stop);
             }
             why

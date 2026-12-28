@@ -337,13 +337,27 @@ const PROBE_EVERY_MS: i64 = 15 * MINUTE_MS;
 /// A limit with this much time left or less ends soon enough on its own.
 const PROBE_MIN_LEFT_MS: i64 = 20 * MINUTE_MS;
 
+/// The role the check call asks the runner's gate with: under a [`crate::usage::guessed_hold`] it is the one call that
+/// goes through (`crate::outage::extra::admit`).
+pub const PROBE_ROLE: &str = "probe";
+
 /// Whether a check call is due: the provider's limit is dated by the provider itself, more than 20 minutes from its
-/// end, and the last check was 15 minutes ago or more (or none was made). The hold on extra usage the owner's money
-/// limit refuses is not a provider limit: the provider still answers it, charging extra usage, so it is never checked.
+/// end, and the last check was 15 minutes ago or more (or none was made). The hold on extra usage is not a provider
+/// limit: the provider still answers it, charging extra usage, so a dated one is never checked. One with no time is
+/// checked once each time its guess is made again ([`crate::usage::active`]), so it ends when the plan has usage and
+/// never lapses on its own.
 pub fn probe_due(limit: Option<&ProviderLimit>, last: Option<i64>, now: i64) -> bool {
-    limit.is_some_and(|l| {
-        l.known && l.text != crate::usage::EXTRA_NOT_ALLOWED && l.until - now > PROBE_MIN_LEFT_MS
-    }) && last.is_none_or(|at| now - at >= PROBE_EVERY_MS)
+    let Some(l) = limit else {
+        return false;
+    };
+    if crate::usage::guessed_hold(l) {
+        let guessed_at = l.until - crate::usage::GUESS_MS;
+        return guessed_at > l.since && last.is_none_or(|at| at < guessed_at);
+    }
+    l.known
+        && l.text != crate::usage::EXTRA_NOT_ALLOWED
+        && l.until - now > PROBE_MIN_LEFT_MS
+        && last.is_none_or(|at| now - at >= PROBE_EVERY_MS)
 }
 
 /// Make the check call when one is due at `now`, and let what it said go through [`AppState::saw_plan`]: a success
@@ -355,11 +369,7 @@ pub async fn probe_once<S: Store>(st: &AppState<S>, last: &mut Option<i64>, now:
         return false;
     }
     let (provider, model) = crate::providers::run_identity(crate::lead::PROBE_MODEL);
-    let limit = st
-        .limits
-        .lock()
-        .ok()
-        .and_then(|l| l.get(&provider).cloned());
+    let limit = crate::usage::active(&st.limits, &provider, now);
     if !probe_due(limit.as_ref(), *last, now) {
         return false;
     }
@@ -792,9 +802,34 @@ mod tests {
         assert!(!probe_due(Some(&edge), None, NOW));
         // A check 14 minutes ago is too recent.
         assert!(!probe_due(Some(&far), Some(NOW - 14 * MINUTE_MS), NOW));
-        // The hold on extra usage the money limit refuses.
+        // The hold on extra usage, dated by the provider.
         let extra = limit(true, NOW + 2 * HOUR_MS, crate::usage::EXTRA_NOT_ALLOWED);
         assert!(!probe_due(Some(&extra), None, NOW));
+    }
+
+    #[test]
+    fn a_hold_on_extra_usage_with_no_time_is_checked_once_each_time_it_is_guessed_again() {
+        use crate::usage::{EXTRA_NOT_ALLOWED, GUESS_MS, Limits, active};
+        let limits = Limits::default();
+        // Just held: its first guess comes from the call that was charged, so nothing is checked yet.
+        let first = ProviderLimit {
+            since: NOW,
+            ..limit(false, NOW + GUESS_MS, EXTRA_NOT_ALLOWED)
+        };
+        limits
+            .lock()
+            .unwrap()
+            .insert("claude".into(), first.clone());
+        assert!(!probe_due(Some(&first), None, NOW));
+        // Its guess ran out: it is guessed again, and one check call is due, made once.
+        let later = NOW + 2 * GUESS_MS;
+        let again = active(&limits, "claude", later).unwrap();
+        assert!(probe_due(Some(&again), None, later));
+        assert!(probe_due(Some(&again), Some(later - MINUTE_MS), later));
+        assert!(!probe_due(Some(&again), Some(later), later + MINUTE_MS));
+        // The next guess brings the next check.
+        let next = active(&limits, "claude", again.until + 60_000).unwrap();
+        assert!(probe_due(Some(&next), Some(later), again.until + 60_000));
     }
 
     #[test]

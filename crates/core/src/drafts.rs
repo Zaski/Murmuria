@@ -903,18 +903,18 @@ pub async fn write_drafts<S: Store>(st: &AppState<S>, project: i64, drafts: Vec<
     };
     let seat = match crate::outage::gather::plan(st, call).await {
         crate::outage::gather::Plan::Run(seat) => seat,
-        crate::outage::gather::Plan::Wait(_) => {
+        crate::outage::gather::Plan::Wait(crate::outage::gather::Held::Limit(_)) => {
             return published
                 + publish_as_is(st, project, &left, "the provider's limit is on").await;
+        }
+        // The plan checks the cap for a call on Claude: a writer that moved off it goes on over the cap.
+        crate::outage::gather::Plan::Wait(crate::outage::gather::Held::Cap(over)) => {
+            let why = format!("the project is over its cap ({})", over.detail());
+            return published + publish_as_is(st, project, &left, &why).await;
         }
     };
     let (model, effort) = (seat.model.clone(), seat.effort(&effort));
     let (provider, _) = crate::providers::run_identity(&model);
-    let now = now_ms();
-    if let Some(over) = crate::usage::check(st, project, now).await {
-        let why = format!("the project is over its cap ({})", over.detail());
-        return published + publish_as_is(st, project, &left, &why).await;
-    }
     let project_name = crate::db::ProjectStore::project(&st.store, project)
         .await
         .ok()

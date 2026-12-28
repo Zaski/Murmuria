@@ -5,6 +5,8 @@
 //! the rules that need no database are the pure functions here.
 
 #[cfg(test)]
+pub(crate) mod testing;
+#[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
@@ -263,16 +265,20 @@ pub fn confirm_decision(project: &str, cap_usd: f64, previous: Option<i64>) -> N
 async fn cap_now<S: Store>(st: &AppState<S>, project: i64) -> Result<f64, sqlx::Error> {
     let global = st.store.settings(None).await?;
     let own = st.store.settings(Some(project)).await?;
-    let all = crate::settings::effective(&global, &own);
-    let value = |key: &str| all.iter().find(|e| e.key == key).map(|e| e.value.clone());
+    Ok(cap_in(&crate::settings::effective(&global, &own)))
+}
+
+/// [`cap_now`] from a project's effective settings `all`, already read.
+pub(super) fn cap_in(all: &[crate::settings::Effective]) -> f64 {
+    let value = |key: &str| all.iter().find(|e| e.key == key).map(|e| &e.value);
     let listed = value(WHEN_OUT_KEY)
-        .and_then(|v| v.as_array().cloned())
+        .and_then(|v| v.as_array())
         .is_some_and(|ways| ways.iter().any(|w| w.as_str() == Some(Way::Extra.as_str())));
-    Ok(if listed {
+    if listed {
         value(CAP_KEY).and_then(|v| v.as_f64()).unwrap_or(0.0)
     } else {
         0.0
-    })
+    }
 }
 
 async fn project_name<S: Store>(st: &AppState<S>, project: i64) -> String {
@@ -395,20 +401,7 @@ pub async fn owner_chose<S: Store>(st: &AppState<S>, d: &Decision) -> bool {
             ));
             if moved.state == "armed" {
                 // The work that waited for the owner goes on now.
-                match st
-                    .store
-                    .release_limit_paused(d.project_id, "claude", now_ms())
-                    .await
-                {
-                    Ok(released) if !released.is_empty() => {
-                        st.emit("tasks", d.project_id, json!({}))
-                    }
-                    Ok(_) => {}
-                    Err(e) => crate::steps::note(format!(
-                        "project {}: tasks held by the plan not released: {e}",
-                        d.project_id
-                    )),
-                }
+                crate::pipeline::release_on_limit(st, d.project_id, "claude", "extra_usage").await;
                 st.pipeline.kick();
             }
             st.emit("decisions", d.project_id, json!({}));
@@ -485,24 +478,28 @@ fn held_out() -> Out {
 
 /// Whether Claude is held now because it began to charge extra usage.
 pub fn held<S: Store>(st: &AppState<S>) -> bool {
-    crate::usage::active(&st.limits, "claude", now_ms())
-        .is_some_and(|l| l.text == EXTRA_NOT_ALLOWED)
+    hold(st).is_some()
 }
 
-/// What [`super::route`] needs of the project's extra usage now, with its grant's id (0 without one). One call of
-/// `role` holds back what the role's last runs cost; without a role, the least any call holds back.
+/// The hold on Claude for extra usage in force now, if any.
+fn hold<S: Store>(st: &AppState<S>) -> Option<crate::usage::ProviderLimit> {
+    crate::usage::active(&st.limits, "claude", now_ms()).filter(|l| l.text == EXTRA_NOT_ALLOWED)
+}
+
+/// What [`super::route`] needs of the project's extra usage now, with its grant's id (0 without one), for the cap `cap`
+/// ([`cap_now`]). One call of `role` holds back what the role's last runs cost; without a role, the least any call
+/// holds back.
 pub(super) async fn standing<S: Store>(
     st: &AppState<S>,
     project: i64,
     role: Option<&str>,
+    cap: f64,
 ) -> Result<(i64, ExtraState), String> {
-    let fail = |e: sqlx::Error| format!("extra usage not read: {e}");
-    let grant = st.store.extra_grant(project).await.map_err(fail)?;
-    let cap = cap_now(st, project).await.map_err(fail)?;
-    let money = crate::money::read(st, now_ms()).await.map_err(fail)?;
+    let grant = st.store.extra_grant(project).await.map_err(unread)?;
+    let money = crate::money::read(st, now_ms()).await.map_err(unread)?;
     let (id, left) = match &grant {
         Some(g) => {
-            let spent = st.store.extra_spent(g.id).await.map_err(fail)?;
+            let spent = st.store.extra_spent(g.id).await.map_err(unread)?;
             (g.id, left_usd(g.cap_usd, cap, spent, &money))
         }
         None => (0, 0.0),
@@ -512,7 +509,7 @@ pub(super) async fn standing<S: Store>(
             .store
             .costliest_recent_run(project, role, RESERVATION_RUNS)
             .await
-            .map_err(fail)?,
+            .map_err(unread)?,
         None => None,
     };
     Ok((
@@ -527,6 +524,21 @@ pub(super) async fn standing<S: Store>(
             extra_call_running: busy(&st.extra_running, project, now_ms()),
         },
     ))
+}
+
+/// What a failed read of the project's extra usage says.
+fn unread(e: sqlx::Error) -> String {
+    format!("extra usage not read: {e}")
+}
+
+/// [`standing`] for one call of `role`, with the project's cap as it is now.
+async fn standing_now<S: Store>(
+    st: &AppState<S>,
+    project: i64,
+    role: &str,
+) -> Result<(i64, ExtraState), String> {
+    let cap = cap_now(st, project).await.map_err(unread)?;
+    standing(st, project, Some(role), cap).await
 }
 
 /// Takes the project's one slot. None when another call took it first: of two calls that both saw it free, one runs.
@@ -554,7 +566,7 @@ pub async fn may_start<S: Store>(
     project: i64,
     role: &str,
 ) -> Result<ExtraCall, String> {
-    let (grant, state) = standing(st, project, Some(role)).await?;
+    let (grant, state) = standing_now(st, project, role).await?;
     match super::extra(&held_out(), &state)? {
         Pick::Extra { left_usd } => claim(st, project, grant, left_usd)
             .ok_or_else(|| "a call on extra usage is already running".to_owned()),
@@ -563,20 +575,15 @@ pub async fn may_start<S: Store>(
     }
 }
 
-/// While Claude is held for extra usage, whether the scheduler may start the project's work: only on an armed grant
-/// that still covers a call. A project that could buy extra usage and was never asked is asked now.
-pub async fn may_go_on<S: Store>(st: &AppState<S>, project: i64) -> bool {
-    match standing(st, project, None).await {
-        Ok((_, state)) => match super::extra(&held_out(), &state) {
-            Ok(Pick::Extra { .. }) => true,
-            Ok(Pick::AskExtra) => {
-                if let Err(e) = ask(st, project).await {
-                    crate::steps::note(format!("project {project}: extra usage not asked: {e}"));
-                }
-                false
-            }
-            _ => false,
-        },
+/// While Claude is held for extra usage, whether the project's work may start by its grant, for the cap `cap`
+/// ([`cap_now`]): on an armed grant that still covers a call, or when the owner was never asked, since the work's first
+/// call asks them ([`admit`]). Nothing is asked here.
+pub(super) async fn may_go_on<S: Store>(st: &AppState<S>, project: i64, cap: f64) -> bool {
+    match standing(st, project, None, cap).await {
+        Ok((_, state)) => matches!(
+            super::extra(&held_out(), &state),
+            Ok(Pick::Extra { .. } | Pick::AskExtra)
+        ),
         Err(why) => {
             crate::steps::note(format!("project {project}: {why}"));
             false
@@ -593,16 +600,20 @@ async fn project_of<S: Store>(st: &AppState<S>, scope: Scope) -> Option<i64> {
 
 /// What a Claude call about to start may do: as usual when nothing holds Claude for extra usage; under the hold, run
 /// on its project's armed grant (stopped at what is left) or wait, one call at a time, and otherwise wait for the plan
-/// on the hold itself. A project never asked is asked then.
+/// on the hold itself. A project never asked is asked then. Under a hold the provider gave no time for, the check
+/// call goes as usual: it is the one call that tells whether the plan has usage again (`crate::resets::probe_due`).
 pub async fn admit<S: Store>(st: &AppState<S>, scope: Scope, role: &str) -> Admission {
-    if !held(st) {
+    let Some(hold) = hold(st) else {
+        return Admission::Plan;
+    };
+    if role == crate::resets::PROBE_ROLE && crate::usage::guessed_hold(&hold) {
         return Admission::Plan;
     }
     let refused = || Admission::Refused(EXTRA_NOT_ALLOWED.to_owned());
     let Some(project) = project_of(st, scope).await else {
         return refused();
     };
-    let (grant, state) = match standing(st, project, Some(role)).await {
+    let (grant, state) = match standing_now(st, project, role).await {
         Ok(s) => s,
         Err(why) => {
             crate::steps::note(format!("project {project}: {why}"));

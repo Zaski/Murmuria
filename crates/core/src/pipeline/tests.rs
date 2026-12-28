@@ -232,6 +232,9 @@ pub(crate) struct Scripted {
     pub(crate) vistos: AtomicUsize,
     pub(crate) remembers: AtomicUsize,
     pub(crate) slow: bool,
+    /// The models whose Claude gate a build on a Claude model goes through before it starts, as the runner's call
+    /// does, its ticket held until the build ends; unset, no build is gated.
+    pub(crate) models: Arc<std::sync::OnceLock<Arc<crate::runner::Models>>>,
 }
 
 impl Scripted {
@@ -279,6 +282,7 @@ impl Scripted {
             vistos: AtomicUsize::new(0),
             remembers: AtomicUsize::new(0),
             slow: false,
+            models: Arc::default(),
         }
     }
 }
@@ -308,6 +312,13 @@ impl Worker for Scripted {
     fn build(&self, i: StarlingInput) -> WorkFuture<'_, BuildOut> {
         let n = self.builds.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
+            let _ticket = match self.models.get() {
+                Some(models) if crate::providers::run_identity(&i.model).0 == "claude" => {
+                    let scope = crate::runner::Scope::Project(i.project_id);
+                    crate::runner::admit(models, scope, "starling", None).await?
+                }
+                _ => None,
+            };
             if self.slow {
                 tokio::time::sleep(Duration::from_millis(400)).await;
             }
@@ -569,7 +580,8 @@ async fn setup_with(
             procs,
             dir.join("worktrees"),
         ))
-        .with_gather(Duration::from_millis(10));
+        .with_gather(Duration::from_millis(10))
+        .with_models(no_local(&dir).await);
     (st, repo, p, t, dir)
 }
 
@@ -4306,10 +4318,22 @@ pub(crate) async fn restarted(dir: &Path, worker: Scripted) -> AppState<Sqlite> 
     let db = Sqlite {
         pool: crate::db::open(&dir.join("murmuria.db")).await.unwrap(),
     };
-    AppState::new(db, Arc::new(NoLead)).with_pipeline(Pipeline::new(
-        Arc::new(worker),
-        Procs::default(),
-        dir.join("worktrees"),
+    AppState::new(db, Arc::new(NoLead))
+        .with_pipeline(Pipeline::new(
+            Arc::new(worker),
+            Procs::default(),
+            dir.join("worktrees"),
+        ))
+        .with_models(no_local(dir).await)
+}
+
+/// The models of a test: no local model answers, so a limit met by a listed role never reaches a real Ollama.
+pub(crate) async fn no_local(dir: &Path) -> Arc<crate::runner::Models> {
+    let down = crate::ollama::testing::closed_port().await;
+    Arc::new(crate::runner::Models::for_tests(
+        &down,
+        std::collections::HashMap::new(),
+        dir,
     ))
 }
 
@@ -4757,10 +4781,14 @@ async fn a_limit_mid_build_pauses_the_task_with_its_history_and_blocks_nothing()
     );
     assert_eq!(task.pause_reason, format!("limit|{until}|claude"));
     assert_eq!(task.paused_until, Some(until + crate::usage::LIFT_MARGIN));
-    // Which limit and when it lifts stay in the task's history, also once the pause is gone.
+    // Which limit and when it lifts stay in the task's history, also once the pause is gone, after why the starling
+    // could go none of the other ways `usage.when_out` lists.
+    let skip = crate::outage::gather::SKIP_EVENT;
     assert_eq!(
         events(&st, task.id).await,
         [
+            ev(skip, "provider|no model is set in usage.other_models"),
+            ev(skip, "local|Ollama is down or no local model is pulled"),
             ev("limit", &body),
             ev("interrupted", "limit while building")
         ]
@@ -4876,7 +4904,11 @@ async fn tasks_paused_by_one_limit_share_one_notice_even_after_a_restart() {
     );
     for t in [a, b, c, d, e, f] {
         let o = first_order(&st, t).await.id;
-        assert_eq!(events(&st, o).await[0].0, "limit");
+        let kinds: Vec<String> = events(&st, o).await.into_iter().map(|e| e.0).collect();
+        let first = kinds
+            .iter()
+            .find(|k| *k != crate::outage::gather::SKIP_EVENT);
+        assert_eq!(first.map(String::as_str), Some("limit"), "{kinds:?}");
     }
     st.store.pool.close().await;
     let _ = std::fs::remove_dir_all(dir);
@@ -4960,7 +4992,9 @@ async fn a_cap_reached_mid_task_is_in_its_history_and_a_later_pause_is_announced
     cap(&st, None, 50.0, None).await;
     let second = wait_paused(&st, b_order).await;
     assert_eq!(second.pause_reason, reason);
-    assert_eq!(events(&st, b_order).await[0], ev("cap", &reason));
+    // The cap may come down before the starling's gate, which then keeps the ways it skipped first.
+    let history = events(&st, b_order).await;
+    assert!(history.contains(&ev("cap", &reason)), "{history:?}");
     // The raised cap ended the first pause, so this one is announced too.
     assert_eq!(notices_of(&st, p, "task_cap|").await.len(), 2);
     let _ = std::fs::remove_dir_all(dir);
@@ -4993,7 +5027,7 @@ async fn one_cap_pause_has_one_notice_whatever_the_usage_and_the_path() {
     };
 
     // The scheduler holds the waiting tasks first and says so.
-    assert!(hold_for_caps(&st, p).await);
+    assert!(hold_with(&st, p, usage::check(&st, p, now_ms()).await).await);
     let announced = notices_of(&st, p, "task_cap|").await;
     assert_eq!(announced.len(), 1);
     assert!(announced[0].starts_with("task_cap|weekly|60|50|"));
@@ -5021,9 +5055,9 @@ async fn one_cap_pause_has_one_notice_whatever_the_usage_and_the_path() {
 
     // The cap lifts (a larger budget) and is reached again: another pause, another notice, again only one.
     budget(&st, None, Some(100.0)).await;
-    assert!(!hold_for_caps(&st, p).await);
+    assert!(!hold_with(&st, p, usage::check(&st, p, now_ms()).await).await);
     budget(&st, None, Some(10.0)).await;
-    assert!(hold_for_caps(&st, p).await);
+    assert!(hold_with(&st, p, usage::check(&st, p, now_ms()).await).await);
     at_work(a).await;
     cut_by_cap(&st, p, a, &over(66.0, 60_000)).await;
     assert_eq!(notices_of(&st, p, "task_cap|").await.len(), 2);
@@ -10278,7 +10312,7 @@ async fn held_by_cap_and_limit(
     spent(&st, p, 6.0).await;
     budget(&st, None, Some(10.0)).await;
     cap(&st, Some(p), 50.0, event).await;
-    assert!(hold_for_caps(&st, p).await);
+    assert!(hold_with(&st, p, usage::check(&st, p, now_ms()).await).await);
     let (limit, _) = usage::hit(&st.limits, "claude", "rate limit", now_ms());
     pause_for(&st, t, limit.until, &limit.reason()).await;
     let held = st.store.task(capped).await.unwrap().unwrap();
@@ -10698,7 +10732,9 @@ async fn a_judge_reply_that_is_no_verdict_lifts_no_limit_and_a_verdict_does() {
         text,
     };
 
-    let verdict = crate::vigia_judge::judge(&st, work("the first text")).await;
+    let verdict = crate::vigia_judge::judge(&st, work("the first text"))
+        .await
+        .unwrap();
     assert!(
         matches!(verdict, crate::vigia_judge::Verdict::Unjudged { .. }),
         "{verdict:?}"
@@ -10706,7 +10742,9 @@ async fn a_judge_reply_that_is_no_verdict_lifts_no_limit_and_a_verdict_does() {
     assert!(detected(&st).await.is_empty());
     assert!(usage::active(&st.limits, "claude", now_ms()).is_some());
 
-    let verdict = crate::vigia_judge::judge(&st, work("the second text")).await;
+    let verdict = crate::vigia_judge::judge(&st, work("the second text"))
+        .await
+        .unwrap();
     assert_eq!(verdict, crate::vigia_judge::Verdict::Clear);
     assert_eq!(detected(&st).await.len(), 1);
     assert!(usage::active(&st.limits, "claude", now_ms()).is_none());
@@ -10822,7 +10860,7 @@ async fn out_of_claude_a_listed_judge_moves_to_another_provider_and_an_unlisted_
             },
         )
         .await;
-        assert_eq!(verdict, crate::vigia_judge::Verdict::Clear);
+        assert_eq!(verdict, Ok(crate::vigia_judge::Verdict::Clear));
         let seen = seen.lock().unwrap().clone();
         let runs = noted_runs(&st, p, VIGIA).await;
         if listed {
@@ -10857,6 +10895,786 @@ async fn follow_with_others(st: &AppState<Sqlite>, p: i64, roles: &[&str]) {
             .await
             .unwrap();
     }
+}
+
+/// A starling whose Claude calls answer the limit, as the CLI does while it lasts; on any other model it builds the
+/// tip calculator. `seen` gets the model of each call.
+fn out_of_claude_builds(seen: Arc<std::sync::Mutex<Vec<String>>>) -> BuildFn {
+    Box::new(move |n, i| {
+        seen.lock().unwrap().push(i.model.clone());
+        if crate::providers::run_identity(&i.model).0 == "claude" {
+            Err(CallError::Limit("You've hit your 5-hour limit".into()))
+        } else {
+            writes_tip(n, i)
+        }
+    })
+}
+
+/// What a change order on `sonnet` came to, run by hand while `roles` follow `ways` and the local model is up: Claude
+/// is out from the start when `out`, else the starling's first call meets its limit. Gives the state, the project, the
+/// order as it ended, the models its starling was called on and the folder to remove.
+async fn out_of_claude_order(
+    tag: &str,
+    roles: &[&str],
+    ways: &[&str],
+    out: bool,
+) -> (AppState<Sqlite>, i64, Task, Vec<String>, PathBuf) {
+    out_of_claude_order_of("change", tag, roles, ways, out).await
+}
+
+/// [`out_of_claude_order`] for an order that `delivers` a change or a report; a report's Claude calls answer the limit
+/// too, and on any other model it is written.
+async fn out_of_claude_order_of(
+    delivers: &str,
+    tag: &str,
+    roles: &[&str],
+    ways: &[&str],
+    out: bool,
+) -> (AppState<Sqlite>, i64, Task, Vec<String>, PathBuf) {
+    let (st, p, o, seen, dir) = out_of_claude_project(delivers, tag, roles, ways).await;
+    if out {
+        claude_out(&st);
+    }
+    let project = st.store.project(p).await.unwrap().unwrap();
+    let order = st
+        .store
+        .claim_task(p, now_ms(), Some(o), &[])
+        .await
+        .unwrap()
+        .expect("the order is claimed");
+    run_task(&st, &project, order).await;
+    let order = st.store.task(o).await.unwrap().unwrap();
+    let seen = seen.lock().unwrap().clone();
+    (st, p, order, seen, dir)
+}
+
+/// Claude is out by its 5-hour limit from now on.
+fn claude_out(st: &AppState<Sqlite>) {
+    st.limits
+        .lock()
+        .unwrap()
+        .insert("claude".into(), usage::claude_limit(now_ms(), true));
+}
+
+/// A project whose `roles` follow `ways`, with the local model up, and an order on `sonnet` that `delivers` a change
+/// or a report, written by its head while Claude was still in. Its starling's Claude calls answer the limit, on any
+/// other model it builds or writes. Gives the state, the project, the order, the models its starling was called on and
+/// the folder to remove. Nothing has run the order yet.
+async fn out_of_claude_project(
+    delivers: &str,
+    tag: &str,
+    roles: &[&str],
+    ways: &[&str],
+) -> (
+    AppState<Sqlite>,
+    i64,
+    i64,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    PathBuf,
+) {
+    use crate::outage::gather::testing::{follow, local_ready};
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut worker = Scripted::new(
+        out_of_claude_builds(seen.clone()),
+        Box::new(|_, _| approve()),
+    );
+    let reports = seen.clone();
+    worker.report = Box::new(move |_, i| {
+        reports.lock().unwrap().push(i.model.clone());
+        if crate::providers::run_identity(&i.model).0 == "claude" {
+            Err(CallError::Limit("You've hit your 5-hour limit".into()))
+        } else {
+            Ok(ReportOut {
+                summary: "Wrote the report".into(),
+                delivery: "The tip is 15% of the bill.".into(),
+                ..Default::default()
+            })
+        }
+    });
+    let (st, _repo, p, t, dir) = setup(tag, worker, "small").await;
+    let st = st.with_models(local_ready(&dir).await);
+    follow(&st.store, p, roles, ways).await;
+    // The head wrote the order before the limit: only its starling meets it.
+    let o = write_order_as(&st, p, t, |o| o.delivers = delivers.into()).await;
+    (st, p, o, seen, dir)
+}
+
+#[tokio::test]
+async fn out_of_claude_a_listed_starling_builds_on_the_local_model_and_says_so_once() {
+    use crate::outage::gather::testing::LOCAL;
+    let (st, p, order, seen, dir) =
+        out_of_claude_order("starling-out-local", &["starling"], &["local"], true).await;
+    // Asked before its call, the gate sends the starling to the local model: Claude is never called.
+    assert_eq!(seen, [LOCAL]);
+    assert_eq!(order.pause_reason, "", "{order:?}");
+    assert_eq!(order.state, "done", "{order:?}");
+    let runs = noted_runs(&st, p, "starling").await;
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].0, "qwen3.8:27b");
+    assert_eq!(runs[0].1, format!("outage|local|sonnet|{LOCAL}"));
+    assert_eq!(
+        notices_of(&st, p, "outage_move|").await,
+        [format!("outage_move|{}|local|sonnet|{LOCAL}", order.id)]
+    );
+    // The seat keeps the model its head chose; the move is no escalation.
+    let kinds = event_kinds(&st, order.id).await;
+    assert!(!kinds.contains(&"escalated".to_owned()), "{kinds:?}");
+    let note = st.store.work_order(order.id).await.unwrap().unwrap().note;
+    assert!(!note.contains("escalated"), "{note}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_starling_cut_by_the_limit_goes_on_on_the_local_model_in_the_same_run_at_no_cost_of_a_round()
+ {
+    use crate::outage::gather::testing::LOCAL;
+    let (st, p, order, seen, dir) =
+        out_of_claude_order("starling-cut-local", &["starling"], &["local"], false).await;
+    assert_eq!(seen, ["sonnet", LOCAL]);
+    assert_eq!(order.pause_reason, "", "{order:?}");
+    assert_eq!(order.state, "done", "{order:?}");
+    // The call the limit cut is a run too; the one after it says where it went.
+    let runs = noted_runs(&st, p, "starling").await;
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(runs[0].0, "sonnet");
+    assert!(!runs[0].1.starts_with("outage|"), "{runs:?}");
+    assert_eq!(runs[1].0, "qwen3.8:27b");
+    assert_eq!(runs[1].1, format!("outage|local|sonnet|{LOCAL}"));
+    // The cut call spent no round and the seat did not go up a tier: the head approved the first build.
+    assert_eq!(order.review_round, 0, "{order:?}");
+    let kinds = event_kinds(&st, order.id).await;
+    assert!(!kinds.contains(&"escalated".to_owned()), "{kinds:?}");
+    assert_eq!(notices_of(&st, p, "outage_move|").await.len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_report_the_limit_cuts_is_written_on_the_local_model_in_the_same_run() {
+    use crate::outage::gather::testing::LOCAL;
+    let (st, p, order, seen, dir) = out_of_claude_order_of(
+        "report",
+        "report-cut-local",
+        &["starling"],
+        &["local"],
+        false,
+    )
+    .await;
+    assert_eq!(seen, ["sonnet", LOCAL]);
+    assert_eq!(order.pause_reason, "", "{order:?}");
+    assert_eq!(order.state, "done", "{order:?}");
+    let runs = noted_runs(&st, p, "starling").await;
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(runs[1].1, format!("outage|local|sonnet|{LOCAL}"));
+    assert_eq!(order.review_round, 0, "{order:?}");
+    assert_eq!(
+        notices_of(&st, p, "outage_move|").await,
+        [format!("outage_move|{}|local|sonnet|{LOCAL}", order.id)]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn out_of_claude_a_starling_told_to_wait_is_never_called_and_its_order_pauses_on_the_limit() {
+    let (st, p, order, seen, dir) =
+        out_of_claude_order("starling-out-wait", &["starling"], &["wait"], true).await;
+    assert!(seen.is_empty(), "{seen:?}");
+    assert!(order.pause_reason.starts_with("limit|"), "{order:?}");
+    // No call was started: there is no run.
+    assert!(noted_runs(&st, p, "starling").await.is_empty());
+    assert!(notices_of(&st, p, "outage_move|").await.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn out_of_claude_a_starling_goes_the_first_way_when_out_lists() {
+    use crate::outage::gather::testing::LOCAL;
+    let (_, _, moved, seen, dir) = out_of_claude_order(
+        "starling-out-local-first",
+        &["starling"],
+        &["local", "wait"],
+        true,
+    )
+    .await;
+    assert_eq!(seen, [LOCAL]);
+    assert_eq!(moved.pause_reason, "", "{moved:?}");
+    let _ = std::fs::remove_dir_all(dir);
+    let (_, _, waited, seen, dir) = out_of_claude_order(
+        "starling-out-wait-first",
+        &["starling"],
+        &["wait", "local"],
+        true,
+    )
+    .await;
+    assert!(seen.is_empty(), "{seen:?}");
+    assert!(waited.pause_reason.starts_with("limit|"), "{waited:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Claims order `o` at `at` and runs it by hand: the order as it ended.
+async fn run_order(st: &AppState<Sqlite>, p: i64, o: i64, at: i64) -> Task {
+    let project = st.store.project(p).await.unwrap().unwrap();
+    let order = st
+        .store
+        .claim_task(p, at, Some(o), &[])
+        .await
+        .unwrap()
+        .expect("the order is claimed");
+    run_task(st, &project, order).await;
+    st.store.task(o).await.unwrap().unwrap()
+}
+
+/// The ways the order's history keeps that its calls could not go, as `<way>|<reason>`.
+async fn skips(st: &AppState<Sqlite>, o: i64) -> Vec<String> {
+    st.store
+        .task_events(o)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == crate::outage::gather::SKIP_EVENT)
+        .map(|e| e.note)
+        .collect()
+}
+
+#[tokio::test]
+async fn out_of_claude_a_starling_never_goes_to_a_provider_without_tools_and_its_history_says_why_once()
+ {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let worker = Scripted::new(
+        out_of_claude_builds(seen.clone()),
+        Box::new(|_, _| approve()),
+    );
+    let (st, _repo, p, t, dir) = setup("starling-out-provider", worker, "small").await;
+    // GPT-5 is connected and the money rules allow it: only its lack of tools keeps the starling off it.
+    st.models.keys.set("openai", "test-key").unwrap();
+    *st.models.money.lock().unwrap() = crate::money::Money {
+        month_cap_usd: 10.0,
+        month_paid_usd: 0.0,
+    };
+    crate::outage::gather::testing::follow(&st.store, p, &["starling"], &["provider", "wait"])
+        .await;
+    st.store
+        .set_setting(
+            Some(p),
+            "usage.other_models",
+            Some(&json!(["openai:gpt-5"])),
+        )
+        .await
+        .unwrap();
+    let o = write_order_as(&st, p, t, |_| {}).await;
+    st.limits
+        .lock()
+        .unwrap()
+        .insert("claude".into(), usage::claude_limit(now_ms(), true));
+    let mut at = now_ms();
+    // Once, then again when its pause is over and the limit still holds.
+    for _ in 0..2 {
+        let order = run_order(&st, p, o, at).await;
+        assert!(order.pause_reason.starts_with("limit|"), "{order:?}");
+        at = order.paused_until.unwrap();
+    }
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(noted_runs(&st, p, "starling").await.is_empty());
+    assert!(notices_of(&st, p, "outage_move|").await.is_empty());
+    assert_eq!(
+        skips(&st, o).await,
+        ["provider|no other provider runs tools"]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A change order on `sonnet` whose starling follows only `usage.when_out = ["extra"]`, in a project that may buy
+/// extra usage, while Claude is held for it. Its builds go through the runner's Claude gate, and Claude charges each
+/// one 1 USD. Gives the state, the project, the order, the models its starling was called on and the folder to remove.
+async fn extra_order(
+    tag: &str,
+) -> (
+    AppState<Sqlite>,
+    i64,
+    i64,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    PathBuf,
+) {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let builds = seen.clone();
+    let worker = Scripted::new(
+        Box::new(move |n, i| {
+            builds.lock().unwrap().push(i.model.clone());
+            let mut out = writes_tip(n, i)?;
+            out.reply.cost_usd = 1.0;
+            out.reply.paid_usd = 1.0;
+            Ok(out)
+        }),
+        Box::new(|_, _| approve()),
+    );
+    let gated = worker.models.clone();
+    let (st, _repo, p, t, dir) = setup(tag, worker, "small").await;
+    st.models
+        .set_claude_gate(Arc::new(crate::outage::extra::Gate(st.clone())));
+    assert!(gated.set(st.models.clone()).is_ok());
+    crate::outage::extra::testing::may_buy(&st.store).await;
+    crate::outage::gather::testing::follow(&st.store, p, &["starling"], &["extra"]).await;
+    let o = write_order_as(&st, p, t, |_| {}).await;
+    crate::outage::extra::testing::hold(&st);
+    (st, p, o, seen, dir)
+}
+
+/// The decisions of project `p` that ask for extra usage.
+async fn extra_asks(st: &AppState<Sqlite>, p: i64) -> usize {
+    st.store
+        .decisions(p)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|d| d.options.iter().any(|o| o.effect == "extra_yes"))
+        .count()
+}
+
+#[tokio::test]
+async fn out_of_claude_a_starling_waits_for_the_owners_two_yeses_then_builds_on_the_grant() {
+    use crate::outage::extra::testing::{armed, grant};
+    let (st, p, o, seen, dir) = extra_order("starling-out-extra").await;
+    // Its first call asks the owner and waits; the next tick asks nothing new.
+    let order = run_order(&st, p, o, now_ms()).await;
+    assert!(order.pause_reason.starts_with("limit|"), "{order:?}");
+    assert_eq!(grant(&st, p).await.state, "asked");
+    let order = run_order(&st, p, o, order.paused_until.unwrap()).await;
+    assert!(order.pause_reason.starts_with("limit|"), "{order:?}");
+    assert_eq!(extra_asks(&st, p).await, 1);
+    assert_eq!(notices_of(&st, p, "extra_ask|").await.len(), 1);
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(noted_runs(&st, p, "starling").await.is_empty());
+    // Both yeses release it: the starling builds on its own model, on the grant.
+    armed(&st, p).await;
+    let order = run_order(&st, p, o, now_ms()).await;
+    assert_eq!(order.state, "done", "{order:?}");
+    assert_eq!(*seen.lock().unwrap(), ["sonnet"]);
+    let runs: Vec<(String, Option<i64>, f64)> = sqlx::query_as(
+        "SELECT note, extra_grant_id, paid_usd FROM runs WHERE project_id = ? AND role = 'starling'",
+    )
+    .bind(p)
+    .fetch_all(&st.store.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        runs,
+        [(
+            "outage|extra|sonnet|sonnet".to_owned(),
+            Some(grant(&st, p).await.id),
+            1.0
+        )]
+    );
+    assert!(notices_of(&st, p, "outage_move|").await.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn out_of_claude_no_starling_call_starts_once_the_cap_is_below_what_was_spent() {
+    use crate::outage::extra::testing::{armed, spend};
+    let (st, p, o, seen, dir) = extra_order("starling-out-extra-cap").await;
+    armed(&st, p).await;
+    spend(&st, p, 1.0).await;
+    st.store
+        .set_setting(None, crate::outage::extra::CAP_KEY, Some(&json!(0.5)))
+        .await
+        .unwrap();
+    let order = run_order(&st, p, o, now_ms()).await;
+    assert!(order.pause_reason.starts_with("limit|"), "{order:?}");
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(
+        skips(&st, o).await,
+        ["extra|the extra usage cap does not cover one call"]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn out_of_claude_a_starling_the_roles_leave_out_meets_the_limit() {
+    use crate::outage::gather::testing::LOCAL;
+    for out in [true, false] {
+        let (st, p, order, seen, dir) = out_of_claude_order(
+            &format!("starling-unlisted-{out}"),
+            &["head"],
+            &["local"],
+            out,
+        )
+        .await;
+        // Out from the start it waits before any call; cut midway it stops there.
+        let called: &[&str] = if out { &[] } else { &["sonnet"] };
+        assert_eq!(seen, called);
+        assert!(!seen.iter().any(|m| m == LOCAL));
+        assert!(order.pause_reason.starts_with("limit|"), "{order:?}");
+        let runs = noted_runs(&st, p, "starling").await;
+        assert!(
+            runs.iter().all(|(_, n)| !n.starts_with("outage|")),
+            "{runs:?}"
+        );
+        assert!(notices_of(&st, p, "outage_move|").await.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// [`out_of_claude_project`] for a change order whose starlings follow `ways`, with Claude out by its limit.
+async fn out_of_claude_for_tick(
+    tag: &str,
+    ways: &[&str],
+) -> (
+    AppState<Sqlite>,
+    i64,
+    i64,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    PathBuf,
+) {
+    let made = out_of_claude_project("change", tag, &["starling"], ways).await;
+    claude_out(&made.0);
+    made
+}
+
+/// Scheduler passes until the scheduler ran task `t` and it stopped: past the queue, or back in it paused.
+async fn ran_by_tick(st: &AppState<Sqlite>, t: i64) -> Task {
+    let by = Instant::now() + PATIENCE;
+    let mut started = false;
+    while Instant::now() < by {
+        tick(st).await;
+        started |= st.pipeline.running.lock().unwrap().contains_key(&t);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let task = st.store.task(t).await.unwrap().unwrap();
+        let busy = st.pipeline.running.lock().unwrap().contains_key(&t);
+        let stopped =
+            !matches!(task.state.as_str(), "todo" | "working") || !task.pause_reason.is_empty();
+        if started && !busy && stopped {
+            return task;
+        }
+    }
+    panic!("the scheduler did not run task {t} to a stop");
+}
+
+/// The `resumed` events of task `t` that a way past the limit opening wrote.
+async fn released_by_way(st: &AppState<Sqlite>, t: i64) -> usize {
+    st.store
+        .task_events(t)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "resumed" && e.note == "when_out")
+        .count()
+}
+
+#[tokio::test]
+async fn out_of_claude_the_scheduler_starts_an_order_whose_starling_goes_to_the_local_model() {
+    use crate::outage::gather::testing::LOCAL;
+    let (st, p, o, seen, dir) = out_of_claude_for_tick("tick-out-local", &["local"]).await;
+    let order = ran_by_tick(&st, o).await;
+    assert_eq!(order.state, "done", "{order:?}");
+    assert_eq!(*seen.lock().unwrap(), [LOCAL]);
+    assert_eq!(
+        noted_runs(&st, p, "starling").await,
+        [(
+            "qwen3.8:27b".to_owned(),
+            format!("outage|local|sonnet|{LOCAL}")
+        )]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn out_of_claude_the_scheduler_starts_nothing_where_starlings_wait() {
+    let (st, p, o, seen, dir) = out_of_claude_for_tick("tick-out-wait", &["wait"]).await;
+    let order = after_ticks(&st, o).await;
+    // Never claimed: not paused by its own gate, no run.
+    assert_eq!(
+        (order.state.as_str(), order.pause_reason.as_str()),
+        ("todo", ""),
+        "{order:?}"
+    );
+    assert_eq!(st.pipeline.count(), 0);
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(noted_runs(&st, p, "starling").await.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn out_of_claude_an_order_paused_on_the_limit_goes_on_once_its_starlings_may_go_local() {
+    use crate::outage::gather::testing::{LOCAL, follow};
+    let (st, p, o, seen, dir) = out_of_claude_for_tick("tick-out-release", &["wait"]).await;
+    let paused = run_order(&st, p, o, now_ms()).await;
+    assert!(paused.pause_reason.starts_with("limit|"), "{paused:?}");
+    // While its starlings wait, the scheduler leaves it paused.
+    let order = after_ticks(&st, o).await;
+    assert_eq!(order.pause_reason, paused.pause_reason, "{order:?}");
+    assert_eq!(released_by_way(&st, o).await, 0);
+    // The owner lets them go to the local model: the next pass releases it and runs it there.
+    follow(&st.store, p, &["starling"], &["local"]).await;
+    let order = ran_by_tick(&st, o).await;
+    assert_eq!(order.state, "done", "{order:?}");
+    assert_eq!(*seen.lock().unwrap(), [LOCAL]);
+    assert_eq!(released_by_way(&st, o).await, 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn out_of_claude_the_scheduler_leaves_the_asking_to_the_order_and_goes_on_once_it_is_armed() {
+    use crate::outage::extra::testing::{armed, grant};
+    let (st, p, o, seen, dir) = extra_order("tick-out-extra").await;
+    // The pass itself asks nothing: it starts the order, whose starling's first call asks the owner once and waits.
+    let order = ran_by_tick(&st, o).await;
+    assert!(order.pause_reason.starts_with("limit|"), "{order:?}");
+    assert_eq!(grant(&st, p).await.state, "asked");
+    // While the owner has not answered, later passes neither ask again nor start it.
+    let order = after_ticks(&st, o).await;
+    assert!(order.pause_reason.starts_with("limit|"), "{order:?}");
+    assert_eq!(st.pipeline.count(), 0);
+    assert_eq!(extra_asks(&st, p).await, 1);
+    assert_eq!(notices_of(&st, p, "extra_ask|").await.len(), 1);
+    assert!(seen.lock().unwrap().is_empty());
+    // Once the owner arms it, the order goes on on the grant.
+    armed(&st, p).await;
+    let order = ran_by_tick(&st, o).await;
+    assert_eq!(order.state, "done", "{order:?}");
+    assert_eq!(*seen.lock().unwrap(), ["sonnet"]);
+    assert_eq!(extra_asks(&st, p).await, 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn out_of_claude_a_piece_whose_head_waits_is_claimed_once_and_stays_paused() {
+    use crate::outage::gather::testing::{follow, local_ready};
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let heads = seen.clone();
+    let mut worker = Scripted::new(no_build(), Box::new(|_, _| approve()));
+    worker.head = Box::new(move |n, i| {
+        heads.lock().unwrap().push(i.model.clone());
+        if crate::providers::run_identity(&i.model).0 == "claude" {
+            Err(CallError::Limit("You've hit your 5-hour limit".into()))
+        } else {
+            Ok(mirrored(n, i))
+        }
+    });
+    let (st, _repo, p, t, dir) = setup("tick-out-head", worker, "small").await;
+    let st = st.with_models(local_ready(&dir).await);
+    // Its starlings could go on, its head the roles leave out cannot.
+    follow(&st.store, p, &["starling"], &["local"]).await;
+    claude_out(&st);
+    let piece = ran_by_tick(&st, t).await;
+    assert!(piece.pause_reason.starts_with("limit|"), "{piece:?}");
+    let piece = after_ticks(&st, t).await;
+    assert!(piece.pause_reason.starts_with("limit|"), "{piece:?}");
+    assert_eq!(seen.lock().unwrap().len(), 1, "the head was called again");
+    assert_eq!(released_by_way(&st, t).await, 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// [`out_of_claude_project`] for a change order, with Claude in but the project over its weekly cap (60 % used of 50
+/// %) while `roles` follow `ways`.
+async fn over_the_cap_project(
+    tag: &str,
+    roles: &[&str],
+    ways: &[&str],
+) -> (
+    AppState<Sqlite>,
+    i64,
+    i64,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    PathBuf,
+) {
+    let made = out_of_claude_project("change", tag, roles, ways).await;
+    let (st, p) = (&made.0, made.1);
+    spent(st, p, 6.0).await;
+    budget(st, None, Some(10.0)).await;
+    cap(st, None, 50.0, None).await;
+    assert!(usage::check(st, p, now_ms()).await.is_some());
+    made
+}
+
+/// The runs of the starlings of `p` that moved off their model.
+async fn moved_runs(st: &AppState<Sqlite>, p: i64) -> Vec<(String, String)> {
+    noted_runs(st, p, "starling")
+        .await
+        .into_iter()
+        .filter(|(_, note)| note.starts_with("outage|"))
+        .collect()
+}
+
+#[tokio::test]
+async fn over_the_cap_the_scheduler_starts_an_order_whose_starling_builds_on_the_local_model() {
+    use crate::outage::gather::testing::LOCAL;
+    let (st, p, o, seen, dir) =
+        over_the_cap_project("cap-tick-local", &["starling"], &["local"]).await;
+    let order = ran_by_tick(&st, o).await;
+    // The cap holds Claude only: the starling never calls it, builds on the local model and is not cut.
+    assert_eq!(*seen.lock().unwrap(), [LOCAL], "{order:?}");
+    assert_eq!(
+        moved_runs(&st, p).await,
+        [(
+            "qwen3.8:27b".to_owned(),
+            format!("outage|local|sonnet|{LOCAL}")
+        )]
+    );
+    assert!(!order.pause_reason.starts_with("cap|"), "{order:?}");
+    assert_eq!(order.state, "done", "{order:?}");
+    let kinds = event_kinds(&st, order.id).await;
+    assert!(!kinds.contains(&"cap".to_owned()), "{kinds:?}");
+    assert_eq!(notices_of(&st, p, "outage_move|").await.len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn over_the_cap_an_order_whose_starlings_wait_or_are_not_listed_pauses_on_the_cap() {
+    for (tag, roles, ways) in [
+        ("cap-tick-wait", &["starling"][..], &["wait"][..]),
+        ("cap-tick-unlisted", &["head"][..], &["local"][..]),
+    ] {
+        let (st, p, o, seen, dir) = over_the_cap_project(tag, roles, ways).await;
+        let order = after_ticks(&st, o).await;
+        assert_eq!(order.state, "todo", "{tag}: {order:?}");
+        assert!(order.pause_reason.starts_with("cap|"), "{tag}: {order:?}");
+        assert_eq!(st.pipeline.count(), 0, "{tag}");
+        assert!(seen.lock().unwrap().is_empty(), "{tag}");
+        assert!(moved_runs(&st, p).await.is_empty(), "{tag}");
+        assert_eq!(notices_of(&st, p, "task_cap|").await.len(), 1, "{tag}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
+async fn over_the_cap_a_starling_that_follows_extra_usage_asks_nothing_and_waits() {
+    let (st, p, o, seen, dir) = over_the_cap_project("cap-extra", &["starling"], &["extra"]).await;
+    crate::outage::extra::testing::may_buy(&st.store).await;
+    // Its own gate, run by hand, stops it on the cap without asking the owner.
+    let order = run_order(&st, p, o, now_ms()).await;
+    assert!(order.pause_reason.starts_with("cap|"), "{order:?}");
+    // The scheduler leaves it paused and asks nothing either.
+    let order = after_ticks(&st, o).await;
+    assert!(order.pause_reason.starts_with("cap|"), "{order:?}");
+    assert_eq!(st.pipeline.count(), 0);
+    assert_eq!(extra_asks(&st, p).await, 0);
+    assert!(notices_of(&st, p, "extra_ask|").await.is_empty());
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(moved_runs(&st, p).await.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn over_the_cap_a_piece_whose_starlings_go_local_never_calls_its_head_on_claude() {
+    use crate::outage::gather::testing::{follow, local_ready};
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let heads = seen.clone();
+    let mut worker = Scripted::new(no_build(), Box::new(|_, _| approve()));
+    worker.head = Box::new(move |n, i| {
+        heads.lock().unwrap().push(i.model.clone());
+        Ok(mirrored(n, i))
+    });
+    let (st, _repo, p, t, dir) = setup("cap-tick-head", worker, "small").await;
+    let st = st.with_models(local_ready(&dir).await);
+    follow(&st.store, p, &["starling"], &["local"]).await;
+    spent(&st, p, 6.0).await;
+    budget(&st, None, Some(10.0)).await;
+    cap(&st, None, 50.0, None).await;
+    assert!(usage::check(&st, p, now_ms()).await.is_some());
+    // Its starlings could go on, so the scheduler starts it; its head, which the roles leave out, waits for the cap.
+    let piece = ran_by_tick(&st, t).await;
+    assert!(piece.pause_reason.starts_with("cap|"), "{piece:?}");
+    let piece = after_ticks(&st, t).await;
+    assert!(piece.pause_reason.starts_with("cap|"), "{piece:?}");
+    assert_eq!(
+        event_kinds(&st, t)
+            .await
+            .iter()
+            .filter(|k| *k == "cap")
+            .count(),
+        1,
+        "claimed again"
+    );
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "the head called Claude over the cap"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn over_the_cap_run_now_starts_an_order_whose_starlings_go_on_another_way() {
+    use crate::outage::gather::testing::LOCAL;
+    let (st, p, o, seen, dir) =
+        over_the_cap_project("cap-run-local", &["starling"], &["local"]).await;
+    let (status, body) = http(&st, "POST", &format!("/api/tasks/{o}/run")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let order = settle(&st, o).await;
+    assert_eq!(order.state, "done", "{order:?}");
+    assert_eq!(*seen.lock().unwrap(), [LOCAL]);
+    assert_eq!(moved_runs(&st, p).await.len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn over_the_cap_run_now_refuses_an_order_whose_starlings_wait() {
+    let (st, _p, o, seen, dir) =
+        over_the_cap_project("cap-run-wait", &["starling"], &["wait"]).await;
+    let (status, body) = http(&st, "POST", &format!("/api/tasks/{o}/run")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], json!("cap"), "{body}");
+    assert!(seen.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_relay_leg_cut_by_the_limit_goes_on_on_the_local_model_on_none_of_its_rounds() {
+    use crate::outage::gather::testing::{LOCAL, follow, local_ready};
+    let calls_made = Arc::new(Mutex::new(Vec::new()));
+    let mut worker = {
+        let calls_made = calls_made.clone();
+        Scripted::new(
+            Box::new(move |_, i| {
+                let slot = i.member.as_ref().unwrap().slot;
+                let on_claude = crate::providers::run_identity(&i.model).0 == "claude";
+                calls_made.lock().unwrap().push((slot, on_claude));
+                // From the second leg on, Claude answers the limit, as the CLI does while it lasts.
+                if slot >= 2 && on_claude {
+                    return Err(CallError::Limit("You've hit your 5-hour limit".into()));
+                }
+                std::fs::write(i.cwd.join(format!("leg{slot}.txt")), "done\n").unwrap();
+                Ok(built(&format!("Leg {slot} done"), "Add the legs"))
+            }),
+            Box::new(|_, _| panic!("small orders skip the head's review")),
+        )
+    };
+    one_order(&mut worker, relay_of);
+    let (st, _, p, t, dir) = setup("relay-leg-out-local", worker, "small").await;
+    let st = st.with_models(local_ready(&dir).await);
+    follow(&st.store, p, &["starling"], &["local"]).await;
+    settle(&st, t).await;
+    let order = first_order(&st, t).await;
+    assert_eq!(order.state, "done", "{order:?}");
+    // Leg 2 is called again elsewhere at once; leg 3 asks before its call and never meets the limit.
+    assert_eq!(
+        *calls_made.lock().unwrap(),
+        [(1, true), (2, true), (2, false), (3, false)]
+    );
+    assert_eq!(
+        seat_runs(&st, order.id).await,
+        [Some(1), Some(2), Some(2), Some(3)]
+    );
+    let moved: Vec<(String, String)> = noted_runs(&st, p, "starling")
+        .await
+        .into_iter()
+        .filter(|(_, n)| n.starts_with("outage|local|"))
+        .collect();
+    assert_eq!(moved.len(), 2, "{moved:?}");
+    assert!(moved.iter().all(|(m, _)| m == "qwen3.8:27b"), "{moved:?}");
+    let members = st.store.members(order.id).await.unwrap();
+    assert_eq!(
+        members[1].rounds, 0,
+        "the cut call spent no round of its seat"
+    );
+    let kinds = event_kinds(&st, order.id).await;
+    assert!(!kinds.contains(&"escalated".to_owned()), "{kinds:?}");
+    let notices = notices_of(&st, p, "outage_move|").await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].starts_with(&format!("outage_move|{}|local|", order.id))
+            && notices[0].ends_with(LOCAL),
+        "{notices:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]

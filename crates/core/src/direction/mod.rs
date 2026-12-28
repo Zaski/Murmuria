@@ -197,6 +197,8 @@ enum Stop {
     /// The project was stopped while a call ran: the job waits as it is.
     Stopped,
     Limit(Duration),
+    /// The project is over its usage cap and the call would run on Claude: try again after this long.
+    Cap(Duration),
     Failed(String),
 }
 
@@ -263,23 +265,21 @@ async fn gate<S: Store>(st: &AppState<S>, project: i64) -> Option<Gate> {
         model: &rumbo,
         tools: true,
     };
-    if let crate::outage::gather::Plan::Wait(l) = crate::outage::gather::plan(st, call).await {
-        return Some(Gate::Limit(Duration::from_millis(
-            (l.until + crate::usage::LIFT_MARGIN - now_ms()).max(0) as u64,
-        )));
-    }
+    // The plan checks the project's cap too, for a Rumbo on Claude: one that moves goes on over it.
+    let over = match crate::outage::gather::plan(st, call).await {
+        crate::outage::gather::Plan::Wait(crate::outage::gather::Held::Limit(l)) => {
+            return Some(Gate::Limit(Duration::from_millis(
+                (l.until + crate::usage::LIFT_MARGIN - now_ms()).max(0) as u64,
+            )));
+        }
+        crate::outage::gather::Plan::Wait(crate::outage::gather::Held::Cap(over)) => Some(over),
+        crate::outage::gather::Plan::Run(_) => None,
+    };
     let now = now_ms();
     if !running(st, project).await {
         return Some(Gate::Paused);
     }
-    if let Some(over) = crate::usage::check(st, project, now).await {
-        let wait = over
-            .resumes_at
-            .map(|at| Duration::from_millis((at - now).clamp(5_000, 60_000) as u64))
-            .unwrap_or(Duration::from_secs(60));
-        return Some(Gate::Cap(wait));
-    }
-    None
+    over.map(|over| Gate::Cap(over.recheck_in(now)))
 }
 
 /// Work on the project's jobs, oldest first, until none is left or something stops them. Public for tests.
@@ -299,6 +299,7 @@ pub async fn run_pending<S: Store>(st: &AppState<S>, project: i64) -> Gate {
             Ok(()) => {}
             Err(Stop::Stopped) => return Gate::Paused,
             Err(Stop::Limit(wait)) => return Gate::Limit(wait),
+            Err(Stop::Cap(wait)) => return Gate::Cap(wait),
             Err(Stop::Failed(why)) => {
                 crate::steps::note(format!("direction job {} failed: {why}", job.id));
                 let attempts = st.store.count_attempt(job.id).await.unwrap_or(MAX_ATTEMPTS);
@@ -402,7 +403,9 @@ impl<S: Store> Ctx<S> {
             model: &model,
             tools: true,
         };
-        let on = crate::outage::gather::seat(&self.st, call).await;
+        let on = crate::outage::gather::seat(&self.st, call)
+            .await
+            .map_err(|over| Stop::Cap(over.recheck_in(now_ms())))?;
         let model = on.model.clone();
         let (structured, said) = self
             .call_once(&seat, slot, &on, &on.effort(effort), message, schema, &note)
@@ -734,7 +737,8 @@ async fn run_job<S: Store>(
             text: &r.brief,
         },
     )
-    .await;
+    .await
+    .map_err(|over| Stop::Cap(over.recheck_in(now_ms())))?;
     if !verdict.clear() {
         return stop_vetoed(&ctx, last, &verdict, input.current.is_some()).await;
     }

@@ -11,8 +11,8 @@ use crate::claude::{self, CallError, Reply};
 use crate::detect;
 use crate::orders::prompt::StarlingInput;
 use crate::pipeline::{
-    Answer, Launch, Question, Stop, WorkFuture, failure, halt, judge, judged_change, propose,
-    reroute, worktree_state,
+    Answer, Launch, Question, StarlingGate, Stop, WorkFuture, failure, halt_on, judge,
+    judged_change, propose, reroute, worktree_state,
 };
 use crate::work::NewDecision;
 
@@ -216,17 +216,21 @@ where
     let mut seat = Seat::new(slot, &member.model, &cx.order.model).marked(cx);
     let mut round = member.rounds;
     let mut retry = None;
+    let mut gate = StarlingGate::new(effort);
     loop {
-        let mut launch = Launch::member(cx.p.id, task, slot, role, &seat.model, effort);
-        launch.escalated_from = seat.escalated_from();
-        launch.rerouted_from = seat.rerouted_from();
+        let mut set = Launch::member(cx.p.id, task, slot, role, &seat.model, effort);
+        set.escalated_from = seat.escalated_from();
+        set.rerouted_from = seat.rerouted_from();
+        let launch = gate.launch(st, &set).await?;
         let built_in = changes.as_deref().filter(|_| cx.git);
         let before = match built_in {
             Some(wt) => worktree_state(wt, &cx.folder, &cx.links).await,
             None => None,
         };
-        let (out, found) = match call(&launch, retry.take()).await {
+        // Kept until a call answers: a call the limit cuts and moves goes on with the same reason.
+        let (out, found) = match call(&launch, retry.clone()).await {
             Ok(o) => {
+                retry = None;
                 let (change, untouched) = match built_in {
                     Some(wt) => {
                         let change =
@@ -266,11 +270,15 @@ where
                         }
                     }
                     Err(Stop::AtCap(why)) => return Ok(Err(why)),
-                    Err(stop) => return Err(stop),
+                    // Cut by the limit and moved: the seat goes on elsewhere, on none of its rounds.
+                    Err(stop) => {
+                        gate.after(st, &set, &launch, stop).await?;
+                        continue;
+                    }
                 }
             }
         };
-        if let Some(stop) = halt(st, cx.p.id, task).await {
+        if let Some(stop) = halt_on(st, cx.p.id, task, &launch.model).await {
             return Err(stop);
         }
         if seat.reroute(st, cx, &found).await? {

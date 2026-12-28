@@ -401,7 +401,7 @@ impl ClaudeLead {
             &self.models,
             crate::runner::AgentCall {
                 scope: crate::runner::Scope::Project(project),
-                role: "probe",
+                role: crate::resets::PROBE_ROLE,
                 exe: self.exe.as_deref(),
                 cwd: &cwd,
                 model: PROBE_MODEL,

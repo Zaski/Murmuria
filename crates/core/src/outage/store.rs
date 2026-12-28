@@ -74,11 +74,13 @@ pub trait ExtraStore: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<i64>, sqlx::Error>> + Send;
     /// What the grant's runs were charged, in US dollars.
     fn extra_spent(&self, grant: i64) -> impl Future<Output = Result<f64, sqlx::Error>> + Send;
-    /// The project's grant was armed: its tasks waiting on `provider`'s limit go back to work now. Their ids.
+    /// A way past `provider`'s limit opened for the project (its grant was armed, its starlings may go another way):
+    /// its tasks waiting on that limit go back to work now, each with a `resumed` event noted `note`. Their ids.
     fn release_limit_paused(
         &self,
         project: i64,
         provider: &str,
+        note: &str,
         now: i64,
     ) -> impl Future<Output = Result<Vec<i64>, sqlx::Error>> + Send;
     /// The most one of the project's `last` runs of `role` would have cost paid by use; None when it has none.
@@ -243,6 +245,7 @@ impl ExtraStore for Sqlite {
         &self,
         project: i64,
         provider: &str,
+        note: &str,
         now: i64,
     ) -> Result<Vec<i64>, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
@@ -264,9 +267,10 @@ impl ExtraStore for Sqlite {
                 .execute(&mut *tx)
                 .await?;
             sqlx::query(
-                "INSERT INTO task_events(task_id, kind, note, created_at) VALUES (?, 'resumed', 'extra_usage', ?)",
+                "INSERT INTO task_events(task_id, kind, note, created_at) VALUES (?, 'resumed', ?, ?)",
             )
             .bind(task)
+            .bind(note)
             .bind(now)
             .execute(&mut *tx)
             .await?;

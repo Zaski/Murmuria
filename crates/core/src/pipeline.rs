@@ -1563,6 +1563,8 @@ impl PipelineStore for Sqlite {
                  AND t.stage NOT IN ('proposed', 'ordered')
                  AND (t.paused_until IS NULL OR t.paused_until <= ?2
                       OR (?3 IS NOT NULL AND t.pause_reason NOT LIKE 'limit|%'))
+                 -- A cap pause has no end time: it lasts until the cap lets the task go (set_cap_pause).
+                 AND (?3 IS NOT NULL OR t.pause_reason NOT LIKE 'cap|%')
                  AND NOT EXISTS (SELECT 1 FROM tasks w WHERE w.project_id = t.project_id AND w.state = 'working')
                  AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks o ON o.id = d.depends_on
                                  WHERE d.task_id = t.id
@@ -2734,6 +2736,12 @@ pub struct Pipeline {
     closing: Arc<std::sync::atomic::AtomicBool>,
     /// Set while a new version waits for the work under way: no task starts.
     draining: Arc<std::sync::atomic::AtomicBool>,
+    /// While Claude is out: project id -> `since` of the limit during which the scheduler last found a way open for
+    /// its work and released what waited on the limit ([`way_open`]).
+    opened: Arc<Mutex<HashMap<i64, i64>>>,
+    /// Project id -> the cap ([`cap_fingerprint`]) past which the scheduler last found its starlings' way open and
+    /// released what waited on the cap ([`hold_for_caps`]).
+    capped_open: Arc<Mutex<HashMap<i64, String>>>,
 }
 
 impl Pipeline {
@@ -2750,6 +2758,8 @@ impl Pipeline {
             memory: Arc::new(crate::memory::Watch::off()),
             closing: Arc::default(),
             draining: Arc::default(),
+            opened: Arc::default(),
+            capped_open: Arc::default(),
         }
     }
 
@@ -2878,12 +2888,29 @@ pub async fn tick<S: crate::api::Store>(st: &crate::api::AppState<S>) {
     }
     crate::money::refresh(st).await;
     crate::builds::refresh(st).await;
-    // While the provider's own limit lasts, nothing starts: it would only fail again. Held because it began to charge
-    // extra usage, only a project whose owner armed it goes on (`crate::outage::extra`).
-    let extra_only = match usage::active(&st.limits, "claude", now_ms()) {
-        None => false,
-        Some(l) if l.text == usage::EXTRA_NOT_ALLOWED => true,
-        Some(_) => return,
+    // While Claude is out, or a project is over its cap, a project's work starts only where it would not stop again at
+    // once: where its starlings' calls go on by `usage.when_out`, or, held because Claude began to charge extra usage,
+    // where the owner armed it.
+    let limit = usage::active(&st.limits, "claude", now_ms());
+    let global = match &limit {
+        None => {
+            if let Ok(mut opened) = st.pipeline.opened.lock() {
+                opened.clear();
+            }
+            None
+        }
+        Some(_) => match st.store.settings(None).await {
+            Ok(global) => Some(global),
+            Err(e) => {
+                crate::steps::note(format!("nothing starts: the settings were not read: {e}"));
+                return;
+            }
+        },
+    };
+    let mut pass = Pass {
+        limit,
+        global,
+        locals: Default::default(),
     };
     let Ok(projects) = st.store.runnable_projects().await else {
         return;
@@ -2900,10 +2927,15 @@ pub async fn tick<S: crate::api::Store>(st: &crate::api::AppState<S>) {
         if !folder.is_dir() {
             continue;
         }
-        if hold_for_caps(st, p.id).await {
+        let over = usage::check(st, p.id, now_ms()).await;
+        let open = (pass.limit.is_none() && over.is_none())
+            || pass.may_start(st, p.id, over.as_ref()).await;
+        if hold_for_caps(st, p.id, over, open).await {
             continue;
         }
-        if extra_only && !crate::outage::extra::may_go_on(st, p.id).await {
+        if let Some(limit) = &pass.limit
+            && !way_open(st, p.id, limit, open).await
+        {
             continue;
         }
         // Work that touches what a finished, not yet integrated branch touches waits for that branch.
@@ -2927,6 +2959,124 @@ pub async fn tick<S: crate::api::Store>(st: &crate::api::AppState<S>) {
         held.extend(heavy);
         if let Ok(Some(task)) = st.store.claim_task(p.id, now_ms(), None, &held).await {
             launch(st, p, task);
+        }
+    }
+}
+
+/// What the scheduler reads at most once per pass for the work Claude's limit or a project's cap holds.
+struct Pass {
+    /// Claude's limit, while it is out.
+    limit: Option<usage::ProviderLimit>,
+    /// The global settings: read at the start of a pass while Claude is out, else by the first project over its cap.
+    global: Option<Vec<(String, Value)>>,
+    locals: crate::outage::gather::LocalReadiness,
+}
+
+impl Pass {
+    /// Whether the work of `project`, which Claude's limit or its cap `over` holds, may start
+    /// ([`crate::outage::gather::work_may_start`], which asks the owner nothing). Settings that could not be read keep
+    /// it waiting.
+    async fn may_start<S: crate::api::Store>(
+        &mut self,
+        st: &crate::api::AppState<S>,
+        project: i64,
+        over: Option<&usage::Over>,
+    ) -> bool {
+        if self.global.is_none() {
+            match st.store.settings(None).await {
+                Ok(global) => self.global = Some(global),
+                Err(e) => {
+                    crate::steps::note(format!(
+                        "project {project}: held by its cap, the settings were not read: {e}"
+                    ));
+                    return false;
+                }
+            }
+        }
+        let global = self.global.as_deref().unwrap_or_default();
+        crate::outage::gather::work_may_start(
+            st,
+            project,
+            global,
+            self.limit.as_ref(),
+            over,
+            &self.locals,
+        )
+        .await
+    }
+}
+
+/// Whether the work of `project`, over its cap `over`, may start now: the scheduler's gate ([`Pass::may_start`]) for
+/// one project, as the owner's «run now» meets it.
+pub(crate) async fn may_start_over_cap<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    over: &usage::Over,
+) -> bool {
+    let mut pass = Pass {
+        limit: usage::active(&st.limits, "claude", now_ms()),
+        global: None,
+        locals: Default::default(),
+    };
+    pass.may_start(st, project, Some(over)).await
+}
+
+/// While Claude is out (`limit`), whether the work of `project` may start: `open`, as [`Pass::may_start`] found it.
+///
+/// The first pass of this limit that finds the way open (a setting changed, a local model came up, a grant was armed)
+/// releases the project's tasks paused on Claude's limit; a release that failed is tried again on the next pass. Only
+/// then: a task whose first call is of a role that still waits (a head the roles leave out) meets its own gate, pauses
+/// again and stays paused until the limit ends, instead of being released and claimed again on every pass.
+async fn way_open<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    limit: &usage::ProviderLimit,
+    open: bool,
+) -> bool {
+    let first = match st.pipeline.opened.lock() {
+        Ok(opened) if open => opened.get(&project) != Some(&limit.since),
+        Ok(mut opened) => {
+            opened.remove(&project);
+            false
+        }
+        Err(_) => false,
+    };
+    if first
+        && release_on_limit(st, project, &limit.provider, "when_out").await
+        && let Ok(mut opened) = st.pipeline.opened.lock()
+    {
+        opened.insert(project, limit.since);
+    }
+    open
+}
+
+/// A way past `provider`'s limit opened for `project`: its tasks paused on that limit go back to work, each with a
+/// `resumed` event noted `note`, and the panel hears of it. False when they could not be released.
+pub(crate) async fn release_on_limit<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    provider: &str,
+    note: &str,
+) -> bool {
+    match st
+        .store
+        .release_limit_paused(project, provider, note, now_ms())
+        .await
+    {
+        Ok(released) => {
+            if !released.is_empty() {
+                crate::steps::note(format!(
+                    "project {project}: a way past the {provider} limit opened ({note}), tasks {released:?} go on"
+                ));
+                st.emit("tasks", project, json!({}));
+            }
+            true
+        }
+        Err(e) => {
+            crate::steps::note(format!(
+                "project {project}: tasks waiting on the {provider} limit not released: {e}"
+            ));
+            false
         }
     }
 }
@@ -2957,14 +3107,51 @@ pub fn parallel_full(pipeline: &Pipeline) -> bool {
     pipeline.count() >= MAX_PARALLEL
 }
 
-/// Whether the project's usage cap stops its tasks now. Its waiting tasks carry the reason, so the panel shows it;
-/// when the cap allows work again (usage left the window, or the cap or the budget changed) they are released.
+/// Whether the project's usage cap stops its tasks now: `over` holds it and its starlings' way is not `open`
+/// ([`Pass::may_start`]). Its waiting tasks carry the reason, so the panel shows it; when the cap allows work again
+/// (usage left the window, or the cap or the budget changed) they are released.
+///
+/// A cap holds Claude only: when the starlings go on another way, the tasks it paused are released, once per cap (its
+/// [`cap_fingerprint`]), so a task whose first call still waits on Claude pauses again and stays paused instead of
+/// being released and claimed on every pass, as [`way_open`] does for a limit. The cap's notice stays: it still holds
+/// what runs on Claude.
 pub(crate) async fn hold_for_caps<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     project: i64,
+    over: Option<usage::Over>,
+    open: bool,
 ) -> bool {
-    let over = usage::check(st, project, now_ms()).await;
-    hold_with(st, project, over).await
+    let first = match (&over, st.pipeline.capped_open.lock()) {
+        (Some(over), Ok(freed)) if open => freed.get(&project) != Some(&cap_fingerprint(over)),
+        (_, Ok(mut freed)) => {
+            freed.remove(&project);
+            false
+        }
+        (_, Err(_)) => false,
+    };
+    let over = match over {
+        Some(over) if open => over,
+        held => return hold_with(st, project, held).await,
+    };
+    if first {
+        match st.store.set_cap_pause(project, None).await {
+            Ok(n) => {
+                if n > 0 {
+                    crate::steps::note(format!(
+                        "project {project}: its starlings go on past the cap, {n} tasks go back to work"
+                    ));
+                    st.emit("tasks", project, json!({}));
+                }
+                if let Ok(mut freed) = st.pipeline.capped_open.lock() {
+                    freed.insert(project, cap_fingerprint(&over));
+                }
+            }
+            Err(e) => crate::steps::note(format!(
+                "project {project}: tasks waiting on the cap not released: {e}"
+            )),
+        }
+    }
+    false
 }
 
 /// The same, with the project's cap already checked: `over` is what holds it, None when nothing does.
@@ -3052,6 +3239,14 @@ pub(crate) enum Stop {
 }
 
 impl Stop {
+    /// A call that waits for what holds its provider: the limit's stop, or the cap's.
+    pub(crate) fn held(held: crate::outage::gather::Held) -> Self {
+        match held {
+            crate::outage::gather::Held::Limit(limit) => Self::Limit(limit),
+            crate::outage::gather::Held::Cap(over) => Self::Cap(over),
+        }
+    }
+
     /// For a caller nobody rules on (a head, the integrator): the round cap blocks.
     pub(crate) fn uncapped(self) -> Self {
         match self {
@@ -3156,11 +3351,22 @@ pub(crate) async fn task_notice<S: crate::api::Store>(
     detail: &str,
 ) {
     let fingerprint = notice_fingerprint(&body, detail);
-    match st
+    let posted = st
         .store
         .add_task_notice(project, task, &body, &fingerprint)
-        .await
-    {
+        .await;
+    announce(st, project, task, &body, posted);
+}
+
+/// What posting a task's notice came to, told to the panel when it was posted.
+fn announce<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    task: i64,
+    body: &str,
+    posted: Result<Option<crate::work::Message>, sqlx::Error>,
+) {
+    match posted {
         Ok(Some(m)) => st.emit("messages", project, json!({"message": m})),
         Ok(None) => crate::steps::note(format!("task {task}: notice not repeated: {body}")),
         Err(_) => {}
@@ -3244,6 +3450,138 @@ impl Launch {
             ..Self::new(project, task, role, model, effort)
         }
     }
+}
+
+/// What `usage.when_out` gives the calls of a starling (a lone one, a formation's seat, a debate side or a chorus
+/// examiner): asked before each call, and once more after a call meets its provider's limit. The calls are built on
+/// the model their seat has; only the launch moves, so the seat keeps the model its head chose.
+pub(crate) struct StarlingGate {
+    /// The effort the calls are set to, before their provider takes its share of it.
+    effort: String,
+    /// The call the gate gave after the last limit, which the next launch starts.
+    next: Option<Launch>,
+}
+
+impl StarlingGate {
+    pub(crate) fn new(effort: &str) -> Self {
+        Self {
+            effort: effort.to_owned(),
+            next: None,
+        }
+    }
+
+    /// The call to start for `set`, a call on its seat's model: the one the gate gave after the last limit, else
+    /// `set` on what the gate gives now. A call that must wait is the stop of what holds it (the limit, or the
+    /// project's cap on Claude), before any run.
+    pub(crate) async fn launch<S: crate::api::Store>(
+        &mut self,
+        st: &crate::api::AppState<S>,
+        set: &Launch,
+    ) -> Result<Launch, Stop> {
+        if let Some(mut next) = self.next.take() {
+            next.started = now_ms();
+            return Ok(next);
+        }
+        match crate::outage::gather::plan_for_task(st, starling_call(set), set.task).await {
+            crate::outage::gather::Plan::Run(seat) => Ok(self.on(st, set, seat).await),
+            crate::outage::gather::Plan::Wait(held) => Err(Stop::held(held)),
+        }
+    }
+
+    /// After `tried`, the call started for `set`, ended with `stop`: Ok when that is its provider's limit and the
+    /// gate now gives a seat elsewhere, which the next [`Self::launch`] starts with no round spent; else the stop.
+    pub(crate) async fn after<S: crate::api::Store>(
+        &mut self,
+        st: &crate::api::AppState<S>,
+        set: &Launch,
+        tried: &Launch,
+        stop: Stop,
+    ) -> Result<(), Stop> {
+        if !matches!(stop, Stop::Limit(_)) {
+            return Err(stop);
+        }
+        match crate::outage::gather::plan_for_task(st, starling_call(set), set.task).await {
+            // The seat the call just met the limit on is no way out of it.
+            crate::outage::gather::Plan::Run(seat)
+                if seat.moved() && (&seat.model, &seat.note) != (&tried.model, &tried.outage) =>
+            {
+                // The failed run already said the moves its seat made before it.
+                let set = Launch {
+                    escalated_from: String::new(),
+                    rerouted_from: String::new(),
+                    ..set.clone()
+                };
+                self.next = Some(self.on(st, &set, seat).await);
+                Ok(())
+            }
+            _ => Err(stop),
+        }
+    }
+
+    /// `set` on `seat`, with the seat's note; a move off the out provider tells the owner, once per task and limit.
+    async fn on<S: crate::api::Store>(
+        &self,
+        st: &crate::api::AppState<S>,
+        set: &Launch,
+        seat: crate::outage::gather::Seat,
+    ) -> Launch {
+        if !seat.moved() {
+            return set.clone();
+        }
+        move_notice(st, set, &seat).await;
+        Launch {
+            effort: seat.effort(&self.effort),
+            model: seat.model,
+            outage: seat.note,
+            started: now_ms(),
+            ..set.clone()
+        }
+    }
+}
+
+/// What a starling call asks the gate: its seat's model, with tools.
+fn starling_call(set: &Launch) -> crate::outage::gather::Call<'_> {
+    crate::outage::gather::Call {
+        project: set.project,
+        role: "starling",
+        model: &set.model,
+        tools: true,
+    }
+}
+
+/// `outage_move|<task>|<way>|<from>|<to>`: the task's starling went on on a local model or another provider's. Its
+/// fingerprint is the task and the limit's start, so each limit of the provider says it once per task, whatever seat
+/// moves; a call on extra usage stays on its model and says nothing here.
+async fn move_notice<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    set: &Launch,
+    seat: &crate::outage::gather::Seat,
+) {
+    use crate::outage::Way;
+    let Some(way) = seat
+        .note
+        .split('|')
+        .nth(1)
+        .and_then(Way::parse)
+        .filter(|w| matches!(w, Way::Local | Way::Provider))
+    else {
+        return;
+    };
+    let provider = crate::providers::run_identity(&set.model).0;
+    let since = usage::active(&st.limits, &provider, now_ms()).map_or(0, |l| l.since);
+    let body = format!(
+        "outage_move|{}|{}|{}|{}",
+        set.task,
+        way.as_str(),
+        notice_part(&set.model),
+        notice_part(&seat.model)
+    );
+    let fingerprint = notice_fingerprint(&format!("outage_move|{}", set.task), &since.to_string());
+    let posted = st
+        .store
+        .add_task_notice_once(set.project, set.task, &body, &fingerprint)
+        .await;
+    announce(st, set.project, set.task, &body, posted);
 }
 
 /// What a run came to, for its row: its outcome (empty when it was not judged), its note and its answer's digest.
@@ -3879,8 +4217,8 @@ async fn coach<S: crate::api::Store>(
         .as_str()
         .unwrap_or("sonnet")
         .to_owned();
-    // The limit that matters is the one of the provider the coach runs on; out of it, the coach may move as
-    // `usage.when_out` lets it, or the lessons wait for another order.
+    // The limit that matters is the one of the provider the coach runs on, and the project's cap when that is Claude;
+    // out of usage, the coach may move as `usage.when_out` lets it, or the lessons wait for another order.
     let call = crate::outage::gather::Call {
         project: p.id,
         role: "coach",
@@ -3891,9 +4229,6 @@ async fn coach<S: crate::api::Store>(
         return;
     };
     let provider = crate::providers::run_identity(&seat.model).0;
-    if usage::check(st, p.id, now_ms()).await.is_some() {
-        return;
-    }
     let department = if task.department.trim().is_empty() {
         crate::orders::DEFAULT_DEPARTMENT.to_owned()
     } else {
@@ -3977,11 +4312,34 @@ async fn coach<S: crate::api::Store>(
     }
 }
 
-/// Whether the work must stop now: the owner moved the task out of working, or turned the project's autorun off.
-pub(crate) async fn halt<S: crate::api::Store>(
+/// Whether the work must stop after a call on `model`: the owner moved the task out of working, turned the project's
+/// autorun off, or, for a call on Claude, the project is over its cap. The cap stops only work on Claude, so a call
+/// that runs off Claude goes on over it.
+pub(crate) async fn halt_on<S: crate::api::Store>(
     st: &crate::api::AppState<S>,
     project: i64,
     task: i64,
+    model: &str,
+) -> Option<Stop> {
+    let claude = crate::providers::run_identity(model).0 == "claude";
+    halted(st, project, task, claude).await
+}
+
+/// [`halt_on`] between steps that call no model: the project's cap is left to the gate of the next call, which knows
+/// whether that call runs on Claude.
+pub(crate) async fn halt_off_cap<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    task: i64,
+) -> Option<Stop> {
+    halted(st, project, task, false).await
+}
+
+async fn halted<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    project: i64,
+    task: i64,
+    capped: bool,
 ) -> Option<Stop> {
     if !matches!(st.store.task(task).await, Ok(Some(t)) if t.state == "working") {
         return Some(Stop::Withdrawn);
@@ -3989,7 +4347,7 @@ pub(crate) async fn halt<S: crate::api::Store>(
     if !matches!(st.store.project(project).await, Ok(Some(p)) if p.autorun) {
         return Some(Stop::Stopped);
     }
-    if let Some(over) = usage::check(st, project, now_ms()).await {
+    if capped && let Some(over) = usage::check(st, project, now_ms()).await {
         return Some(Stop::Cap(over));
     }
     None
@@ -4212,11 +4570,16 @@ async fn work<S: crate::api::Store>(
     };
     // The owner's vetoes of work hold for every model, before any starling of any formation: a broken veto, or a
     // judgement no model could make, blocks the order.
-    let verdict = crate::vigia_judge::order_verdict(st, task.id)
-        .await
-        .unwrap_or_else(|reason| crate::vigia_judge::Verdict::Unjudged { reason });
+    // Over the cap with no model off Claude to judge it, the order waits for the cap as a call on Claude does.
+    let verdict = match crate::vigia_judge::order_verdict(st, task.id).await {
+        Ok(verdict) => verdict,
+        Err(crate::vigia_judge::NoVerdict::Cap(over)) => return Err(Stop::Cap(over)),
+        Err(crate::vigia_judge::NoVerdict::Unread(reason)) => {
+            crate::vigia_judge::Verdict::Unjudged { reason }
+        }
+    };
     if let Some(why) = verdict.outcome() {
-        if let Some(stop) = halt(st, p.id, task.id).await {
+        if let Some(stop) = halt_off_cap(st, p.id, task.id).await {
             return Err(stop);
         }
         let _ = st.store.add_task_event(task.id, "vetoed", &why).await;
@@ -4232,7 +4595,8 @@ async fn work<S: crate::api::Store>(
     // once to every starling round.
     let deps_note = if git && order.delivers == "change" {
         let note = install_deps(st, task.project_id, task.id, &cwd, &links).await;
-        if let Some(stop) = halt(st, p.id, task.id).await {
+        // No model has run yet: the cap is the starling gate's, which lets a starling that goes off Claude on.
+        if let Some(stop) = halt_off_cap(st, p.id, task.id).await {
             return Err(stop);
         }
         note
@@ -4604,23 +4968,26 @@ struct ReviewSeat {
 }
 
 impl ReviewSeat {
-    /// The review of `role` set to `model`: out of usage, on what [`crate::outage::gather::seat`] gives it.
+    /// The review of `role` set to `model`: out of usage, on what [`crate::outage::gather::seat`] gives it, or the
+    /// cap's stop when the cap holds it.
     async fn new<S: crate::api::Store>(
         st: &crate::api::AppState<S>,
         project: i64,
         role: &str,
         model: &str,
-    ) -> Self {
+    ) -> Result<Self, Stop> {
         let call = crate::outage::gather::Call {
             project,
             role,
             model,
             tools: true,
         };
-        Self {
-            seat: crate::outage::gather::seat(st, call).await,
+        Ok(Self {
+            seat: crate::outage::gather::seat(st, call)
+                .await
+                .map_err(Stop::Cap)?,
             off: String::new(),
-        }
+        })
     }
 
     /// The launch of the review's next run, which records the model it was moved off.
@@ -4670,7 +5037,7 @@ async fn judged<S: crate::api::Store, T>(
         asked: false,
     };
     let found = judge(st, launch, reply, answer).await;
-    if let Some(stop) = halt(st, cx.p.id, cx.task.id).await {
+    if let Some(stop) = halt_on(st, cx.p.id, cx.task.id, &launch.model).await {
         return Err(stop);
     }
     if let Some(to) = crate::formation::review_rerouted(st, cx, &launch.model, &found).await {
@@ -4700,7 +5067,7 @@ async fn review_once<S: crate::api::Store>(
     round: &mut i64,
 ) -> Result<ReviewOut, Stop> {
     let mut retry = None;
-    let mut seat = ReviewSeat::new(st, cx.p.id, "head", &input.model).await;
+    let mut seat = ReviewSeat::new(st, cx.p.id, "head", &input.model).await?;
     loop {
         let launch = seat.launch(cx.p.id, cx.task.id, "head_review", &input.effort);
         let call = HeadReviewInput {
@@ -4742,7 +5109,7 @@ async fn lens_once<S: crate::api::Store>(
     round: &mut i64,
 ) -> Result<(Lens, VistoOut), Stop> {
     let mut retry = None;
-    let mut seat = ReviewSeat::new(st, cx.p.id, "visto", &input.model).await;
+    let mut seat = ReviewSeat::new(st, cx.p.id, "visto", &input.model).await?;
     loop {
         let mut launch = seat.launch(cx.p.id, cx.task.id, crate::visto::SOURCE, &input.effort);
         launch.key = claude::member_key(cx.task.id, input.lens.slot());
@@ -5006,6 +5373,14 @@ async fn after_review<S: crate::api::Store>(
     Ok(true)
 }
 
+/// The order's starling call as its seat has it, before [`StarlingGate`] places it.
+fn starling_launch(cx: &OrderCtx, seat: &mut Seat, effort: &str) -> Launch {
+    let mut set = Launch::new(cx.p.id, cx.task.id, "starling", &seat.model, effort);
+    set.escalated_from = seat.escalated_from();
+    set.rerouted_from = seat.rerouted_from();
+    set
+}
+
 /// A change order: build, the head's review and Visto, Vigía, then the commit. Review rounds, Vigía's
 /// rounds and retries of flagged runs share the order's rounds (brake 1); after a failed round the starling moves
 /// up a model tier (brake 4); the reviews judge against the order's bar, only proven serious findings take a round,
@@ -5030,6 +5405,7 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
     let mut round = task.review_round;
     // Why the starling's last attempt is retried: the last block of its next message, never the same message twice.
     let mut retry: Option<detect::Retry> = None;
+    let mut gate = StarlingGate::new(&effort);
     let mut done_already = match &whole {
         Some(w) => Some(w.clone()),
         None => built_before(st, cx, seat.slot).await,
@@ -5074,9 +5450,8 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
         }
         // Asked each round: the first starling run after the restart ends it, so a retry does not repeat it.
         let resumed = st.store.resumed_since_build(task.id).await.unwrap_or(false);
-        let mut launch = Launch::new(p.id, task.id, "starling", &seat.model, &effort);
-        launch.escalated_from = seat.escalated_from();
-        launch.rerouted_from = seat.rerouted_from();
+        let set = starling_launch(cx, seat, &effort);
+        let launch = gate.launch(st, &set).await?;
         let before = if cx.git {
             worktree_state(&cx.cwd, &cx.folder, &cx.links).await
         } else {
@@ -5088,7 +5463,8 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
             .build(StarlingInput {
                 findings,
                 resumed,
-                retry: retry.take(),
+                // Kept until a call answers: a call the limit cuts and moves goes on with the same reason.
+                retry: retry.clone(),
                 model: launch.model.clone(),
                 effort: launch.effort.clone(),
                 ..base.clone()
@@ -5096,6 +5472,7 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
             .await;
         let (built, found) = match built {
             Ok(b) => {
+                retry = None;
                 // The change so far, to judge the run by; the checks below read it again.
                 let change = if cx.git {
                     judged_change(&cx.cwd, &cx.folder, &cx.task.base_sha, &cx.links).await
@@ -5115,12 +5492,18 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
                 (b, found)
             }
             Err(e) => {
-                retry = Some(failure(st, &launch, Some(&mut round), limit, e).await?);
-                seat.escalate(st, cx, "its call failed").await;
+                match failure(st, &launch, Some(&mut round), limit, e).await {
+                    Ok(note) => {
+                        retry = Some(note);
+                        seat.escalate(st, cx, "its call failed").await;
+                    }
+                    // Cut by the limit and moved: the same work goes on elsewhere, at no cost of a round.
+                    Err(stop) => gate.after(st, &set, &launch, stop).await?,
+                }
                 continue;
             }
         };
-        let mut stop = halt(st, p.id, task.id).await;
+        let mut stop = halt_on(st, p.id, task.id, &launch.model).await;
         // A stop never throws away a finished answer: it is kept below first, and the order goes on from its checks.
         let finished = found.outcome == detect::Outcome::Ok && built.needs_user.is_empty();
         if !finished && let Some(stop) = stop.take() {
@@ -5393,10 +5776,10 @@ async fn write_report<S: crate::api::Store>(
     let (p, task, limit) = (&cx.p, &cx.task, cx.limit);
     let effort = input.effort.clone();
     patch(st, task.id, stage("reporting")).await;
+    let mut gate = StarlingGate::new(&effort);
     let out = loop {
-        let mut launch = Launch::new(p.id, task.id, "starling", &seat.model, &effort);
-        launch.escalated_from = seat.escalated_from();
-        launch.rerouted_from = seat.rerouted_from();
+        let set = starling_launch(cx, seat, &effort);
+        let launch = gate.launch(st, &set).await?;
         input.model = launch.model.clone();
         input.effort = launch.effort.clone();
         let out = st.pipeline.worker.report(input.clone()).await;
@@ -5413,12 +5796,17 @@ async fn write_report<S: crate::api::Store>(
                 (o, found)
             }
             Err(e) => {
-                input.retry = Some(failure(st, &launch, Some(&mut *round), limit, e).await?);
-                seat.escalate(st, cx, "its call failed").await;
+                match failure(st, &launch, Some(&mut *round), limit, e).await {
+                    Ok(note) => {
+                        input.retry = Some(note);
+                        seat.escalate(st, cx, "its call failed").await;
+                    }
+                    Err(stop) => gate.after(st, &set, &launch, stop).await?,
+                }
                 continue;
             }
         };
-        if let Some(stop) = halt(st, p.id, task.id).await {
+        if let Some(stop) = halt_on(st, p.id, task.id, &launch.model).await {
             return Err(stop);
         }
         if seat.reroute(st, cx, &found).await? {
@@ -5556,7 +5944,7 @@ pub(crate) async fn failure<S: crate::api::Store>(
             record(st, l, &spent, false, end).await;
         }
     }
-    if let Some(stop) = halt(st, project, task).await {
+    if let Some(stop) = halt_on(st, project, task, &l.model).await {
         return Err(stop);
     }
     if let (Some(found), Some(round)) = (&stalled, round) {

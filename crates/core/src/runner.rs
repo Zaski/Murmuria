@@ -373,7 +373,7 @@ pub async fn run_agent(models: &Models, c: AgentCall<'_>) -> Result<Reply, CallE
             let exe = c.exe.ok_or(CallError::NotInstalled)?;
             let (_, id) = providers::parse_ref(c.model).unwrap_or(("claude", c.model));
             // Held until the call ends: while it runs, no other call of its project starts on extra usage.
-            let ticket = admit(models, &c).await?;
+            let ticket = admit(models, c.scope, c.role, c.track).await?;
             let mut args = cli_args(&c);
             if let Some(t) = &ticket {
                 args.extend(t.args.iter().cloned());
@@ -410,21 +410,26 @@ pub async fn run_agent(models: &Models, c: AgentCall<'_>) -> Result<Reply, CallE
     }
 }
 
-/// Whether a Claude call may start: as usual, on extra usage with its ticket, or not now (a limit it waits on). A call
-/// whose project already has one on extra usage waits for it, unless it is stopped first.
-async fn admit(models: &Models, c: &AgentCall<'_>) -> Result<Option<ExtraTicket>, CallError> {
+/// Whether a Claude call of `role` may start: as usual, on extra usage with its ticket, or not now (a limit it waits
+/// on). A call whose project already has one on extra usage waits for it, unless it is stopped first.
+pub(crate) async fn admit(
+    models: &Models,
+    scope: Scope,
+    role: &str,
+    track: Option<(&Procs, i64)>,
+) -> Result<Option<ExtraTicket>, CallError> {
     let Some(gate) = models.claude_gate.get() else {
         return Ok(None);
     };
     let mut waiting = None;
     loop {
-        match gate.admit(c.scope, c.role).await {
+        match gate.admit(scope, role).await {
             Admission::Plan => return Ok(None),
             Admission::Extra(ticket) => return Ok(Some(ticket)),
             Admission::Refused(limit) => return Err(CallError::Limit(limit)),
             Admission::Busy => {
                 waiting
-                    .get_or_insert_with(|| Waiting::new(c.track))
+                    .get_or_insert_with(|| Waiting::new(track))
                     .until(tokio::time::sleep(BUSY_RETRY))
                     .await?;
             }

@@ -19,7 +19,7 @@ use crate::integrate::{MAX_RESOLVES, Sides, resolve_once, unmerged};
 use crate::orders::fit::clip;
 use crate::orders::prompt::{MemberBrief, StarlingInput};
 use crate::pipeline::{
-    self, Done, Stop, change_loop, halt, install_deps, leave_shared, patch, stage,
+    self, Done, Stop, change_loop, halt_off_cap, install_deps, leave_shared, patch, stage,
 };
 
 /// The order's parts, in order.
@@ -138,7 +138,7 @@ async fn to_review<S: Store>(
     cx: &OrderCtx,
     base: StarlingInput,
 ) -> Result<Done, Stop> {
-    if let Some(stop) = halt(st, cx.p.id, cx.task.id).await {
+    if let Some(stop) = halt_off_cap(st, cx.p.id, cx.task.id).await {
         return Err(stop);
     }
     let all = parts(st, cx).await?;
@@ -318,7 +318,7 @@ async fn merge<S: Store>(st: &AppState<S>, cx: &OrderCtx) -> Result<Vec<String>,
         .filter(|m| matches!(m.state, MemberState::Done | MemberState::Merged))
     {
         // An order cancelled or paused while parts merge stops before the next one.
-        if let Some(stop) = halt(st, cx.p.id, cx.task.id).await {
+        if let Some(stop) = halt_off_cap(st, cx.p.id, cx.task.id).await {
             return Err(stop);
         }
         let outcome = if m.patch.trim().is_empty() {

@@ -1060,10 +1060,15 @@ pub fn spawn_lead<S: Store>(st: AppState<S>, project: i64) {
             // the limit to lift without calling it.
             let seat = match lead_plan(&st, project).await {
                 crate::outage::gather::Plan::Run(seat) => seat,
-                crate::outage::gather::Plan::Wait(limit) => {
+                crate::outage::gather::Plan::Wait(crate::outage::gather::Held::Limit(limit)) => {
                     say_limit(&st, project, &limit).await;
                     retry_in = Some(until_lift(&limit));
                     limited = Some(limit.provider);
+                    break;
+                }
+                // The plan checks the cap for a lead on Claude: one that moved off it answers over the cap.
+                crate::outage::gather::Plan::Wait(crate::outage::gather::Held::Cap(over)) => {
+                    retry_in = Some(say_cap(&st, project, &over).await);
                     break;
                 }
             };
@@ -1125,6 +1130,31 @@ async fn lead_plan<S: Store>(st: &AppState<S>, project: i64) -> crate::outage::g
         tools: true,
     };
     crate::outage::gather::plan(st, call).await
+}
+
+/// Tell the project its cap stops the lead, once while it holds, and how long until the lead looks again. A raised
+/// cap is noticed within a minute.
+async fn say_cap<S: Store>(st: &AppState<S>, project: i64, over: &crate::usage::Over) -> Duration {
+    let said = match st.store.last_message(project).await {
+        Ok(last) => last.is_some_and(|m| m.kind == "notice" && m.body.starts_with("lead_cap|")),
+        Err(e) => {
+            // Unknown: saying it again beats leaving the owner without a word.
+            crate::steps::note(format!(
+                "project {project}: the last message was not read: {e}"
+            ));
+            false
+        }
+    };
+    if !said {
+        let code = format!("lead_cap|{}", over.detail());
+        match st.store.add_message(project, "lead", "notice", &code).await {
+            Ok(_) => st.emit("messages", project, json!({})),
+            Err(e) => crate::steps::note(format!(
+                "project {project}: the lead's cap notice was not posted: {e}"
+            )),
+        }
+    }
+    over.recheck_in(now_ms())
 }
 
 /// How long the lead waits for a model that is not ready before it tries again.
@@ -1335,26 +1365,6 @@ async fn lead_turn<S: Store>(
     {
         context.push_str(&one_line(&line, COMMENT_CHARS * 2));
         context.push('\n');
-    }
-    if let Some(over) = crate::usage::check(st, project, now_ms()).await {
-        // Say it once; the retries in between stay quiet. A raised cap is noticed within a minute.
-        let code = format!("lead_cap|{}", over.detail());
-        let said = st
-            .store
-            .messages(project)
-            .await
-            .unwrap_or_default()
-            .last()
-            .is_some_and(|m| m.kind == "notice" && m.body.starts_with("lead_cap|"));
-        if !said {
-            let _ = st.store.add_message(project, "lead", "notice", &code).await;
-            st.emit("messages", project, json!({}));
-        }
-        let wait = over
-            .resumes_at
-            .map(|at| Duration::from_millis((at - now_ms()).clamp(5_000, 60_000) as u64))
-            .unwrap_or(Duration::from_secs(60));
-        return Err(Some(wait));
     }
     let global = st.store.settings(None).await.unwrap_or_default();
     let own = st.store.settings(Some(project)).await.unwrap_or_default();
@@ -2018,7 +2028,10 @@ async fn not_now<S: Store>(
     {
         return Ok(Some(NotNow::ProviderLimit { until }));
     }
-    if let Some(over) = crate::usage::check(st, project.id, now).await {
+    // The cap holds Claude only: a task whose starlings go on another way starts as the scheduler would start it.
+    if let Some(over) = crate::usage::check(st, project.id, now).await
+        && !pipeline::may_start_over_cap(st, project.id, &over).await
+    {
         return Ok(Some(NotNow::Cap(over)));
     }
     let unmet = st.store.unmet_dependencies(task.id).await?;

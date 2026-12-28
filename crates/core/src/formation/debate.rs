@@ -18,7 +18,7 @@ use crate::detect;
 use crate::orders::fit::{DEBATE_TURNS, clip};
 use crate::orders::prompt::StarlingInput;
 use crate::pipeline::{
-    Done, Ending, Launch, Stop, WorkFuture, failure, halt, patch, record, setting, settled_for,
+    Done, Ending, Launch, Stop, WorkFuture, failure, halt_on, patch, record, setting, settled_for,
     stage,
 };
 
@@ -288,7 +288,9 @@ async fn arbitrate<S: Store>(
         model: &model,
         tools: true,
     };
-    let seat = crate::outage::gather::seat(st, call).await;
+    let seat = crate::outage::gather::seat(st, call)
+        .await
+        .map_err(Stop::Cap)?;
     let mut ruled = None;
     for _ in 0..2 {
         let launch = Launch::seated(cx.p.id, task.id, "head", &seat, &effort);
@@ -318,7 +320,7 @@ async fn arbitrate<S: Store>(
             },
         }
     }
-    if let Some(stop) = halt(st, cx.p.id, task.id).await {
+    if let Some(stop) = halt_on(st, cx.p.id, task.id, &seat.model).await {
         return Err(stop);
     }
     let out = match ruled {

@@ -23,8 +23,8 @@ use crate::detect;
 use crate::orders::fit::clip;
 use crate::orders::prompt::{MemberBrief, StarlingInput};
 use crate::pipeline::{
-    Answer, BuildOut, Done, Launch, MAX_DIFF, Stop, change_loop, failure, halt, judge, patch,
-    settled_for, stage,
+    Answer, BuildOut, Done, Launch, MAX_DIFF, StarlingGate, Stop, change_loop, failure,
+    halt_off_cap, halt_on, judge, patch, settled_for, stage,
 };
 
 /// How a retried examination opens.
@@ -107,7 +107,7 @@ pub(crate) async fn run<S: Store>(
         super::phase(st, cx, "reviewing").await;
     }
     // A small order goes from here straight to its commit: one stopped meanwhile stops here.
-    if let Some(stop) = halt(st, cx.p.id, task).await {
+    if let Some(stop) = halt_off_cap(st, cx.p.id, task).await {
         return Err(stop);
     }
     let whole = BuildOut {
@@ -300,9 +300,12 @@ async fn examine<S: Store>(st: &AppState<S>, cx: &OrderCtx, pair: Pair<'_>) -> R
     // The restricted model the examination was just moved off after a refusal; the next run records it.
     let mut off = String::new();
     let mut attempt = 1;
+    // An examiner is a starling of the order: out of usage, it goes where `usage.when_out` lets a starling go.
+    let mut gate = StarlingGate::new(pair.effort);
     loop {
-        let mut launch = Launch::member(cx.p.id, task, e, "examiner", &model, pair.effort);
-        launch.rerouted_from = std::mem::take(&mut off);
+        let mut set = Launch::member(cx.p.id, task, e, "examiner", &model, pair.effort);
+        set.rerouted_from = std::mem::take(&mut off);
+        let launch = gate.launch(st, &set).await?;
         input.model = launch.model.clone();
         input.effort = launch.effort.clone();
         input.key = launch.key;
@@ -343,12 +346,12 @@ async fn examine<S: Store>(st: &AppState<S>, cx: &OrderCtx, pair: Pair<'_>) -> R
                     );
                     // Stored before a stop is heeded: an answer that came back is never asked for again.
                     store_faults(st, task, c.slot, e, &sifted.kept).await?;
-                    return match halt(st, cx.p.id, task).await {
+                    return match halt_on(st, cx.p.id, task, &launch.model).await {
                         Some(stop) => Err(stop),
                         None => Ok(()),
                     };
                 }
-                if let Some(stop) = halt(st, cx.p.id, task).await {
+                if let Some(stop) = halt_on(st, cx.p.id, task, &launch.model).await {
                     return Err(stop);
                 }
                 // Refused on an order whose refused work moved: examined there, and no attempt is spent.
@@ -369,7 +372,11 @@ async fn examine<S: Store>(st: &AppState<S>, cx: &OrderCtx, pair: Pair<'_>) -> R
                         reason,
                     });
                 }
-                Err(stop) => return Err(stop),
+                // Cut by the limit and moved: examined elsewhere, and no attempt is spent.
+                Err(stop) => {
+                    gate.after(st, &set, &launch, stop).await?;
+                    continue;
+                }
             },
         }
         if attempt == 2 {

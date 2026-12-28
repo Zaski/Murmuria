@@ -1,9 +1,9 @@
+use super::testing::{answer, armed, grant, hold, may_buy, option, spend};
 use super::*;
 use crate::db::Sqlite;
 use crate::db::tests::store;
 use crate::lead::{Lead, LeadError, LeadFuture, LeadInput};
 use crate::outage::ExtraStore;
-use crate::usage::ProviderLimit;
 use crate::work::{DecisionStore, Run, WorkStore};
 
 use axum::body::Body;
@@ -32,53 +32,8 @@ async fn setup(tag: &str) -> (AppState<Sqlite>, i64) {
     db.set_setting(None, WHEN_OUT_KEY, Some(&json!(["extra", "wait"])))
         .await
         .unwrap();
-    db.set_setting(None, CAP_KEY, Some(&json!(5.0)))
-        .await
-        .unwrap();
-    db.set_setting(None, crate::money::CAP_KEY, Some(&json!(20.0)))
-        .await
-        .unwrap();
+    may_buy(&db).await;
     (AppState::new(db, Arc::new(Quiet)), project)
-}
-
-/// Claude began to charge extra usage: it is held for every project that was not allowed it.
-fn hold(st: &AppState<Sqlite>) {
-    let now = now_ms();
-    st.limits.lock().unwrap().insert(
-        "claude".into(),
-        ProviderLimit {
-            provider: "claude".into(),
-            until: now + 3_600_000,
-            known: true,
-            text: EXTRA_NOT_ALLOWED.into(),
-            since: now,
-        },
-    );
-}
-
-/// The decision's option with `effect`.
-fn option(d: &Decision, effect: &str) -> i64 {
-    d.options.iter().find(|o| o.effect == effect).unwrap().id
-}
-
-/// `by` answers `decision` with its option of `effect`, as the API does; the decision as it stands then.
-async fn answer(st: &AppState<Sqlite>, decision: i64, effect: &str, by: &'static str) -> Decision {
-    let d = st.store.decision(decision).await.unwrap().unwrap();
-    let d = st
-        .store
-        .choose(decision, option(&d, effect), by)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        owner_chose(st, &d).await,
-        "decision {decision} is about extra usage"
-    );
-    d
-}
-
-async fn grant(st: &AppState<Sqlite>, project: i64) -> ExtraGrant {
-    st.store.extra_grant(project).await.unwrap().unwrap()
 }
 
 /// What a call of `role` could spend on extra usage now, its slot freed at once as if its run were recorded.
@@ -86,36 +41,6 @@ async fn left(st: &AppState<Sqlite>, project: i64, role: &str) -> Result<f64, St
     let left = may_start(st, project, role).await.map(|call| call.left_usd);
     settled(&st.extra_running, project);
     left
-}
-
-/// Asked (now, unless it was already), both yeses given: the grant is armed. Its two decisions.
-async fn armed(st: &AppState<Sqlite>, project: i64) -> (i64, i64) {
-    let asked = match ask(st, project).await.unwrap() {
-        Some(g) => g,
-        None => grant(st, project).await,
-    };
-    let first = asked.first_decision_id.unwrap();
-    answer(st, first, "extra_yes", "owner").await;
-    let second = grant(st, project).await.second_decision_id.unwrap();
-    answer(st, second, "extra_confirm", "owner").await;
-    assert_eq!(grant(st, project).await.state, "armed");
-    (first, second)
-}
-
-async fn spend(st: &AppState<Sqlite>, project: i64, paid: f64) {
-    st.record_run(Run {
-        project_id: project,
-        role: "starling".into(),
-        provider: "claude".into(),
-        model: "claude-sonnet".into(),
-        cost_usd: paid,
-        paid_usd: paid,
-        ok: true,
-        started_at: now_ms(),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
 }
 
 #[test]
@@ -616,15 +541,43 @@ async fn the_gate_lets_claude_go_on_only_on_an_armed_grant() {
 }
 
 #[tokio::test]
-async fn the_scheduler_goes_on_under_the_hold_only_for_an_armed_project() {
+async fn under_a_hold_with_no_time_only_the_check_call_goes_as_usual() {
+    let (st, project) = setup("extra-gate-check").await;
+    let scope = Scope::Project(project);
+    let probe = crate::resets::PROBE_ROLE;
+    // The provider dated the hold: it lapses on its own time, so the check call waits like any other.
+    hold(&st);
+    assert!(matches!(
+        admit(&st, scope, probe).await,
+        Admission::Refused(_)
+    ));
+    // A hold with no time never lapses: the check call is the one that may tell the plan has usage again.
+    st.limits.lock().unwrap().get_mut("claude").unwrap().known = false;
+    assert!(matches!(admit(&st, scope, probe).await, Admission::Plan));
+    assert!(matches!(
+        admit(&st, scope, "starling").await,
+        Admission::Refused(_)
+    ));
+}
+
+#[tokio::test]
+async fn the_scheduler_goes_on_under_the_hold_unless_the_owner_is_being_asked_and_asks_nothing() {
     let (st, project) = setup("extra-scheduler").await;
     hold(&st);
-    assert!(!may_go_on(&st, project).await);
-    // It asked the owner.
-    assert_eq!(grant(&st, project).await.state, "asked");
-    assert!(!may_go_on(&st, project).await);
+    let cap = cap_now(&st, project).await.unwrap();
+    // Never asked: work may start, and its first call asks.
+    for _ in 0..2 {
+        assert!(may_go_on(&st, project, cap).await);
+    }
+    assert!(st.store.extra_grant(project).await.unwrap().is_none());
+    // Asked and not answered yet: nothing starts.
+    ask(&st, project)
+        .await
+        .unwrap()
+        .expect("the owner is asked");
+    assert!(!may_go_on(&st, project, cap).await);
     armed(&st, project).await;
-    assert!(may_go_on(&st, project).await);
+    assert!(may_go_on(&st, project, cap).await);
 }
 
 #[tokio::test]

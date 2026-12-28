@@ -362,10 +362,29 @@ fn extra_usage_is_a_hard_limit_when_the_account_cannot_charge_it() {
 fn extra_usage_does_not_cross_a_limit_it_cannot_cross() {
     let mut s = armed(5.0);
     s.out.as_mut().unwrap().overage_possible = false;
-    s.out.as_mut().unwrap().why = Cause::Cap;
     let r = route(&[EXTRA], &s);
     assert!(matches!(r.pick, Pick::Wait { .. }));
     assert!(skipped_for(&r, EXTRA).contains("cannot cross"));
+}
+
+#[test]
+fn a_cap_the_owner_set_skips_extra_usage_before_anything_is_asked() {
+    // Never asked, armed, or with no extra cap at all: under a cap, extra usage is skipped for the cap itself.
+    let mut never = out();
+    let mut no_cap = out();
+    no_cap.extra.cap_usd = 0.0;
+    let mut armed = armed(5.0);
+    for s in [&mut never, &mut no_cap, &mut armed] {
+        let o = s.out.as_mut().unwrap();
+        o.why = Cause::Cap;
+        o.overage_possible = false;
+        let r = route(&[EXTRA, LOCAL], s);
+        assert!(matches!(r.pick, Pick::Wait { .. }), "{r:?}");
+        assert!(
+            skipped_for(&r, EXTRA).contains("cap the owner set"),
+            "{r:?}"
+        );
+    }
 }
 
 #[test]

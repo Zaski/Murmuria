@@ -9,7 +9,7 @@ use crate::api::{AppState, Store};
 use crate::db::now_ms;
 use crate::ollama::Readiness;
 use crate::providers::{self, Cost};
-use crate::usage::{EXTRA_NOT_ALLOWED, ProviderLimit};
+use crate::usage::{EXTRA_NOT_ALLOWED, Over, ProviderLimit};
 
 /// The setting with the roles that follow `usage.when_out` for their own calls.
 pub const ROLES_KEY: &str = "usage.when_out_roles";
@@ -70,8 +70,68 @@ pub fn joined(outage: &str, note: &str) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Plan {
     Run(Seat),
-    /// Its model's provider is out and nothing else may run it: it waits for the limit as before.
-    Wait(ProviderLimit),
+    /// Its model's provider is out and nothing else may run it: it waits for what holds it.
+    Wait(Held),
+}
+
+/// What holds a call's provider.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Held {
+    /// The provider's own limit.
+    Limit(ProviderLimit),
+    /// The project's cap, which only Claude's calls meet.
+    Cap(Over),
+}
+
+impl Held {
+    /// What [`super::route`] is told of it. No extra usage crosses a cap.
+    fn out(&self) -> Out {
+        match self {
+            Held::Limit(l) => Out {
+                provider: l.provider.clone(),
+                until: Some(l.until),
+                why: Cause::Limit,
+                overage_possible: l.text == EXTRA_NOT_ALLOWED,
+            },
+            Held::Cap(over) => Out {
+                provider: "claude".to_owned(),
+                until: over.resumes_at,
+                why: Cause::Cap,
+                overage_possible: false,
+            },
+        }
+    }
+
+    /// Since when it holds, for the skips a task keeps once: since the limit began, or, for a cap, which keeps no
+    /// start, over the cap's window.
+    fn since(&self, now: i64) -> i64 {
+        match self {
+            Held::Limit(l) => l.since,
+            Held::Cap(over) => now - crate::usage::span_ms(over.window),
+        }
+    }
+}
+
+/// What holds a call on `provider`, which has `limit`: the project's cap first, which Claude's calls alone meet and no
+/// extra usage crosses, else the limit. `over` is the cap as checked already; None checks it here, by `all`.
+async fn held<S: Store>(
+    st: &AppState<S>,
+    project: i64,
+    provider: &str,
+    limit: Option<ProviderLimit>,
+    over: Option<Option<&Over>>,
+    all: &[crate::settings::Effective],
+) -> Option<Held> {
+    if provider == "claude" {
+        let over = match over {
+            Some(over) => over.cloned(),
+            None => crate::usage::check_in(st, project, now_ms(), all).await,
+        };
+        if let Some(over) = over {
+            return Some(Held::Cap(over));
+        }
+    }
+    limit.map(Held::Limit)
 }
 
 /// The effective setting `key` of a project.
@@ -96,13 +156,39 @@ fn ways(all: &[crate::settings::Effective]) -> Vec<Way> {
         .collect()
 }
 
+/// Whether each local model is ready, asked of Ollama the first time a call needs it and kept as long as this lives:
+/// one call's route keeps it for that call, the scheduler for a whole pass, so Ollama is asked once however many
+/// projects the pass looks at.
+#[derive(Default)]
+pub struct LocalReadiness(tokio::sync::OnceCell<Vec<(&'static str, bool)>>);
+
+impl LocalReadiness {
+    /// Whether the local model `id` is ready: Ollama is up and the model is pulled.
+    async fn ready<S: Store>(&self, st: &AppState<S>, id: &str) -> bool {
+        let all = self
+            .0
+            .get_or_init(|| async {
+                let mut all = Vec::new();
+                for m in providers::models_of("ollama") {
+                    let ready = st.models.ollama.readiness(m.id).await;
+                    all.push((m.id, matches!(ready, Readiness::Ready { .. })));
+                }
+                all
+            })
+            .await;
+        all.iter().any(|(m, ready)| *m == id && *ready)
+    }
+}
+
 /// What `call` faces now that its provider is `out`: the local models and the other providers' models it could move
-/// to, and the project's extra usage. Only a role that follows `usage.when_out` gets candidates.
-pub async fn snapshot<S: Store>(
+/// to, and the project's extra usage. Only a role that follows `usage.when_out` gets candidates, and local models only
+/// when `usage.when_out` lists them, so Ollama is not asked for a call that could never move to one.
+async fn snapshot<S: Store>(
     st: &AppState<S>,
     call: Call<'_>,
     out: Out,
     all: &[crate::settings::Effective],
+    locals: &LocalReadiness,
 ) -> Snapshot {
     let role_follows = strings(&value(all, ROLES_KEY))
         .iter()
@@ -130,20 +216,19 @@ pub async fn snapshot<S: Store>(
     if !role_follows {
         return s;
     }
+    let capped = s.out.as_ref().is_some_and(|o| o.why == Cause::Cap);
     let vetoes = crate::vigia::vetoes(&value(all, "vigia.vetoes"));
     // A model the owner left out of the ones in use is no way out, unless they chose that very one for it.
     let left_out = strings(&value(all, "models.outside_plan"));
-    for m in providers::models_of("ollama") {
+    let local_listed = ways(all).contains(&Way::Local);
+    for m in providers::models_of("ollama").filter(|_| local_listed) {
         if left_out.iter().any(|r| r == m.model_ref) && s.local_pick.as_deref() != Some(m.model_ref)
         {
             continue;
         }
         s.locals.push(LocalCandidate {
             model_ref: m.model_ref.to_owned(),
-            ready: matches!(
-                st.models.ollama.readiness(m.id).await,
-                Readiness::Ready { .. }
-            ),
+            ready: locals.ready(st, m.id).await,
             restricted: m.restricted,
             tier: m.tier,
             vetoed: crate::vigia::model_vetoed(m.model_ref, &vetoes),
@@ -171,21 +256,67 @@ pub async fn snapshot<S: Store>(
             money_refuses: money.clone(),
         });
     }
-    match super::extra::standing(st, call.project, Some(call.role)).await {
-        Ok((_, extra)) => s.extra = extra,
-        Err(why) => crate::steps::note(format!("project {}: {why}", call.project)),
+    // Under a cap extra usage is no way out at all, so where it stands is not read.
+    if !capped {
+        let cap = super::extra::cap_in(all);
+        match super::extra::standing(st, call.project, Some(call.role), cap).await {
+            Ok((_, extra)) => s.extra = extra,
+            Err(why) => crate::steps::note(format!("project {}: {why}", call.project)),
+        }
     }
     s
 }
 
-/// What `call` runs on now. Its model's provider has usage: as set. Out of it, a role that `usage.when_out_roles`
-/// lists goes the first way `usage.when_out` allows: on a local model or another provider's, or on its own model under
-/// the project's armed extra usage; when none applies, and for every role the list leaves out, it waits.
+/// What `call` runs on now. Its model's provider has usage: as set. Out of it, by the provider's limit or, on Claude, by
+/// the project's cap, a role that `usage.when_out_roles` lists goes the first way `usage.when_out` allows: on a local
+/// model or another provider's, or, for a limit, on its own model under the project's armed extra usage; when none
+/// applies, and for every role the list leaves out, it waits.
 pub async fn plan<S: Store>(st: &AppState<S>, call: Call<'_>) -> Plan {
-    let (provider, _) = providers::run_identity(call.model);
-    let Some(limit) = crate::usage::active(&st.limits, &provider, now_ms()) else {
-        return Plan::Run(Seat::on(call.model));
+    routed(st, call).await.0
+}
+
+/// The task event that keeps a way a call could not go.
+pub const SKIP_EVENT: &str = "outage_skip";
+
+/// [`plan`] for the call of task `task`, which also keeps in the task's events each way `usage.when_out` lists that
+/// the call could not go, as [`SKIP_EVENT`] with `<way>|<reason>`. Each skip is written once per task and limit: one
+/// the task's history already holds since its provider went out (over the cap's window, for a cap) is not written again, however many pauses and
+/// resumes came between, so a task that keeps meeting the same limit says so once.
+pub async fn plan_for_task<S: Store>(st: &AppState<S>, call: Call<'_>, task: i64) -> Plan {
+    let (plan, skipped) = routed(st, call).await;
+    let Some((since, skipped)) = skipped.filter(|(_, s)| !s.is_empty()) else {
+        return plan;
     };
+    let events = st.store.task_events(task).await.unwrap_or_default();
+    let said: Vec<&str> = events
+        .iter()
+        .filter(|e| e.kind == SKIP_EVENT && e.created_at >= since)
+        .map(|e| e.note.as_str())
+        .collect();
+    for (way, why) in skipped {
+        let note = format!("{}|{why}", way.as_str());
+        if !said.contains(&note.as_str())
+            && let Err(e) = st.store.add_task_event(task, SKIP_EVENT, &note).await
+        {
+            crate::steps::note(format!("task {task}: skipped way not kept: {e}"));
+        }
+    }
+    plan
+}
+
+/// [`plan`], with since when the call's provider is out and the ways `usage.when_out` lists that the call could not go
+/// and why: none while its provider has usage, and no way for a role that does not follow it.
+async fn routed<S: Store>(
+    st: &AppState<S>,
+    call: Call<'_>,
+) -> (Plan, Option<(i64, Vec<(Way, String)>)>) {
+    let now = now_ms();
+    let (provider, _) = providers::run_identity(call.model);
+    let limit = crate::usage::active(&st.limits, &provider, now);
+    // Only Claude's calls meet a cap: another provider's with usage runs as set, with nothing read.
+    if limit.is_none() && provider != "claude" {
+        return (Plan::Run(Seat::on(call.model)), None);
+    }
     let global = st.store.settings(None).await.unwrap_or_default();
     let own = st
         .store
@@ -193,42 +324,30 @@ pub async fn plan<S: Store>(st: &AppState<S>, call: Call<'_>) -> Plan {
         .await
         .unwrap_or_default();
     let all = crate::settings::effective(&global, &own);
-    let out = Out {
-        provider: provider.clone(),
-        until: Some(limit.until),
-        why: Cause::Limit,
-        overage_possible: limit.text == EXTRA_NOT_ALLOWED,
+    let Some(held) = held(st, call.project, &provider, limit, None, &all).await else {
+        return (Plan::Run(Seat::on(call.model)), None);
     };
-    let snap = snapshot(st, call, out, &all).await;
-    let follows = snap.role_follows;
-    let route = super::route(&ways(&all), &snap);
-    if follows {
-        for (way, why) in &route.skipped {
-            crate::steps::note(format!(
-                "project {}: a {} call does not go {}: {why}",
-                call.project,
-                call.role,
-                way.as_str()
-            ));
-        }
+    let since = held.since(now);
+    let (route, _) = meet(st, call, held.out(), &all, &LocalReadiness::default()).await;
+    for (way, why) in &route.skipped {
+        crate::steps::note(format!(
+            "project {}: a {} call does not go {}: {why}",
+            call.project,
+            call.role,
+            way.as_str()
+        ));
     }
-    let to = |way: Way, model: &str| {
-        Plan::Run(Seat {
-            model: model.to_owned(),
-            note: format!("outage|{}|{}|{model}", way.as_str(), call.model),
-        })
-    };
-    match route.pick {
-        Pick::Stay => Plan::Run(Seat::on(call.model)),
-        Pick::Move { way, model } => {
-            crate::steps::note(format!(
-                "project {}: {provider} is out, a {} call moves from {} to {model}",
-                call.project, call.role, call.model
-            ));
-            to(way, &model)
-        }
-        // The runner's gate takes the grant when the call starts.
-        Pick::Extra { .. } => to(Way::Extra, call.model),
+    match &route.pick {
+        Pick::Move { model, .. } => crate::steps::note(format!(
+            "project {}: {}, a {} call moves from {} to {model}",
+            call.project,
+            match &held {
+                Held::Limit(_) => format!("{provider} is out"),
+                Held::Cap(over) => format!("the {} cap holds Claude", over.window.as_str()),
+            },
+            call.role,
+            call.model
+        )),
         Pick::AskExtra => {
             if let Err(e) = super::extra::ask(st, call.project).await {
                 crate::steps::note(format!(
@@ -236,18 +355,109 @@ pub async fn plan<S: Store>(st: &AppState<S>, call: Call<'_>) -> Plan {
                     call.project
                 ));
             }
-            Plan::Wait(limit)
         }
-        Pick::Wait { .. } | Pick::AwaitExtra => Plan::Wait(limit),
+        _ => {}
+    }
+    let plan = match seat_by(&route.pick, call) {
+        Some(seat) => Plan::Run(seat),
+        None => Plan::Wait(held),
+    };
+    (plan, Some((since, route.skipped)))
+}
+
+/// The seat `call` runs on by `pick`; None when it waits. The one rule of which picks run a call, for [`routed`] and
+/// [`work_may_start`] alike.
+fn seat_by(pick: &Pick, call: Call<'_>) -> Option<Seat> {
+    let to = |way: Way, model: &str| Seat {
+        model: model.to_owned(),
+        note: format!("outage|{}|{}|{model}", way.as_str(), call.model),
+    };
+    match pick {
+        Pick::Stay => Some(Seat::on(call.model)),
+        Pick::Move { way, model } => Some(to(*way, model)),
+        // The runner's gate takes the grant when the call starts.
+        Pick::Extra { .. } => Some(to(Way::Extra, call.model)),
+        Pick::AskExtra | Pick::AwaitExtra | Pick::Wait { .. } => None,
     }
 }
 
-/// What a call that never checked the limit before it starts runs on: [`plan`]'s seat, or its own model when it would
-/// wait, so the call starts as before and its runner answers the limit.
-pub async fn seat<S: Store>(st: &AppState<S>, call: Call<'_>) -> Seat {
+/// Where `call` goes while its provider is `out`, by the project's effective settings `all`: the route
+/// `usage.when_out` takes, with the ways it skipped only for a role that follows it, and whether the role follows it.
+/// Nothing is asked, kept or noted here: [`routed`] does that for a call that starts.
+async fn meet<S: Store>(
+    st: &AppState<S>,
+    call: Call<'_>,
+    out: Out,
+    all: &[crate::settings::Effective],
+    locals: &LocalReadiness,
+) -> (super::Route, bool) {
+    let snap = snapshot(st, call, out, all, locals).await;
+    let mut route = super::route(&ways(all), &snap);
+    if !snap.role_follows {
+        route.skipped.clear();
+    }
+    (route, snap.role_follows)
+}
+
+/// While Claude is out by `claude` or `project` is over its cap (`over`), whether the scheduler may start the
+/// project's work, by the route a starling's call on the project's `starling.model` takes ([`meet`], as [`plan`]
+/// decides it): it may when nothing holds that call or it would run, and, for a limit, when the owner was never asked
+/// for extra usage, since the work's first call asks them ([`routed`], [`super::extra::admit`]). Under the hold for
+/// extra usage, a project whose starlings do not follow `usage.when_out` goes by its grant alone
+/// ([`super::extra::may_go_on`]): its other roles' calls may still run on it. A cap lets nothing through on extra usage.
+///
+/// `global` holds the global settings and `locals` what Ollama said this pass; the project's own settings are read
+/// once. It has no side effect: nothing is asked, kept or noted but a read that failed.
+pub async fn work_may_start<S: Store>(
+    st: &AppState<S>,
+    project: i64,
+    global: &[(String, Value)],
+    claude: Option<&ProviderLimit>,
+    over: Option<&Over>,
+    locals: &LocalReadiness,
+) -> bool {
+    let own = match st.store.settings(Some(project)).await {
+        Ok(own) => own,
+        Err(e) => {
+            crate::steps::note(format!("project {project}: settings not read: {e}"));
+            return false;
+        }
+    };
+    let all = crate::settings::effective(global, &own);
+    let model = value(&all, "starling.model")
+        .as_str()
+        .unwrap_or("sonnet")
+        .to_owned();
+    let call = Call {
+        project,
+        role: "starling",
+        model: &model,
+        tools: true,
+    };
+    let (provider, _) = providers::run_identity(&model);
+    let limit = crate::usage::active(&st.limits, &provider, now_ms());
+    let Some(held) = held(st, project, &provider, limit, Some(over), &all).await else {
+        return true;
+    };
+    let (route, follows) = meet(st, call, held.out(), &all, locals).await;
+    if seat_by(&route.pick, call).is_some() || route.pick == Pick::AskExtra {
+        return true;
+    }
+    // A starling that follows met the project's extra usage in its route already.
+    matches!(held, Held::Limit(_))
+        && !follows
+        && claude.is_some_and(|c| c.text == EXTRA_NOT_ALLOWED)
+        && super::extra::may_go_on(st, project, super::extra::cap_in(&all)).await
+}
+
+/// What a call that never checked the limit before it starts runs on: [`plan`]'s seat, or its own model when a limit
+/// holds it, so the call starts as before and its runner answers the limit. A cap that holds it is the error: the call
+/// must not start, as nothing else would stop it before it spends past the cap.
+pub async fn seat<S: Store>(st: &AppState<S>, call: Call<'_>) -> Result<Seat, Over> {
     match plan(st, call).await {
-        Plan::Run(seat) => seat,
-        Plan::Wait(_) => Seat::on(call.model),
+        Plan::Run(seat) => Ok(seat),
+        Plan::Wait(Held::Limit(_)) => Ok(Seat::on(call.model)),
+        Plan::Wait(Held::Cap(over)) => Err(over),
     }
 }
 

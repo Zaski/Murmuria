@@ -29,8 +29,8 @@ use crate::claude::Reply;
 use crate::db::Project;
 use crate::departments::DepartmentView;
 use crate::pipeline::{
-    self, Answer, Launch, Question, Stop, TaskPatch, failure, halt, judge, patch, reroute, setting,
-    stage,
+    self, Answer, Launch, Question, Stop, TaskPatch, failure, halt_off_cap, halt_on, judge, patch,
+    reroute, setting, stage,
 };
 use crate::settings::Effective;
 use crate::work::{NewBacklog, NewDecision, Task};
@@ -108,11 +108,13 @@ async fn ask_head<S: Store>(
         model: &input.model,
         tools: true,
     };
-    let seat = crate::outage::gather::seat(st, call).await;
+    let seat = crate::outage::gather::seat(st, call)
+        .await
+        .map_err(Stop::Cap)?;
     let mut again = !input.unusable.is_empty();
     loop {
         // One more call only while the work may go on; the first one starts right after the claim.
-        if again && let Some(stop) = halt(st, project, piece).await {
+        if again && let Some(stop) = halt_on(st, project, piece, &seat.model).await {
             return Err(stop);
         }
         again = true;
@@ -145,7 +147,7 @@ async fn ask_head<S: Store>(
             }
         };
         // An answer that came is kept with the project stopped or at its cap: its orders wait like any other work.
-        if let Some(Stop::Withdrawn) = halt(st, project, piece).await {
+        if let Some(Stop::Withdrawn) = halt_off_cap(st, project, piece).await {
             return Err(Stop::Withdrawn);
         }
         let next = reroute(st, &launch, round, pipeline::MAX_ROUNDS, &found)

@@ -1279,6 +1279,11 @@ pub trait WorkStore: Clone + Send + Sync + 'static {
         &self,
         project: i64,
     ) -> impl Future<Output = Result<Vec<Message>, sqlx::Error>> + Send;
+    /// The project's latest message, if it has one.
+    fn last_message(
+        &self,
+        project: i64,
+    ) -> impl Future<Output = Result<Option<Message>, sqlx::Error>> + Send;
     fn add_message(
         &self,
         project: i64,
@@ -1289,6 +1294,14 @@ pub trait WorkStore: Clone + Send + Sync + 'static {
     /// The lead's notice about a task, unless the last notice of that task has the same fingerprint: then nothing
     /// is posted and the result is `None`. One statement, so two callers never both post the same notice.
     fn add_task_notice(
+        &self,
+        project: i64,
+        task: i64,
+        body: &str,
+        fingerprint: &str,
+    ) -> impl Future<Output = Result<Option<Message>, sqlx::Error>> + Send;
+    /// [`Self::add_task_notice`], unless any notice of that task has the same fingerprint, however many came after it.
+    fn add_task_notice_once(
         &self,
         project: i64,
         task: i64,
@@ -1494,6 +1507,13 @@ impl WorkStore for Sqlite {
             .await
     }
 
+    async fn last_message(&self, project: i64) -> Result<Option<Message>, sqlx::Error> {
+        sqlx::query_as("SELECT * FROM messages WHERE project_id = ? ORDER BY id DESC LIMIT 1")
+            .bind(project)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
     async fn add_message(
         &self,
         project: i64,
@@ -1535,6 +1555,30 @@ impl WorkStore for Sqlite {
         .bind(now_ms())
         .bind(task)
         .bind(fingerprint)
+        .bind(task)
+        .bind(fingerprint)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    async fn add_task_notice_once(
+        &self,
+        project: i64,
+        task: i64,
+        body: &str,
+        fingerprint: &str,
+    ) -> Result<Option<Message>, sqlx::Error> {
+        sqlx::query_as(
+            "INSERT INTO messages(project_id, author, kind, body, created_at, task_id, fingerprint)
+             SELECT ?1, 'lead', 'notice', ?2, ?3, ?4, ?5
+             WHERE NOT EXISTS (
+               SELECT 1 FROM messages WHERE task_id = ?4 AND kind = 'notice' AND fingerprint = ?5
+             )
+             RETURNING *",
+        )
+        .bind(project)
+        .bind(body)
+        .bind(now_ms())
         .bind(task)
         .bind(fingerprint)
         .fetch_optional(&self.pool)
@@ -2773,6 +2817,39 @@ mod tests {
                 "task_done|1|One|task/1-one"
             ]
         );
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_task_notice_said_once_stays_unsaid_after_other_notices_but_not_for_another_task() {
+        let (db, dir) = store("work-notice-once").await;
+        let p = project(&db, "Alpha").await;
+        let tasks: Vec<NewTask> = ["One", "Two"]
+            .into_iter()
+            .map(|t| NewTask {
+                title: t.into(),
+                objective: t.into(),
+                ..Default::default()
+            })
+            .collect();
+        db.file_tasks(p, "", &tasks, false).await.unwrap();
+        let ids: Vec<i64> = db.tasks(p).await.unwrap().iter().map(|t| t.id).collect();
+        let (one, two) = (ids[0], ids[1]);
+        let once = |db: Sqlite, task: i64, print: &'static str| async move {
+            db.add_task_notice_once(p, task, "outage_move|1|local|a|b", print)
+                .await
+                .unwrap()
+                .is_some()
+        };
+
+        assert!(once(db.clone(), one, "move\n10").await);
+        db.add_task_notice(p, one, "task_blocked|1|One", "A")
+            .await
+            .unwrap();
+        assert!(!once(db.clone(), one, "move\n10").await, "said before");
+        assert!(once(db.clone(), two, "move\n10").await, "another task");
+        assert!(once(db.clone(), one, "move\n20").await, "another limit");
         db.pool.close().await;
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -60,6 +60,15 @@ impl Over {
             self.resumes_at.unwrap_or(0)
         )
     }
+
+    /// How long work it holds waits before it looks again, at `now`: until it resumes, within 5 s to a minute, so a
+    /// raised cap is noticed within a minute.
+    pub fn recheck_in(&self, now: i64) -> std::time::Duration {
+        let ms = self
+            .resumes_at
+            .map_or(60_000, |at| (at - now).clamp(5_000, 60_000));
+        std::time::Duration::from_millis(ms as u64)
+    }
 }
 
 /// One window as the panel shows it.
@@ -230,7 +239,24 @@ async fn report_with<S: Store>(
 ) -> Result<Vec<WindowUse>, sqlx::Error> {
     let global = st.store.settings(None).await?;
     let own = st.store.settings(Some(project)).await?;
-    let all = settings::effective(&global, &own);
+    measured(
+        st,
+        project,
+        now,
+        events,
+        &settings::effective(&global, &own),
+    )
+    .await
+}
+
+/// The same, with the project's effective settings `all` already read.
+async fn measured<S: Store>(
+    st: &AppState<S>,
+    project: i64,
+    now: i64,
+    events: &[UsageEvent],
+    all: &[settings::Effective],
+) -> Result<Vec<WindowUse>, sqlx::Error> {
     let plan = st.store.plan_windows().await?;
     let mut out = Vec::new();
     for window in [Window::FiveHour, Window::Weekly] {
@@ -273,6 +299,17 @@ pub async fn check_with<S: Store>(
     events: &[UsageEvent],
 ) -> Option<Over> {
     longest(report_with(st, project, now, events).await.ok()?)
+}
+
+/// [`check`], with the project's effective settings `all` already read.
+pub async fn check_in<S: Store>(
+    st: &AppState<S>,
+    project: i64,
+    now: i64,
+    all: &[settings::Effective],
+) -> Option<Over> {
+    let events = st.store.usage_events().await.ok()?;
+    longest(measured(st, project, now, &events, all).await.ok()?)
 }
 
 fn longest(report: Vec<WindowUse>) -> Option<Over> {
@@ -335,7 +372,7 @@ pub fn hit(limits: &Limits, provider: &str, text: &str, now: i64) -> (ProviderLi
     }
     let limit = ProviderLimit {
         provider: provider.to_owned(),
-        until: at.unwrap_or(now + 10 * 60_000),
+        until: at.unwrap_or(now + GUESS_MS),
         known: at.is_some(),
         text: clean.chars().take(300).collect(),
         since: now,
@@ -366,9 +403,18 @@ pub fn hit(limits: &Limits, provider: &str, text: &str, now: i64) -> (ProviderLi
 pub const EXTRA_NOT_ALLOWED: &str =
     "it began to charge extra usage, and you have not allowed extra usage for this project";
 
+/// How far ahead a limit the provider gave no time for is guessed to end.
+pub const GUESS_MS: i64 = 10 * 60_000;
+
+/// Whether `l` is the hold on extra usage ([`stop_extra`]) with no time from the provider: a guess that never lets it
+/// lapse ([`active`]).
+pub fn guessed_hold(l: &ProviderLimit) -> bool {
+    !l.known && l.text == EXTRA_NOT_ALLOWED
+}
+
 /// Hold Claude until its plan starts again: it began to charge extra usage. The monthly limit of real money alone
-/// never lifts the hold; only a project whose owner armed extra usage goes on under it (`crate::outage::extra`). True
-/// when it is news.
+/// never lifts the hold; only a project whose owner armed extra usage goes on under it (`crate::outage::extra`). The
+/// provider's time for it replaces a guess. True when it is news.
 pub fn stop_extra(limits: &Limits, signals: &[RateSignal], now: i64) -> bool {
     let Some(extra) = signals.iter().rev().find(|s| s.overage) else {
         return false;
@@ -384,14 +430,22 @@ pub fn stop_extra(limits: &Limits, signals: &[RateSignal], now: i64) -> bool {
     let Ok(mut map) = limits.lock() else {
         return false;
     };
-    if map.get("claude").is_some_and(|l| l.until > now) {
+    if let Some(old) = map.get_mut("claude")
+        && (old.until > now || guessed_hold(old))
+    {
+        if guessed_hold(old)
+            && let Some(at) = until
+        {
+            old.until = at;
+            old.known = true;
+        }
         return false;
     }
     map.insert(
         "claude".into(),
         ProviderLimit {
             provider: "claude".into(),
-            until: until.unwrap_or(now + 10 * 60_000),
+            until: until.unwrap_or(now + GUESS_MS),
             known: until.is_some(),
             text: EXTRA_NOT_ALLOWED.into(),
             since: now,
@@ -425,14 +479,16 @@ pub fn end_extra_hold(limits: &Limits) -> bool {
 /// share it, so the task that was cut is there to be claimed when the queue opens and no other one takes its place.
 pub const LIFT_MARGIN: i64 = 15_000;
 
-/// The provider's limit in force now, if any.
+/// The provider's limit in force now, if any. A [`guessed_hold`] never lapses on its own: when its guess runs out it
+/// is guessed again [`GUESS_MS`] ahead, and only a check call (`crate::resets::probe_due`) or the provider's word
+/// lifts it.
 pub fn active(limits: &Limits, provider: &str, now: i64) -> Option<ProviderLimit> {
-    limits
-        .lock()
-        .ok()?
-        .get(provider)
-        .filter(|l| l.until + LIFT_MARGIN > now)
-        .cloned()
+    let mut map = limits.lock().ok()?;
+    let l = map.get_mut(provider)?;
+    if guessed_hold(l) && l.until + LIFT_MARGIN <= now {
+        l.until = now + GUESS_MS;
+    }
+    Some(l.clone()).filter(|l| l.until + LIFT_MARGIN > now)
 }
 
 // ---- What the work cost ---------------------------------------------------------------------------------------
@@ -806,7 +862,7 @@ mod tests {
         assert!(active(&limits, "claude", first.until + LIFT_MARGIN).is_none());
         let (guess, news) = hit(&limits, "other", "rate limit", NOW);
         assert!(news && !guess.known);
-        assert_eq!(guess.until, NOW + 10 * 60_000);
+        assert_eq!(guess.until, NOW + GUESS_MS);
     }
 
     const NOW: i64 = 1_798_000_000_000;
@@ -880,6 +936,41 @@ mod tests {
         hit(&limits, "claude", "rate limit", NOW);
         assert!(!end_extra_hold(&limits));
         assert!(active(&limits, "claude", NOW).is_some());
+    }
+
+    #[test]
+    fn a_hold_on_extra_usage_with_no_time_never_lapses_and_takes_the_providers_time_when_it_comes()
+    {
+        let limits = Limits::default();
+        let mut undated = signal("seven_day", 100.0, NOW);
+        (undated.resets_at, undated.overage) = (None, true);
+        assert!(stop_extra(&limits, &[undated.clone()], NOW));
+        let first = active(&limits, "claude", NOW).unwrap();
+        assert!(guessed_hold(&first) && first.until == NOW + GUESS_MS);
+        // Long past its guess the hold is still there, guessed again from then; nothing else changes.
+        let later = NOW + 3 * HOUR;
+        let again = active(&limits, "claude", later).expect("a money hold does not lapse");
+        assert_eq!(
+            (again.until, again.since, again.known),
+            (later + GUESS_MS, NOW, false)
+        );
+        assert!(!stop_extra(&limits, &[undated], later), "no news");
+        // The provider's time replaces the guess, and that hold lifts on it.
+        let dated = RateSignal {
+            overage: true,
+            ..signal("seven_day", 100.0, later + HOUR)
+        };
+        assert!(!stop_extra(&limits, &[dated], later));
+        let held = active(&limits, "claude", later).unwrap();
+        assert_eq!(
+            (held.until, held.known, held.since),
+            (later + HOUR, true, NOW)
+        );
+        assert!(active(&limits, "claude", later + HOUR + LIFT_MARGIN).is_none());
+        // A limit that is no hold on extra usage lapses on its guess.
+        let (guess, _) = hit(&limits, "other", "rate limit", NOW);
+        assert!(!guessed_hold(&guess));
+        assert!(active(&limits, "other", guess.until + LIFT_MARGIN).is_none());
     }
 
     #[test]
