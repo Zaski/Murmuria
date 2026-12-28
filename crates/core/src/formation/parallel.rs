@@ -407,6 +407,7 @@ async fn merge_one<S: Store>(
             during: format!("merging {} into the work order", name(m)),
             theirs: merged.join("\n"),
             ours: format!("{}: {}", name(m), clip(&m.summary, 600)),
+            ..Default::default()
         };
         let p = &cx.p;
         let (model, effort) = (&cfg.model, &cfg.effort);

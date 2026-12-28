@@ -241,6 +241,9 @@ pub struct ResolveInput {
     pub main_log: String,
     /// What the task changed: its files with their sizes.
     pub task_stat: String,
+    /// The project's check that fails once the task stands on the base branch, with the end of its output. Then there
+    /// is no conflict to resolve: the integrator makes both sides fit.
+    pub failure: String,
     pub rules: Vec<String>,
     pub lessons: Vec<String>,
     pub cwd: PathBuf,
@@ -346,6 +349,24 @@ to the shared folder in CARGO_TARGET_DIR: leave that variable as it is.
 - resolved is true only when every listed file is resolved. When you cannot resolve one without a choice only the owner \
 can make, change nothing more and answer resolved false, saying why in summary.
 - summary: what you decided for each file, in the language of the task.";
+
+/// The integrator when nothing conflicts and yet the project's checks fail on the two sides together.
+pub const INTEGRATOR_MEND: &str = "You are the integrator in Murmuria, a studio where a team of AI agents (starlings) \
+builds what the user asks. A task's reviewed commit now stands on the newest version of the project's base branch, Git \
+found no conflict, and yet one of the project's own checks fails there: each side was right alone and they do not fit \
+together. You are inside the worktree.
+- Find out why, and make the smallest change that makes both sides work together. When the base branch was already \
+broken by itself, mend that too if the change is small.
+- Never make a check pass by weakening it: no test, assertion, lint or rule is deleted, skipped or loosened. One that \
+names something the other side changed on purpose (a number, a name, a text) is brought up to date.
+- Run the check that failed, only the part of it that failed when it allows that, and see it pass before you finish.
+- Edit the files directly. Run no git command that changes anything: Murmuria commits, and then every check runs again.
+- Stay inside the current folder. Never write secrets, tokens, personal paths or private data into files. Rust builds go \
+to the shared folder in CARGO_TARGET_DIR: leave that variable as it is.
+- resolved is true only when you saw the failed check pass. When mending it needs a choice only the owner can make, or \
+the fault is not in the code (a missing program, the network), change nothing and answer resolved false, saying why in \
+summary.
+- summary: why it failed and what you changed, in the language of the task.";
 
 pub const COACH: &str = "You are the coach in Murmuria, the team's memory. A work order has just finished. You get \
 what it asked, what the starling did, the review findings and the agent calls it took, and you keep at most 3 short \
@@ -583,6 +604,9 @@ pub fn remember_prompt(i: &RememberInput) -> Sealed {
 }
 
 pub fn resolve_prompt(i: &ResolveInput) -> Sealed {
+    if !i.failure.trim().is_empty() {
+        return mend_prompt(i);
+    }
     let e = Envelope::new(INTEGRATOR)
         .say(SAY_REVIEWED_TASK)
         .say("`during` says what Git was doing when it stopped.")
@@ -600,6 +624,30 @@ pub fn resolve_prompt(i: &ResolveInput) -> Sealed {
     let e = task_blocks(e, &i.task)
         .data("during", during)
         .data("conflicts", i.conflicts.join("\n"))
+        .data_opt("main_changes", i.main_log.as_str())
+        .data_opt("task_change", i.task_stat.as_str());
+    with_retry(
+        crate::orders::prompt::keep_to(e, &i.rules, &i.lessons),
+        &i.retry,
+    )
+    .seal()
+}
+
+/// The integrator's message when the project's checks fail with the task on the base branch.
+fn mend_prompt(i: &ResolveInput) -> Sealed {
+    let e = Envelope::new(INTEGRATOR_MEND)
+        .say(SAY_REVIEWED_TASK)
+        .say(
+            "`failure` is the check that failed, with the end of its output. `during`, when present, says what \
+             Murmuria changed by itself to put the task there.",
+        )
+        .say(
+            "`main_changes`, when present, is what the base branch changed since the task started, and `task_change` \
+             what the task changed.",
+        );
+    let e = task_blocks(e, &i.task)
+        .data("failure", i.failure.as_str())
+        .data_opt("during", i.during.as_str())
         .data_opt("main_changes", i.main_log.as_str())
         .data_opt("task_change", i.task_stat.as_str());
     with_retry(

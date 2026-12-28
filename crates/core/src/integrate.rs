@@ -31,6 +31,9 @@ use crate::work::{KEPT_ASKER, KEPT_EFFECTS, NewDecision, NewOption, Task};
 /// How many times the integrator is asked to resolve one rebase before the task stops.
 pub const MAX_RESOLVES: usize = 2;
 
+/// Times the integrator may mend a task whose checks fail on the base branch before the task stops.
+pub const MAX_MENDS: usize = 2;
+
 /// How a retry of the integrator opens: it left conflicts behind.
 pub const RETRY_UNRESOLVED: &str = "Previous attempt left conflicts unresolved";
 
@@ -647,12 +650,18 @@ async fn pass<S: Store>(
             .parent()
             .unwrap_or(&st.pipeline.worktrees);
         let (target, logs) = (st.pipeline.builds.of(p.id), data.join("logs"));
-        if let Err(why) = crate::checks::run_all(&cfg.checks, cwd, &target, &logs, task.id).await {
+        let mut mends = 0;
+        while let Err(why) = crate::checks::run_all(&cfg.checks, cwd, &target, &logs, task.id).await
+        {
             // The guardian ends a heavy build when memory runs short: that says nothing about the change.
             if st.pipeline.memory.was_short(now_ms()) {
                 return Err(Stop::Memory);
             }
-            return Err(Stop::Unintegrated("checks", why));
+            if mends >= MAX_MENDS {
+                return Err(Stop::Unintegrated("checks", why));
+            }
+            mends += 1;
+            mend(st, p, task, cwd, cfg, (&from, &main), &moves, why, mends).await?;
         }
         event(st, task.id, format!("{} checks passed", cfg.checks.len())).await;
         if let Some(stop) = pipeline::halt_off_cap(st, p.id, task.id).await {
@@ -836,6 +845,7 @@ async fn rebase<S: Store>(
             ours: git(cwd, &["show", "--stat", "--format=%s", "REBASE_HEAD"])
                 .await
                 .unwrap_or_default(),
+            ..Default::default()
         };
         match resolve_once(
             st,
@@ -864,7 +874,67 @@ async fn rebase<S: Store>(
     Ok(())
 }
 
+/// The checks fail with the task on the base branch and nothing in conflict: the integrator makes the two fit, and what
+/// it changed goes into the task's commit. An error when it could not, with the check's own failure first.
+#[allow(clippy::too_many_arguments)]
+async fn mend<S: Store>(
+    st: &AppState<S>,
+    p: &Project,
+    task: &Task,
+    cwd: &Path,
+    cfg: &Config,
+    (from, main): (&str, &str),
+    renumbered: &[(String, String)],
+    failure: String,
+    turn: usize,
+) -> Result<(), Stop> {
+    let first = first_lines(&failure, 1);
+    event(
+        st,
+        task.id,
+        format!("{first}: the integrator mends it ({turn} of {MAX_MENDS})"),
+    )
+    .await;
+    let list: Vec<String> = renumbered
+        .iter()
+        .map(|(a, b)| format!("{a} was renamed {b}"))
+        .collect();
+    let range = format!("{from}..{main}");
+    let sides = Sides {
+        during: list.join("\n"),
+        theirs: git(cwd, &["log", "--format=%h %s", "--max-count=30", &range])
+            .await
+            .unwrap_or_default(),
+        ours: git(cwd, &["show", "--stat", "--format=%s", "HEAD"])
+            .await
+            .unwrap_or_default(),
+        failure: failure.clone(),
+    };
+    let (model, effort) = (&cfg.model, &cfg.effort);
+    let left = resolve_once(st, p, task, cwd, model, effort, &[], sides, &mut None).await?;
+    git(cwd, &["add", "-A"]).await.map_err(conflict)?;
+    let changed = git(cwd, &["diff", "--cached", "--stat"])
+        .await
+        .map_err(conflict)?;
+    match left {
+        None if !changed.is_empty() => {
+            git(cwd, &["commit", "-q", "--amend", "--no-edit"])
+                .await
+                .map_err(conflict)?;
+            event(st, task.id, format!("mended:\n{changed}")).await;
+            Ok(())
+        }
+        left => {
+            // Half a mend is never kept: the task's commit stays as it was reviewed.
+            let _ = git(cwd, &["reset", "-q", "--hard", "HEAD"]).await;
+            let why = left.unwrap_or_else(|| "the integrator changed nothing".into());
+            Err(Stop::Unintegrated("checks", format!("{failure}\n{why}")))
+        }
+    }
+}
+
 /// What the integrator is told of the two sides of a conflict.
+#[derive(Default)]
 pub(crate) struct Sides {
     /// What Git was doing: the rebase onto the base branch, or merging one part of a work order.
     pub(crate) during: String,
@@ -872,6 +942,8 @@ pub(crate) struct Sides {
     pub(crate) theirs: String,
     /// What the side coming in changed, in short.
     pub(crate) ours: String,
+    /// The check that fails with both sides together, when nothing conflicts.
+    pub(crate) failure: String,
 }
 
 /// One call of the integrator on the files Git could not merge in `cwd`, with its run recorded. None when it
@@ -905,6 +977,7 @@ pub(crate) async fn resolve_once<S: Store>(
         conflicts: files.to_vec(),
         main_log: sides.theirs,
         task_stat: sides.ours,
+        failure: sides.failure,
         rules: crate::work::owner_rules(&st.store, p.id).await,
         lessons: st
             .store

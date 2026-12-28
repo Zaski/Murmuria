@@ -1141,6 +1141,20 @@ fn every_role(
             }),
         ),
         (
+            "integrator that mends",
+            resolve_prompt(&ResolveInput {
+                task: t.clone(),
+                during: text(21),
+                failure: text(17),
+                main_log: text(19),
+                task_stat: text(20),
+                rules: rules.clone(),
+                lessons: lessons.clone(),
+                retry: retry.clone(),
+                ..Default::default()
+            }),
+        ),
+        (
             "examiner",
             crate::formation::prompt::examine_message(&ExamineInput {
                 task: t.clone(),
@@ -6743,7 +6757,59 @@ async fn set_checks(st: &AppState<Sqlite>, p: i64, run: Option<&str>) {
 }
 
 #[tokio::test]
+async fn a_check_that_fails_on_the_base_branch_is_mended_and_goes_into_the_same_commit() {
+    let mut worker = writes_file("tip.cr", "puts 1\n", "Add the tip calculator");
+    worker.resolve = Box::new(|_, i| {
+        assert!(
+            i.conflicts.is_empty() && i.failure.contains("git grep"),
+            "{i:?}"
+        );
+        std::fs::write(i.cwd.join("tip.cr"), "puts 1 # fits\n").unwrap();
+        Ok(ResolveOut {
+            resolved: true,
+            summary: "Brought up to date".into(),
+            ..Default::default()
+        })
+    });
+    let Integ {
+        st,
+        repo,
+        p,
+        t,
+        dir,
+        ..
+    } = integ_setup("integ-mend", worker, false).await;
+    set_checks(&st, p, Some("git grep -q fits -- tip.cr")).await;
+    let start = sh(&repo, &["rev-parse", "main"]);
+    let done = settle(&st, t).await;
+    assert_eq!(
+        (done.state.as_str(), done.integration.as_str()),
+        ("done", "integrated"),
+        "{done:?}"
+    );
+    assert_eq!(
+        sh(&repo, &["rev-list", "--count", &format!("{start}..main")]),
+        "1",
+        "one commit for the task, mended"
+    );
+    assert_eq!(lf(sh(&repo, &["show", "main:tip.cr"])), "puts 1 # fits");
+    assert!(said(&st, p, "integration_failed|").await.is_empty());
+    assert_eq!(runs_of(&st, p, "integrator").await.len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn failing_checks_stop_the_task_before_main_or_the_remote_move() {
+    let mut worker = writes_file("tip.cr", "puts 1\n", "Add the tip calculator");
+    // Half a mend, and it says it could not finish.
+    worker.resolve = Box::new(|_, i| {
+        std::fs::write(i.cwd.join("tip.cr"), "puts 2\n").unwrap();
+        Ok(ResolveOut {
+            resolved: false,
+            summary: "Falta un programa".into(),
+            ..Default::default()
+        })
+    });
     let Integ {
         st,
         repo,
@@ -6751,12 +6817,7 @@ async fn failing_checks_stop_the_task_before_main_or_the_remote_move() {
         p,
         t,
         dir,
-    } = integ_setup(
-        "integ-checks",
-        writes_file("tip.cr", "puts 1\n", "Add the tip calculator"),
-        true,
-    )
-    .await;
+    } = integ_setup("integ-checks", worker, true).await;
     set_checks(&st, p, Some("git rev-parse --verify no-such-ref")).await;
     let start = sh(&repo, &["rev-parse", "main"]);
     let done = settle(&st, t).await;
@@ -6768,6 +6829,18 @@ async fn failing_checks_stop_the_task_before_main_or_the_remote_move() {
     assert_eq!(sh(&repo, &["rev-parse", "main"]), start);
     assert_eq!(sh(&origin, &["rev-parse", "main"]), start);
     assert!(!repo.join("tip.cr").exists());
+    assert!(
+        done.outcome.contains("Falta un programa"),
+        "{}",
+        done.outcome
+    );
+    let wt = wt_dir(&dir, p, t);
+    assert_eq!(sh(&wt, &["status", "--porcelain"]), "");
+    assert_eq!(
+        lf(std::fs::read_to_string(wt.join("tip.cr")).unwrap()),
+        "puts 1\n",
+        "half a mend is not kept"
+    );
     let notices = said(&st, p, "integration_failed|").await;
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(
