@@ -23,7 +23,7 @@ export function Receipt({ project, summary }: { project: number; summary: Reques
   const [open, setOpen] = useState(false);
   const tone = receiptTone(summary);
   return (
-    <div className={`receipt ${open ? "open" : ""}`}>
+    <div className={`tile receipt ${open ? "open" : ""}`}>
       <button type="button" className="receipt-row" aria-expanded={open} onClick={() => setOpen(!open)}>
         <Icon name="docs" size={16} />
         <span className="receipt-name">{requestName(summary)}</span>
@@ -47,7 +47,7 @@ export function PlanLine({ project, summary }: { project: number; summary: Reque
     <p className={`receipt-wait plan-line ${kickoff ? "ask" : ""}`}>
       <span>{planLine(summary.state, summary.direction)}</span>
       <Link
-        className={kickoff ? "button small" : "link-btn"}
+        className={kickoff ? "button small" : "link-pill"}
         to="/p/$projectId/requests/$number"
         params={{ projectId: String(project), number: String(summary.number) }}
       >

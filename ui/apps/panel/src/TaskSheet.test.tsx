@@ -88,7 +88,7 @@ const ver = (layer: SongLayer, version: number, body: string, created_at: number
 const PROJECT_SONG: Song = {
   id: 5,
   reference: "uiux.accessibility",
-  name: "Accesibilidad web",
+  name: "Accessibility",
   department: "uiux",
   custom: false,
   origin: "seed",
@@ -163,7 +163,7 @@ describe("a work order's sheet", () => {
     const { container } = mountSheet();
     const sheet = within(container);
     // The songs read by their name in the library, a ref the library does not have as it came.
-    expect(await sheet.findByText("Accesibilidad web")).toBeTruthy();
+    expect(await sheet.findByText("Accessibility")).toBeTruthy();
     expect(sheet.getByText(t("order.title"))).toBeTruthy();
     expect(sheet.getByText("W-9.2")).toBeTruthy();
     expect(sheet.getByText(fmt("order.from", { head: "Bit", specialty: tx("spec.engineering.backend") }))).toBeTruthy();
@@ -186,7 +186,7 @@ describe("a work order's sheet", () => {
   it("marks a song vetoed for this order alone before any is opened", async () => {
     library(orderSong({ vetoed: "order" }));
     mountSheet();
-    const chip = await screen.findByRole("button", { name: `Accesibilidad web, ${t("board.songVetoed")}` });
+    const chip = await screen.findByRole("button", { name: `Accessibility, ${t("board.songVetoed")}` });
     expect(chip.getAttribute("aria-expanded")).toBe("false");
     expect(chip.className).toContain("vetoed");
   });
@@ -222,7 +222,7 @@ describe("a work order's sheet", () => {
     expect(get).not.toHaveBeenCalled();
     expect(screen.getByText("uiux.accessibility")).toBeTruthy();
     fireEvent.click(within(container).getByText(t("order.title")));
-    expect(await screen.findByRole("button", { name: /^Accesibilidad web/ })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: /^Accessibility/ })).toBeTruthy();
     expect(get).toHaveBeenCalledWith(1);
     cleanup();
     get.mockClear();
@@ -233,7 +233,7 @@ describe("a work order's sheet", () => {
   });
 
   it("names a song by its name in the library, or by its ref", () => {
-    expect(songName("uiux.accessibility", [PROJECT_SONG])).toBe("Accesibilidad web");
+    expect(songName("uiux.accessibility", [PROJECT_SONG])).toBe("Accessibility");
     expect(songName("uiux.nothing", [PROJECT_SONG])).toBe("uiux.nothing");
     expect(songName("uiux.accessibility")).toBe("uiux.accessibility");
   });
@@ -249,7 +249,7 @@ describe("a waiting work order's songs", () => {
   it("opens a chip on what its starling will get, from which layer and version", async () => {
     const get = library();
     mountSheet();
-    const panel = await openSong("Accesibilidad web");
+    const panel = await openSong("Accessibility");
     await waitFor(() => expect(get).toHaveBeenCalledWith(1, 12));
     expect(await panel.findByText("Project text.")).toBeTruthy();
     expect(panel.getByText(new RegExp(fmt("songs.current.project", { n: 1 })))).toBeTruthy();
@@ -266,7 +266,7 @@ describe("a waiting work order's songs", () => {
       keep({ ...own, body, lines: own.lines.map((l) => (l.layer === "order" ? { ...l, versions: [ver("order", 1, body, 3000)] } : l)) }),
     );
     mountSheet();
-    const panel = await openSong("Accesibilidad web");
+    const panel = await openSong("Accessibility");
     fireEvent.click(await panel.findByRole("button", { name: new RegExp(t("songs.editOrder")) }));
     const form = panel.getByRole("form", { name: t("songs.newOrder") });
     expect(within(form).getByText(t("songs.orderHint"))).toBeTruthy();
@@ -280,7 +280,7 @@ describe("a waiting work order's songs", () => {
     library(orderSong({}, true));
     const back = vi.spyOn(api, "inheritSong").mockImplementation(async () => keep(orderSong()));
     mountSheet();
-    const panel = await openSong("Accesibilidad web");
+    const panel = await openSong("Accessibility");
     expect(await panel.findByText("Order text.")).toBeTruthy();
     fireEvent.click(panel.getByRole("button", { name: t("songs.inherit.order") }));
     await waitFor(() => expect(back).toHaveBeenCalledWith(5, { project: 1, task: 12 }));
@@ -293,12 +293,12 @@ describe("a waiting work order's songs", () => {
       keep(orderSong({ vetoed: vetoed ? "order" : null })),
     );
     mountSheet();
-    const panel = await openSong("Accesibilidad web");
+    const panel = await openSong("Accessibility");
     fireEvent.click(await panel.findByRole("button", { name: t("songs.veto.order") }));
     await waitFor(() => expect(veto).toHaveBeenCalledWith(5, { project: 1, task: 12 }, true));
     expect(await panel.findByText(t("songs.vetoedHint.order"))).toBeTruthy();
     // The chip says it in its name, apart from the song's name.
-    const chip = screen.getByRole("button", { name: `Accesibilidad web, ${t("board.songVetoed")}` });
+    const chip = screen.getByRole("button", { name: `Accessibility, ${t("board.songVetoed")}` });
     expect(chip.textContent).toContain(t("board.songVetoed"));
     // Focus comes back to the button that acted, now the one that lifts the veto.
     const lift = panel.getByRole("button", { name: t("songs.lift") });
@@ -311,7 +311,7 @@ describe("a waiting work order's songs", () => {
   it("cannot lift from the order a veto the project made", async () => {
     library(orderSong({ vetoed: "project" }));
     mountSheet();
-    const chip = await screen.findByRole("button", { name: new RegExp(`^Accesibilidad web`) });
+    const chip = await screen.findByRole("button", { name: new RegExp(`^Accessibility`) });
     fireEvent.click(chip);
     const panel = within(document.getElementById(chip.getAttribute("aria-controls") ?? "") as HTMLElement);
     expect(await panel.findByText(t("songs.vetoedHint.fromProject"))).toBeTruthy();
@@ -324,7 +324,7 @@ describe("a waiting work order's songs", () => {
     library();
     vi.spyOn(api, "vetoSong").mockRejectedValue(new ApiFailure(409, "started", "task"));
     mountSheet();
-    const panel = await openSong("Accesibilidad web");
+    const panel = await openSong("Accessibility");
     fireEvent.click(await panel.findByRole("button", { name: t("songs.veto.order") }));
     expect(await panel.findByText(t("songs.err.started"))).toBeTruthy();
   });
@@ -334,7 +334,7 @@ describe("a started work order's songs", () => {
   /** Opens the song on an order that started, and checks it offers nothing to change. */
   async function frozen(props: Partial<Parameters<typeof OrderSheet>[0]>) {
     mountSheet(props);
-    const panel = await openSong("Accesibilidad web");
+    const panel = await openSong("Accessibility");
     expect(panel.getByText(t("board.songFrozen"))).toBeTruthy();
     await panel.findByText(/text\.$/);
     for (const k of ["songs.editOrder", "songs.inherit.order", "songs.veto.order", "songs.lift"] as const) {

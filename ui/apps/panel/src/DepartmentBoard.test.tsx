@@ -143,6 +143,13 @@ describe("the department board", () => {
     expect(loose.querySelector(".chip")).toBeNull();
   });
 
+  it("names a department once when what it delivers stays in it", async () => {
+    api.getBoard.mockResolvedValue({ posts: [post({ id: 9, kind: "delivery", from: BIT, to: BIT, title: "Songs in layers" })] });
+    const { container } = show();
+    await waitFor(() => expect(groups(container)).toHaveLength(1));
+    expect(rowOf(groups(container)[0], "Songs in layers").querySelector(".deptboard-who")!.textContent).toBe(`${label(BIT)} ${t("deptboard.finishes")}`);
+  });
+
   it("opens the details when anywhere on the row is pressed, and closes them on a second press", async () => {
     const { container } = show();
     await waitFor(() => expect(groups(container)).toHaveLength(2));

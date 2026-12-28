@@ -107,6 +107,14 @@ function houseText(s: Song): string {
   return s.lines.find((l) => l.layer === "global")?.versions.find((v) => !v.inherit)?.body ?? "";
 }
 
+/** The house's own songs are named in the owner's language; a song somebody wrote keeps the name they gave it. */
+const named = (songs: Song[]) =>
+  songs.map((s) => {
+    const key = `song.${s.reference}`;
+    const name = s.origin === "seed" ? tx(key) : key;
+    return name === key ? s : { ...s, name };
+  });
+
 /**
  * The library as `at` reads it, read only while `enabled`. It comes with every version's text: while live updates
  * are on, the "songs" event says when it changed, so another view or coming back reads the cached one instead of
@@ -118,6 +126,7 @@ export function useSongs(at: SongAt, enabled = true) {
     queryKey: songsKey(at),
     queryFn: () => (at.task === undefined ? api.projectSongs(at.project) : api.projectSongs(at.project, at.task)),
     enabled,
+    select: named,
     ...(live ? { staleTime: Infinity } : {}),
   });
 }

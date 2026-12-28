@@ -128,7 +128,14 @@ function PostRow({ post, project, open, toggle }: { post: BoardPost; project: nu
       <button className="deptboard-open" aria-expanded={open} aria-controls={details} onClick={toggle}>
         <span className="deptboard-line">
           <span className="deptboard-who">
-            <Party p={post.from} /> {ask ? t("deptboard.asks") : t("deptboard.delivers")} <Party p={post.to} />
+            <Party p={post.from} />{" "}
+            {!ask && post.from.key === post.to.key ? (
+              t("deptboard.finishes")
+            ) : (
+              <>
+                {ask ? t("deptboard.asks") : t("deptboard.delivers")} <Party p={post.to} />
+              </>
+            )}
           </span>
           <span className="deptboard-title">{post.title}</span>
         </span>

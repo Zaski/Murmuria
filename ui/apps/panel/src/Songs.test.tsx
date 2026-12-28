@@ -174,6 +174,15 @@ afterEach(() => {
 });
 
 describe("a department's songs", () => {
+  it("names the house's own songs in the owner's language, and the others as they were written", async () => {
+    const at = { reference: "engineering.tests_first", lines: [] };
+    songs = [song(1, "as the core has it", at), song(2, "Mine", { ...at, origin: "owner" })];
+    show();
+    expect(await screen.findByText(tx("song.engineering.tests_first"))).toBeTruthy();
+    expect(screen.getByText("Mine")).toBeTruthy();
+    expect(screen.queryByText("as the core has it")).toBeNull();
+  });
+
   it("lists the department's songs as whole rows, saying where the project made them differ", async () => {
     const { container } = show();
     await waitFor(() => expect(names(container)).toHaveLength(5));

@@ -851,7 +851,9 @@
 
 @layer components {
   /* ---- The fidelity receipt under Trina's reply ------------------------------------------------------------- */
-  .receipt { display: grid; gap: 0.15rem; margin-top: 0.6rem; padding-top: 0.45rem; border-top: 1px solid var(--border); }
+  .receipt { margin-top: 0.8rem; }
+  .receipt > .plan-line { justify-content: space-between; font-size: 0.84rem; color: var(--text-2); }
+  .receipt > .plan-line > a { display: inline-flex; gap: 0.35rem; align-items: center; }
   .receipt-row, .point-row {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 0.45rem;
     min-height: 0; padding: 0.35rem 0.45rem; margin-inline: -0.45rem; width: calc(100% + 0.9rem);
