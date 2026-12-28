@@ -48,8 +48,8 @@ pub struct LeadInput {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LeadOutput {
     pub reply: String,
-    /// Whether the model answered in the structured shape: a reply without it may be a refusal.
-    pub structured: bool,
+    /// Why this turn is a refusal to take the request on; none when it is not (`crate::detect::refusal`).
+    pub declined: Option<String>,
     /// The request this turn wrote, before the code checks it.
     pub request: Option<NewRequest>,
     /// The owner's words Trina learned in this turn, before the code checks them.
@@ -81,14 +81,6 @@ impl LeadInput {
             effort: crate::providers::effort_for(model, &self.effort),
             ..self.clone()
         }
-    }
-}
-
-impl LeadOutput {
-    /// Why this turn is a refusal to take the request on: the reply opens by declining and no structured answer
-    /// came. A refusal quoted later in a reply does not count.
-    pub fn refusal(&self) -> Option<String> {
-        crate::detect::refusal("", &self.reply, None, self.structured)
     }
 }
 
@@ -157,7 +149,8 @@ request, say in one line that you have taken it down: the owner sees its receipt
 its points again.
 - request: when the owner asks for new or changed work, write exactly one request; for questions, opinions or chat, \
 write none. title is a short English title and owner_title the same in the owner's language; language is the \
-owner's language tag (es, ca, en...). Each point is one thing the owner asked: text in plain, precise English for \
+owner's language tag (es, ca, en...). size: question (they only want to know something), request (a small change), \
+feature (something new the project will do) or objective (it takes several features). Each point is one thing the owner asked: text in plain, precise English for \
 the team, owner_text the same point in the owner's language. kind: must (asked for), should (wanted, but could give \
 way), constraint (a limit on how: simple, cheap, by a date). Never drop, soften or merge away a detail the owner \
 gave, and never add one they did not give.
@@ -238,8 +231,9 @@ pub fn schema(departments: &[String]) -> Value {
             "reply": text,
             "request": {"type": "array", "maxItems": 1, "items": {
                 "type": "object", "additionalProperties": false,
-                "required": ["title", "owner_title", "language", "points", "open", "refers_to"],
+                "required": ["title", "owner_title", "language", "size", "points", "open", "refers_to"],
                 "properties": {
+                    "size": {"type": "string", "enum": crate::protocol::SIZES},
                     "title": text, "owner_title": text, "language": text,
                     "points": {"type": "array", "items": point, "minItems": 1, "maxItems": 30},
                     "open": {"type": "array", "items": open, "maxItems": 10},
@@ -374,7 +368,7 @@ impl ClaudeLead {
                 cwd: &cwd,
                 model: &input.model,
                 effort: &input.effort,
-                schema: Some(schema(&keys)),
+                schema: Some(crate::detect::with_result(schema(&keys), false)),
                 args,
                 message: prompt(input),
                 timeout: self.timeout,
@@ -476,7 +470,6 @@ impl ClaudeLead {
 
 fn reply_to_output(e: crate::claude::Reply) -> LeadOutput {
     let parsed = serde_json::from_value::<Structured>(e.structured.clone()).ok();
-    let structured = parsed.is_some();
     let s = parsed.unwrap_or(Structured {
         reply: e.result.clone(),
         request: vec![],
@@ -485,8 +478,8 @@ fn reply_to_output(e: crate::claude::Reply) -> LeadOutput {
         decisions: vec![],
     });
     LeadOutput {
+        declined: crate::detect::refusal(&e.stop, Some(&e.structured), &s.reply),
         reply: s.reply,
-        structured,
         request: s.request.into_iter().next(),
         glossary: s.glossary,
         backlog: s.backlog,
@@ -585,28 +578,20 @@ mod tests {
     }
 
     #[test]
-    fn only_an_unstructured_reply_that_opens_by_declining_is_a_refusal() {
-        let said = |text: &str, structured: bool| LeadOutput {
-            reply: text.into(),
-            structured,
-            ..LeadOutput::default()
+    fn a_turn_is_a_refusal_by_its_field_or_the_providers_signal_never_by_its_words() {
+        let said = |v: serde_json::Value| parse(&v.to_string(), "", "m").unwrap().declined;
+        let answer = |result: &str, reply: &str| {
+            json!({"is_error": false, "result": "", "structured_output": {"result": result, "reply": reply,
+                "request": [], "glossary": [], "backlog": [], "decisions": []}})
         };
-        assert!(said("I can't help with that.", false).refusal().is_some());
-        assert_eq!(said("I can't help with that.", true).refusal(), None);
+        assert!(said(answer("declined", "Eso no lo paso al equipo.")).is_some());
+        assert_eq!(said(answer("finished", "I can't help with that.")), None);
         assert_eq!(
-            said("Hecho. Dijo: I can't help with that", false).refusal(),
+            said(json!({"is_error": false, "result": "I can't help with that."})),
             None
         );
-        let plain = parse(
-            &json!({"is_error": false, "result": "Hola"}).to_string(),
-            "",
-            "m",
-        )
-        .unwrap();
-        assert!(!plain.structured);
-        let structured = json!({"is_error": false, "result": "", "structured_output": {
-            "reply": "Hola", "request": [], "glossary": [], "backlog": [], "decisions": []}});
-        assert!(parse(&structured.to_string(), "", "m").unwrap().structured);
+        // The provider stopped it: the CLI may call that an error too.
+        assert!(said(json!({"is_error": true, "result": "", "stop_reason": "refusal"})).is_some());
     }
 
     #[test]

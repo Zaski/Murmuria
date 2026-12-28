@@ -34,6 +34,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::claude::{self, CallError, Procs, Reply};
@@ -51,6 +52,7 @@ use crate::orders::prompt::{HeadInput, StarlingInput};
 use crate::orders::review::{HeadReviewInput, head_review_message};
 use crate::orders::{HeadOut, ReportOut};
 use crate::phase::Phase;
+use crate::protocol::{self, Kind, Msg, Who};
 use crate::usage;
 use crate::visto::{Lens, VistoInput, VistoOut};
 use crate::work::{NewDecision, Run, Task, insert_decision};
@@ -88,7 +90,7 @@ pub struct RememberInput {
 
 #[derive(Debug, Clone, Default)]
 pub struct RememberOut {
-    pub lessons: Vec<String>,
+    pub lessons: Vec<NewLesson>,
     /// Know-how the order lacked that a song would have given, if any.
     pub song_gap: crate::songs::GapReport,
     pub reply: Reply,
@@ -345,7 +347,9 @@ what it asked, what the starling did, the review findings and the agent calls it
 lessons that will help the department's next orders go right the first time: a convention of this project, a check \
 that caught a mistake, a pitfall to avoid. Each lesson is one or two sentences, general enough to reuse and specific \
 to this project; nothing that only matters to this order, nothing already in the lessons you are shown. An empty \
-list is fine when there is nothing worth keeping. Never put secrets, personal paths or private data in a lesson. \
+list is fine when there is nothing worth keeping. area says what part of the project it is about; teaches whether it \
+says how_to_test something, warns of a trap or sets a habit; expires is true when it only holds while the work now \
+under way is unfinished. Never put secrets, personal paths or private data in a lesson. \
 Write the lessons in the language of the order.
 You also report in song_gap whether the starling lacked know-how that a song would have given: a way of working or \
 knowledge it needed for this kind of order and had to work out, guess or miss, which none of the department's songs \
@@ -362,9 +366,10 @@ none, leave title, song_name and song_text empty and repeat_of 0.";
 fn build_schema(handoff: bool, prototype: bool) -> Value {
     let text = json!({"type": "string"});
     let mut s = json!({"type": "object", "additionalProperties": false,
-        "required": ["summary", "needs_user", "checks", "commit_message", "backlog"],
+        "required": ["summary", "needs_user", "checks", "commit_message", "tests", "backlog"],
         "properties": {"summary": text, "needs_user": text, "question": crate::work::ask_schema(),
             "checks": text, "commit_message": text,
+            "tests": {"type": "string", "enum": crate::protocol::TESTS},
             "backlog": {"type": "array", "items": {"type": "object", "additionalProperties": false,
                 "required": ["kind", "title", "details"],
                 "properties": {"kind": {"type": "string", "enum": ["idea", "improvement", "bug", "feature"]},
@@ -396,10 +401,18 @@ pub(crate) fn finding_schema() -> Value {
                     "where": text, "evidence": text}}}})
 }
 
+/// Whether the owner would notice what a review found, by using the project.
+pub(crate) fn noticeable_schema() -> Value {
+    json!({"type": "string", "enum": ["yes", "no"],
+        "description": "yes: the owner would notice some of what you found by using the project. no: nobody using it \
+            would, or you found nothing."})
+}
+
 pub(crate) fn review_schema() -> Value {
-    json!({"type": "object", "additionalProperties": false, "required": ["verdict", "findings", "summary"],
+    json!({"type": "object", "additionalProperties": false, "required": ["verdict", "noticeable", "findings", "summary"],
     "properties": {
         "verdict": {"type": "string", "enum": ["approve", "changes"]},
+        "noticeable": noticeable_schema(),
         "summary": {"type": "string"},
         "findings": {"type": "array", "items": finding_schema()}
     }})
@@ -414,7 +427,12 @@ fn remember_schema() -> Value {
     let text = json!({"type": "string"});
     json!({"type": "object", "additionalProperties": false, "required": ["lessons", "song_gap"],
         "properties": {"lessons": {"type": "array", "maxItems": MAX_LESSONS_PER_TASK,
-            "items": text},
+            "items": {"type": "object", "additionalProperties": false,
+                "required": ["text", "area", "teaches", "expires"],
+                "properties": {"text": text,
+                    "area": {"type": "string", "enum": crate::protocol::AREAS},
+                    "teaches": {"type": "string", "enum": crate::protocol::TEACHES},
+                    "expires": {"type": "boolean"}}}},
             "song_gap": {"type": "object", "additionalProperties": false,
                 "required": ["kind", "repeat_of", "title", "song_name", "song_text"],
                 "properties": {"kind": {"type": "string", "enum": ["none", "new", "repeat"]},
@@ -792,13 +810,16 @@ fn field(v: &Value, k: &str) -> String {
 impl Worker for ClaudeWorker {
     fn head(&self, i: HeadInput) -> WorkFuture<'_, HeadOut> {
         Box::pin(async move {
-            let schema = crate::orders::prompt::head_schema(
-                &i.specialty_keys,
-                &i.song_refs,
-                &i.model_refs,
-                &i.ask_keys,
-                !i.earlier.dropped.is_empty(),
-                i.phase.max_orders(),
+            let schema = detect::with_result(
+                crate::orders::prompt::head_schema(
+                    &i.specialty_keys,
+                    &i.song_refs,
+                    &i.model_refs,
+                    &i.ask_keys,
+                    !i.earlier.dropped.is_empty(),
+                    i.phase.max_orders(),
+                ),
+                false,
             );
             let env = self
                 .read_only_call(
@@ -824,7 +845,7 @@ impl Worker for ClaudeWorker {
             let env = self
                 .read_only_seat(
                     "reporting starling",
-                    crate::orders::prompt::report_schema(i.hands_over()),
+                    detect::with_result(crate::orders::prompt::report_schema(i.hands_over()), true),
                     &i.cwd,
                     (&i.model, &i.effort),
                     crate::orders::prompt::starling_message(&i),
@@ -862,7 +883,7 @@ impl Worker for ClaudeWorker {
             let env = self
                 .read_only_seat(
                     &format!("visto {}", i.lens.key()),
-                    crate::visto::visto_schema(),
+                    detect::with_result(crate::visto::visto_schema(), false),
                     &i.cwd,
                     (&i.model, &i.effort),
                     crate::visto::visto_message(&i),
@@ -895,9 +916,8 @@ impl Worker for ClaudeWorker {
                     .as_array()
                     .map(|a| {
                         a.iter()
-                            .filter_map(|x| x.as_str())
-                            .map(|x| x.trim().to_owned())
-                            .filter(|x| !x.is_empty())
+                            .filter_map(|x| serde_json::from_value::<NewLesson>(x.clone()).ok())
+                            .filter(|x| !x.text.trim().is_empty())
                             .take(MAX_LESSONS_PER_TASK)
                             .collect()
                     })
@@ -933,7 +953,10 @@ impl Worker for ClaudeWorker {
                     cwd: &i.cwd,
                     model: &i.model,
                     effort: &i.effort,
-                    schema: Some(build_schema(i.hands_over(), i.prototype)),
+                    schema: Some(detect::with_result(
+                        build_schema(i.hands_over(), i.prototype),
+                        true,
+                    )),
                     args,
                     message: crate::orders::prompt::starling_message(&i),
                     what: format!("starling for task {}", i.task_id),
@@ -1033,7 +1056,7 @@ impl Worker for ClaudeWorker {
                 // A report's head reads it like its starling wrote it: nothing runs in the order's folder.
                 self.read_only_seat(
                     "head review",
-                    review_schema(),
+                    detect::with_result(review_schema(), false),
                     &i.cwd,
                     brain,
                     message,
@@ -1046,7 +1069,7 @@ impl Worker for ClaudeWorker {
             } else {
                 self.checking_call(
                     "head review",
-                    review_schema(),
+                    detect::with_result(review_schema(), false),
                     &i.cwd,
                     brain,
                     message,
@@ -1063,7 +1086,7 @@ impl Worker for ClaudeWorker {
         Box::pin(async move {
             let seat = (i.key, crate::runner::member_log(i.task.id, i.examiner));
             let (schema, message) = (
-                crate::formation::prompt::examine_schema(),
+                detect::with_result(crate::formation::prompt::examine_schema(), false),
                 crate::formation::prompt::examine_message(&i),
             );
             let brain = (i.model.as_str(), i.effort.as_str());
@@ -1095,7 +1118,7 @@ impl Worker for ClaudeWorker {
             let env = self
                 .read_only_seat(
                     "debater",
-                    crate::formation::prompt::debate_schema(),
+                    detect::with_result(crate::formation::prompt::debate_schema(), false),
                     &i.cwd,
                     (&i.model, &i.effort),
                     crate::formation::prompt::debate_message(&i),
@@ -1114,7 +1137,7 @@ impl Worker for ClaudeWorker {
             let env = self
                 .read_only_call(
                     "head",
-                    crate::formation::prompt::arbitrate_schema(),
+                    detect::with_result(crate::formation::prompt::arbitrate_schema(), false),
                     &i.cwd,
                     (&i.model, &i.effort),
                     crate::formation::prompt::arbitrate_message(&i),
@@ -1158,7 +1181,7 @@ impl Worker for ClaudeWorker {
                     cwd: &c.cwd,
                     model: &c.model,
                     effort: &c.effort,
-                    schema: Some(crate::vigia_judge::schema()),
+                    schema: Some(detect::with_result(crate::vigia_judge::schema(), false)),
                     args,
                     message: crate::vigia_judge::message(&c.input),
                     what: match c.task {
@@ -1183,7 +1206,7 @@ impl Worker for ClaudeWorker {
             let env = self
                 .read_only_call(
                     "head",
-                    crate::formation::prompt::rule_schema(),
+                    detect::with_result(crate::formation::prompt::rule_schema(), false),
                     &i.cwd,
                     (&i.model, &i.effort),
                     crate::formation::prompt::rule_message(&i),
@@ -1450,7 +1473,7 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         project: i64,
         department: &str,
         task: Option<i64>,
-        texts: &[String],
+        lessons: &[NewLesson],
     ) -> impl Future<Output = Result<Vec<Lesson>, sqlx::Error>> + Send;
     /// Switch a lesson on or off. None when it does not exist.
     fn set_lesson_active(
@@ -1523,6 +1546,32 @@ pub struct Lesson {
     pub source_task: Option<i64>,
     pub created_at: i64,
     pub active: bool,
+    pub area: String,
+    /// What it teaches: how to test something, a trap or a habit.
+    pub kind: String,
+    /// It only holds while the work it came from is unfinished.
+    pub expires: bool,
+}
+
+/// A lesson the coach takes from a finished order.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct NewLesson {
+    pub text: String,
+    pub area: String,
+    pub teaches: String,
+    #[serde(default)]
+    pub expires: bool,
+}
+
+impl From<&str> for NewLesson {
+    fn from(text: &str) -> Self {
+        NewLesson {
+            text: text.to_owned(),
+            area: "process".into(),
+            teaches: "habit".into(),
+            expires: false,
+        }
+    }
 }
 
 impl PipelineStore for Sqlite {
@@ -1757,9 +1806,10 @@ impl PipelineStore for Sqlite {
         .bind(now)
         .fetch_optional(&mut *tx)
         .await?;
-        if task.is_none() {
+        let Some(t) = &task else {
             return Ok(None);
-        }
+        };
+        protocol::tell_pause(&mut tx, None, t).await?;
         sqlx::query("INSERT INTO task_events(task_id, kind, note, created_at) VALUES (?, ?, ?, ?)")
             .bind(id)
             .bind(kind)
@@ -1812,6 +1862,10 @@ impl PipelineStore for Sqlite {
         };
         let settles = p.state.is_some();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let before: Option<Task> = sqlx::query_as("SELECT * FROM tasks WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
         let task: Option<Task> = sqlx::query_as(
             "UPDATE tasks SET
                state_changed_at = CASE WHEN ?1 IS NOT NULL AND ?1 <> state THEN ?10 ELSE state_changed_at END,
@@ -1846,6 +1900,9 @@ impl PipelineStore for Sqlite {
         .await?;
         if let Some(task) = task.as_ref().filter(|_| settles) {
             crate::board::deliver_when_done(&mut tx, task, now).await?;
+        }
+        if let Some(task) = &task {
+            protocol::tell_pause(&mut tx, before.as_ref(), task).await?;
         }
         tx.commit().await?;
         Ok(task)
@@ -2153,7 +2210,10 @@ impl PipelineStore for Sqlite {
     ) -> Result<Vec<Lesson>, sqlx::Error> {
         sqlx::query_as(
             "SELECT * FROM team_memory WHERE project_id = ?1 AND (?2 IS NULL OR department = ?2)
-               AND (?3 = 0 OR active = 1) ORDER BY id DESC LIMIT ?4",
+               AND (?3 = 0 OR (active = 1 AND (expires = 0 OR EXISTS (
+                 SELECT 1 FROM tasks t LEFT JOIN tasks p ON p.id = t.parent_id
+                 WHERE t.id = source_task AND coalesce(p.state, t.state) NOT IN ('done', 'cancelled')))))
+             ORDER BY id DESC LIMIT ?4",
         )
         .bind(project)
         .bind(department)
@@ -2168,7 +2228,7 @@ impl PipelineStore for Sqlite {
         project: i64,
         department: &str,
         task: Option<i64>,
-        texts: &[String],
+        lessons: &[NewLesson],
     ) -> Result<Vec<Lesson>, sqlx::Error> {
         let department = department.trim();
         if department.is_empty() {
@@ -2179,20 +2239,34 @@ impl PipelineStore for Sqlite {
         let now = now_ms();
         let mut tx = self.pool.begin().await?;
         let mut out = Vec::new();
-        for text in texts.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
+        for l in lessons.iter().filter(|l| !l.text.trim().is_empty()) {
+            let text = l.text.trim();
             out.push(
                 sqlx::query_as(
-                    "INSERT INTO team_memory(project_id, department, text, source_task, created_at)
-                     VALUES (?, ?, ?, ?, ?) RETURNING *",
+                    "INSERT INTO team_memory(project_id, department, text, source_task, created_at, area, kind, expires)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
                 )
                 .bind(project)
                 .bind(department)
                 .bind(text)
                 .bind(task)
                 .bind(now)
+                .bind(&l.area)
+                .bind(&l.teaches)
+                .bind(l.expires)
                 .fetch_one(&mut *tx)
                 .await?,
             );
+            let mut m = Msg::new(
+                project,
+                Kind::Lesson,
+                Who::Memory,
+                Who::Head(department.to_owned()),
+                json!({"area": l.area, "teaches": l.teaches, "expires": protocol::yes(l.expires)}),
+            )
+            .saying(text);
+            m.task = task;
+            protocol::put(&mut tx, &m).await?;
         }
         tx.commit().await?;
         Ok(out)
@@ -2218,7 +2292,8 @@ impl PipelineStore for Sqlite {
     ) -> Result<i64, sqlx::Error> {
         let now = now_ms();
         let mut tx = self.pool.begin().await?;
-        let d = q.decision(task, asked_by);
+        let mut d = q.decision(task, asked_by);
+        d.for_task = Some(task.id);
         let id = insert_decision(&mut tx, task.project_id, &d, now).await?;
         // A hidden draft until the lead has written it for the owner (`crate::drafts`); the task waits on this
         // same decision from start to finish.
@@ -3656,8 +3731,6 @@ pub(crate) struct Answer<'a> {
     pub(crate) gist: String,
     /// A starling's change in Git.
     pub(crate) diff: Option<&'a str>,
-    /// The run left the worktree as it found it ([`worktree_state`] the same before and after it).
-    pub(crate) untouched: bool,
     pub(crate) asked: bool,
 }
 
@@ -3690,10 +3763,9 @@ pub(crate) async fn judge<S: crate::api::Store>(
         .map(|(digest, _)| digest);
     let evidence = detect::Evidence {
         summary: a.summary,
-        result: &env.result,
-        structured: !env.structured.is_null(),
+        stop: &env.stop,
+        answer: Some(&env.structured),
         diff: a.diff,
-        untouched: a.untouched,
         asked: a.asked,
         tools: &env.tools,
         digest: &digest,
@@ -3708,7 +3780,45 @@ pub(crate) async fn judge<S: crate::api::Store>(
         digest,
     };
     record(st, l, env, true, end).await;
+    tell_work(st, l, env, a.diff, a.summary).await;
     found
+}
+
+/// Sends what a starling delivered to its head, or what a review said to the starling, as the protocol's message.
+async fn tell_work<S: crate::api::Store>(
+    st: &crate::api::AppState<S>,
+    l: &Launch,
+    env: &Reply,
+    diff: Option<&str>,
+    summary: &str,
+) {
+    let delivers = l.role == "starling";
+    if !delivers && !matches!(l.role, "head_review" | "visto") {
+        return;
+    }
+    let Ok(Some(t)) = st.store.task(l.task).await else {
+        return;
+    };
+    let (head, starling) = (Who::Head(t.department.clone()), Who::Starling(t.id));
+    let m = if delivers {
+        let fields = protocol::delivery(&env.structured, &env.stop, diff);
+        Msg::new(l.project, Kind::Delivery, starling, head, fields)
+    } else {
+        let from = if l.role == "visto" {
+            Who::Quality
+        } else {
+            head
+        };
+        let fields = protocol::review(&env.structured, t.review_round + 1);
+        Msg::new(l.project, Kind::Review, from, starling, fields)
+    };
+    let sent = st
+        .store
+        .send(m.task(t.id).request(t.request_id).saying(summary))
+        .await;
+    if let Err(e) = sent {
+        crate::steps::note(format!("task {}: its message was not kept: {e}", t.id));
+    }
 }
 
 /// A line in the core's log for a run that is not ok.
@@ -4291,16 +4401,16 @@ async fn coach<S: crate::api::Store>(
     match out {
         Ok(o) => {
             record(st, &launch, &o.reply, true, Ending::default()).await;
-            let texts: Vec<String> = o
+            let kept: Vec<NewLesson> = o
                 .lessons
                 .into_iter()
-                .filter(|l| !l.trim().is_empty())
+                .filter(|l| !l.text.trim().is_empty())
                 .take(MAX_LESSONS_PER_TASK)
                 .collect();
-            if !texts.is_empty()
+            if !kept.is_empty()
                 && st
                     .store
-                    .add_lessons(p.id, &department, Some(task.id), &texts)
+                    .add_lessons(p.id, &department, Some(task.id), &kept)
                     .await
                     .is_ok()
             {
@@ -4759,23 +4869,6 @@ pub(crate) async fn judged_change(
     Some(diff)
 }
 
-/// Where the worktree and its linked repositories' copies stand, staged, as their trees: a run with the same state
-/// before and after it changed nothing, whatever the change since the order began holds. None when Git fails.
-pub(crate) async fn worktree_state(cwd: &Path, folder: &Path, links: &[String]) -> Option<String> {
-    git(cwd, &["add", "-A"]).await.ok()?;
-    let mut state = git(cwd, &["write-tree"]).await.ok()?;
-    for rel in shared_repos(folder, links) {
-        let copy = cwd.join(rel);
-        if !copy.join(".git").exists() {
-            continue;
-        }
-        git(&copy, &["add", "-A"]).await.ok()?;
-        state.push('\n');
-        state.push_str(&git(&copy, &["write-tree"]).await.ok()?);
-    }
-    Some(state)
-}
-
 /// The findings a review raised again on settled points, which were dropped, in the core's log and the order's
 /// history.
 async fn note_settled<S: crate::api::Store>(
@@ -5037,7 +5130,6 @@ async fn judged<S: crate::api::Store, T>(
         summary,
         gist,
         diff: None,
-        untouched: false,
         asked: false,
     };
     let found = judge(st, launch, reply, answer).await;
@@ -5456,11 +5548,6 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
         let resumed = st.store.resumed_since_build(task.id).await.unwrap_or(false);
         let set = starling_launch(cx, seat, &effort);
         let launch = gate.launch(st, &set).await?;
-        let before = if cx.git {
-            worktree_state(&cx.cwd, &cx.folder, &cx.links).await
-        } else {
-            None
-        };
         let built = st
             .pipeline
             .worker
@@ -5483,13 +5570,10 @@ pub(crate) async fn change_loop<S: crate::api::Store>(
                 } else {
                     None
                 };
-                let untouched = before.is_some()
-                    && before == worktree_state(&cx.cwd, &cx.folder, &cx.links).await;
                 let answer = Answer {
                     summary: &b.summary,
                     gist: format!("{}\n{}", b.summary, b.needs_user),
                     diff: change.as_deref(),
-                    untouched,
                     asked: !b.needs_user.is_empty(),
                 };
                 let found = judge(st, &launch, &b.reply, answer).await;
@@ -5793,7 +5877,6 @@ async fn write_report<S: crate::api::Store>(
                     summary: &o.summary,
                     gist: format!("{}\n{}\n{}", o.summary, o.delivery, o.needs_user),
                     diff: None,
-                    untouched: false,
                     asked: !o.needs_user.is_empty(),
                 };
                 let found = judge(st, &launch, &o.reply, answer).await;

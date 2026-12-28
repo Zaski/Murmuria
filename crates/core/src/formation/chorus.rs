@@ -324,7 +324,6 @@ async fn examine<S: Store>(st: &AppState<S>, cx: &OrderCtx, pair: Pair<'_>) -> R
                     summary: &out.summary,
                     gist,
                     diff: None,
-                    untouched: false,
                     asked: false,
                 };
                 let found = judge(st, &launch, &out.reply, answer).await;

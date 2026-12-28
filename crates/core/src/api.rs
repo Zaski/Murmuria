@@ -57,6 +57,7 @@ pub trait Store:
     + crate::outage::ExtraStore
     + crate::phase::PhaseStore
     + crate::cards::CardStore
+    + crate::protocol::ProtocolStore
 {
 }
 impl<
@@ -77,7 +78,8 @@ impl<
         + crate::songs::SongStore
         + crate::outage::ExtraStore
         + crate::phase::PhaseStore
-        + crate::cards::CardStore,
+        + crate::cards::CardStore
+        + crate::protocol::ProtocolStore,
 > Store for T
 {
 }
@@ -310,6 +312,7 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
         .route("/api/projects/{id}/cards", get(owner_board::<S>))
         .route("/api/projects/{id}/objectives", post(add_objective::<S>))
         .route("/api/tasks/{id}/words", axum::routing::put(task_words::<S>))
+        .route("/api/tasks/{id}/said", get(task_said::<S>))
         .route("/api/tasks/{id}/seen", post(task_seen::<S>))
         .route(
             "/api/tasks/{id}",
@@ -1586,7 +1589,7 @@ async fn lead_fallback<S: Store>(
     vetoes: &[crate::vigia::Veto],
     from: &str,
 ) -> Option<(crate::lead::LeadOutput, LeadFallback)> {
-    let reason = said.refusal()?;
+    let reason = said.declined.clone()?;
     let to = crate::vigia::first_unrestricted(vetoes)?;
     let input = retry.one_shot_on(to.model_ref);
     let (provider, used) = crate::providers::run_identity(to.model_ref);
@@ -1629,12 +1632,12 @@ async fn lead_fallback<S: Store>(
     };
     // A second refusal is no answer either.
     let out = out.filter(|o| {
-        let again = o.refusal();
-        if again.is_some() {
+        let again = o.declined.is_some();
+        if again {
             run.outcome = crate::detect::Outcome::Refusal.as_str().into();
             run.note = "fallback: refused".into();
         }
-        again.is_none()
+        !again
     });
     st.record_run(run).await;
     let mut out = out?;
@@ -1756,6 +1759,14 @@ async fn task_words<S: Store>(
         st.emit("tasks", t.project_id, json!({}));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// What the parts of Murmuria said to each other about a piece and its orders, oldest first.
+async fn task_said<S: Store>(
+    State(st): State<AppState<S>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<crate::protocol::Sent>>, Failure> {
+    st.store.said_about(id).await.map(Json).map_err(database)
 }
 
 async fn task_seen<S: Store>(
@@ -4218,7 +4229,6 @@ mod tests {
             Box::pin(async move {
                 Ok(LeadOutput {
                     reply: "Hecho".into(),
-                    structured: true,
                     session_id: Some("s1".into()),
                     model: "test".into(),
                     ..LeadOutput::default()

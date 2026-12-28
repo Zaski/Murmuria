@@ -29,6 +29,7 @@ pub mod orders;
 pub mod outage;
 pub mod phase;
 pub mod pipeline;
+pub mod protocol;
 pub mod providers;
 pub mod requests;
 pub mod resets;

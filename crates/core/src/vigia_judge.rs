@@ -548,11 +548,11 @@ fn read(got: Result<Reply, CallError>, count: usize) -> (Reply, Asked) {
             );
         }
     };
-    let asked = if reply.structured.is_null() {
-        match crate::detect::refusal("", &reply.result, None, false) {
-            Some(r) => Asked::Refused(r),
-            None => Asked::Unusable("the answer was not the verdict asked for".into()),
-        }
+    let declined = crate::detect::refusal(&reply.stop, Some(&reply.structured), "");
+    let asked = if let Some(why) = declined {
+        Asked::Refused(why)
+    } else if reply.structured.is_null() {
+        Asked::Unusable("the answer was not the verdict asked for".into())
     } else {
         match fit_verdict(&reply.structured, count) {
             Some(b) => Asked::Ruled(b),

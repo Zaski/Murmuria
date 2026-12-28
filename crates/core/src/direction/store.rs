@@ -480,18 +480,20 @@ async fn file_plan_tasks(
     plan: i64,
     manual: bool,
 ) -> Result<Vec<i64>, sqlx::Error> {
-    type Row = (
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-    );
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT department, title, objective, done_when, size, after, gives, value FROM direction_tasks
+    #[derive(sqlx::FromRow)]
+    struct Piece {
+        position: i64,
+        department: String,
+        title: String,
+        objective: String,
+        done_when: String,
+        size: String,
+        after: String,
+        gives: String,
+        value: String,
+    }
+    let pieces: Vec<Piece> = sqlx::query_as(
+        "SELECT position, department, title, objective, done_when, size, after, gives, value FROM direction_tasks
          WHERE plan_id = ? ORDER BY position",
     )
     .bind(plan)
@@ -501,24 +503,23 @@ async fn file_plan_tasks(
         .bind(request_id)
         .fetch_one(&mut **tx)
         .await?;
-    let tasks: Vec<NewTask> = rows
+    let tasks: Vec<NewTask> = pieces
         .iter()
-        .map(
-            |(department, title, objective, done_when, size, after, gives, value)| NewTask {
-                title: title.clone(),
-                objective: objective.clone(),
-                done_when: done_when.clone(),
-                size: size.clone(),
-                department: department.clone(),
-                after_tasks: Vec::new(),
-                after_new: after
-                    .split_whitespace()
-                    .filter_map(|n| n.parse().ok())
-                    .collect(),
-                owner_summary: gives.clone(),
-                value: value.clone(),
-            },
-        )
+        .map(|p| NewTask {
+            title: p.title.clone(),
+            objective: p.objective.clone(),
+            done_when: p.done_when.clone(),
+            size: p.size.clone(),
+            department: p.department.clone(),
+            after_tasks: Vec::new(),
+            after_new: p
+                .after
+                .split_whitespace()
+                .filter_map(|n| n.parse().ok())
+                .collect(),
+            owner_summary: p.gives.clone(),
+            value: p.value.clone(),
+        })
         .collect();
     let filing = Filing {
         project,
@@ -529,11 +530,11 @@ async fn file_plan_tasks(
         now: now_ms(),
     };
     let ids = insert_tasks(tx, &filing, &tasks).await?;
-    for ((position, ..), id) in rows.iter().zip(&ids) {
+    for (piece, id) in pieces.iter().zip(&ids) {
         sqlx::query("UPDATE direction_tasks SET task_id = ? WHERE plan_id = ? AND position = ?")
             .bind(id)
             .bind(plan)
-            .bind(position)
+            .bind(piece.position)
             .execute(&mut **tx)
             .await?;
     }

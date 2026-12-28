@@ -131,7 +131,6 @@ async fn ask_head<S: Store>(
                     summary: &o.answer.summary,
                     gist: head_gist(&o.answer),
                     diff: None,
-                    untouched: false,
                     asked: !o.answer.needs_user.trim().is_empty(),
                 };
                 let found = judge(st, &launch, &o.reply, answer).await;

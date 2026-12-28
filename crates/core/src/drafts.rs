@@ -518,6 +518,7 @@ pub fn fit_decision_with(
     Some(Fitted {
         decision: NewDecision {
             request_id: None,
+            for_task: None,
             purpose: String::new(),
             basis: String::new(),
             title,

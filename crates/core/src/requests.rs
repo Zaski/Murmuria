@@ -12,9 +12,11 @@ use std::future::Future;
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::db::{Sqlite, now_ms};
 use crate::envelope::Envelope;
+use crate::protocol::{self, Kind, Msg, Who};
 
 /// The kinds of point: what the request needs, would like, must keep to, and what is left for the team to settle.
 pub const KINDS: &[&str] = &["must", "should", "constraint", "open"];
@@ -49,6 +51,9 @@ pub struct NewRequest {
     pub owner_title: String,
     #[serde(default)]
     pub language: String,
+    /// How big it is ([`crate::protocol::SIZES`]).
+    #[serde(default)]
+    pub size: String,
     #[serde(default)]
     pub points: Vec<NewPoint>,
     #[serde(default)]
@@ -93,6 +98,7 @@ pub struct Fitted {
     pub title: String,
     pub owner_title: String,
     pub language: String,
+    pub size: String,
     pub refers_to: String,
     /// The owner's message, byte for byte.
     pub original: String,
@@ -477,6 +483,11 @@ pub fn fit(new: &NewRequest, original: &str, keys: &[String]) -> Option<Fitted> 
         },
         title,
         language: language_ok(&new.language),
+        size: crate::protocol::SIZES
+            .iter()
+            .find(|s| **s == new.size)
+            .unwrap_or(&"request")
+            .to_string(),
         refers_to: clip(&new.refers_to, REFERS_CHARS),
         original: original.to_owned(),
         points: points.into_iter().chain(open).collect(),
@@ -1148,8 +1159,8 @@ pub(crate) async fn insert_request(
     // One statement takes the number, so two turns can never get the same one.
     let (id, number): (i64, i64) = sqlx::query_as(
         "INSERT INTO requests(project_id, number, title, owner_title, language, original, state, refers_to,
-                              message_id, created_at)
-         SELECT ?1, coalesce(max(number), 0) + 1, ?2, ?3, ?4, ?5, 'received', ?6, ?7, ?8
+                              message_id, created_at, size)
+         SELECT ?1, coalesce(max(number), 0) + 1, ?2, ?3, ?4, ?5, 'received', ?6, ?7, ?8, ?9
          FROM requests WHERE project_id = ?1
          RETURNING id, number",
     )
@@ -1161,6 +1172,7 @@ pub(crate) async fn insert_request(
     .bind(&f.refers_to)
     .bind(message_id)
     .bind(now)
+    .bind(&f.size)
     .fetch_one(&mut **tx)
     .await?;
     for (i, p) in f.points.iter().enumerate() {
@@ -1189,6 +1201,17 @@ pub(crate) async fn insert_request(
             .await?;
         }
     }
+    let (open, points): (Vec<_>, Vec<_>) = f.points.iter().partition(|p| p.kind == "open");
+    let asked = Msg::new(
+        project,
+        Kind::Request,
+        Who::Owner,
+        Who::Direction,
+        json!({"size": f.size, "points": points.len(), "missing": protocol::yes(!open.is_empty())}),
+    )
+    .request(Some(id))
+    .saying(&f.original);
+    protocol::put(&mut **tx, &asked).await?;
     for term in used {
         let added = sqlx::query(
             "INSERT OR IGNORE INTO request_terms(request_id, glossary_id)
@@ -1284,6 +1307,7 @@ la tiene que poder llevar, y que salgan primero las tartas de temporada… ah, y
         NewRequest {
             title: "bakery site: online shop".into(),
             owner_title: "Tienda en la web de la panadería".into(),
+            size: "feature".into(),
             language: "es".into(),
             points: vec![
                 point(

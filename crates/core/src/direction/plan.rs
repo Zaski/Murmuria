@@ -1065,6 +1065,7 @@ pub(crate) mod tests {
         let new = NewRequest {
             title: "bakery site with a shop".into(),
             owner_title: "Web de la panadería".into(),
+            size: "objective".into(),
             language: "es".into(),
             points: vec![
                 point(

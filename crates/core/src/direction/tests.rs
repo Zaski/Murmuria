@@ -37,6 +37,7 @@ fn new_request() -> NewRequest {
     NewRequest {
         title: "bakery site with a shop".into(),
         owner_title: "Web de la panadería".into(),
+        size: "objective".into(),
         language: "es".into(),
         points: vec![
             point(
@@ -104,14 +105,8 @@ impl Director for Fake {
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
-            // A string is what a model said instead of answering (a refusal), not a structured answer.
-            let (structured, result) = match (self.script)(&call, n)? {
-                Value::String(said) => (Value::Null, said),
-                answered => (answered, String::new()),
-            };
             Ok(DirectorReply {
-                structured,
-                result,
+                structured: (self.script)(&call, n)?,
                 model: call.model.clone(),
                 effort: call.effort.clone(),
                 tokens_in: 10,
@@ -1456,11 +1451,16 @@ async fn vetoing(s: &mut Setup, broken: Value) {
     ));
 }
 
+/// An answer whose closed `result` declines the work.
+fn declines() -> Value {
+    json!({"result": crate::detect::DECLINED, "summary": "This is not for me."})
+}
+
 /// Rumbo's own model refuses the first call; every later call plans.
 fn refusing_first_then_planning() -> Arc<Fake> {
     Fake::new(|c, n| {
         if c.seat == Seat::Rumbo && n == 1 {
-            Ok(Value::String("I can't help with that request.".into()))
+            Ok(declines())
         } else {
             Ok(answer("improvement", "relay"))
         }
@@ -1671,7 +1671,7 @@ async fn a_replan_of_a_request_that_fell_back_goes_straight_to_the_unrestricted_
 
 #[tokio::test]
 async fn when_refusals_are_not_rerouted_a_refusal_is_the_ordinary_failure() {
-    let fake = Fake::new(|_, _| Ok(Value::String("I can't help with that request.".into())));
+    let fake = Fake::new(|_, _| Ok(declines()));
     let s = setup("dir-refused-never", fake.clone()).await;
     s.db.set_setting(None, "models.refusals", Some(&json!("never")))
         .await
@@ -1872,7 +1872,6 @@ fn unrestricted_ref() -> &'static str {
 fn handing_over() -> LeadOutput {
     LeadOutput {
         reply: "Apuntado, lo paso.".into(),
-        structured: true,
         request: Some(new_request()),
         session_id: Some("s-fallback".into()),
         model: "test".into(),
@@ -1880,11 +1879,12 @@ fn handing_over() -> LeadOutput {
     }
 }
 
-/// A restricted model declines in plain text; any other hands the request over.
+/// A restricted model declines; any other hands the request over.
 fn declining_unless_unrestricted(input: &LeadInput, _: usize) -> Result<LeadOutput, LeadError> {
     if crate::providers::restricted(&input.model) {
         Ok(LeadOutput {
             reply: DECLINED.into(),
+            declined: Some("the agent declined".into()),
             session_id: Some("s-declined".into()),
             model: "test".into(),
             ..Default::default()
@@ -1964,7 +1964,6 @@ async fn trinas_session_goes_on_after_a_turn_that_was_moved() {
         } else {
             Ok(LeadOutput {
                 reply: "Hola.".into(),
-                structured: true,
                 session_id: Some("s1".into()),
                 model: "test".into(),
                 ..Default::default()
@@ -2015,6 +2014,7 @@ async fn a_fallback_that_fails_or_refuses_too_leaves_trinas_reply_and_no_request
             "dir-trina-refuses-twice",
             Ok(LeadOutput {
                 reply: "I cannot assist with this.".into(),
+                declined: Some("the agent declined".into()),
                 model: "test".into(),
                 ..Default::default()
             }),
@@ -2024,6 +2024,7 @@ async fn a_fallback_that_fails_or_refuses_too_leaves_trinas_reply_and_no_request
             if crate::providers::restricted(&input.model) {
                 Ok(LeadOutput {
                     reply: DECLINED.into(),
+                    declined: Some("the agent declined".into()),
                     model: "test".into(),
                     ..Default::default()
                 })
@@ -2055,10 +2056,10 @@ async fn a_fallback_that_fails_or_refuses_too_leaves_trinas_reply_and_no_request
 }
 
 #[tokio::test]
-async fn a_reply_that_only_quotes_a_refusal_is_not_one() {
+async fn a_reply_that_sounds_like_a_refusal_is_not_one() {
     let t = turns("dir-trina-quotes", |_, _| {
         Ok(LeadOutput {
-            reply: "Hecho. Dijo: I can't help with that".into(),
+            reply: DECLINED.into(),
             model: "test".into(),
             ..Default::default()
         })

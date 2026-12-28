@@ -44,6 +44,8 @@ pub enum Reason {
     ProjectCap,
     YouAsked,
     Failure,
+    /// A model or the computer is not ready.
+    Machine,
 }
 
 /// Where a piece stands in a stretch of its way through the company.
@@ -224,20 +226,17 @@ fn finished(t: &Task) -> bool {
 
 /// Why the core holds a task that could otherwise go on, from the marks the core itself writes.
 fn held(t: &Task, now: i64) -> Option<(Reason, Option<i64>)> {
-    if t.state == "paused" {
-        return Some((Reason::YouAsked, None));
-    }
-    if t.state == "blocked" && t.blocked_by_decision.is_none() {
-        return Some((Reason::Failure, None));
-    }
+    let why = crate::protocol::pause(t)?;
     let until = t.paused_until.filter(|u| *u > now);
-    if t.pause_reason.starts_with("limit|") {
-        return Some((Reason::UsageLimit, until));
+    match (why["reason"].as_str()?, why["goes_on"].as_str()?) {
+        ("you_asked", _) => Some((Reason::YouAsked, None)),
+        ("failure", _) => Some((Reason::Failure, None)),
+        ("usage_limit", "by_hand") => Some((Reason::ProjectCap, until)),
+        ("usage_limit", _) => Some((Reason::UsageLimit, until)),
+        ("machine", _) => Some((Reason::Machine, until)),
+        // What waits for the owner's answer is not paused: it is the owner's turn.
+        _ => None,
     }
-    if t.pause_reason.starts_with("cap|") {
-        return Some((Reason::ProjectCap, until));
-    }
-    None
 }
 
 fn asks_owner(t: &Task) -> Option<Reason> {

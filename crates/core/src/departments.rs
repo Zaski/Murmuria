@@ -732,7 +732,7 @@ mod tests {
             "on_demand",
             3,
         ),
-        ("content", "create", "Pluma", "pluma", false, "on_demand", 3),
+        ("content", "create", "Pluma", "pluma", false, "always", 3),
         ("docs", "create", "Folio", "folio", false, "per_project", 3),
         ("quality", "care", "Visto", "visto", false, "per_project", 3),
         ("security", "care", "Vigía", "vigia", false, "exposed", 4),

@@ -4,9 +4,10 @@
 use std::future::Future;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::db::{Project, Sqlite, now_ms};
+use crate::protocol::{self, Kind, Msg, Who};
 use crate::usage::{UsagePoint, UsageRow, UsageTotals};
 
 #[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
@@ -452,6 +453,9 @@ pub struct NewDecision {
     /// The work order a head's ruling at the round cap is about; only the core sets it.
     #[serde(skip)]
     pub ruling_task: Option<i64>,
+    /// The task that waits for the answer; only the core sets it.
+    #[serde(skip)]
+    pub for_task: Option<i64>,
 }
 
 /// The JSON shape of a question for the owner, shared by the lead and every starling that may ask.
@@ -712,6 +716,13 @@ pub(crate) async fn insert_decision(
                 .await?;
         }
     }
+    if d.kind != PARITY {
+        let costs = d
+            .options
+            .iter()
+            .any(|o| OWNER_ONLY_EFFECTS.contains(&effect_of(o).as_str()));
+        tell_question(tx, project, id, d, costs).await?;
+    }
     // A new round takes over the tasks the previous one blocked.
     if let Some((prev, ..)) = previous {
         sqlx::query("UPDATE tasks SET blocked_by_decision = ? WHERE blocked_by_decision = ?")
@@ -721,6 +732,80 @@ pub(crate) async fn insert_decision(
             .await?;
     }
     Ok(id)
+}
+
+/// The protocol's question of a new decision, and its answer when whoever asks settled it on the owner's behalf.
+async fn tell_question(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    project: i64,
+    id: i64,
+    d: &NewDecision,
+    costs: bool,
+) -> Result<(), sqlx::Error> {
+    let task = d.for_task.or(d.ruling_task);
+    let department: Option<String> =
+        sqlx::query_scalar("SELECT department FROM tasks WHERE id = ?")
+            .bind(task)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let from = protocol::asker(d.asked_by.trim(), task, &department.unwrap_or_default());
+    let settled = d.decided.is_some();
+    let (decides, to) = match (settled, &from) {
+        (false, _) => ("owner", Who::Owner),
+        (true, Who::Head(_)) => ("head", from.clone()),
+        (true, _) => ("direction", Who::Direction),
+    };
+    let recommended = d
+        .options
+        .iter()
+        .position(|o| o.recommended)
+        .map_or(0, |i| i + 1);
+    let mut m = Msg::new(
+        project,
+        Kind::Question,
+        from,
+        to.clone(),
+        json!({"blocks": protocol::yes(d.for_task.is_some()), "decides": decides, "options": d.options.len(),
+            "recommended": recommended, "costs_money": protocol::yes(costs)}),
+    )
+    .decision(id)
+    .request(d.request_id)
+    .saying(&d.title);
+    m.task = task;
+    protocol::put(&mut **tx, &m).await?;
+    if let Some(chosen) = d.decided {
+        tell_answer(&mut **tx, project, id, to, chosen as i64 + 1).await?;
+    }
+    Ok(())
+}
+
+/// The protocol's answer to a decision's question: the option chosen (0: in words) and how many notes came with it.
+async fn tell_answer(
+    c: &mut sqlx::SqliteConnection,
+    project: i64,
+    decision: i64,
+    from: Who,
+    option: i64,
+) -> Result<(), sqlx::Error> {
+    let (comments, title): (i64, String) = sqlx::query_as(
+        "SELECT (d.comment <> '') + (SELECT count(*) FROM decision_options o WHERE o.decision_id = d.id AND o.note <> ''),
+                d.title
+         FROM decisions d WHERE d.id = ?",
+    )
+    .bind(decision)
+    .fetch_one(&mut *c)
+    .await?;
+    let to = from.clone();
+    let m = Msg::new(
+        project,
+        Kind::Answer,
+        from,
+        to,
+        json!({"option": option, "comments": comments}),
+    )
+    .decision(decision)
+    .saying(&title);
+    protocol::put(c, &m).await.map(|_| ())
 }
 
 /// How a batch of tasks is filed by [`insert_tasks`].
@@ -1102,16 +1187,20 @@ impl DecisionStore for Sqlite {
 
     async fn answer_freely(&self, id: i64) -> Result<(), sqlx::Error> {
         let now = now_ms();
-        sqlx::query(
+        let mut tx = self.pool.begin().await?;
+        let project: Option<i64> = sqlx::query_scalar(
             "UPDATE decisions SET state = 'decided', decided_by = 'owner', chosen = NULL, feedback_sent_at = ?,
-               updated_at = ? WHERE id = ?",
+               updated_at = ? WHERE id = ? RETURNING project_id",
         )
         .bind(now)
         .bind(now)
         .bind(id)
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(project) = project {
+            tell_answer(&mut tx, project, id, Who::Owner, 0).await?;
+        }
+        tx.commit().await
     }
 
     async fn add_backlog_decision(
@@ -1562,7 +1651,8 @@ impl WorkStore for Sqlite {
         body: &str,
         fingerprint: &str,
     ) -> Result<Option<Message>, sqlx::Error> {
-        sqlx::query_as(
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let told: Option<Message> = sqlx::query_as(
             "INSERT INTO messages(project_id, author, kind, body, created_at, task_id, fingerprint)
              SELECT ?, 'lead', 'notice', ?, ?, ?, ?
              WHERE NOT EXISTS (
@@ -1579,8 +1669,13 @@ impl WorkStore for Sqlite {
         .bind(fingerprint)
         .bind(task)
         .bind(fingerprint)
-        .fetch_optional(&self.pool)
-        .await
+        .fetch_optional(&mut *tx)
+        .await?;
+        if told.is_some() {
+            protocol::tell_owner(&mut tx, project, Some(task), body).await?;
+        }
+        tx.commit().await?;
+        Ok(told)
     }
 
     async fn add_task_notice_once(
@@ -1615,7 +1710,8 @@ impl WorkStore for Sqlite {
         fingerprint: &str,
     ) -> Result<Option<Message>, sqlx::Error> {
         // A prefix compared as text, not with LIKE: kinds such as `task_cap` hold its wildcard.
-        sqlx::query_as(
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let told: Option<Message> = sqlx::query_as(
             "INSERT INTO messages(project_id, author, kind, body, created_at, fingerprint)
              SELECT ?1, 'lead', 'notice', ?2, ?3, ?4
              WHERE NOT EXISTS (
@@ -1631,8 +1727,13 @@ impl WorkStore for Sqlite {
         .bind(now_ms())
         .bind(fingerprint)
         .bind(format!("{kind}|"))
-        .fetch_optional(&self.pool)
-        .await
+        .fetch_optional(&mut *tx)
+        .await?;
+        if told.is_some() {
+            protocol::tell_owner(&mut tx, project, None, body).await?;
+        }
+        tx.commit().await?;
+        Ok(told)
     }
 
     async fn end_project_notices(&self, project: i64, kind: &str) -> Result<u64, sqlx::Error> {
@@ -1896,6 +1997,21 @@ impl WorkStore for Sqlite {
             .bind(before.as_deref().unwrap_or("proposed"))
             .execute(&mut *tx)
             .await?;
+        }
+        if let Some((project, _)) = updated {
+            let place: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM decision_options WHERE decision_id = ? AND id <= ?",
+            )
+            .bind(decision)
+            .bind(option)
+            .fetch_one(&mut *tx)
+            .await?;
+            let from = if by == "owner" {
+                Who::Owner
+            } else {
+                Who::Murmuria
+            };
+            tell_answer(&mut tx, project, decision, from, place).await?;
         }
         tx.commit().await?;
         let updated = updated.map(|(project, _)| project);

@@ -56,6 +56,7 @@ export function connect(client: QueryClient): () => void {
         case "tasks":
           client.invalidateQueries({ queryKey: ["tasks", p] });
           client.invalidateQueries({ queryKey: ["cards", p] });
+          client.invalidateQueries({ queryKey: ["said"] });
           client.invalidateQueries({ queryKey: ["graph", p] });
           client.invalidateQueries({ queryKey: ["projects"] });
           client.invalidateQueries({ queryKey: ["usage-now"] });

@@ -108,6 +108,8 @@ pub struct Reply {
     /// The structured output when a JSON schema was given, else Null.
     pub structured: Value,
     pub result: String,
+    /// Why the provider ended the answer (`stop_reason`); empty when it does not say.
+    pub stop: String,
     pub session_id: Option<String>,
     pub model: String,
     /// The effort the call was made with (`--effort`); empty when the CLI's own default was used.
@@ -268,6 +270,7 @@ fn usage_of(data: &Value, model: &str) -> Reply {
         tokens_cache: n(&u["cache_read_input_tokens"]),
         cost_usd: data["total_cost_usd"].as_f64().unwrap_or(0.0),
         duration_ms: n(&data["duration_ms"]),
+        stop: data["stop_reason"].as_str().unwrap_or_default().to_owned(),
         ..Default::default()
     }
 }
@@ -463,7 +466,9 @@ pub fn reply(stdout: &str, stderr: &str, model: &str) -> Result<Reply, CallError
         )));
     }
     let result = data["result"].as_str().unwrap_or_default().to_owned();
-    if data["is_error"].as_bool().unwrap_or(false) {
+    // An answer the provider stopped is an answer: who asked decides where it goes from here.
+    let declined = data["stop_reason"] == crate::detect::STOP_REFUSAL;
+    if !declined && data["is_error"].as_bool().unwrap_or(false) {
         let what = format!("{} {} {}", data["subtype"], result, stderr);
         if limit_text(&what) {
             return Err(CallError::Limit(tail(&what)));

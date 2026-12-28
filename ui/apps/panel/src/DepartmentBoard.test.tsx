@@ -251,7 +251,7 @@ describe("the department board in both languages", () => {
     await waitFor(() => expect(container.querySelectorAll(".deptboard-group")).toHaveLength(2));
     const who = [...container.querySelectorAll(".deptboard-who")].map((w) => w.textContent);
     expect(who).toContain(`Bit (${engineering}) ${asks} Clic (UI/UX)`);
-    expect(who).toContain(`Pluma (${l === "es" ? "Contenido y marketing" : "Content and marketing"}) ${delivers} Bit (${engineering})`);
+    expect(who).toContain(`Pluma (${l === "es" ? "Comunicación" : "Communication"}) ${delivers} Bit (${engineering})`);
     expect(container.textContent).toContain(working);
     expect(container.textContent).not.toContain("deptboard.");
   });

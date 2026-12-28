@@ -5,10 +5,12 @@ use std::collections::HashMap;
 use std::future::Future;
 
 use serde::Serialize;
+use serde_json::json;
 
 use super::fit::{self, Order, Part};
 use crate::board::{BoardPostView, BoardStore, PieceRef};
 use crate::db::{Sqlite, now_ms};
+use crate::protocol::{self, Kind, Msg, Who};
 use crate::work::{Filing, NewTask, Task, insert_tasks};
 
 /// How much of a board post's body a head reads, per entry.
@@ -867,6 +869,17 @@ impl OrderStore for Sqlite {
             .bind(to_list(&o.legs))
             .execute(&mut *tx)
             .await?;
+            let order = Msg::new(
+                piece.project_id,
+                Kind::Assignment,
+                Who::Head(new.department.to_owned()),
+                Who::Starling(id),
+                json!({"model": o.model, "effort": o.effort, "songs": o.songs.len(), "max_rounds": o.rounds}),
+            )
+            .task(id)
+            .request(piece.request_id)
+            .saying(&o.what);
+            protocol::put(&mut tx, &order).await?;
             ids.push(id);
         }
         sqlx::query(

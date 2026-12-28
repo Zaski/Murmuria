@@ -69,7 +69,8 @@ the owner», ready to paste or run.
 - If you are given findings from a review, fix every one of them.
 - Rust builds go to the shared folder in CARGO_TARGET_DIR: leave that variable as it is and never build into a \
 `target` folder of the project.
-- summary: what you did, in the language of the order's title. checks: what you ran to verify it and the result. commit_message: one short \
+- summary: what you did, in the language of the order's title. checks: what you ran to verify it and the result. tests: pass \
+or fail for the project's own tests on your change, none when you ran none. commit_message: one short \
 English line in the imperative mood, then optionally a blank line and a short body; no attribution lines.";
 
 pub const REPORTING_STARLING: &str = "You are a starling in Murmuria, a studio where a team of AI agents builds what \

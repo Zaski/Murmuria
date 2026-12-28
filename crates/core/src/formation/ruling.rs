@@ -381,7 +381,7 @@ async fn drop_order<S: Store>(st: &AppState<S>, cx: &OrderCtx, note: &str) -> Re
         .unwrap_or_default()
         .iter()
         .any(|f| f.source == "lookout")
-        || note.contains("secret");
+        || (cx.git && !report(cx) && pipeline::staged_secret(st, cx).await);
     let (parked, _) = st.store.parked(task.id).await.unwrap_or_default();
     let worktree = cx.git && !report(cx);
     let change = if !parked.is_empty() {

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::claude::{self, CallError, Procs, Reply};
+use crate::envelope::Envelope;
 use crate::health::ProviderHealth;
 use crate::keys::KeyStore;
 use crate::ollama::{Ollama, Readiness};
@@ -350,9 +351,94 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// Run one agent call on the model its ref names. Every role's call passes here, so this is where a model the
-/// project's vetoes name is refused before anything starts.
+/// Run one agent call and, when its answer comes without some of the fields it must have, ask for those once more in
+/// the same session: only them, never the work again. An answer still without them is returned as it is.
 pub async fn run_agent(models: &Models, c: AgentCall<'_>) -> Result<Reply, CallError> {
+    let Some(schema) = c.schema.clone() else {
+        return one_call(models, c).await;
+    };
+    let again = AgentCall {
+        scope: c.scope,
+        role: c.role,
+        exe: c.exe,
+        cwd: c.cwd,
+        model: c.model,
+        effort: c.effort,
+        schema: None,
+        args: c.args.clone(),
+        message: Envelope::new(ASKED_AGAIN).say(ASK_AGAIN).seal(),
+        what: format!("{}: the fields it left out", c.what),
+        timeout: c.timeout,
+        trace: c.trace,
+        idle_timeout: c.idle_timeout,
+        track: c.track,
+        env: c.env.clone(),
+        log: c.log.clone(),
+        text_only: c.text_only,
+    };
+    let mut reply = one_call(models, c).await?;
+    let gaps = crate::protocol::gaps(&schema, &reply.structured);
+    let (false, Some(session)) = (
+        gaps.is_empty() || reply.stop == crate::detect::STOP_REFUSAL,
+        reply.session_id.clone(),
+    ) else {
+        return Ok(reply);
+    };
+    crate::steps::note(format!(
+        "{}: asked again for {}",
+        again.what,
+        gaps.join(", ")
+    ));
+    let mut args = again.args.clone();
+    if let Some(at) = args.iter().position(|a| a == "--resume") {
+        args.drain(at..(at + 2).min(args.len()));
+    }
+    args.extend(["--resume".into(), session]);
+    let more = AgentCall {
+        schema: Some(crate::protocol::only(&schema, &gaps)),
+        args,
+        ..again
+    };
+    match one_call(models, more).await {
+        Ok(more) => add_fields(&mut reply, more),
+        Err(e) => crate::steps::note(format!("the fields left out did not come: {}", e.text())),
+    }
+    Ok(reply)
+}
+
+/// What a session is told when its answer lacked fields.
+const ASKED_AGAIN: &str =
+    "Your last answer in this session came without some of the fields it must have.";
+const ASK_AGAIN: &str =
+    "Give only those fields now, about the work you have just done. Do no more work.";
+
+/// The fields that came the second time, put in the first answer, with what that second call used.
+fn add_fields(reply: &mut Reply, more: Reply) {
+    if !reply.structured.is_object() {
+        reply.structured = serde_json::json!({});
+    }
+    if let (Some(all), Some(new)) = (
+        reply.structured.as_object_mut(),
+        more.structured.as_object(),
+    ) {
+        for (k, v) in new {
+            all.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    reply.session_id = more.session_id.or(reply.session_id.take());
+    reply.tokens_in += more.tokens_in;
+    reply.tokens_out += more.tokens_out;
+    reply.tokens_cache += more.tokens_cache;
+    reply.cost_usd += more.cost_usd;
+    reply.paid_usd += more.paid_usd;
+    reply.duration_ms += more.duration_ms;
+    reply.tools.extend(more.tools);
+    reply.rate.extend(more.rate);
+}
+
+/// One agent call on the model its ref names. Every role's call passes here, so this is where a model the project's
+/// vetoes name is refused before anything starts.
+async fn one_call(models: &Models, c: AgentCall<'_>) -> Result<Reply, CallError> {
     if let Some(source) = models.veto_source.get() {
         let vetoes = source
             .vetoes(c.scope)
@@ -877,7 +963,7 @@ mod tests {
         use crate::pipeline::{ClaudeWorker, Worker};
         let dir = crate::db::tests::temp_dir("runner-coach");
         let answer = crate::openai::testing::answer(
-            r#"{"lessons": ["Build the button."]}"#,
+            r#"{"lessons": [{"text": "Build the button.", "area": "interface", "teaches": "habit", "expires": false}]}"#,
             serde_json::json!({}),
         );
         let (base, seen) = crate::openai::testing::serve(200, answer, vec![]).await;
@@ -921,7 +1007,11 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(out.lessons, ["Build the button."]);
+        assert_eq!(out.lessons.len(), 1);
+        assert_eq!(
+            (out.lessons[0].text.as_str(), out.lessons[0].area.as_str()),
+            ("Build the button.", "interface")
+        );
         assert!(out.reply.cost_usd > 0.0);
         let (auth, body) = seen.lock().unwrap()[0].clone();
         assert_eq!(auth, format!("Bearer {key}"));

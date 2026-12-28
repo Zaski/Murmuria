@@ -82,8 +82,8 @@ pub struct DirectorCall {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DirectorReply {
     pub structured: Value,
-    /// What the model said as text: with no structured answer, it may be a refusal.
-    pub result: String,
+    /// Why the provider ended the answer (`stop_reason`).
+    pub stop: String,
     pub model: String,
     pub effort: String,
     pub tokens_in: i64,
@@ -155,7 +155,7 @@ impl Director for ClaudeDirector {
             .await?;
             Ok(DirectorReply {
                 structured: r.structured,
-                result: r.result,
+                stop: r.stop,
                 model: r.model,
                 effort: r.effort,
                 tokens_in: r.tokens_in,
@@ -407,13 +407,17 @@ impl<S: Store> Ctx<S> {
             .await
             .map_err(|over| Stop::Cap(over.recheck_in(now_ms())))?;
         let model = on.model.clone();
-        let (structured, said) = self
+        let (structured, stop) = self
             .call_once(&seat, slot, &on, &on.effort(effort), message, schema, &note)
             .await?;
         let Some((message, schema)) = retry else {
             return Ok(structured);
         };
-        let Some(reason) = crate::detect::refusal("", &said, None, !structured.is_null()) else {
+        let Some(reason) = crate::detect::refusal(
+            &stop,
+            Some(&structured),
+            structured["summary"].as_str().unwrap_or_default(),
+        ) else {
             return Ok(structured);
         };
         let Some(to) = crate::vigia::first_unrestricted(&self.vetoes) else {
@@ -467,7 +471,7 @@ impl<S: Store> Ctx<S> {
             .map(|(structured, _)| structured)
     }
 
-    /// One call on `on`'s model, its run recorded with `on`'s note: the answer and the text the model said. While it
+    /// One call on `on`'s model, its run recorded with `on`'s note: the answer and why it ended. While it
     /// runs the project is watched: stopped, the call is killed (again on every check, in case it registered after the
     /// first kill) and the job waits.
     #[allow(clippy::too_many_arguments)]
@@ -543,7 +547,7 @@ impl<S: Store> Ctx<S> {
                 if stopped {
                     Err(Stop::Stopped)
                 } else {
-                    Ok((r.structured, r.result))
+                    Ok((r.structured, r.stop))
                 }
             }
             Err(e) => {
@@ -763,7 +767,7 @@ async fn run_job<S: Store>(
         .into_iter()
         .map(|d| d.key)
         .collect();
-    let schema = prompt::rumbo_schema(&keys, &house);
+    let schema = crate::detect::with_result(prompt::rumbo_schema(&keys, &house), false);
     let costs = plan::median_costs(&st.store.size_costs(project).await.map_err(db)?);
     let report = crate::usage::report(st, project, now_ms())
         .await

@@ -152,6 +152,10 @@ pub async fn chat(http: &reqwest::Client, c: Chat<'_>) -> Result<Reply, CallErro
         .as_str()
         .unwrap_or_default()
         .to_owned();
+    // Both ways these endpoints say they stopped an answer themselves.
+    let choice = &data["choices"][0];
+    let refused =
+        choice["finish_reason"] == "content_filter" || choice["message"]["refusal"].is_string();
     let u = &data["usage"];
     let n = |v: &Value| v.as_i64().unwrap_or(0);
     let cached = n(&u["prompt_tokens_details"]["cached_tokens"]);
@@ -163,6 +167,11 @@ pub async fn chat(http: &reqwest::Client, c: Chat<'_>) -> Result<Reply, CallErro
     Ok(Reply {
         structured: structured_of(&content),
         result: content,
+        stop: if refused {
+            crate::detect::STOP_REFUSAL.into()
+        } else {
+            String::new()
+        },
         session_id: None,
         model: c.model.id.to_owned(),
         effort: c.effort.to_owned(),

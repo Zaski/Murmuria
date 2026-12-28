@@ -118,7 +118,22 @@ export type Task = {
 
 /** The one state of a feature, as the core works it out. */
 export type CardState = "running" | "needs_you" | "next" | "waiting" | "paused" | "done" | "dropped";
-export type CardReason = "none" | "your_answer" | "your_go" | "another_piece" | "usage_limit" | "project_cap" | "you_asked" | "failure";
+export type CardReason = "none" | "your_answer" | "your_go" | "another_piece" | "usage_limit" | "project_cap" | "you_asked" | "failure" | "machine";
+
+/** A message between the parts of Murmuria: closed fields, and the words that came with them. */
+export type Said = {
+  id: number;
+  task_id: number | null;
+  decision_id: number | null;
+  kind: string;
+  version: number;
+  sender: string;
+  recipient: string;
+  fields: Record<string, string | number>;
+  content: string;
+  reply_to: number | null;
+  created_at: number;
+};
 export type Leg = "todo" | "part" | "now" | "done";
 export type Way = { plan: Leg; build: Leg; quality: Leg; security: Leg; told: Leg };
 export type OrderCard = {
@@ -901,6 +916,7 @@ export const api = {
     call<DecisionOption>("PATCH", `/api/decision-options/${option}`, patch),
   mediaUrl: (project: number, path: string) => `/api/projects/${project}/media?path=${encodeURIComponent(path)}`,
   /** The owner's board; `all` brings back the done pieces that left it. */
+  said: (id: number) => call<Said[]>("GET", `/api/tasks/${id}/said`),
   cards: (id: number, all = false) => call<OwnerBoard>("GET", `/api/projects/${id}/cards${all ? "?all=true" : ""}`),
   taskSeen: (id: number) => call<void>("POST", `/api/tasks/${id}/seen`),
   settings: (project?: number) =>

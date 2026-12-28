@@ -902,11 +902,11 @@ async fn a_starling_reads_only_its_order_and_a_head_only_its_assignment_and_its_
         .await
         .unwrap();
     st.store
-        .add_lessons(p, "engineering", None, &[OWN_LESSON.to_owned()])
+        .add_lessons(p, "engineering", None, &[OWN_LESSON.into()])
         .await
         .unwrap();
     st.store
-        .add_lessons(p, "uiux", None, &[OTHER_LESSON.to_owned()])
+        .add_lessons(p, "uiux", None, &[OTHER_LESSON.into()])
         .await
         .unwrap();
     // A piece in another department, and one that waits for the first.
@@ -1049,18 +1049,18 @@ async fn a_department_keeps_its_own_lessons_and_only_its_head_and_starlings_read
             i.lessons.clone(),
         ));
         Ok(crate::pipeline::RememberOut {
-            lessons: vec![format!("Learned in {}", i.task.department)],
+            lessons: vec![format!("Learned in {}", i.task.department).as_str().into()],
             reply: reply(),
             ..Default::default()
         })
     });
     let (st, _repo, p, t, dir) = setup("orders-memory", worker, "normal").await;
     st.store
-        .add_lessons(p, "engineering", None, &["ENG-LESSON".to_owned()])
+        .add_lessons(p, "engineering", None, &["ENG-LESSON".into()])
         .await
         .unwrap();
     st.store
-        .add_lessons(p, "uiux", None, &["UIUX-LESSON".to_owned()])
+        .add_lessons(p, "uiux", None, &["UIUX-LESSON".into()])
         .await
         .unwrap();
     st.store
@@ -1159,7 +1159,7 @@ async fn a_department_keeps_its_own_lessons_and_only_its_head_and_starlings_read
     // The database refuses a lesson that belongs to nobody.
     assert!(
         st.store
-            .add_lessons(p, " ", None, &["Orphan".to_owned()])
+            .add_lessons(p, " ", None, &["Orphan".into()])
             .await
             .is_err()
     );

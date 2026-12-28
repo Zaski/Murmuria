@@ -144,9 +144,10 @@ pub fn visto_message(i: &VistoInput) -> Sealed {
 
 pub fn visto_schema() -> Value {
     let text = json!({"type": "string"});
-    json!({"type": "object", "additionalProperties": false, "required": ["verdict", "summary", "findings"],
+    json!({"type": "object", "additionalProperties": false, "required": ["verdict", "noticeable", "summary", "findings"],
         "properties": {
             "verdict": {"type": "string", "enum": ["approve", "changes"]},
+            "noticeable": crate::pipeline::noticeable_schema(),
             "summary": text,
             "findings": {"type": "array", "items": {"type": "object", "additionalProperties": false,
                 "required": ["severity", "text", "proof"],

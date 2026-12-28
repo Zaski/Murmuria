@@ -12,7 +12,7 @@ use crate::detect;
 use crate::orders::prompt::StarlingInput;
 use crate::pipeline::{
     Answer, Launch, Question, StarlingGate, Stop, WorkFuture, failure, halt_on, judge,
-    judged_change, propose, reroute, worktree_state,
+    judged_change, propose, reroute,
 };
 use crate::work::NewDecision;
 
@@ -223,28 +223,18 @@ where
         set.rerouted_from = seat.rerouted_from();
         let launch = gate.launch(st, &set).await?;
         let built_in = changes.as_deref().filter(|_| cx.git);
-        let before = match built_in {
-            Some(wt) => worktree_state(wt, &cx.folder, &cx.links).await,
-            None => None,
-        };
         // Kept until a call answers: a call the limit cuts and moves goes on with the same reason.
         let (out, found) = match call(&launch, retry.clone()).await {
             Ok(o) => {
                 retry = None;
-                let (change, untouched) = match built_in {
-                    Some(wt) => {
-                        let change =
-                            judged_change(wt, &cx.folder, &cx.task.base_sha, &cx.links).await;
-                        let after = worktree_state(wt, &cx.folder, &cx.links).await;
-                        (change, before.is_some() && before == after)
-                    }
-                    None => (None, false),
+                let change = match built_in {
+                    Some(wt) => judged_change(wt, &cx.folder, &cx.task.base_sha, &cx.links).await,
+                    None => None,
                 };
                 let answer = Answer {
                     summary: &o.summary,
                     gist: o.gist.clone(),
                     diff: change.as_deref(),
-                    untouched,
                     asked: !o.needs_user.is_empty(),
                 };
                 let found = judge(st, &launch, &o.reply, answer).await;

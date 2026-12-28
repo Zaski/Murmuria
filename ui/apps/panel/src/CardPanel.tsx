@@ -10,10 +10,11 @@ import { nowLine, orderNow, orderState, passes, specialty } from "./cards";
 import { CardControls } from "./CardControls";
 import { useCostMarks } from "./costMarks";
 import { Bird, Marks, Ring, WayMarks } from "./glyphs";
-import { at, count, est, fmt, t, tx, usd } from "./i18n";
+import { ago, count, est, fmt, t, tx, usd } from "./i18n";
 import { Icon } from "./icons";
 import { deptHue, deptName, type Role, roleName, switches } from "./people";
 import { modelName } from "./registry";
+import { SaidList } from "./Said";
 import { songName } from "./TaskSheet";
 import { useSongs } from "./Songs";
 import { actionError, dependentsOf, taskControls } from "./taskControls";
@@ -474,9 +475,12 @@ function ForAgents({ card: c, project, departments }: Props) {
       <div className="facts">
         <Fact label={t("fact.number")} value={`#${c.id}`} />
         <Fact label={t("fact.runs")} value={c.runs} />
-        <Fact label={t("fact.created")} value={at(c.created_at)} />
+        <Fact label={t("fact.created")} value={ago(c.created_at)} />
         <Fact label={t("task.branch")} value={c.branch ? <code>{c.branch}</code> : t("fact.none")} />
       </div>
+      <Part title={t("said.title")} note={t("said.hint")}>
+        <SaidList card={c} departments={departments} />
+      </Part>
       <Part title={t("panel.sheets")} note={t("panel.sheetsHint")}>
         <div className="sheets">
           {mine.map((x) => (
