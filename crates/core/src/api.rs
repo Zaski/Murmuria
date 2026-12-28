@@ -1763,6 +1763,12 @@ async fn task_words<S: Store>(
     {
         return Err(invalid("value", "Not a value"));
     }
+    if w.screen
+        .as_deref()
+        .is_some_and(|s| !s.is_empty() && !crate::cards::SCREENS.contains(&s))
+    {
+        return Err(invalid("screen", "Not a page"));
+    }
     if !st.store.set_words(id, &w).await.map_err(database)? {
         return Err(not_found());
     }

@@ -37,6 +37,9 @@ pub struct Piece {
     pub owner_title: String,
     pub owner_summary: String,
     pub owner_result: String,
+    /// Murmuria's own project: what is finished is on one of the panel's pages.
+    #[sqlx(default)]
+    pub own: bool,
     /// The owner's language: of the requests, else of the panel.
     pub language: String,
     /// The owner's own words: the request it comes from, or the last one.
@@ -79,6 +82,9 @@ pub struct Written {
     pub title: Option<String>,
     pub summary: Option<String>,
     pub now: Option<String>,
+    #[serde(rename = "try")]
+    pub how: Option<String>,
+    pub screen: Option<String>,
     pub orders: Vec<OrderTitle>,
 }
 
@@ -111,6 +117,13 @@ pub fn message(s: &Sheet) -> Sealed {
             "now: the piece is finished. One or two sentences with what the owner has now and where to look at it. \
              When nothing changes on screen, say what works differently. Say what `outcome` leaves out or half done.",
         );
+        e = e.say(
+            "try: one short sentence telling the owner how to see it or use it now: where to go and what to do there. \
+             Empty when there is nothing to see or try.",
+        );
+        if p.own {
+            e = e.say("screen: the page of Murmuria where it is seen, or none.");
+        }
     }
     if !s.orders.is_empty() {
         e = e.say(
@@ -136,10 +149,16 @@ pub fn schema(s: &Sheet) -> Value {
         ("title", s.piece.wants_title()),
         ("summary", s.piece.wants_summary()),
         ("now", s.piece.wants_result()),
+        ("try", s.piece.wants_result()),
     ] {
         if wanted {
             properties.insert(name.into(), text.clone());
         }
+    }
+    if s.piece.wants_result() && s.piece.own {
+        let mut pages = crate::cards::SCREENS.to_vec();
+        pages.push("none");
+        properties.insert("screen".into(), json!({"type": "string", "enum": pages}));
     }
     if !s.orders.is_empty() {
         let ids: Vec<i64> = s.orders.iter().map(|(id, _)| *id).collect();
@@ -214,13 +233,22 @@ impl WriterStore for Sqlite {
         sqlx::query(
             "UPDATE tasks SET owner_title = iif(trim(owner_title) = '', ?2, owner_title),
                               owner_summary = iif(trim(owner_summary) = '', ?3, owner_summary),
-                              owner_result = iif(trim(owner_result) = '', ?4, owner_result)
+                              owner_result = iif(trim(owner_result) = '', ?4, owner_result),
+                              owner_try = iif(trim(owner_try) = '', ?5, owner_try),
+                              owner_screen = iif(owner_screen = '', ?6, owner_screen)
              WHERE id = ?1",
         )
         .bind(task)
         .bind(part(&w.title, TITLE_CHARS))
         .bind(part(&w.summary, TEXT_CHARS))
         .bind(part(&w.now, TEXT_CHARS))
+        .bind(part(&w.how, TEXT_CHARS))
+        .bind(
+            w.screen
+                .as_deref()
+                .filter(|s| crate::cards::SCREENS.contains(s))
+                .unwrap_or_default(),
+        )
         .execute(&mut *tx)
         .await?;
         for o in &w.orders {
@@ -256,6 +284,7 @@ pub async fn write<S: crate::api::Store>(st: &crate::api::AppState<S>, task: i64
         return;
     }
     let project = sheet.piece.project;
+    sheet.piece.own = crate::self_update::is_own(st, project).await;
     let eff = text_call::effective(st, project).await;
     let known = std::mem::take(&mut sheet.piece.language);
     sheet.piece.language = crate::orders::owner_language(Some(known), &eff);
@@ -341,8 +370,12 @@ mod tests {
         s.piece.owner_title = "Qué hacer sin uso".into();
         s.piece.owner_summary = "Eliges tú.".into();
         s.orders.clear();
-        assert_eq!(schema(&s)["required"], json!(["now"]));
+        assert_eq!(schema(&s)["required"], json!(["now", "try"]));
         assert!(message(&s).text().contains("TECHNICAL-OUTCOME"));
+        assert!(!message(&s).text().contains("screen:"));
+        s.piece.own = true;
+        assert_eq!(schema(&s)["required"], json!(["now", "screen", "try"]));
+        assert!(message(&s).text().contains("screen:"));
         assert!(!s.complete());
         s.piece.owner_result = "Ya puedes elegirlo en Ajustes.".into();
         assert!(s.complete());
@@ -351,6 +384,7 @@ mod tests {
     #[tokio::test]
     async fn the_words_already_there_stay() {
         use crate::db::{NewProject, ProjectStore};
+        use crate::pipeline::PipelineStore;
         use crate::work::{NewTask, WorkStore};
         let (db, dir) = crate::db::tests::store("writer-words").await;
         let new = NewProject {
@@ -372,13 +406,19 @@ mod tests {
         let w = Written {
             title: Some("Otro nombre".into()),
             summary: Some("Eliges | tú.\nSiempre.".into()),
-            now: None,
-            orders: vec![],
+            how: Some("Entra en Ajustes.".into()),
+            screen: Some("none".into()),
+            ..Written::default()
         };
         db.keep_written(t, &w).await.unwrap();
         let s = db.sheet(t).await.unwrap().unwrap();
         assert_eq!(s.piece.owner_title, "Mi nombre");
         assert_eq!(s.piece.owner_summary, "Eliges / tú. Siempre.");
+        let kept = db.task(t).await.unwrap().unwrap();
+        assert_eq!(
+            (kept.owner_try.as_str(), kept.owner_screen.as_str()),
+            ("Entra en Ajustes.", "")
+        );
         assert!(s.complete());
         let _ = std::fs::remove_dir_all(dir);
     }

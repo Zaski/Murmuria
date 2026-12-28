@@ -253,6 +253,12 @@ export function parseSkin(x: unknown): { skin: Skin } | { wrong: string } {
   return { skin: x as Skin };
 }
 
+/** Where a skin reads badly: a mode's text on its sheet or back, or white on what is under way. */
+export function faint(s: Skin): ("light" | "dark" | "live")[] {
+  const weak = (m: Mode) => contrast(s[m].ink, s[m].sheet) < 4.5 || contrast(s[m].ink, s[m].back) < 4.5;
+  return [...(["light", "dark"] as const).filter(weak), ...(s.live.some((c) => contrast("#ffffff", c) < 4.5) ? (["live"] as const) : [])];
+}
+
 /** The built-in skins and the owner's own. */
 export function allSkins(own: unknown): Skin[] {
   const mine = Array.isArray(own) ? own.flatMap((x) => ((p) => ("skin" in p ? [p.skin] : []))(parseSkin(x))) : [];

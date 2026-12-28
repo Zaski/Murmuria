@@ -3,7 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, type Decision, type Message } from "./api";
 import { Avatar } from "./Avatar";
-import { fmt, stamp, t } from "./i18n";
+import { count, fmt, stamp, t } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { type NoticeTarget, noticeHint, noticeTarget, noticeTechnical, noticeText } from "./notices";
 import { ROLES, type Role } from "./people";
@@ -121,14 +121,14 @@ export function Chat({ id }: { id: number }) {
             <p>{t("chat.empty")}</p>
           </div>
         )}
-        {items.map(({ m, times }, i) => {
+        {items.map(({ m, times, before }, i) => {
           const prev = items[i - 1]?.m;
           const gap = !prev || m.created_at - prev.created_at > 30 * 60_000;
           const first = gap || prev.author !== m.author || prev.kind !== "text" || m.kind !== "text";
           return (
             <div key={m.id} className="msg-row">
               {gap && <div className="time-divider">{stamp(m.created_at)}</div>}
-              <ChatMessage m={m} project={id} times={times} first={first} />
+              <ChatMessage m={m} project={id} times={times} before={before} first={first} />
             </div>
           );
         })}
@@ -185,19 +185,38 @@ export function Chat({ id }: { id: number }) {
 /** Two notices that say the same: equal, or both "could not answer" whatever the reason. */
 const same = (a: string, b: string) => a === b || (a.startsWith("lead_failed|") && b.startsWith("lead_failed|"));
 
-/** The same notice many times in a row (a retry loop, say) shows once, with how many times and the latest time. */
-export function collapse(messages: Message[]): { m: Message; times: number }[] {
-  const out: { m: Message; times: number }[] = [];
+const kindOf = (m: Message) => m.body.split("|")[0];
+const quiet = (m: Message) => ["info", "problem"].includes(tone(m));
+
+/** What a line of the chat holds: a message, how many times it was said and, for a notice, the earlier ones of its kind. */
+export type ChatItem = { m: Message; times: number; before: Message[] };
+
+/**
+ * Notices in a row do not fill the chat. The same one many times (a retry loop, say) shows once, with how many times;
+ * several of one kind show the latest, with the earlier ones behind it. A question or a finished feature never hides behind another.
+ */
+export function collapse(messages: Message[]): ChatItem[] {
+  const out: ChatItem[] = [];
+  let run = 0;
   for (const m of messages) {
-    const last = out.at(-1);
-    if (last && m.author === "lead" && m.kind !== "text" && last.m.author === "lead" && last.m.kind === m.kind && same(last.m.body, m.body)) {
-      out[out.length - 1] = { m, times: last.times + 1 };
-    } else out.push({ m, times: 1 });
+    if (m.author !== "lead" || m.kind === "text") {
+      out.push({ m, times: 1, before: [] });
+      run = out.length;
+      continue;
+    }
+    const i = out.findIndex((x, n) => n >= run && x.m.kind === m.kind && (same(x.m.body, m.body) || (quiet(m) && kindOf(x.m) === kindOf(m))));
+    const old = out[i];
+    if (!old) {
+      out.push({ m, times: 1, before: [] });
+      continue;
+    }
+    out.splice(i, 1);
+    out.push(same(old.m.body, m.body) ? { m, times: old.times + 1, before: old.before } : { m, times: 1, before: [...old.before, old.m] });
   }
   return out;
 }
 
-function ChatMessage({ m, project, times = 1, first }: { m: Message; project: number; times?: number; first: boolean }) {
+function ChatMessage({ m, project, times = 1, before, first }: ChatItem & { project: number; first: boolean }) {
   const when = new Date(m.created_at).toLocaleString();
   if (m.author === "user") {
     return (
@@ -220,11 +239,11 @@ function ChatMessage({ m, project, times = 1, first }: { m: Message; project: nu
       </div>
     );
   }
-  return <Notice m={m} project={project} times={times} when={when} />;
+  return <Notice m={m} project={project} times={times} before={before} when={when} />;
 }
 
 /** A notice is one quiet line with its mark and, when there is something to do, the button that does it. */
-export function Notice({ m, project, times, when }: { m: Message; project: number; times: number; when: string }) {
+export function Notice({ m, project, times, before = [], when }: { m: Message; project: number; times: number; before?: Message[]; when: string }) {
   const k = tone(m);
   const [code, ...rest] = m.body.split("|");
   const who = code === "question" ? rest[2] : code === "report" ? rest[1] : "";
@@ -255,6 +274,19 @@ export function Notice({ m, project, times, when }: { m: Message; project: numbe
         )}
         {times > 1 && <span className="chip times">{fmt("msg.times", { n: times })}</span>}
         {target && <NoticeLink project={project} target={target} />}
+        {before.length > 0 && (
+          <details className="more earlier">
+            <summary>{count("msg.earlier", before.length)}</summary>
+            <ul>
+              {[...before].reverse().map((b) => (
+                <li key={b.id}>
+                  <time>{stamp(b.created_at)}</time>
+                  <span>{noticeText(b) || noticeHint(b)}</span>
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
       </div>
     </div>
   );

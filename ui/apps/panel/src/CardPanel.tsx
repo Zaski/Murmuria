@@ -184,9 +184,11 @@ function Summary({ card: c, board, departments, project, onOpen }: Props) {
           )}
         </Part>
         <div className="panel-side">
-          {c.summary && (
-            <Part title={t("panel.gives")}>
-              <p className="gives">{c.summary}</p>
+          {(c.summary || c.how) && (
+            <Part title={t(c.state === "done" ? "panel.has" : "panel.gives")}>
+              {c.summary && <p className="gives">{c.summary}</p>}
+              {c.state === "done" && c.how && <p>{c.how}</p>}
+              {c.state === "done" && c.screen && <SeeIt card={c} project={project} main />}
             </Part>
           )}
           <Part title={t("panel.why")}>
@@ -198,6 +200,22 @@ function Summary({ card: c, board, departments, project, onOpen }: Props) {
       </div>
       <Actions card={c} project={project} />
     </>
+  );
+}
+
+/** The way to a finished feature: the page it is on, or its card when it is on none. */
+export function SeeIt({ card: c, project, main, fallback }: { card: OwnerCard; project: number; main?: boolean; fallback?: (from: Element) => void }) {
+  if (c.screen)
+    return (
+      <Link className={`btn see-it ${main ? "primary" : ""}`} to="/p/$projectId/$tab" params={{ projectId: String(project), tab: c.screen }} onClick={() => void api.taskSeen(c.id).catch(() => {})}>
+        {t("today.see")}
+      </Link>
+    );
+  if (!fallback) return null;
+  return (
+    <button className="see-it" onClick={(e) => fallback(e.currentTarget.closest("[data-card]") ?? e.currentTarget)}>
+      {t("today.open")}
+    </button>
   );
 }
 

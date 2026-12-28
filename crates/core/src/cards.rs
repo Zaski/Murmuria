@@ -98,6 +98,9 @@ pub struct Card {
     pub id: i64,
     pub title: String,
     pub summary: String,
+    /// Once it is finished, how the owner sees it or tries it, and the page of the panel it is on, if any.
+    pub how: String,
+    pub screen: String,
     pub objective: Option<i64>,
     pub state: State,
     pub reason: Reason,
@@ -186,11 +189,28 @@ pub struct Board {
     pub cards: Vec<Card>,
 }
 
+/// The panel's pages a finished piece may be seen on.
+pub const SCREENS: &[&str] = &[
+    "today",
+    "chat",
+    "decisions",
+    "board",
+    "backlog",
+    "team",
+    "docs",
+    "usage",
+    "settings",
+];
+
 /// What the owner's words for a piece are, and where it goes.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Words {
     pub title: Option<String>,
     pub summary: Option<String>,
+    /// What the owner has once it is finished, how to see it and the page it is on (empty for none).
+    pub result: Option<String>,
+    pub how: Option<String>,
+    pub screen: Option<String>,
     pub objective: Option<i64>,
     pub value: Option<String>,
     pub rank: Option<i64>,
@@ -394,6 +414,8 @@ fn cards(f: &Facts) -> Vec<Card> {
                 } else {
                     p.owner_summary.trim().to_owned()
                 },
+                how: p.owner_try.trim().to_owned(),
+                screen: p.owner_screen.clone(),
                 objective: p.objective_id,
                 state,
                 reason,
@@ -658,7 +680,9 @@ impl CardStore for Sqlite {
     async fn set_words(&self, task: i64, w: &Words) -> Result<bool, sqlx::Error> {
         let done = sqlx::query(
             "UPDATE tasks SET owner_title = coalesce(?2, owner_title), owner_summary = coalesce(?3, owner_summary),
-               objective_id = coalesce(?4, objective_id), value = coalesce(?5, value), rank = coalesce(?6, rank)
+               objective_id = coalesce(?4, objective_id), value = coalesce(?5, value), rank = coalesce(?6, rank),
+               owner_result = coalesce(?7, owner_result), owner_try = coalesce(?8, owner_try),
+               owner_screen = coalesce(?9, owner_screen)
              WHERE id = ?1",
         )
         .bind(task)
@@ -667,6 +691,9 @@ impl CardStore for Sqlite {
         .bind(w.objective)
         .bind(w.value.as_deref())
         .bind(w.rank)
+        .bind(w.result.as_deref().map(str::trim))
+        .bind(w.how.as_deref().map(str::trim))
+        .bind(w.screen.as_deref())
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() > 0)

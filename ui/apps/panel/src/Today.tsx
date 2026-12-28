@@ -8,7 +8,7 @@ import { useMemo, useState } from "react";
 import { api, type OwnerBoard, type OwnerCard } from "./api";
 import { Avatar } from "./Avatar";
 import { AwayDigest } from "./Away";
-import { CardPanel, type PanelTab } from "./CardPanel";
+import { CardPanel, type PanelTab, SeeIt } from "./CardPanel";
 import { inState, nowLine, useBoard } from "./cards";
 import { Ring } from "./glyphs";
 import { ago, at, count, fmt, t, tx, usd } from "./i18n";
@@ -54,7 +54,7 @@ export function Today({ id }: { id: number }) {
             {done.length === 0 ? (
               <p className="quiet">{t("today.haveNone")}</p>
             ) : (
-              done.map((c) => <Line key={c.id} card={c} text={c.summary || fmt("now.done", { when: ago(c.changed_at) })} onOpen={open} action={t("today.see")} />)
+              done.map((c) => <Done key={c.id} card={c} project={id} onOpen={open} />)
             )}
           </section>
           <section className="block">
@@ -81,7 +81,26 @@ export function Today({ id }: { id: number }) {
   );
 }
 
-function Line(props: { card: OwnerCard; text: string; place?: number; action?: string; onOpen: (id: number, from: Element | null) => void }) {
+/** A finished feature: what the owner has, how to see it and, when it is on a page of the panel, the way there. */
+function Done({ card: c, project, onOpen }: { card: OwnerCard; project: number; onOpen: (id: number, from: Element | null) => void }) {
+  return (
+    <div className="line-card pair" data-card={c.id}>
+      <button aria-haspopup="dialog" onClick={(e) => onOpen(c.id, e.currentTarget.parentElement)}>
+        <b>{c.title}</b>
+        <small>{c.summary || fmt("now.done", { when: ago(c.changed_at) })}</small>
+        {c.how && (
+          <small className="try-it">
+            <Icon name="arrow" size={14} />
+            {c.how}
+          </small>
+        )}
+      </button>
+      <SeeIt card={c} project={project} fallback={(from) => onOpen(c.id, from)} />
+    </div>
+  );
+}
+
+function Line(props: { card: OwnerCard; text: string; place?: number; onOpen: (id: number, from: Element | null) => void }) {
   const { card: c } = props;
   return (
     <button className="line-card" data-card={c.id} aria-haspopup="dialog" onClick={(e) => props.onOpen(c.id, e.currentTarget)}>
@@ -90,7 +109,7 @@ function Line(props: { card: OwnerCard; text: string; place?: number; action?: s
         <b>{c.title}</b>
         {props.text && <small>{props.text}</small>}
       </span>
-      {props.action ? <span className="link-pill">{props.action}</span> : <Ring done={c.done_orders} total={c.total_orders} />}
+      <Ring done={c.done_orders} total={c.total_orders} />
     </button>
   );
 }

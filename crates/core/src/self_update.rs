@@ -80,6 +80,16 @@ async fn own_project<S: Store>(st: &AppState<S>, home: &Path) -> Option<Project>
     })
 }
 
+/// Whether a project is Murmuria's own: what is finished in it can be seen in the panel itself.
+pub async fn is_own<S: Store>(st: &AppState<S>, project: i64) -> bool {
+    match Update::here() {
+        Some(u) => own_project(st, u.home())
+            .await
+            .is_some_and(|p| p.id == project),
+        None => false,
+    }
+}
+
 /// Tell the owner, once per version, that one did not make it and Murmuria goes on with the one it had.
 async fn tell_failure<S: Store>(st: &AppState<S>, project: &Project, update: &Update) {
     let Some((commit, why)) = update.failed() else {

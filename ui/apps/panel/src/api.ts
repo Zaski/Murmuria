@@ -155,6 +155,9 @@ export type OwnerCard = {
   id: number;
   title: string;
   summary: string;
+  /** Once it is finished, how the owner sees it or tries it, and the page of the panel it is on, if any. */
+  how: string;
+  screen: "" | "today" | "chat" | "decisions" | "board" | "backlog" | "team" | "docs" | "usage" | "settings";
   objective: number | null;
   state: CardState;
   reason: CardReason;

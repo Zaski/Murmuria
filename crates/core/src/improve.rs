@@ -262,6 +262,9 @@ impl ImproveStore for Sqlite {
             "WITH f AS (
                SELECT id, coalesce(nullif(trim(owner_title), ''), title) AS title, state_changed_at AS finished
                FROM tasks WHERE project_id = ?1 AND parent_id IS NULL AND state = 'done' AND state_changed_at > ?2
+                 -- One closed by hand cost the team nothing, so it says nothing about how the team works.
+                 AND EXISTS (SELECT 1 FROM runs r WHERE r.task_id = tasks.id
+                             OR r.task_id IN (SELECT id FROM tasks o WHERE o.parent_id = tasks.id))
                ORDER BY state_changed_at DESC, id DESC LIMIT ?3),
              o AS (
                SELECT t.id, t.parent_id AS f,
@@ -903,8 +906,21 @@ pub async fn view<S: ImproveStore>(store: &S, project: i64) -> Result<View, sqlx
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A piece somebody of the team worked on.
+    pub(crate) async fn worked(db: &Sqlite, project: i64, task: i64) {
+        sqlx::query(
+            "INSERT INTO runs(project_id, task_id, role, provider, model, ok, started_at)
+             VALUES (?, ?, 'head', 'claude', 'sonnet', 1, 1)",
+        )
+        .bind(project)
+        .bind(task)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
     use crate::db::{NewProject, ProjectStore};
     use crate::work::{NewTask, WorkStore};
 
@@ -1040,10 +1056,14 @@ mod tests {
             ..NewTask::default()
         };
         let ids = db
-            .file_tasks(p, "", &[task("A"), task("B"), task("C")], false)
+            .file_tasks(p, "", &[task("A"), task("B"), task("C"), task("D")], false)
             .await
             .unwrap();
-        for id in &ids {
+        for (n, id) in ids.iter().enumerate() {
+            // The last one was closed by hand, with no work of the team in it: it does not count.
+            if n < 3 {
+                worked(&db, p, *id).await;
+            }
             sqlx::query("UPDATE tasks SET state = 'done', state_changed_at = ? WHERE id = ?")
                 .bind(now_ms() + 1_000)
                 .bind(id)

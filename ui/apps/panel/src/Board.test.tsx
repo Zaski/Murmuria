@@ -13,6 +13,8 @@ const card = (id: number, over: Partial<OwnerCard> = {}): OwnerCard => ({
   id,
   title: `F${id}`,
   summary: "",
+  how: "",
+  screen: "",
   objective: null,
   state: "next",
   reason: "none",

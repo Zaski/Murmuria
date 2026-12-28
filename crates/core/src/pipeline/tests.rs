@@ -1785,6 +1785,9 @@ async fn after_three_features_the_team_looks_at_itself() {
             .execute(&st.store.pool)
             .await
             .unwrap();
+        if n < 2 {
+            crate::improve::tests::worked(&st.store, p, *id).await;
+        }
     }
     for n in 0..9 {
         let e = crate::work::NewBacklog {

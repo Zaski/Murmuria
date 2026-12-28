@@ -30,6 +30,19 @@ describe("chat", () => {
     ]);
   });
 
+  it("puts the notices of one kind in a row behind the latest, and never a question", () => {
+    const list = [
+      msg(1, "lead", "notice", "limit|1|a"),
+      msg(2, "lead", "notice", "task_cap|2|b"),
+      msg(3, "lead", "notice", "limit|3|c"),
+      msg(4, "lead", "notice", "question|7|12|starling|One"),
+      msg(5, "lead", "notice", "question|7|13|starling|Two"),
+      msg(6, "user", "text", "hi"),
+      msg(7, "lead", "notice", "limit|4|d"),
+    ];
+    expect(collapse(list).map((x) => [x.m.id, x.before.map((b) => b.id)])).toEqual([[2, []], [3, [1]], [4, []], [5, []], [6, []], [7, []]]);
+  });
+
   it("gives each message its look", () => {
     expect(tone(msg(1, "lead", "notice", "task_done|1|t|b"))).toBe("done");
     expect(tone(msg(1, "lead", "notice", "task_integrated|1|t|abc1234|1"))).toBe("done");

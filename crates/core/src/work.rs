@@ -90,6 +90,9 @@ pub struct Task {
     pub owner_summary: String,
     /// What the owner has now that it is finished, in the owner's words.
     pub owner_result: String,
+    /// How the owner sees it or tries it, and the page of the panel it is on, when it is on one.
+    pub owner_try: String,
+    pub owner_screen: String,
     pub objective_id: Option<i64>,
     /// How much it is worth to the owner: high, medium, low or empty.
     pub value: String,
@@ -1694,7 +1697,8 @@ impl WorkStore for Sqlite {
         body: &str,
         fingerprint: &str,
     ) -> Result<Option<Message>, sqlx::Error> {
-        sqlx::query_as(
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let told: Option<Message> = sqlx::query_as(
             "INSERT INTO messages(project_id, author, kind, body, created_at, task_id, fingerprint)
              SELECT ?1, 'lead', 'notice', ?2, ?3, ?4, ?5
              WHERE NOT EXISTS (
@@ -1707,8 +1711,13 @@ impl WorkStore for Sqlite {
         .bind(now_ms())
         .bind(task)
         .bind(fingerprint)
-        .fetch_optional(&self.pool)
-        .await
+        .fetch_optional(&mut *tx)
+        .await?;
+        if told.is_some() {
+            protocol::tell_owner(&mut tx, project, Some(task), body).await?;
+        }
+        tx.commit().await?;
+        Ok(told)
     }
 
     async fn add_project_notice(

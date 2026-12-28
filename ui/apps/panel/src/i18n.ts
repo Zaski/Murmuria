@@ -254,6 +254,7 @@ const es = {
   "panel.team": "Equipo",
   "panel.agents": "Para agentes",
   "panel.gives": "Qué tendrás",
+  "panel.has": "Lo que tienes ahora",
   "panel.why": "Por qué existe",
   "panel.waits": "Espera a",
   "panel.unlocks": "Después permite",
@@ -359,6 +360,13 @@ const es = {
   "skin.example": "Mi piel",
   "skin.start": "Partir de Plumaje",
   "skin.save": "Guardar y usar",
+  "skin.copy": "Copiar su texto",
+  "skin.copied": "Copiado",
+  "skin.sample": "Así se leerá",
+  "skin.faint": "Se leerá mal: {parts}. Puedes usarla igual.",
+  "skin.faint.light": "el texto en claro",
+  "skin.faint.dark": "el texto en oscuro",
+  "skin.faint.live": "el texto de lo que está en marcha",
   "skin.remove": "Quitar",
   "skin.notJson": "Ese texto no es JSON: revisa comas y comillas.",
   "skin.wrong": "Falta o no vale: {part}",
@@ -1071,6 +1079,8 @@ const es = {
   "msg.info": "Aviso",
   "msg.legend": "Qué significa cada color",
   "msg.times": "×{n}",
+  "msg.earlier.one": "Y otro igual antes",
+  "msg.earlier.other": "Y otros {n} antes",
   "msg.toDecisions": "Ir a Decisiones",
   "msg.orChat": "o respóndeme aquí mismo",
   "msg.decided": "Elegiste «{label}»",
@@ -1262,7 +1272,7 @@ const es = {
   "notice.lead_cap.raise": "Has llegado a tu tope de uso {window} de Claude ({cap} %); te contesto en cuanto subas el tope o el presupuesto.",
   "notice.lead_failed.session": "Se me ha perdido el hilo de la conversación; escríbeme otra vez y empiezo uno nuevo.",
   "notice.lead_failed.database": "No he podido guardar mi respuesta; escríbeme otra vez para reintentarlo.",
-  "notice.toTask": "Ver la tarea",
+  "notice.toTask": "Ver la función",
   "notice.toBoard": "Ver el tablero",
   "notice.toUsage": "Ver el uso",
   "decisions.takenForYou": "Lo que el equipo decidió por ti",
@@ -1849,6 +1859,7 @@ const en: Record<Key, string> = {
   "panel.team": "Team",
   "panel.agents": "For agents",
   "panel.gives": "What you will have",
+  "panel.has": "What you have now",
   "panel.why": "Why it exists",
   "panel.waits": "Waits for",
   "panel.unlocks": "Then allows",
@@ -1954,6 +1965,13 @@ const en: Record<Key, string> = {
   "skin.example": "My skin",
   "skin.start": "Start from Plumaje",
   "skin.save": "Save and use",
+  "skin.copy": "Copy its text",
+  "skin.copied": "Copied",
+  "skin.sample": "This is how it reads",
+  "skin.faint": "Hard to read: {parts}. You can use it anyway.",
+  "skin.faint.light": "the text in light",
+  "skin.faint.dark": "the text in dark",
+  "skin.faint.live": "the text of what is under way",
   "skin.remove": "Remove",
   "skin.notJson": "That text is not JSON: check commas and quotes.",
   "skin.wrong": "Missing or not valid: {part}",
@@ -2666,6 +2684,8 @@ const en: Record<Key, string> = {
   "msg.info": "Notice",
   "msg.legend": "What each colour means",
   "msg.times": "×{n}",
+  "msg.earlier.one": "And one more before",
+  "msg.earlier.other": "And {n} more before",
   "msg.toDecisions": "Go to Decisions",
   "msg.orChat": "or answer me right here",
   "msg.decided": "You chose “{label}”",
@@ -2857,7 +2877,7 @@ const en: Record<Key, string> = {
   "notice.lead_cap.raise": "You reached your {window} Claude usage cap ({cap} %); I'll answer as soon as you raise the cap or the budget.",
   "notice.lead_failed.session": "I lost the thread of our conversation; write to me again and I'll start a new one.",
   "notice.lead_failed.database": "I could not save my answer; write to me again to retry.",
-  "notice.toTask": "See the task",
+  "notice.toTask": "See the feature",
   "notice.toBoard": "See the board",
   "notice.toUsage": "See usage",
   "decisions.takenForYou": "What the team decided for you",
@@ -3252,6 +3272,8 @@ export function at(ms: number): string {
   const sameDay = new Date(ms).toDateString() === new Date().toDateString();
   const when = sameDay ? clock.format(ms) : dtf.format(ms);
   const mins = Math.round((ms - Date.now()) / 60_000);
+  // What is over needs no «now».
+  if (mins < -1) return when;
   const rel = mins <= 0 ? t("time.now") : mins < 90 ? rtf.format(mins, "minute") : rtf.format(Math.round(mins / 60), "hour");
   return `${when} (${rel})`;
 }
@@ -3262,12 +3284,12 @@ export function whenShort(ms: number): string {
   return fmt(sameDay ? "time.atClock" : "time.onDay", { time: sameDay ? clock.format(ms) : dtf.format(ms) });
 }
 
-/** An estimate of what work would cost paid by use, never money charged: the sign says so wherever it shows. */
 /** A plain number as it is written in the current language. */
 export function num(v: number): string {
   return new Intl.NumberFormat(lang, { maximumFractionDigits: 1 }).format(v);
 }
 
+/** An estimate of what work would cost paid by use, never money charged: the sign says so wherever it shows. */
 export function est(v: number): string {
   return `≈ ${usd(Math.max(0, v))}`;
 }
