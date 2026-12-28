@@ -630,7 +630,7 @@ pub struct ClaudeWorker {
     /// No output for this long stops a call as stalled.
     pub idle_timeout: Duration,
     /// Where builds are shared between the worktrees of a project (one subfolder per project).
-    pub target_root: PathBuf,
+    pub builds: Arc<crate::builds::Builds>,
     /// The providers and models every call runs on.
     pub models: Arc<crate::runner::Models>,
 }
@@ -640,7 +640,7 @@ impl ClaudeWorker {
     /// Cargo locks it per build, so tasks running side by side wait for each other instead of clashing, and
     /// nothing is ever compiled into the owner's own `target`.
     fn env(&self, project: i64) -> Vec<(String, String)> {
-        let dir = self.target_root.join(format!("p{project}"));
+        let dir = self.builds.of(project);
         let _ = std::fs::create_dir_all(&dir);
         vec![(
             "CARGO_TARGET_DIR".into(),
@@ -1332,7 +1332,11 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         task: i64,
         state: &str,
     ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
-    /// Turn autorun on or off for one project, or for all of them.
+    /// A consistent copy of the whole database in a new file.
+    fn copy_database(
+        &self,
+        to: &Path,
+    ) -> impl std::future::Future<Output = Result<(), sqlx::Error>> + Send;
     /// Mark the project's waiting tasks as held back by a cap (Some) or let them go (None): only the reason, so
     /// raising the cap resumes them at once. Returns how many changed.
     fn set_cap_pause(
@@ -1364,6 +1368,7 @@ pub trait PipelineStore: Clone + Send + Sync + 'static {
         project: i64,
         tasks: &[i64],
     ) -> impl Future<Output = Result<u64, sqlx::Error>> + Send;
+    /// Turn autorun on or off for one project, or for all of them.
     fn set_autorun(
         &self,
         project: Option<i64>,
@@ -1993,6 +1998,10 @@ impl PipelineStore for Sqlite {
             event: id,
             released,
         }))
+    }
+
+    async fn copy_database(&self, to: &Path) -> Result<(), sqlx::Error> {
+        crate::db::copy(&self.pool, to).await
     }
 
     async fn set_autorun(&self, project: Option<i64>, on: bool) -> Result<u64, sqlx::Error> {
@@ -2701,14 +2710,20 @@ pub struct Pipeline {
     pub deps: Option<crate::deps::Tools>,
     /// Says when there is no room for work that builds.
     pub memory: Arc<crate::memory::Watch>,
+    /// Where the projects' builds go.
+    pub builds: Arc<crate::builds::Builds>,
     /// Set once the core is shutting down: no background call starts after it.
     closing: Arc<std::sync::atomic::AtomicBool>,
+    /// Set while a new version waits for the work under way: no task starts.
+    draining: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Pipeline {
     pub fn new(worker: Arc<dyn Worker>, procs: Procs, worktrees: PathBuf) -> Self {
+        let builds = worktrees.parent().unwrap_or(&worktrees).join("target");
         Self {
             worker,
+            builds: Arc::new(crate::builds::Builds::new(builds)),
             running: Arc::default(),
             wake: Arc::default(),
             procs,
@@ -2716,12 +2731,19 @@ impl Pipeline {
             deps: None,
             memory: Arc::new(crate::memory::Watch::off()),
             closing: Arc::default(),
+            draining: Arc::default(),
         }
     }
 
     /// The same, with work that builds waiting while `memory` says there is no room.
     pub fn with_memory(mut self, memory: crate::memory::Watch) -> Self {
         self.memory = Arc::new(memory);
+        self
+    }
+
+    /// The same, with the projects' builds there.
+    pub fn with_builds(mut self, builds: Arc<crate::builds::Builds>) -> Self {
+        self.builds = builds;
         self
     }
 
@@ -2745,6 +2767,12 @@ impl Pipeline {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Start no more tasks: the core is about to leave for a new version.
+    pub fn stop_claiming(&self) {
+        self.draining
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn is_closing(&self) -> bool {
         self.closing.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -2754,6 +2782,14 @@ impl Pipeline {
             .lock()
             .map(|r| r.values().any(|p| *p == project))
             .unwrap_or(true)
+    }
+
+    /// How many of a project's tasks run now.
+    pub fn running_of(&self, project: i64) -> usize {
+        self.running
+            .lock()
+            .map(|r| r.values().filter(|p| **p == project).count())
+            .unwrap_or(MAX_PARALLEL)
     }
 
     pub fn count(&self) -> usize {
@@ -2815,7 +2851,15 @@ pub fn spawn<S: crate::api::Store>(st: crate::api::AppState<S>) {
 
 /// Start what can start now. Public for tests.
 pub async fn tick<S: crate::api::Store>(st: &crate::api::AppState<S>) {
+    if st
+        .pipeline
+        .draining
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
     crate::money::refresh(st).await;
+    crate::builds::refresh(st).await;
     // While the provider's own limit lasts, nothing starts: it would only fail again. Held because it began to charge
     // extra usage, only a project whose owner armed it goes on (`crate::outage::extra`).
     let extra_only = match usage::active(&st.limits, "claude", now_ms()) {
@@ -2878,6 +2922,10 @@ pub fn launch<S: crate::api::Store>(st: &crate::api::AppState<S>, p: Project, ta
     let st2 = st.clone();
     tokio::spawn(async move {
         let id = task.id;
+        // Only with nothing else of the project building: what is cleared may be in use.
+        if st2.pipeline.running_of(p.id) == 1 {
+            crate::builds::make_room(st2.pipeline.builds.clone(), p.id).await;
+        }
         run_task(&st2, &p, task).await;
         if let Ok(mut r) = st2.pipeline.running.lock() {
             r.remove(&id);

@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod board;
+pub mod builds;
 pub mod caps;
 pub mod checks;
 pub mod claude;
@@ -30,6 +31,7 @@ pub mod providers;
 pub mod requests;
 pub mod resets;
 pub mod runner;
+pub mod self_update;
 pub mod settings;
 pub mod songs;
 pub mod steps;

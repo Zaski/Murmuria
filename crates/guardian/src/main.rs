@@ -14,6 +14,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use murmuria_platform::processes;
+use murmuria_platform::update::{CAN_SWAP, COMMIT, Failure, Update};
 use murmuria_supervisor::panic::{Panic, PanicAction};
 use murmuria_supervisor::resources::{GuardAction, ResourceGuard, Work};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -368,7 +369,7 @@ fn start_core() -> Option<Child> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let exe = dir.join(format!("murmuria-core{}", std::env::consts::EXE_SUFFIX));
     let mut cmd = Command::new(exe);
-    cmd.stdin(Stdio::null());
+    cmd.stdin(Stdio::null()).env(CAN_SWAP, "1");
     if let Some((out, err)) = core_log() {
         cmd.stdout(out).stderr(err);
     }
@@ -411,6 +412,10 @@ fn watch_health(app: &AppHandle) {
     let mut core = g.core();
     if answers {
         core.misses = 0;
+        // Half a minute alive and answering: a new version has proved itself.
+        if let Some(update) = Update::here().filter(Update::trying) {
+            update.proved();
+        }
         return;
     }
     core.misses += 1;
@@ -419,6 +424,38 @@ fn watch_health(app: &AppHandle) {
         if let Some(child) = core.child.as_mut() {
             let _ = child.kill();
         }
+    }
+}
+
+/// With no core running: put the version it left ready in place, or, when a new one did not stay up, the previous one.
+fn swap_version(leaves: bool) {
+    let Some(update) = Update::here() else {
+        return;
+    };
+    let done = if leaves {
+        let commit = update.ready().unwrap_or_default();
+        // Not tried again until there is another version.
+        update
+            .apply()
+            .inspect_err(|_| update.fail(&commit, Failure::Start))
+    } else if update.trying() {
+        let commit = std::fs::read_to_string(update.home().join(COMMIT)).unwrap_or_default();
+        update
+            .undo()
+            .map(|()| update.fail(commit.trim(), Failure::Start))
+    } else {
+        return;
+    };
+    let said = match (done, leaves) {
+        (Ok(()), true) => "guardian: a new version is in place".to_owned(),
+        (Ok(()), false) => {
+            "guardian: the new version did not stay up; the previous one is back".to_owned()
+        }
+        (Err(e), true) => format!("guardian: the new version could not be put in place: {e}"),
+        (Err(e), false) => format!("guardian: the previous version could not be put back: {e}"),
+    };
+    if let Some((mut log, _)) = core_log() {
+        let _ = writeln!(log, "{said}");
     }
 }
 
@@ -459,7 +496,17 @@ fn keep_core_alive(app: &AppHandle) {
             .filter(|p| ours.contains(p))
             .collect();
         processes::kill_all(&orphans, &[]);
+        if !other_core {
+            let leaves =
+                status.and_then(|s| s.code()) == Some(i32::from(murmuria_platform::UPDATE_READY));
+            swap_version(leaves);
+        }
         core.child = start_core();
+        if core.child.is_none() {
+            // A program that cannot even be started has not stayed up either.
+            swap_version(false);
+            core.child = start_core();
+        }
         core.started = now;
         core.misses = 0;
     }

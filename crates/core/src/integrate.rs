@@ -646,10 +646,7 @@ async fn pass<S: Store>(
             .worktrees
             .parent()
             .unwrap_or(&st.pipeline.worktrees);
-        let (target, logs) = (
-            data.join("target").join(format!("p{}", p.id)),
-            data.join("logs"),
-        );
+        let (target, logs) = (st.pipeline.builds.of(p.id), data.join("logs"));
         if let Err(why) = crate::checks::run_all(&cfg.checks, cwd, &target, &logs, task.id).await {
             // The guardian ends a heavy build when memory runs short: that says nothing about the change.
             if st.pipeline.memory.was_short(now_ms()) {

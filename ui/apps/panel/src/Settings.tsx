@@ -62,7 +62,7 @@ const GROUPS: { title: string; keys: string[]; id?: string }[] = [
     keys: ["tools.script_languages", "tools.prefer_installed", "tools.installs", "tools.heads_may_choose"],
   },
   { title: "settings.usage", keys: ["usage.five_hour_budget_usd", "usage.weekly_budget_usd"] },
-  { title: "settings.worktrees", keys: ["worktree.links"] },
+  { title: "settings.worktrees", keys: ["worktree.links", "builds.folder"] },
   { title: "settings.integration", keys: ["integration.enabled", "integration.push", "integration.checks"] },
   { title: "settings.models", keys: ["models.refusals"] },
   // The plan of a request Vigía stopped links here.
@@ -312,6 +312,7 @@ function Control({ s, save }: { s: Setting; save: (k: string, v: unknown) => voi
     );
   if (s.key.startsWith("usage.")) return <Budget s={s} save={save} />;
   if (s.key === "worktree.links") return <Paths s={s} save={save} />;
+  if (s.key === "builds.folder") return <Folder key={String(s.value)} s={s} save={save} />;
   if (s.key === "integration.checks") return <Checks s={s} save={save} />;
   if (s.key === "vigia.vetoes") return <Vetoes s={s} save={save} />;
   if (s.key.endsWith(".model"))
@@ -331,6 +332,29 @@ function Control({ s, save }: { s: Setting; save: (k: string, v: unknown) => voi
       </div>
     );
   return <code>{JSON.stringify(s.value)}</code>;
+}
+
+/** One folder of this computer, by its full path; empty for Murmuria's own. It saves when the field loses focus or on Enter. */
+function Folder({ s, save }: { s: Setting; save: (k: string, v: unknown) => void }) {
+  const [value, setValue] = useState(String(s.value ?? ""));
+  const commit = () => value.trim() !== s.value && save(s.key, value.trim());
+  return (
+    <div className="languages">
+      <input
+        value={value}
+        onChange={(e) => setValue(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => e.key === "Enter" && commit()}
+        aria-label={tx(`settings.${s.key}`)}
+        aria-describedby="folder-hint"
+        placeholder={t("settings.builds.folderOwn")}
+        spellCheck={false}
+      />
+      <p className="hint" id="folder-hint">
+        {t("settings.builds.folderHint")}
+      </p>
+    </div>
+  );
 }
 
 const REFUSALS = ["reroute", "ask", "never"] as const;

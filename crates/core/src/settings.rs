@@ -404,6 +404,12 @@ pub const KNOWN: &[Known] = &[
         valid: money,
     },
     Known {
+        // The folder the agents' builds go in, on the disk with the most room, say. Empty is Murmuria's data folder.
+        key: crate::builds::KEY,
+        default: || json!(""),
+        valid: crate::builds::valid,
+    },
+    Known {
         // The licences a new dependency may have before a task is integrated; any other, or none, stops it.
         key: "vigia.licences",
         default: || json!(PERMISSIVE_LICENCES),

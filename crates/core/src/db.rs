@@ -110,12 +110,18 @@ async fn copy_to(
         .to_zoned_datetime(jiff::tz::TimeZone::system())
         .strftime("%Y%m%d-%H%M%S");
     let file = dir.join(format!("murmuria-{stamp}-{what}.db"));
+    copy(pool, &file).await?;
+    Ok(file)
+}
+
+/// A consistent copy of the database in a new file.
+pub async fn copy(pool: &SqlitePool, file: &Path) -> Result<(), sqlx::Error> {
     // `VACUUM INTO` writes a consistent copy even while the database is in WAL mode.
     sqlx::query("VACUUM INTO ?")
         .bind(file.to_string_lossy().to_string())
         .execute(pool)
         .await?;
-    Ok(file)
+    Ok(())
 }
 
 /// The copies in `dir` whose name contains `kind`, oldest first (their names sort by time).

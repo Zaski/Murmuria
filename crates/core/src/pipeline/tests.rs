@@ -31,7 +31,7 @@ fn builds_share_one_target_folder_per_project() {
         build_timeout: Duration::from_secs(1),
         review_timeout: Duration::from_secs(1),
         idle_timeout: Duration::from_secs(1),
-        target_root: root.clone(),
+        builds: Arc::new(crate::builds::Builds::new(root.clone())),
         models: Arc::new(crate::runner::Models::detached()),
     };
     let dir = |project| {
@@ -6901,6 +6901,41 @@ async fn a_started_piece_to_plan_again_goes_before_a_new_one() {
     let piece = st.store.replan_piece(order, "dropped").await.unwrap();
     assert_eq!(piece.map(|t| t.id), Some(started));
     assert_eq!(claim().await, Some(started));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_core_about_to_leave_starts_nothing_more() {
+    let (st, _repo, _p, t, dir) = setup("draining", writes_per_task(), "small").await;
+    st.store.set_autorun(None, true).await.unwrap();
+    st.pipeline.stop_claiming();
+    tick(&st).await;
+    let state = async || st.store.task(t).await.unwrap().unwrap().state;
+    assert_eq!(state().await, "todo");
+    st.pipeline
+        .draining
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    tick(&st).await;
+    assert_ne!(state().await, "todo");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn builds_follow_the_folder_the_owner_chose() {
+    let (st, _repo, p, _t, dir) = setup("builds", writes_per_task(), "small").await;
+    let own = dir.join("other disk");
+    let default = st.pipeline.builds.of(p);
+    st.store
+        .set_setting(
+            None,
+            crate::builds::KEY,
+            Some(&json!(own.to_string_lossy())),
+        )
+        .await
+        .unwrap();
+    tick(&st).await;
+    assert!(st.pipeline.builds.of(p).starts_with(&own));
+    assert_ne!(st.pipeline.builds.of(p), default);
     let _ = std::fs::remove_dir_all(dir);
 }
 

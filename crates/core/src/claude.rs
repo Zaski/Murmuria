@@ -696,7 +696,7 @@ pub async fn run(call: Call<'_>) -> Result<Reply, CallError> {
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // no console window
+    cmd.creation_flags(murmuria_platform::WORK_FLAGS);
     #[cfg(unix)]
     cmd.process_group(0); // its own group, so a panic stops the tools it started too
     let started = Instant::now();

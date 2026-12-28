@@ -889,7 +889,7 @@ mod tests {
             build_timeout: Duration::from_secs(5),
             review_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(5),
-            target_root: dir.join("target"),
+            builds: Arc::new(crate::builds::Builds::new(dir.join("target"))),
             models: models.clone(),
         };
         // Paid by use: refused while the owner has set no monthly limit.
@@ -1008,7 +1008,7 @@ mod tests {
             build_timeout: Duration::from_secs(5),
             review_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(5),
-            target_root: dir.join("target"),
+            builds: Arc::new(crate::builds::Builds::new(dir.join("target"))),
             models,
         };
         let out = worker

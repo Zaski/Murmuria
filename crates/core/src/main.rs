@@ -2,7 +2,8 @@
 //! (or one the system picks) unless MURMURIA_PORT names one, and writes `core.json` (port and process id) in the data folder so the guardian
 //! and the interface can find it. The file is removed when the core stops. It also serves the interface: from
 //! MURMURIA_UI if set, else from a `ui` folder next to the core (an installed copy), else from the interface's build
-//! next to the sources (development).
+//! next to the sources (development). With `--try` it only opens its data folder, finds the interface and ends: how a new
+//! version is tried before it takes the place of this one.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -67,6 +68,13 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if std::env::args().nth(1).as_deref() == Some(murmuria_core::self_update::TRY) {
+        if ui_dir().join("index.html").is_file() {
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("murmuria-core: the interface is missing");
+        return ExitCode::from(2);
+    }
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     let runtime = data.join("core.json");
     let info = serde_json::json!({"port": port, "pid": std::process::id()});
@@ -101,13 +109,14 @@ async fn main() -> ExitCode {
         procs: procs.clone(),
         models: models.clone(),
     };
+    let builds = Arc::new(murmuria_core::builds::Builds::new(data.join("target")));
     let worker = pipeline::ClaudeWorker {
         exe: claude,
         procs: procs.clone(),
         build_timeout: Duration::from_secs(45 * 60),
         review_timeout: Duration::from_secs(20 * 60),
         idle_timeout: pipeline::IDLE_TIMEOUT,
-        target_root: data.join("target"),
+        builds: builds.clone(),
         models: models.clone(),
     };
     // A copy of the database a day, checked every hour, so a bad day never costs more than a day.
@@ -127,10 +136,11 @@ async fn main() -> ExitCode {
     models.set_veto_source(Arc::new(murmuria_core::vigia_judge::StoreVetoes(
         db::Sqlite { pool: pool.clone() },
     )));
-    let state = api::AppState::new(db::Sqlite { pool }, Arc::new(lead))
+    let state = api::AppState::new(db::Sqlite { pool: pool.clone() }, Arc::new(lead))
         .with_pipeline(
             pipeline::Pipeline::new(Arc::new(worker), procs.clone(), data.join("worktrees"))
-                .with_memory(murmuria_core::memory::Watch::system()),
+                .with_memory(murmuria_core::memory::Watch::system())
+                .with_builds(builds),
         )
         .with_director(Arc::new(director))
         .with_models(models);
@@ -162,6 +172,8 @@ async fn main() -> ExitCode {
     {
         api::spawn_lead(state.clone(), project);
     }
+    let leave = Arc::new(tokio::sync::Notify::new());
+    murmuria_core::self_update::spawn(state.clone(), leave.clone());
     let ui = ui_dir();
     let app = api::router(state)
         .fallback_service(ServeDir::new(&ui).fallback(ServeFile::new(ui.join("index.html"))));
@@ -169,12 +181,24 @@ async fn main() -> ExitCode {
         let _ = tokio::signal::ctrl_c().await;
         pipeline.close();
     };
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(stop)
-        .await;
+    // Leaving for a new version waits for no open page: they load again from it.
+    let mut updating = false;
+    let result = tokio::select! {
+        served = axum::serve(listener, app).with_graceful_shutdown(stop) => served,
+        () = leave.notified() => {
+            updating = true;
+            Ok(())
+        }
+    };
     // Nothing keeps running after the core: its agents stop with it.
     murmuria_core::claude::kill_all(&procs);
     let _ = std::fs::remove_file(&runtime);
+    if updating {
+        // The guardian copies the database next: nothing of it stays behind in its log.
+        let _ = tokio::time::timeout(Duration::from_secs(10), pool.close()).await;
+        murmuria_core::steps::note("leaving for the new version");
+        return ExitCode::from(murmuria_platform::UPDATE_READY);
+    }
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

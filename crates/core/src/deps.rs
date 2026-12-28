@@ -299,7 +299,7 @@ pub async fn run_install(
         .stderr(err)
         .kill_on_drop(true);
     #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // no console window
+    cmd.creation_flags(murmuria_platform::WORK_FLAGS);
     let status = match tokio::time::timeout(TIMEOUT, cmd.status()).await {
         Err(_) => {
             step.say("took too long");

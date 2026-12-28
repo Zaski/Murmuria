@@ -81,7 +81,7 @@ async fn a_starling_on_a_local_model_writes_the_file_it_was_asked_for() {
         build_timeout: Duration::from_secs(30 * 60),
         review_timeout: Duration::from_secs(10 * 60),
         idle_timeout: IDLE_TIMEOUT,
-        target_root: data.join("target"),
+        builds: std::sync::Arc::new(murmuria_core::builds::Builds::new(data.join("target"))),
         models,
     };
     let out = worker

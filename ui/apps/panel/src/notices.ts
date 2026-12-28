@@ -103,6 +103,9 @@ export function noticeText(m: Pick<Message, "body">): string {
       const line = fmt(`notice.${event}.${usageWindow(window ?? "") ?? "other"}`, { when });
       return n >= 1 ? `${line} ${fmt(`notice.usage_released.${n === 1 ? "one" : "many"}`, { n })}` : line;
     }
+    // `update_failed|<build|trial|start>|<commit>`: a new version of Murmuria that did not make it.
+    case "update_failed":
+      return tx(`notice.update_failed.${rest[0] === "start" ? "start" : "build"}`);
     case "task_cap":
     case "lead_cap": {
       const hold = parseCap(m.body);

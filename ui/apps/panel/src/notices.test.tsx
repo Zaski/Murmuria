@@ -307,6 +307,13 @@ describe("chat notices in Trina's words", () => {
     }
   });
 
+  it("says that a new version did not make it, and which kind of stop it was", async () => {
+    const { n, i } = await load("en");
+    expect(n.noticeText(message("update_failed|start|abc1234"))).toBe(i.t("notice.update_failed.start"));
+    for (const why of ["build", "trial"])
+      expect(n.noticeText(message(`update_failed|${why}|abc1234`))).toBe(i.t("notice.update_failed.build"));
+  });
+
   it("falls back to a plain line, never a code, for what it does not know", async () => {
     const { n, i } = await load("en");
     expect(n.noticeText(message("something_new|1"))).toBe(i.t("msg.info"));
