@@ -6891,6 +6891,8 @@ async fn vigia_stops_a_commit_with_a_co_author_before_anything_is_pushed() {
 
 #[tokio::test]
 async fn a_task_that_overlaps_an_unintegrated_branch_waits_until_it_is_integrated() {
+    let mut worker = writes_per_task();
+    worker.resolve = Box::new(|_, _| Ok(ResolveOut::default()));
     let Integ {
         st,
         repo,
@@ -6898,7 +6900,7 @@ async fn a_task_that_overlaps_an_unintegrated_branch_waits_until_it_is_integrate
         t: a,
         dir,
         ..
-    } = integ_setup("integ-overlap", writes_per_task(), false).await;
+    } = integ_setup("integ-overlap", worker, false).await;
     set_checks(&st, p, Some("git rev-parse --verify no-such-ref")).await;
     assert_eq!(settle(&st, a).await.integration, "failed");
     let b = add_task(&st, p, "Otra", vec![]).await;
