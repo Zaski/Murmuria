@@ -415,7 +415,7 @@ pub fn router<S: Store>(state: AppState<S>) -> Router {
             "/api/providers/{id}/key",
             axum::routing::put(put_provider_key::<S>).delete(delete_provider_key::<S>),
         )
-        .route("/api/caps", post(add_cap::<S>))
+        .route("/api/caps", get(global_caps::<S>).post(add_cap::<S>))
         .route("/api/usage-events", post(usage_event::<S>))
         .layer(axum::middleware::from_fn(local_only))
         .with_state(state)
@@ -819,16 +819,25 @@ async fn project_caps<S: Store>(
         .await
         .map_err(database)?
         .ok_or_else(not_found)?;
+    caps_of(&st, id).await
+}
+
+/// The caps every project has unless it sets its own.
+async fn global_caps<S: Store>(State(st): State<AppState<S>>) -> Result<Json<Value>, Failure> {
+    caps_of(&st, 0).await
+}
+
+/// Each window's cap for `id` (0 for no project), with `fixed`: the one that stays when a temporary cap ends.
+async fn caps_of<S: Store>(st: &AppState<S>, id: i64) -> Result<Json<Value>, Failure> {
     let events = st.store.usage_events().await.map_err(database)?;
     let now = now_ms();
     let mut out = serde_json::Map::new();
     for window in [Window::Weekly, Window::FiveHour] {
         let rules = st.store.caps(window).await.map_err(database)?;
         let cap = caps::effective(&rules, &events, id, now);
-        out.insert(
-            window.as_str().to_owned(),
-            serde_json::to_value(cap).unwrap_or(Value::Null),
-        );
+        let mut cap = serde_json::to_value(cap).unwrap_or(Value::Null);
+        cap["fixed"] = json!(caps::fixed(&rules, id, now));
+        out.insert(window.as_str().to_owned(), cap);
     }
     let latest = events.len().saturating_sub(LATEST_EVENTS);
     out.insert(
@@ -7508,6 +7517,11 @@ mod tests {
                 StatusCode::CREATED
             );
         }
+        let (_, all) = call(&app, "GET", "/api/caps", None).await;
+        assert_eq!(
+            (&all["weekly"]["pct"], &all["weekly"]["fixed"]),
+            (&json!(60.0), &json!(60.0))
+        );
         assert_eq!(
             call(&app, "POST", "/api/caps", Some(json!({"pct": 101})))
                 .await
@@ -7521,6 +7535,7 @@ mod tests {
             None,
         )
         .await;
+        assert_eq!(mine["weekly"]["fixed"], 75.0);
         assert_eq!(
             (
                 mine["weekly"]["pct"].clone(),

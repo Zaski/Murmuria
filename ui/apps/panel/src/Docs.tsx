@@ -8,6 +8,7 @@ import { ago, fmt, t, tx } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { ROLES, type Role, roleName } from "./people";
 import { Rich } from "./rich";
+import { Side, SideHead, type TabLink, usePart } from "./Side";
 
 const KIND_ICON: Record<DocKind, IconName> = { maxim: "star", rule: "shield", report: "docs", note: "edit", vision: "layers" };
 const followed = (d: Pick<Doc, "kind">) => d.kind === "maxim" || d.kind === "rule";
@@ -19,103 +20,97 @@ export function authorName(a: string): string {
   return a in ROLES ? roleName(a) : a;
 }
 
+const GROUPS: { key: string; has: (d: Doc) => boolean; folded?: boolean }[] = [
+  // What the team keeps to reads in the order it was set; the rest, newest first.
+  { key: "vision", has: (d) => d.kind === "vision" },
+  { key: "rules", has: followed },
+  { key: "report", has: (d) => d.kind === "report" },
+  { key: "note", has: (d) => d.kind === "note", folded: true },
+];
+/** From how many pages on the list can be searched. */
+const MANY = 8;
+
 /** The project's documentation: what the team keeps to, reports for the owner, and notes. */
 export function Docs({ id, doc }: { id: number; doc?: number }) {
   const q = useQuery({ queryKey: ["docs", id], queryFn: () => api.docs(id) });
-  const [draft, setDraft] = useState<DocKind | null>(null);
-  // The owner's words open in the page area, like a draft: no address of their own.
-  const [words, setWords] = useState(false);
+  const [draft, setDraft] = useState(false);
+  const [find, setFind] = useState("");
+  // The owner's words have no page of their own: they are a part of this one.
+  const [part] = usePart(["words"], "");
+  // A report can take the whole width; the list stays as the owner left it.
+  const [wide, setWide] = useState(() => localStorage.getItem("docs.list") === "hidden");
   const all = q.data ?? [];
-  const shown = doc ? all.find((d) => d.id === doc) : undefined;
-  const groups: { key: string; docs: Doc[] }[] = [
-    // What the team keeps to reads in the order it was set; reports and notes, newest first.
-    { key: "rules", docs: all.filter(followed).sort((a, b) => a.id - b.id) },
-    { key: "vision", docs: all.filter((d) => d.kind === "vision") },
-    { key: "report", docs: all.filter((d) => d.kind === "report") },
-    { key: "note", docs: all.filter((d) => d.kind === "note") },
-  ];
-  const open = doc !== undefined || draft !== null || words;
-  // An open page takes the whole width (reports draw wide); the list stays one click away, as the owner left it.
-  const [listed, setListed] = useState(() => localStorage.getItem("docs.list") === "shown");
+  const words = part === "words" || (doc === undefined && all.length === 0);
+  const newest = [...all].sort((x, y) => y.updated_at - x.updated_at);
+  const first = newest.find((d) => d.kind === "vision") ?? newest.find((d) => d.kind === "report") ?? newest[0];
+  const shown = doc !== undefined ? all.find((d) => d.id === doc) : words ? undefined : first;
+  const word = find.trim().toLocaleLowerCase();
+  const wanted = (d: Doc) => !word || d.title.toLocaleLowerCase().includes(word) || d.body.toLocaleLowerCase().includes(word);
+  const params = { projectId: String(id) };
   const list = () => {
-    localStorage.setItem("docs.list", listed ? "hidden" : "shown");
-    setListed(!listed);
+    localStorage.setItem("docs.list", wide ? "shown" : "hidden");
+    setWide(!wide);
   };
   return (
-    <div className={`docs ${open ? "has-doc" : ""} ${open && !listed ? "reading" : ""}`}>
-      <aside className="doc-list" aria-label={t("tab.docs")}>
-        <p className="hint">{t("docs.intro")}</p>
-        <button
-          className="primary new-doc"
-          onClick={() => {
-            setWords(false);
-            setDraft("maxim");
-          }}
-        >
-          <Icon name="plus" /> {t("docs.new")}
-        </button>
-        <ul>
-          <li>
-            <button
-              type="button"
-              className={`doc-link glossary-link ${words ? "on" : ""}`}
-              aria-pressed={words}
-              onClick={() => {
-                setDraft(null);
-                setWords(true);
-              }}
-            >
-              <Icon name="chat" size={16} />
-              <span className="title">{t("glossary.entry")}</span>
-            </button>
-          </li>
-        </ul>
-        {groups.map(
-          (g) =>
-            g.docs.length > 0 && (
-              <section key={g.key}>
-                <h3>{tx(`docs.group.${g.key}`)}</h3>
-                <ul>
-                  {g.docs.map((d) => (
-                    <li key={d.id}>
-                      <Link
-                        to="/p/$projectId/docs/$docId"
-                        params={{ projectId: String(id), docId: String(d.id) }}
-                        className={`doc-link ${d.id === doc && !words ? "on" : ""} ${followed(d) && !d.active ? "off" : ""}`}
-                        onClick={() => {
-                          setDraft(null);
-                          setWords(false);
-                        }}
-                      >
-                        <Icon name={KIND_ICON[d.kind]} size={16} />
-                        <span className="title">{d.title}</span>
-                        {followed(d) && !d.active && <span className="faint">{t("docs.paused")}</span>}
-                      </Link>
-                    </li>
-                  ))}
-                </ul>
-              </section>
-            ),
-        )}
-        {q.isSuccess && all.length === 0 && <p className="muted">{t("docs.empty")}</p>}
-      </aside>
-      <div className="doc">
-        {draft !== null ? (
-          <DocEditor project={id} kind={draft} onDone={() => setDraft(null)} />
-        ) : words ? (
-          <Glossary project={id} listed={listed} onList={list} onClose={() => setWords(false)} />
-        ) : shown ? (
-          <DocPage key={shown.id} project={id} d={shown} listed={listed} onList={list} />
-        ) : doc !== undefined && q.isSuccess ? (
-          <p className="empty-line">{t("docs.gone")}</p>
-        ) : (
-          <div className="doc-pick">
-            <Icon name="docs" size={28} />
-            <p>{all.length ? t("docs.pick") : t("docs.empty")}</p>
-          </div>
-        )}
-      </div>
-    </div>
+    <Side
+      label={t("tab.docs")}
+      open={draft ? null : shown ? String(shown.id) : words ? "words" : null}
+      wide={wide && !draft && !!shown}
+      className="docs"
+      top={
+        <>
+          <button onClick={() => setDraft(true)}>
+            <Icon name="plus" size={16} /> {t("docs.new")}
+          </button>
+          {all.length > MANY && <input type="search" value={find} onChange={(e) => setFind(e.target.value)} placeholder={t("docs.find")} aria-label={t("docs.find")} />}
+        </>
+      }
+      groups={[
+        ...GROUPS.map((g) => ({
+          key: g.key,
+          title: tx(`docs.group.${g.key}`),
+          folded: g.folded && !word,
+          parts: (g.key === "rules" ? [...all].sort((x, y) => x.id - y.id) : newest)
+            .filter((d) => g.has(d) && wanted(d))
+            .map((d) => ({
+              key: String(d.id),
+              title: d.title,
+              note: followed(d) && !d.active ? t("docs.paused") : g.key === "rules" ? undefined : ago(d.updated_at),
+              off: followed(d) && !d.active,
+              icon: <Icon name={KIND_ICON[d.kind]} size={17} />,
+              link: (tab: TabLink) => (
+                <Link to="/p/$projectId/docs/$docId" params={{ ...params, docId: String(d.id) }} {...tab} onClick={() => setDraft(false)} />
+              ),
+            })),
+        })),
+        {
+          key: "words",
+          title: t("docs.group.words"),
+          parts: word
+            ? []
+            : [
+                {
+                  key: "words",
+                  title: t("glossary.entry"),
+                  icon: <Icon name="chat" size={17} />,
+                  link: (tab: TabLink) => (
+                    <Link to="/p/$projectId/$tab" params={{ ...params, tab: "docs" }} hash="words" {...tab} onClick={() => setDraft(false)} />
+                  ),
+                },
+              ],
+        },
+      ]}
+    >
+      {draft ? (
+        <DocEditor project={id} kind="maxim" onDone={() => setDraft(false)} />
+      ) : shown ? (
+        <DocPage key={shown.id} project={id} d={shown} wide={wide} onWide={list} />
+      ) : words && q.isSuccess ? (
+        <Glossary project={id} />
+      ) : (
+        q.isSuccess && <p className="empty-line">{t("docs.gone")}</p>
+      )}
+    </Side>
   );
 }
 
@@ -128,7 +123,7 @@ function Author({ a }: { a: string }) {
   );
 }
 
-function DocPage({ project, d, listed, onList }: { project: number; d: Doc; listed: boolean; onList: () => void }) {
+function DocPage({ project, d, wide, onWide }: { project: number; d: Doc; wide: boolean; onWide: () => void }) {
   const client = useQueryClient();
   const navigate = useNavigate();
   const [editing, setEditing] = useState(false);
@@ -143,42 +138,38 @@ function DocPage({ project, d, listed, onList }: { project: number; d: Doc; list
   if (editing) return <DocEditor project={project} d={d} kind={d.kind} onDone={() => setEditing(false)} />;
   return (
     <article className="doc-page">
-      <Link className="crumbs link-btn only-narrow" to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "docs" }}>
-        <Icon name="back" size={16} /> {t("docs.back")}
-      </Link>
-      <button className="crumbs link-btn only-wide" aria-expanded={listed} onClick={onList}>
-        <Icon name={listed ? "back" : "menu"} size={16} /> {listed ? t("docs.hideList") : t("docs.back")}
-      </button>
-      <header className="doc-head">
-        <span className="chip">
-          <Icon name={KIND_ICON[d.kind]} /> {tx(`docs.kind.${d.kind}`)}
-        </span>
-        <h2>{d.title}</h2>
-        <span className="doc-meta">
-          <Author a={d.author} />
-          <span className="faint" title={new Date(d.updated_at).toLocaleString()}>
-            {fmt("docs.updated", { when: ago(d.updated_at) })}
+      <SideHead
+        icon={
+          <span className="bird-disc">
+            <Icon name={KIND_ICON[d.kind]} size={18} />
           </span>
-        </span>
-      </header>
-      <div className="doc-actions">
+        }
+        title={d.title}
+        note={
+          <span className="doc-meta" title={new Date(d.updated_at).toLocaleString()}>
+            {tx(`docs.kind.${d.kind}`)} <Author a={d.author} /> {fmt("docs.updated", { when: ago(d.updated_at) })}
+          </span>
+        }
+      >
         {followed(d) && (
           <label className="switch-row">
+            {t("docs.followed")}
             <span className="switch">
               <input type="checkbox" checked={d.active} disabled={toggle.isPending} onChange={() => toggle.mutate()} />
               <span aria-hidden="true" />
             </span>
-            {t("docs.followed")}
           </label>
         )}
-        <span className="grow" />
+        <button className="small only-wide" aria-pressed={wide} onClick={onWide}>
+          <Icon name={wide ? "menu" : "open"} size={15} /> {wide ? t("docs.back") : t("docs.wide")}
+        </button>
         <button className="small" onClick={() => setEditing(true)}>
           <Icon name="edit" size={15} /> {t("docs.edit")}
         </button>
         {sure ? (
           <span className="confirm">
             <span className="muted small">{t("docs.sure")}</span>
-            <button className="small ghost" onClick={() => setSure(false)}>
+            <button className="small" onClick={() => setSure(false)}>
               {t("docs.cancel")}
             </button>
             <button className="small danger" disabled={remove.isPending} onClick={() => remove.mutate()}>
@@ -186,11 +177,11 @@ function DocPage({ project, d, listed, onList }: { project: number; d: Doc; list
             </button>
           </span>
         ) : (
-          <button className="small ghost" onClick={() => setSure(true)} aria-label={t("docs.delete")} title={t("docs.delete")}>
+          <button className="small" onClick={() => setSure(true)} aria-label={t("docs.delete")} title={t("docs.delete")}>
             <Icon name="trash" size={15} />
           </button>
         )}
-      </div>
+      </SideHead>
       {d.body.trim() ? <Rich text={d.body} title={d.title} /> : <p className="muted">{t("docs.noBody")}</p>}
     </article>
   );

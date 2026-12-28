@@ -25,7 +25,7 @@ function show() {
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <Glossary project={1} listed onList={() => {}} onClose={() => {}} />
+      <Glossary project={1} />
     </QueryClientProvider>,
   );
 }

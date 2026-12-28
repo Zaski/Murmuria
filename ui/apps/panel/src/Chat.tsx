@@ -1,14 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, type Decision, type Message } from "./api";
+import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { api, type Decision, type Message, type RequestSummary } from "./api";
 import { Avatar } from "./Avatar";
 import { count, fmt, stamp, t } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { type NoticeTarget, noticeHint, noticeTarget, noticeTechnical, noticeText } from "./notices";
 import { ROLES, type Role } from "./people";
+import { planLine, stateTone } from "./Plan";
 import { Prose } from "./prose";
 import { ReplyReceipt } from "./Receipt";
+import { Side, type TabLink } from "./Side";
 
 /** What a message of Trina's is, by its look: talk, a finished job, a question, a problem or a notice. */
 export type Tone = "talk" | "done" | "ask" | "problem" | "info";
@@ -79,6 +81,48 @@ export function useFollow(box: RefObject<HTMLElement | null>, count: number, bus
       el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     },
   };
+}
+
+/** Trina's page: the conversation, and each request with its plan, one press away. */
+export function Trina({ id, request, children }: { id: number; request?: number; children?: ReactNode }) {
+  const q = useQuery({ queryKey: ["requests", id], queryFn: () => api.requests(id) });
+  const all = [...(q.data ?? [])].sort((x, y) => y.number - x.number);
+  const over = (r: RequestSummary) => r.state === "done" || r.state === "dropped" || r.state === "superseded";
+  const params = { projectId: String(id) };
+  const part = (r: RequestSummary) => ({
+    key: `r${r.number}`,
+    title: r.owner_title || r.title,
+    note: planLine(r.state, r.direction),
+    icon: <span className={`request-mark ${stateTone(r.state)}`}>{r.number}</span>,
+    link: (tab: TabLink) => <Link to="/p/$projectId/requests/$number" params={{ ...params, number: String(r.number) }} {...tab} />,
+  });
+  return (
+    <Side
+      label={t("tab.chat")}
+      open={request ? `r${request}` : "chat"}
+      wide={all.length === 0 && !request}
+      className={request ? "" : "talk"}
+      groups={[
+        {
+          key: "talk",
+          title: t("chat.talk"),
+          parts: [
+            {
+              key: "chat",
+              title: "Trina",
+              note: t("chat.withYou"),
+              icon: <Avatar role="lead" size={32} />,
+              link: (tab) => <Link to="/p/$projectId/$tab" params={{ ...params, tab: "chat" }} {...tab} />,
+            },
+          ],
+        },
+        { key: "open", title: t("chat.asked"), parts: all.filter((r) => !over(r)).map(part) },
+        { key: "over", title: t("chat.askedDone"), folded: true, parts: all.filter(over).map(part) },
+      ]}
+    >
+      {children ?? <Chat id={id} />}
+    </Side>
+  );
 }
 
 export function Chat({ id }: { id: number }) {

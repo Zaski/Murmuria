@@ -40,7 +40,6 @@ function Block({ s, project, save, label, children }: { s: Setting; project?: nu
     <div className="setting out-setting" role="group" aria-label={label}>
       <div className="setting-head">
         <span className="label">{label}</span>
-        <span className={`chip src-${s.source}`}>{tx(`settings.source.${s.source}`)}</span>
         {own && (
           <button className="link small" onClick={() => save(s.key, null)}>
             {t("settings.useGlobal")}
@@ -293,14 +292,12 @@ export function OutageSettings({ byKey, project, save }: { byKey: Map<string, Se
       </Block>
     );
   return (
-    <section className="card" id="when-out">
-      <h3>{t("out.title")}</h3>
-      <p className="hint">{t("out.intro")}</p>
+    <>
       {block(ways, t("out.ways"), <Ways key={`w${ways.source}`} s={ways} save={save} />)}
       {block(roles, t("out.roles"), roles && <Roles s={roles} save={save} />)}
       {block(local, t("out.local"), local && <LocalModel s={local} save={save} />)}
       {block(other, t("out.other"), other && <OtherModels s={other} save={save} />)}
       {block(cap, t("out.extra"), cap && <ExtraCap s={cap} save={save} />)}
-    </section>
+    </>
   );
 }

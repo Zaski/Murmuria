@@ -10,6 +10,7 @@ import { nowLine, orderState, STATES, useBoard } from "./cards";
 import { Glyph, type GlyphName, Marks, Ring, StateMark, WayMarks } from "./glyphs";
 import { ago, count, fmt, t, tx } from "./i18n";
 import { deptHue, useDepartments } from "./people";
+import { StuckBlock } from "./Today";
 
 type View = "list" | "columns" | "map";
 const VIEWS: View[] = ["list", "columns", "map"];
@@ -99,6 +100,7 @@ export function Board({ id, task }: { id: number; task?: number }) {
         <input type="search" value={find} onChange={(e) => setFind(e.target.value)} placeholder={t("board.find")} aria-label={t("board.find")} />
       </div>
       <PulseRow board={board} only={only} onPick={(s) => setOnly(only === s ? null : s)} />
+      <StuckBlock cards={list} project={id} onOpen={open} />
       {board.cards.length === 0 ? (
         <p className="block empty-line">{t("board.empty")}</p>
       ) : list.length === 0 ? (

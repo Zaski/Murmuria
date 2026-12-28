@@ -235,8 +235,8 @@ describe("the department board in both languages", () => {
   });
 
   it.each([
-    ["es", "Entre departamentos", "pide a", "entrega a", "Ingeniería", "En marcha"],
-    ["en", "Between departments", "asks", "delivers to", "Engineering", "In progress"],
+    ["es", "Lo que se piden", "pide a", "entrega a", "Ingeniería", "En marcha"],
+    ["en", "What they ask each other", "asks", "delivers to", "Engineering", "In progress"],
   ] as const)("speaks %s", async (l, title, asks, delivers, engineering, working) => {
     localStorage.setItem("murmuria.lang", l);
     vi.resetModules();

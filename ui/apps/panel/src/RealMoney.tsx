@@ -39,14 +39,13 @@ export function RealMoney() {
     else put.mutate(amount);
   };
   return (
-    <section className="card real-money" id="money">
+    <section className="card real-money">
       <div className="real-money-head">
-        <h3>{t("money.title")}</h3>
-        <span className={`chip ${on ? "warn" : "ok"}`}>{t(on ? "money.on" : "money.off")}</span>
+        <p className="real-money-now">
+          <strong>{usd(paid)}</strong> <span className="muted">{on ? fmt("money.ofCap", { cap: usd(cap) }) : t("money.thisMonth")}</span>
+        </p>
+        <span className={`tag ${on ? "waiting" : "done"}`}>{t(on ? "money.on" : "money.off")}</span>
       </div>
-      <p className="real-money-now">
-        <strong>{usd(paid)}</strong> <span className="muted">{on ? fmt("money.ofCap", { cap: usd(cap) }) : t("money.thisMonth")}</span>
-      </p>
       {on && (
         <span className="bar wide" aria-hidden="true">
           <span className={paid >= cap ? "bad" : paid >= cap * 0.8 ? "warn" : ""} style={{ width: `${Math.min(100, (paid / cap) * 100)}%` }} />

@@ -7,8 +7,8 @@ import { Avatar } from "./Avatar";
 import { Backlog } from "./Backlog";
 import { Board } from "./Board";
 import { capText } from "./caps";
-import { Chat } from "./Chat";
-import { DecisionPage, Decisions } from "./Decisions";
+import { Trina } from "./Chat";
+import { Decisions } from "./Decisions";
 import { Docs } from "./Docs";
 import { saysOf } from "./groups";
 import { at, fmt, t, tx } from "./i18n";
@@ -20,6 +20,9 @@ import { Team } from "./Team";
 import { Today } from "./Today";
 import { Usage } from "./Usage";
 import { useUsageVersion } from "./usageVersion";
+
+/** The tab an address names; one that is not there opens Today instead of an empty page. */
+export const isTab = (name: string): name is Tab => TABS.some((g) => (g.tabs as string[]).includes(name));
 
 export type Tab = "today" | "chat" | "decisions" | "board" | "backlog" | "team" | "docs" | "usage" | "settings";
 /** One row, three groups: the owner's own conversation, the work and the project. */
@@ -52,7 +55,6 @@ export function ProjectView(props: { id: number; tab: Tab; decision?: number; do
   if (!p) return <div className="empty-state">{projects.isPending ? null : t("app.pick")}</div>;
   const counts: Partial<Record<Tab, number>> = {
     decisions: p.pending_decisions,
-    backlog: p.open_backlog,
   };
   return (
     <section className="project-view">
@@ -86,11 +88,15 @@ export function ProjectView(props: { id: number; tab: Tab; decision?: number; do
       </nav>
       <div className="tab-body" key={tab}>
         {tab === "today" && <Today id={id} />}
-        {tab === "chat" && (request ? <PlanPage project={id} number={request} /> : <Chat id={id} />)}
+        {tab === "chat" && (
+          <Trina id={id} request={request}>
+            {request && <PlanPage key={request} project={id} number={request} />}
+          </Trina>
+        )}
         {tab === "board" && <Board id={id} task={task} />}
         {tab === "team" && <Team id={id} />}
         {tab === "usage" && <Usage id={id} />}
-        {tab === "decisions" && (decision ? <DecisionPage project={id} id={decision} /> : <Decisions id={id} />)}
+        {tab === "decisions" && <Decisions id={id} decision={decision} />}
         {tab === "backlog" && <Backlog id={id} />}
         {tab === "docs" && <Docs id={id} doc={doc} />}
         {tab === "settings" && <SettingsPanel project={id} />}

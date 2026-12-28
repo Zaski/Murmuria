@@ -56,15 +56,9 @@ export function PlanPage({ project, number }: { project: number; number: number 
   const q = useQuery({ queryKey: ["plan", project, number], queryFn: () => api.plan(project, number), retry: false });
   const requests = useQuery({ queryKey: ["requests", project], queryFn: () => api.requests(project) });
   const r = requests.data?.find((x) => x.number === number);
-  const back = (
-    <Link className="crumbs link-btn" to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "chat" }}>
-      <Icon name="back" size={16} /> {t("plan.back")}
-    </Link>
-  );
   if (q.isError) {
     return (
       <article className="decision-page plan-page">
-        {back}
         <p className="empty-line">{(q.error as { status?: number }).status === 404 ? t("plan.missing") : t("plan.failed")}</p>
       </article>
     );
@@ -74,7 +68,6 @@ export function PlanPage({ project, number }: { project: number; number: number 
   const code = r?.code ?? `R-${number}`;
   return (
     <article className="decision-page plan-page">
-      {back}
       <header className="decision-hero">
         <span className="asker">
           <Avatar role="direction" size={30} />

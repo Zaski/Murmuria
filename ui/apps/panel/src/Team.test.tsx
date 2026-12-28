@@ -13,6 +13,10 @@ const { api } = vi.hoisted(() => ({
     deleteDepartment: vi.fn(),
     getBoard: vi.fn(),
     projectSongs: vi.fn(),
+    cards: vi.fn(),
+    lessons: vi.fn(),
+    setLesson: vi.fn(),
+    improvement: vi.fn(),
   },
 }));
 vi.mock("./api", () => ({
@@ -43,6 +47,7 @@ vi.mock("@tanstack/react-router", () => ({
       {p.children}
     </a>
   ),
+  useNavigate: () => () => {},
 }));
 
 import { Team } from "./Team";
@@ -119,8 +124,14 @@ function show() {
   );
 }
 
-const rows = (c: HTMLElement) => [...c.querySelectorAll<HTMLElement>("li.orgchart-dept")].map((r) => r.dataset.dept);
-const row = (c: HTMLElement, key: string) => c.querySelector<HTMLElement>(`li.orgchart-dept[data-dept="${key}"]`)!;
+/** The tabs of the list, without the two of the whole team. */
+const rows = (c: HTMLElement) => [...c.querySelectorAll<HTMLElement>(".vtab")].map((r) => r.dataset.part).slice(2);
+const row = (c: HTMLElement, key: string) => c.querySelector<HTMLElement>(`.vtab[data-part="${key}"]`)!;
+/** Opens a department and gives its page. */
+const open = (c: HTMLElement, key: string) => {
+  fireEvent.click(row(c, key));
+  return c.querySelector<HTMLElement>(`.dept-page[data-dept="${key}"]`)!;
+};
 const label = (d: Department) => `${d.head} (${d.custom ? d.name : tx(`dept.${d.key}`)})`;
 
 beforeEach(() => {
@@ -130,7 +141,11 @@ beforeEach(() => {
   Object.assign(quality, { active: false, source: "owner", owner: false, rumbo: true, changed_at: Date.now() - 60_000 });
   list = { exposed: false, request: 0, departments: [...all.slice(0, 14), legal, ...all.slice(14)] };
   api.departments.mockImplementation(async () => list);
+  window.location.hash = "";
   api.getBoard.mockResolvedValue({ posts: [] });
+  api.cards.mockResolvedValue({ cards: [] });
+  api.lessons.mockResolvedValue([]);
+  api.improvement.mockReturnValue(new Promise(() => {}));
   api.projectSongs.mockResolvedValue([]);
   api.setDepartment.mockImplementation(async (_p: number, key: string, active: boolean | null) => {
     const d = list.departments.find((x) => x.key === key)!;
@@ -153,19 +168,17 @@ afterEach(() => {
 });
 
 describe("the Team view", () => {
-  it("draws the house's departments by area, in order, named after their heads", async () => {
+  it("lists the house's departments by area, in order, named after their heads", async () => {
     const { container } = show();
     await waitFor(() => expect(rows(container)).toHaveLength(17));
-    const areas = [...container.querySelectorAll("section.card[class*=orgchart-] h3")].map((h) => h.textContent);
+    const areas = [...container.querySelectorAll(".side-title")].map((h) => h.textContent).slice(1);
     expect(areas).toEqual(["coordinate", "create", "care", "operate"].map((a) => tx(`area.${a}`)));
     expect(rows(container)).toEqual([...SEED.slice(0, 14).map((s) => s[0]), "legal", ...SEED.slice(14).map((s) => s[0])]);
-    for (const d of list.departments) {
-      const open = within(row(container, d.key)).getByRole("button", { name: fmt("org.open", { name: label(d) }) });
-      expect(open.textContent).toContain(d.head);
-    }
+    for (const d of list.departments) expect(row(container, d.key).textContent).toContain(d.head);
     expect(tx("dept.art")).not.toBe("dept.art");
-    expect(row(container, "art").textContent).toContain(`Paleta (${tx("dept.art")})`);
-    expect(container.querySelector(".orgchart-head")?.textContent).toContain(t("org.starlings"));
+    expect(row(container, "art").textContent).toContain(tx("dept.art"));
+    // One that does not work here says so, and stays in its place.
+    expect(row(container, "quality").textContent).toContain(fmt("org.offIn", { name: tx("dept.quality") }));
   });
 
   it("shows portraits where there is art and initials where there is none", async () => {
@@ -177,9 +190,8 @@ describe("the Team view", () => {
       ["audiovisual", "T"],
       ["legal", "L"],
     ]) {
-      const face = row(container, key).querySelector(".orgchart-face")!;
-      expect(face.querySelector("img")).toBeNull();
-      expect(face.textContent).toBe(initial);
+      expect(row(container, key).querySelector("img")).toBeNull();
+      expect(row(container, key).firstElementChild?.textContent).toBe(initial);
     }
   });
 
@@ -187,68 +199,79 @@ describe("the Team view", () => {
     const { container } = show();
     await waitFor(() => expect(rows(container)).toHaveLength(17));
     for (const key of ["service", "direction"]) {
-      expect(row(container, key).querySelector("input[type=checkbox]")).toBeNull();
-      expect(row(container, key).textContent).toContain(t("org.always"));
+      const page = open(container, key);
+      expect(page.querySelector(".side-head input[type=checkbox]")).toBeNull();
+      expect(page.textContent).toContain(tx("activation.always"));
     }
-    expect(row(container, "art").querySelector("input[type=checkbox]")).not.toBeNull();
+    expect(open(container, "art").querySelector(".side-head input[type=checkbox]")).not.toBeNull();
   });
 
-  it("switches a department off for the project without moving any row", async () => {
+  it("switches a department off for the project without moving any tab", async () => {
     const { container } = show();
     await waitFor(() => expect(rows(container)).toHaveLength(17));
     const before = rows(container);
     const art = list.departments.find((d) => d.key === "art")!;
+    open(container, "art");
     const sw = screen.getByRole("checkbox", { name: fmt("org.switch", { name: label(art) }) });
     expect((sw as HTMLInputElement).checked).toBe(true);
     fireEvent.click(sw);
     await waitFor(() => expect(api.setDepartment).toHaveBeenCalledWith(1, "art", false));
     expect(rows(container)).toEqual(before);
-    // The switch does not open the row.
-    expect(within(row(container, "art")).getByRole("button", { name: fmt("org.open", { name: label(art) }) })).toHaveProperty(
-      "ariaExpanded",
-      "false",
-    );
+    expect(row(container, "art").getAttribute("aria-current")).toBe("page");
   });
 
-  it("opens a row to show its specialties, all of them starlings", async () => {
+  it("shows a department's specialties, all of them starlings", async () => {
     const { container } = show();
     await waitFor(() => expect(rows(container)).toHaveLength(17));
-    for (const key of ["engineering", "uiux"]) {
-      const d = list.departments.find((x) => x.key === key)!;
-      fireEvent.click(within(row(container, key)).getByRole("button", { name: fmt("org.open", { name: label(d) }) }));
-    }
-    const chips = (key: string) => [...row(container, key).querySelectorAll<HTMLElement>(".orgchart-specs .chip")];
+    const chips = (key: string) => [...open(container, key).querySelectorAll<HTMLElement>(".orgchart-specs > li")];
     const eng = chips("engineering");
     expect(eng).toHaveLength(7);
     expect(eng.at(-1)?.textContent).toContain(tx("spec.engineering.optimisation"));
-    expect(chips("uiux").map((c) => c.textContent)).toEqual([tx("spec.uiux.flows"), tx("spec.uiux.usability")]);
     // Songs live in the songs library: no specialty is marked as one.
-    expect(row(container, "engineering").querySelectorAll(".orgchart-specs svg, .orgchart-specs [data-kind]")).toHaveLength(0);
+    expect(container.querySelectorAll(".orgchart-specs svg, .orgchart-specs [data-kind]")).toHaveLength(0);
+    expect(chips("uiux").map((c) => c.textContent)).toEqual([tx("spec.uiux.flows"), tx("spec.uiux.usability")]);
   });
 
-  it("shows each open department's songs, read for this project", async () => {
+  it("shows the open department's songs, read for this project", async () => {
     const { container } = show();
     await waitFor(() => expect(rows(container)).toHaveLength(17));
     expect(api.projectSongs).not.toHaveBeenCalled();
-    const eng = list.departments.find((d) => d.key === "engineering")!;
-    fireEvent.click(within(row(container, "engineering")).getByRole("button", { name: fmt("org.open", { name: label(eng) }) }));
-    const songs = within(row(container, "engineering")).getByRole("region", { name: t("songs.title") });
+    const songs = within(open(container, "engineering")).getByRole("region", { name: t("songs.title") });
     await waitFor(() => expect(songs.textContent).toContain(t("songs.empty")));
     expect(api.projectSongs).toHaveBeenCalledWith(1);
+  });
+
+  it("shows what the department has in its hands, the nearest first, without what is done", async () => {
+    const card = (id: number, state: string, department: string) => ({ id, title: `Piece ${id}`, state, department, starlings: state === "running" ? 2 : 0 });
+    api.cards.mockResolvedValue({ cards: [card(1, "waiting", "engineering"), card(2, "done", "engineering"), card(3, "running", "engineering"), card(4, "next", "art")] });
+    const { container } = show();
+    await waitFor(() => expect(rows(container)).toHaveLength(17));
+    await waitFor(() => expect(row(container, "engineering").querySelector(".badge")?.textContent).toBe("2"));
+    expect(row(container, "art").querySelector(".badge")).toBeNull();
+    expect([...open(container, "engineering").querySelectorAll("a > span:nth-of-type(2)")].map((x) => x.textContent)).toEqual(["Piece 3", "Piece 1"]);
+  });
+
+  it("shows only the open department's lessons, and switches one off", async () => {
+    const lesson = (id: number, department: string) => ({ id, project_id: 1, department, text: `Lesson ${id}`, source_task: null, created_at: id, active: true });
+    api.lessons.mockResolvedValue([lesson(1, "engineering"), lesson(2, "art"), lesson(3, "engineering")]);
+    api.setLesson.mockResolvedValue(undefined);
+    const { container } = show();
+    await waitFor(() => expect(rows(container)).toHaveLength(17));
+    const page = open(container, "engineering");
+    await waitFor(() => expect([...page.querySelectorAll(".lesson > span:nth-of-type(2)")].map((x) => x.textContent)).toEqual(["Lesson 3", "Lesson 1"]));
+    fireEvent.click(within(page).getAllByRole("checkbox", { name: t("lessons.on") })[0]);
+    await waitFor(() => expect(api.setLesson).toHaveBeenCalledWith(3, false));
   });
 
   it("gives a department the owner switched back to Rumbo", async () => {
     const { container } = show();
     await waitFor(() => expect(rows(container)).toHaveLength(17));
-    const quality = list.departments.find((d) => d.key === "quality")!;
-    fireEvent.click(within(row(container, "quality")).getByRole("button", { name: fmt("org.open", { name: label(quality) }) }));
-    expect(row(container, "quality").textContent).toContain(t("org.rumboWas.on"));
-    fireEvent.click(within(row(container, "quality")).getByRole("button", { name: t("org.letRumbo") }));
+    const quality = open(container, "quality");
+    expect(quality.textContent).toContain(t("org.rumboWas.on"));
+    fireEvent.click(within(quality).getByRole("button", { name: t("org.letRumbo") }));
     await waitFor(() => expect(api.setDepartment).toHaveBeenCalledWith(1, "quality", null));
     // A department nobody chose has nothing to hand back.
-    const docs = list.departments.find((d) => d.key === "docs")!;
-    fireEvent.click(within(row(container, "docs")).getByRole("button", { name: fmt("org.open", { name: label(docs) }) }));
-    expect(within(row(container, "docs")).queryByRole("button", { name: t("org.letRumbo") })).toBeNull();
+    expect(within(open(container, "docs")).queryByRole("button", { name: t("org.letRumbo") })).toBeNull();
   });
 
   it("adds a department of the project's own with its head, area and specialties", async () => {
@@ -291,26 +314,22 @@ describe("the Team view", () => {
   it("offers to remove only the project's own departments", async () => {
     const { container } = show();
     await waitFor(() => expect(rows(container)).toHaveLength(17));
-    for (const d of [legal, list.departments.find((x) => x.key === "art")!]) {
-      fireEvent.click(within(row(container, d.key)).getByRole("button", { name: fmt("org.open", { name: label(d) }) }));
-    }
-    expect(within(row(container, "art")).queryByRole("button", { name: t("org.delete") })).toBeNull();
-    fireEvent.click(within(row(container, "legal")).getByRole("button", { name: t("org.delete") }));
-    fireEvent.click(within(row(container, "legal")).getByRole("button", { name: fmt("org.deleteConfirm", { name: "Legal" }) }));
+    expect(within(open(container, "art")).queryByRole("button", { name: t("org.delete") })).toBeNull();
+    const page = open(container, "legal");
+    fireEvent.click(within(page).getByRole("button", { name: t("org.delete") }));
+    fireEvent.click(within(page).getByRole("button", { name: fmt("org.deleteConfirm", { name: "Legal" }) }));
     await waitFor(() => expect(api.deleteDepartment).toHaveBeenCalledWith(1, "legal"));
   });
 
-  it("shows what the departments ask of each other below the org chart", async () => {
-    api.getBoard.mockResolvedValue({ posts: [] });
+  it("has a tab of the whole team for what the departments ask of each other", async () => {
     const { container } = show();
     await waitFor(() => expect(rows(container)).toHaveLength(17));
+    expect(api.getBoard).not.toHaveBeenCalled();
+    fireEvent.click(row(container, "asks"));
     const section = container.querySelector("section.deptboard")!;
     expect(within(section as HTMLElement).getByRole("heading", { name: t("deptboard.title") })).toBeTruthy();
     await waitFor(() => expect(section.textContent).toContain(t("deptboard.empty")));
     expect(api.getBoard).toHaveBeenCalledWith(1);
-    // It comes after the last area, and the areas' count is not changed by it.
-    expect(container.querySelectorAll("section.card[class*=orgchart-] h3")).toHaveLength(4);
-    expect(section.compareDocumentPosition(container.querySelector(".orgchart-operate")!) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
   });
 
   it("shows the made-to-measure specialties below the house's, with their state, kind and links", async () => {
@@ -322,10 +341,10 @@ describe("the Team view", () => {
     ];
     const { container } = show();
     await waitFor(() => expect(rows(container)).toHaveLength(17));
-    fireEvent.click(within(row(container, "engineering")).getByRole("button", { name: fmt("org.open", { name: label(eng) }) }));
-    const made = within(row(container, "engineering")).getByRole("region", { name: t("org.made") });
+    const page = open(container, "engineering");
+    const made = within(page).getByRole("region", { name: t("org.made") });
     // The house's chips are unchanged and the made ones are not among them.
-    expect(row(container, "engineering").querySelectorAll(".orgchart-specs .chip")).toHaveLength(7);
+    expect(page.querySelectorAll(".orgchart-specs > li")).toHaveLength(7);
     const items = [...made.querySelectorAll<HTMLElement>("details")];
     expect(items).toHaveLength(2);
     const [temp, kept] = items;
@@ -347,10 +366,9 @@ describe("the Team view", () => {
   it("shows no made-to-measure group when a department has only the house's specialties", async () => {
     const { container } = show();
     await waitFor(() => expect(rows(container)).toHaveLength(17));
-    const eng = list.departments.find((d) => d.key === "engineering")!;
-    fireEvent.click(within(row(container, "engineering")).getByRole("button", { name: fmt("org.open", { name: label(eng) }) }));
-    expect(within(row(container, "engineering")).queryByRole("region", { name: t("org.made") })).toBeNull();
-    expect(row(container, "engineering").textContent).not.toContain(t("org.made"));
+    const page = open(container, "engineering");
+    expect(within(page).queryByRole("region", { name: t("org.made") })).toBeNull();
+    expect(page.textContent).not.toContain(t("org.made"));
   });
 
   it("leaves out the house list, and says nothing is missing, when a department has only made-to-measure specialties", async () => {
@@ -358,10 +376,9 @@ describe("the Team view", () => {
     list.departments = list.departments.map((d) => (d.key === "legal" ? { ...legal, specialties: [made] } : d));
     const { container } = show();
     await waitFor(() => expect(rows(container)).toHaveLength(17));
-    fireEvent.click(within(row(container, "legal")).getByRole("button", { name: fmt("org.open", { name: label(legal) }) }));
-    const open = row(container, "legal");
-    expect(within(open).getByRole("region", { name: t("org.made") }).textContent).toContain("Acuerdos de confidencialidad");
-    expect(open.querySelector(".orgchart-specs")).toBeNull();
-    expect(open.textContent).not.toContain(t("org.noSpecialties"));
+    const page = open(container, "legal");
+    expect(within(page).getByRole("region", { name: t("org.made") }).textContent).toContain("Acuerdos de confidencialidad");
+    expect(page.querySelector(".orgchart-specs")).toBeNull();
+    expect(page.textContent).not.toContain(t("org.noSpecialties"));
   });
 });

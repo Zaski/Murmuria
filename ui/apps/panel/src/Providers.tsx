@@ -21,10 +21,6 @@ export function Providers() {
   });
   return (
     <section className="card prov-card">
-      <h3>
-        <Icon name="layers" size={18} /> {t("prov.title")}
-      </h3>
-      <p className="hint">{t("prov.hint")}</p>
       {q.isError && <p className="field-error">{t("prov.loadError")}</p>}
       <ul className="prov-list">
         {(q.data ?? []).map((p) => (

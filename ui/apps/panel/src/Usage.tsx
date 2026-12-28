@@ -56,7 +56,7 @@ export function Usage({ id }: { id: number }) {
       <section className="usage-windows" aria-label={t("usage.windows")}>
         {(["five_hour", "weekly"] as const).map((w) =>
           usage.data ? (
-            <WindowMeter key={w} window={w} use={usage.data[w]} cap={caps.data?.[w].pct} event={events[w]} />
+            <WindowMeter key={w} project={id} window={w} use={usage.data[w]} cap={caps.data?.[w].pct} event={events[w]} />
           ) : null,
         )}
       </section>
@@ -134,11 +134,13 @@ export function Usage({ id }: { id: number }) {
 
 /** One window now: the share of the plan used, the project's cap marked on the bar, and what this project's work is worth. */
 function WindowMeter({
+  project,
   window,
   use,
   cap,
   event,
 }: {
+  project: number;
   window: "five_hour" | "weekly";
   use: WindowUse;
   cap?: number;
@@ -159,6 +161,9 @@ function WindowMeter({
             {t("caps.reached")}
           </span>
         )}
+        <Link className="link-pill" to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "settings" }} hash="caps">
+          {t("caps.change")}
+        </Link>
       </div>
       {m.measured ? (
         <>

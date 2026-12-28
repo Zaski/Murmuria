@@ -3,37 +3,25 @@ import { useState } from "react";
 import { api, ApiFailure, type Term } from "./api";
 import { fmt, t } from "./i18n";
 import { Icon } from "./icons";
+import { SideHead } from "./Side";
 
 /**
  * The owner's own words: what they call things in this project and what each means. Trina learns them from the
  * owner's messages and reads every request through them; the owner fixes or removes what is not right, and an entry
  * the owner wrote or changed is never changed by Trina.
  */
-export function Glossary({ project, listed, onList, onClose }: { project: number; listed: boolean; onList: () => void; onClose: () => void }) {
+export function Glossary({ project }: { project: number }) {
   const q = useQuery({ queryKey: ["glossary", project], queryFn: () => api.glossary(project) });
   const [editing, setEditing] = useState<number | "new" | null>(null);
   const terms = q.data ?? [];
   return (
     <article className="glossary">
-      <button className="crumbs link-btn only-narrow" onClick={onClose}>
-        <Icon name="back" size={16} /> {t("docs.back")}
-      </button>
-      <button className="crumbs link-btn only-wide" aria-expanded={listed} onClick={onList}>
-        <Icon name={listed ? "back" : "menu"} size={16} /> {listed ? t("docs.hideList") : t("docs.back")}
-      </button>
-      <header className="doc-head">
-        <h2>{t("glossary.title")}</h2>
-      </header>
-      <p className="hint">{t("glossary.intro")}</p>
-      <div>
-        {editing === "new" ? (
-          <TermEditor project={project} onDone={() => setEditing(null)} />
-        ) : (
-          <button className="small" onClick={() => setEditing("new")}>
-            <Icon name="plus" size={15} /> {t("glossary.add")}
-          </button>
-        )}
-      </div>
+      <SideHead title={t("glossary.title")} note={t("glossary.intro")}>
+        <button className="small" disabled={editing === "new"} onClick={() => setEditing("new")}>
+          <Icon name="plus" size={15} /> {t("glossary.add")}
+        </button>
+      </SideHead>
+      {editing === "new" && <TermEditor project={project} onDone={() => setEditing(null)} />}
       {q.isSuccess && terms.length === 0 && editing !== "new" && <p className="muted">{t("glossary.empty")}</p>}
       <ul className="glossary-list">
         {terms.map((term) => (

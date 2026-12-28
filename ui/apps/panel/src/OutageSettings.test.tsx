@@ -75,9 +75,12 @@ const saved = (put: { mock: { calls: unknown[][] } }, ...args: unknown[]) =>
 const way = (w: string) => screen.getByRole("switch", { name: tx(`out.way.${w}`) });
 const names = () => screen.getAllByRole("switch").map((b) => b.textContent?.replace(tx("out.way.on"), "").replace(tx("out.way.off"), ""));
 const order = () => names();
-const section = () => within(screen.getByRole("heading", { name: t("out.title") }).closest("section")!);
+const section = () => within(document.querySelector<HTMLElement>(".settings")!);
 
-beforeEach(() => useLive.setState({ connected: false }));
+beforeEach(() => {
+  useLive.setState({ connected: false });
+  window.location.hash = "#when-out";
+});
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
@@ -86,7 +89,7 @@ afterEach(() => {
 describe("the ways when usage runs out", () => {
   it("lists the four ways in the saved order, the ones left out after it", async () => {
     show();
-    await screen.findByRole("heading", { name: t("out.title") });
+    await screen.findByRole("group", { name: t("out.ways") });
     expect(order()).toEqual(["provider", "local", "wait", "extra"].map((w) => tx(`out.way.${w}`)));
     expect(way("provider").getAttribute("aria-checked")).toBe("true");
     expect(way("wait").getAttribute("aria-checked")).toBe("true");
@@ -95,7 +98,7 @@ describe("the ways when usage runs out", () => {
 
   it("switches a way off and on without moving any row", async () => {
     const { put } = show();
-    await screen.findByRole("heading", { name: t("out.title") });
+    await screen.findByRole("group", { name: t("out.ways") });
     const before = order();
     fireEvent.click(way("local"));
     await saved(put, "usage.when_out", ["provider", "wait"], undefined);
@@ -110,7 +113,7 @@ describe("the ways when usage runs out", () => {
 
   it("never lets the last way on be switched off", async () => {
     const { put } = show({ "usage.when_out": ["wait"] });
-    await screen.findByRole("heading", { name: t("out.title") });
+    await screen.findByRole("group", { name: t("out.ways") });
     const last = way("wait");
     expect(last.getAttribute("aria-disabled")).toBe("true");
     expect(last.getAttribute("aria-checked")).toBe("true");
@@ -122,7 +125,7 @@ describe("the ways when usage runs out", () => {
 
   it("moves a way up or down and saves only the ways that are on, in that order", async () => {
     const { put } = show();
-    await screen.findByRole("heading", { name: t("out.title") });
+    await screen.findByRole("group", { name: t("out.ways") });
     fireEvent.click(screen.getByRole("button", { name: fmt("out.way.up", { way: tx("out.way.wait") }) }));
     await saved(put, "usage.when_out", ["provider", "wait", "local"], undefined);
     expect(order()).toEqual(["provider", "wait", "local", "extra"].map((w) => tx(`out.way.${w}`)));
@@ -132,7 +135,7 @@ describe("the ways when usage runs out", () => {
 
   it("does not move the first way up or the last one down", async () => {
     const { put } = show();
-    await screen.findByRole("heading", { name: t("out.title") });
+    await screen.findByRole("group", { name: t("out.ways") });
     const up = screen.getByRole("button", { name: fmt("out.way.up", { way: tx("out.way.provider") }) });
     const down = screen.getByRole("button", { name: fmt("out.way.down", { way: tx("out.way.extra") }) });
     expect(up.getAttribute("aria-disabled")).toBe("true");
@@ -144,7 +147,7 @@ describe("the ways when usage runs out", () => {
 
   it("keeps the order of a way that is off when another moves, and saves nothing for it", async () => {
     const { put } = show();
-    await screen.findByRole("heading", { name: t("out.title") });
+    await screen.findByRole("group", { name: t("out.ways") });
     fireEvent.click(screen.getByRole("button", { name: fmt("out.way.up", { way: tx("out.way.extra") }) }));
     expect(put).not.toHaveBeenCalled();
     expect(order()).toEqual(["provider", "local", "extra", "wait"].map((w) => tx(`out.way.${w}`)));
@@ -152,7 +155,7 @@ describe("the ways when usage runs out", () => {
 
   it("explains each way in one line behind a disclosure", async () => {
     show();
-    await screen.findByRole("heading", { name: t("out.title") });
+    await screen.findByRole("group", { name: t("out.ways") });
     const details = section().getAllByText(t("out.way.more"));
     expect(details).toHaveLength(4);
     expect(details[0].closest("details")!.open).toBe(false);
@@ -163,25 +166,23 @@ describe("the ways when usage runs out", () => {
 describe("what a project inherits", () => {
   it("shows where each value comes from and goes back to the global one", async () => {
     const { put } = show({}, 7, { "usage.when_out": "project", "usage.local_model": "global" });
-    await screen.findByRole("heading", { name: t("out.title") });
+    await screen.findByRole("group", { name: t("out.ways") });
     const own = screen.getByRole("group", { name: t("out.ways") });
-    expect(within(own).getByText(tx("settings.source.project"))).toBeTruthy();
     fireEvent.click(within(own).getByRole("button", { name: t("settings.useGlobal") }));
     await saved(put, "usage.when_out", null, 7);
     const inherited = screen.getByRole("group", { name: t("out.local") });
-    expect(within(inherited).getByText(tx("settings.source.global"))).toBeTruthy();
     expect(within(inherited).queryByRole("button", { name: t("settings.useGlobal") })).toBeNull();
   });
 
   it("has no way back in the global settings", async () => {
     show({}, undefined, { "usage.when_out": "project" });
-    await screen.findByRole("heading", { name: t("out.title") });
+    await screen.findByRole("group", { name: t("out.ways") });
     expect(screen.queryByRole("button", { name: t("settings.useGlobal") })).toBeNull();
   });
 
   it("shows the global value again after going back to it", async () => {
     const { client } = show({}, 7, { "usage.when_out": "project" });
-    await screen.findByRole("heading", { name: t("out.title") });
+    await screen.findByRole("group", { name: t("out.ways") });
     fireEvent.click(way("local"));
     expect(way("local").getAttribute("aria-checked")).toBe("false");
     vi.spyOn(api, "settings").mockResolvedValue(
@@ -199,7 +200,7 @@ describe("what a project inherits", () => {
 describe("the roles that follow the ways", () => {
   it("lists them with the starlings first and saves them in that order", async () => {
     const { put } = show();
-    await screen.findByRole("heading", { name: t("out.title") });
+    await screen.findByRole("group", { name: t("out.ways") });
     const boxes = screen.getAllByRole("checkbox").filter((b) => b.closest(".out-roles"));
     expect(boxes).toHaveLength(11);
     expect(boxes[0]).toBe(screen.getByRole("checkbox", { name: tx("role.starling") }));
@@ -211,7 +212,7 @@ describe("the roles that follow the ways", () => {
 
   it("may be left empty", async () => {
     const { put } = show();
-    await screen.findByRole("heading", { name: t("out.title") });
+    await screen.findByRole("group", { name: t("out.ways") });
     fireEvent.click(screen.getByRole("checkbox", { name: tx("role.starling") }));
     await saved(put, "usage.when_out_roles", [], undefined);
   });
@@ -283,7 +284,7 @@ describe("saving from the keyboard", () => {
 
   it("keeps the focus on a way after the save, while the settings are read again slowly", async () => {
     const { settings } = show();
-    await screen.findByRole("heading", { name: t("out.title") });
+    await screen.findByRole("group", { name: t("out.ways") });
     const { gate, release } = slow();
     settings.mockImplementation(async () => {
       await gate;
@@ -304,7 +305,7 @@ describe("saving from the keyboard", () => {
   it("reads the settings again after a save only while live events are not arriving", async () => {
     useLive.setState({ connected: true });
     const { put, settings } = show();
-    await screen.findByRole("heading", { name: t("out.title") });
+    await screen.findByRole("group", { name: t("out.ways") });
     fireEvent.click(way("local"));
     await waitFor(() => expect(put).toHaveBeenCalled());
     await act(async () => {});
@@ -315,7 +316,7 @@ describe("saving from the keyboard", () => {
     useLive.setState({ connected: true });
     const { put, settings } = show();
     put.mockRejectedValue(new Error("no"));
-    await screen.findByRole("heading", { name: t("out.title") });
+    await screen.findByRole("group", { name: t("out.ways") });
     fireEvent.click(way("local"));
     await waitFor(() => expect(settings).toHaveBeenCalledTimes(2));
   });

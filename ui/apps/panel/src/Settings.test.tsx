@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, type ProviderHealth, type Setting } from "./api";
 import { fmt, keysIn, t, tx, txIn } from "./i18n";
 import { SettingsPanel } from "./Settings";
@@ -47,10 +47,14 @@ afterEach(() => {
 });
 
 describe("the owner's vetoes in Settings", () => {
+  beforeEach(() => void (window.location.hash = "#vetoes"));
   it("has its own section with the hint, and one row per veto", async () => {
     show(VETOES);
-    expect(screen.getByRole("heading", { name: t("settings.vigia") })).toBeTruthy();
-    expect(await screen.findByText(t("settings.vigia.hint"))).toBeTruthy();
+    expect(screen.getByRole("heading", { name: t("settings.part.vetoes") })).toBeTruthy();
+    // What Vigía does with the kind that is about to be added.
+    expect(await screen.findByText(t("settings.vigia.does.path"))).toBeTruthy();
+    fireEvent.change(screen.getByLabelText(t("settings.vigia.newKind")), { target: { value: "work" } });
+    expect(screen.getByText(t("settings.vigia.does.work"))).toBeTruthy();
     expect((screen.getByLabelText(fmt("settings.vigia.valueOf", { n: 1 })) as HTMLInputElement).value).toBe("secrets/");
     expect((screen.getByLabelText(fmt("settings.vigia.noteOf", { n: 1 })) as HTMLInputElement).value).toBe("never in the repository");
     expect((screen.getByLabelText(fmt("settings.vigia.kindOf", { n: 2 })) as HTMLSelectElement).value).toBe("package");
@@ -240,6 +244,7 @@ describe("the owner's vetoes in Settings", () => {
 });
 
 describe("what happens when a model with restrictions refuses", () => {
+  beforeEach(() => void (window.location.hash = "#models"));
   const refusals = (value: unknown): Setting => ({ key: "models.refusals", value, source: "default", inherited: "reroute" });
 
   it("is one choice of three, each with a line saying what it does", async () => {

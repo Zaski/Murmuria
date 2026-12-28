@@ -14,10 +14,11 @@ import { Broken } from "./Broken";
 import { connect } from "./events";
 import { api } from "./api";
 import { chosenLang, lang } from "./i18n";
-import { ProjectView, type Tab } from "./Project";
+import { isTab, ProjectView, type Tab } from "./Project";
 import { GlobalSettings } from "./Settings";
 import { HowItWorks } from "./HowItWorks";
 import { applySkin, SKINS } from "./skin";
+import { partChanged } from "./Side";
 import "./styles.css";
 import "./look.css";
 
@@ -48,6 +49,9 @@ const projectTab = createRoute({
   validateSearch: (s: Record<string, unknown>): { task?: number } => {
     const n = Number(s.task);
     return s.task !== undefined && Number.isInteger(n) && n > 0 ? { task: n } : {};
+  },
+  beforeLoad: ({ params }) => {
+    if (!isTab(params.tab)) throw redirect({ to: "/p/$projectId/$tab", params: { projectId: params.projectId, tab: "today" } });
   },
   component: function ProjectRoute() {
     const { projectId, tab } = projectTab.useParams();
@@ -92,6 +96,9 @@ declare module "@tanstack/react-router" {
     router: typeof router;
   }
 }
+
+// A page with parts keeps the open one in the address: it hears of a new one from here.
+router.subscribe("onResolved", partChanged);
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

@@ -3,7 +3,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useId, useState } from "react";
-import { api, type Department, type Graph, type Lesson, type Song, type SongAt, type Task, type TaskRun, type TaskState, type WorkOrder } from "./api";
+import { api, type Department, type Graph, type Song, type SongAt, type Task, type TaskRun, type TaskState, type WorkOrder } from "./api";
 import { AuditFold } from "./Audit";
 import { Avatar } from "./Avatar";
 import { waitedDecision, waitingText } from "./blocked";
@@ -51,67 +51,6 @@ export function links(g: Graph | undefined): Links {
   }
   for (const r of g?.runs ?? []) runs.set(r.task_id, [...(runs.get(r.task_id) ?? []), r]);
   return { waitsFor, unblocks, runs };
-}
-
-/** The team memory: the lessons each department's coach kept for this project, grouped by department, each one switchable. */
-export function Lessons({ id, departments }: { id: number; departments?: Department[] }) {
-  const q = useQuery({ queryKey: ["lessons", id], queryFn: () => api.lessons(id) });
-  const client = useQueryClient();
-  const set = useMutation({
-    mutationFn: ({ lesson, active }: { lesson: number; active: boolean }) => api.setLesson(lesson, active),
-    onSettled: () => client.invalidateQueries({ queryKey: ["lessons", id] }),
-  });
-  const all = q.data ?? [];
-  const active = all.filter((l) => l.active).length;
-  const groups = lessonGroups(all, departments);
-  return (
-    <details className="card lessons" style={hueStyle(ROLES.coach.hue)}>
-      <summary>
-        <Avatar role="coach" size={20} /> {t("lessons.title")} <span className="count">{active}</span>
-      </summary>
-      <p className="muted small">{t("lessons.hint")}</p>
-      {all.length === 0 ? (
-        <p className="empty-line">{t("lessons.empty")}</p>
-      ) : (
-        groups.map((g) => (
-          <section key={g.key} className="lesson-group" style={hueStyle(deptHue(g.key))}>
-            <h4>{g.name}</h4>
-            <ul>
-              {g.lessons.map((l) => (
-                <li key={l.id} className={l.active ? "" : "off"}>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={l.active}
-                      disabled={set.isPending}
-                      onChange={(e) => set.mutate({ lesson: l.id, active: e.target.checked })}
-                      aria-label={l.active ? t("lessons.on") : t("lessons.off")}
-                    />{" "}
-                    {l.text}
-                  </label>{" "}
-                  <span className="faint" title={new Date(l.created_at).toLocaleString()}>
-                    {l.source_task !== null && fmt("lessons.fromTask", { id: l.source_task })}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </section>
-        ))
-      )}
-    </details>
-  );
-}
-
-/** The lessons by the department they belong to, in the departments' order; a department the project lost still shows by its key. */
-export function lessonGroups(lessons: Lesson[], departments?: Department[]): { key: string; name: string; lessons: Lesson[] }[] {
-  const order = new Map((departments ?? []).map((d, i) => [d.key, i]));
-  const keys = [...new Set(lessons.map((l) => l.department))].sort(
-    (x, y) => (order.get(x) ?? Infinity) - (order.get(y) ?? Infinity) || x.localeCompare(y),
-  );
-  return keys.map((key) => {
-    const d = departments?.find((x) => x.key === key);
-    return { key, name: d ? deptLabel(d) : key, lessons: lessons.filter((l) => l.department === key) };
-  });
 }
 
 /** The model and effort a run used, in words: "sonnet" or "sonnet, high effort". */

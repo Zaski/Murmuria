@@ -60,6 +60,9 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+/** An entry shows what it is about and what can be done once it is pressed. */
+const openEntry = async (title: string) => fireEvent.click(await screen.findByRole("button", { name: new RegExp(escape(title)), expanded: false }));
+
 describe("backlog comments in the panel", () => {
   it("adds a comment to an entry and shows it after the earlier ones, without touching its state", async () => {
     const stored: BacklogComment[] = [
@@ -74,6 +77,7 @@ describe("backlog comments in the panel", () => {
       return c;
     });
     show();
+    await openEntry("Entry 7");
     const toggle = await screen.findByRole("button", { name: new RegExp(escape(fmt("backlog.comments", { n: 2 }))) });
     fireEvent.click(toggle);
     const items = () =>
@@ -102,6 +106,7 @@ describe("backlog comments in the panel", () => {
     api.addBacklogComment.mockResolvedValue({ id: 1, backlog_id: 8, body: "Why", author: "user", created_at: 0 });
     show();
     fireEvent.click(await screen.findByRole("checkbox"));
+    await openEntry("Entry 8");
     fireEvent.click(await screen.findByRole("button", { name: new RegExp(escape(fmt("backlog.comments", { n: 0 }))) }));
     expect(screen.getByText(t("backlog.commentsNone"))).toBeTruthy();
     fireEvent.change(screen.getByLabelText(t("backlog.commentPlaceholder")), { target: { value: "Why" } });
@@ -119,6 +124,7 @@ describe("deciding a proposed entry in the panel", () => {
     api.backlogComments.mockResolvedValue([]);
     api.decideBacklog.mockResolvedValue({ id: 42, project_id: 1 });
     show();
+    await openEntry("Slow board");
     const decide = await screen.findByRole("button", { name: t("backlog.decide") });
     expect(buttons()).not.toContain(t("backlog.drop"));
     expect(buttons()).not.toContain(t("backlog.markDone"));
@@ -141,6 +147,7 @@ describe("deciding a proposed entry in the panel", () => {
     api.backlog.mockResolvedValue([entry(7, "proposed", { open_decision_id: 42 })]);
     api.backlogComments.mockResolvedValue([]);
     show();
+    await openEntry("Entry 7");
     const link = await screen.findByRole("link", { name: new RegExp(escape(t("backlog.openDecision"))) });
     expect(link.getAttribute("href")).toBe("/p/1/decisions/42");
     expect(screen.queryByRole("button", { name: t("backlog.decide") })).toBeNull();
@@ -150,6 +157,7 @@ describe("deciding a proposed entry in the panel", () => {
     api.backlog.mockResolvedValue([entry(7, "planned", { last_decision_id: 42 })]);
     api.backlogComments.mockResolvedValue([]);
     show();
+    await openEntry("Entry 7");
     const link = await screen.findByRole("link", { name: t("backlog.seeDecision") });
     expect(link.getAttribute("href")).toBe("/p/1/decisions/42");
     expect(buttons()).toEqual(expect.arrayContaining([t("backlog.markDone"), t("backlog.drop")]));

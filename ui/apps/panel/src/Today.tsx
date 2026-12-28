@@ -26,27 +26,18 @@ export function Today({ id }: { id: number }) {
   if (!board) return null;
   const open = (card: number, from: Element | null) => setPanel({ id: card, from, tab: "summary" });
   const chosen = panel && board.cards.find((c) => c.id === panel.id);
-  const running = inState(board, "running");
   const next = inState(board, "next").slice(0, 3);
   const done = inState(board, "done").slice(0, 5);
   const params = { projectId: String(id) };
+  const go = board.cards.filter((c) => c.state === "needs_you" && c.reason === "your_go");
   return (
     <div className="today">
       <Landscape board={board} project={id} onOpen={open} />
       <AwayDigest project={id} />
       <div className="today-cols">
         <div>
-          {running.length > 1 && (
-            <section className="block">
-              <header className="block-head">
-                <h2>{t("today.also")}</h2>
-              </header>
-              {running.slice(1).map((c) => (
-                <Line key={c.id} card={c} text={nowLine(c, board, departments)} onOpen={open} />
-              ))}
-            </section>
-          )}
-          <Questions board={board} project={id} />
+          <StuckBlock cards={board.cards} project={id} onOpen={open} />
+          <Questions project={id} go={go} onOpen={open} />
           <section className="block">
             <header className="block-head">
               <h2>{t("today.have")}</h2>
@@ -157,8 +148,51 @@ function Landscape({ board: b, project, onOpen }: { board: OwnerBoard; project: 
   );
 }
 
+/** The features that stopped by themselves, first of all wherever work shows. */
+export function StuckBlock({ cards, project, onOpen }: { cards: OwnerCard[]; project: number; onOpen: (id: number, from: Element | null) => void }) {
+  const stuck = cards.filter((c) => c.reason === "failure");
+  if (stuck.length === 0) return null;
+  return (
+    <section className="block">
+      <header className="block-head">
+        <span className="state-mark stuck">
+          <Icon name="alert" size={18} />
+        </span>
+        <h2>{t("today.stuck")}</h2>
+        <span className="count">{stuck.length}</span>
+      </header>
+      {stuck.map((c) => (
+        <Stuck key={c.id} card={c} project={project} onOpen={onOpen} />
+      ))}
+    </section>
+  );
+}
+
+/** A feature that stopped by itself: what happened, and the way on without knowing anything about it. */
+function Stuck({ card: c, project, onOpen }: { card: OwnerCard; project: number; onOpen: (id: number, from: Element | null) => void }) {
+  const client = useQueryClient();
+  const again = useMutation({
+    mutationFn: () => api.retryTask(c.id),
+    onSettled: () => {
+      for (const key of ["cards", "tasks"]) void client.invalidateQueries({ queryKey: [key, project] });
+      void client.invalidateQueries({ queryKey: ["projects"] });
+    },
+  });
+  return (
+    <div className="line-card pair" data-card={c.id}>
+      <button aria-haspopup="dialog" onClick={(e) => onOpen(c.id, e.currentTarget.parentElement)}>
+        <b>{c.title}</b>
+        <small>{again.isError ? t("today.retryFailed") : t("today.stuckText")}</small>
+      </button>
+      <button className="primary see-it" disabled={again.isPending || again.isSuccess} onClick={() => again.mutate()}>
+        <Icon name="retry" size={16} /> {again.isSuccess ? t("today.retrying") : t("today.retry")}
+      </button>
+    </div>
+  );
+}
+
 /** What waits for the owner. What holds nothing up is said apart, in one line. */
-function Questions({ board, project }: { board: OwnerBoard; project: number }) {
+function Questions({ project, go, onOpen }: { project: number; go: OwnerCard[]; onOpen: (id: number, from: Element | null) => void }) {
   const all = useQuery({ queryKey: ["decisions", project], queryFn: () => api.decisions(project) });
   const pending = (all.data ?? []).filter((d) => d.state === "pending");
   const calm = pending.filter((d) => d.kind === "parity").length;
@@ -166,19 +200,28 @@ function Questions({ board, project }: { board: OwnerBoard; project: number }) {
   const params = { projectId: String(project) };
   return (
     <section className="block">
-      {now.length === 0 ? (
+      {now.length + go.length === 0 ? (
         <p className="nothing">
           <span className="state-mark done" aria-hidden="true">
             <Icon name="check" size={17} />
           </span>
-          {board.pulse.needs_you > 0 ? count("today.go", board.pulse.needs_you) : t("today.nothing")}
+          {t("today.nothing")}
         </p>
       ) : (
         <>
           <header className="block-head">
             <h2>{t("today.asks")}</h2>
-            <span className="count">{board.questions}</span>
+            <span className="count">{pending.length - calm + go.length}</span>
           </header>
+          {go.map((c) => (
+            <button key={c.id} className="line-card" data-card={c.id} aria-haspopup="dialog" onClick={(e) => onOpen(c.id, e.currentTarget)}>
+              <span>
+                <b>{c.title}</b>
+                <small>{t("today.goText")}</small>
+              </span>
+              <span className="link-pill">{t("today.open")}</span>
+            </button>
+          ))}
           {now.map((d) => (
             <Link key={d.id} className="line-card" to="/p/$projectId/decisions/$decisionId" params={{ ...params, decisionId: String(d.id) }}>
               <span>

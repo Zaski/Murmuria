@@ -8,7 +8,6 @@ import {
   type AuditOrder,
   type AuditSeat,
   type Department,
-  type Lesson,
   type ResolvedSong,
   type Song,
   type SongAt,
@@ -21,7 +20,7 @@ import {
   type WorkOrder,
 } from "./api";
 import { AuditFold } from "./Audit";
-import { brain, lessonGroups, OrderSheet, songName, songsStarted, TaskCard } from "./TaskSheet";
+import { brain, OrderSheet, songName, songsStarted, TaskCard } from "./TaskSheet";
 import { modelName } from "./registry";
 import { count, fmt, keysIn, t, tx, txIn } from "./i18n";
 
@@ -400,19 +399,6 @@ describe("a started work order's songs", () => {
       }
     }
     expect(txIn("es", "board.songLookout")).toBe("board.songLookout");
-  });
-});
-
-describe("the lessons by department", () => {
-  const lesson = (id: number, department: string): Lesson =>
-    ({ id, department, text: `lesson ${id}`, active: true, source_task: null, created_at: 0 }) as unknown as Lesson;
-
-  it("groups them in the departments' order and keeps a lost department by its key", () => {
-    const groups = lessonGroups([lesson(1, "uiux"), lesson(2, "engineering"), lesson(3, "legal"), lesson(4, "uiux")], DEPTS);
-    expect(groups.map((g) => g.key)).toEqual(["engineering", "uiux", "legal"]);
-    expect(groups[1].lessons.map((l) => l.id)).toEqual([1, 4]);
-    expect(groups[0].name).toContain("Bit");
-    expect(groups[2].name).toBe("legal");
   });
 });
 

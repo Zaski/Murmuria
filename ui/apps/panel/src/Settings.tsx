@@ -1,15 +1,18 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
 import { type ReactNode, useState } from "react";
 import { api, type Phase, type Setting } from "./api";
 import { Avatar } from "./Avatar";
-import { chosenLang, fmt, t, tx } from "./i18n";
+import { Caps } from "./CapEditor";
+import { chosenLang, count, fmt, t, tx } from "./i18n";
 import { RealMoney } from "./RealMoney";
-import { Icon } from "./icons";
+import { Icon, type IconName } from "./icons";
 import type { Role } from "./people";
 import { modelOptions, vetoModelOptions } from "./registry";
 import { OutageSettings } from "./OutageSettings";
+import { PageHead } from "./App";
 import { PhasePick } from "./PhasePick";
+import { Side, SideHead, usePart } from "./Side";
+import { allSkins, skinOf } from "./skin";
 import { SkinPick } from "./SkinPick";
 import { Providers } from "./Providers";
 import { UsdInput } from "./UsdInput";
@@ -19,59 +22,83 @@ import { applyTheme, storedTheme, THEMES } from "./theme";
 export function GlobalSettings() {
   return (
     <section className="project-view">
-      <header className="project-head">
-        <h1>{t("settings.title")}</h1>
-        <span className="chip">{t("settings.global")}</span>
-      </header>
+      <PageHead title={t("settings.title")} note={t("settings.global")} />
       <div className="tab-body">
         <SettingsPanel>
-          <section className="card settings-panel">
-            <div className="setting">
-              <h3>{t("settings.language")}</h3>
-              <div className="segmented" role="radiogroup" aria-label={t("settings.language")}>
-                {(["system", "es", "en"] as const).map((v) => (
-                  <button
-                    key={v}
-                    role="radio"
-                    aria-checked={chosenLang === v}
-                    className={chosenLang === v ? "on" : ""}
-                    onClick={() => {
-                      if (v === "system") localStorage.removeItem("murmuria.lang");
-                      else localStorage.setItem("murmuria.lang", v);
-                      // The tray menu follows the panel's language: tell the core before the page reloads.
-                      void api.putSetting("ui.language", v).finally(() => window.location.reload());
-                    }}
-                  >
-                    {tx(`settings.language.${v}`)}
-                  </button>
-                ))}
-              </div>
+          <div className="setting">
+            <span className="label">{t("settings.language")}</span>
+            <div className="segmented" role="radiogroup" aria-label={t("settings.language")}>
+              {(["system", "es", "en"] as const).map((v) => (
+                <button
+                  key={v}
+                  role="radio"
+                  aria-checked={chosenLang === v}
+                  className={chosenLang === v ? "on" : ""}
+                  onClick={() => {
+                    if (v === "system") localStorage.removeItem("murmuria.lang");
+                    else localStorage.setItem("murmuria.lang", v);
+                    // The tray menu follows the panel's language: tell the core before the page reloads.
+                    void api.putSetting("ui.language", v).finally(() => window.location.reload());
+                  }}
+                >
+                  {tx(`settings.language.${v}`)}
+                </button>
+              ))}
             </div>
-            <div className="setting">
-              <h3>{t("theme.label")}</h3>
-              <ThemeSetting />
-            </div>
-          </section>
+          </div>
+          <ThemeSetting />
         </SettingsPanel>
       </div>
     </section>
   );
 }
 
-const GROUPS: { title: string; keys: string[]; id?: string }[] = [
-  { title: "settings.look", keys: ["ui.skin"], id: "look" },
-  { title: "settings.phase", keys: ["project.phase"], id: "phase" },
+type Values = Map<string, Setting>;
+type Section = {
+  key: string;
+  icon: IconName;
+  /** The settings it holds, in the order they show. */
+  keys: string[];
+  /** Only among the settings of every project. */
+  global?: true;
+  /** What it says now, in a few words, on its tab. */
+  now?: (v: Values) => string;
+};
+
+const value = (v: Values, key: string) => v.get(key)?.value;
+/** By what the owner comes for. Links name a section by its key: `money`, `vetoes`, `when-out`. */
+const SECTIONS: { key: string; sections: Section[] }[] = [
   {
-    title: "settings.tools",
-    keys: ["tools.script_languages", "tools.prefer_installed", "tools.installs", "tools.heads_may_choose"],
+    key: "feel",
+    sections: [
+      { key: "general", icon: "system", keys: [], global: true, now: () => tx(`settings.language.${chosenLang}`) },
+      { key: "look", icon: "sparkle", keys: ["ui.skin"], now: (v) => skinOf(value(v, "ui.skin"), allSkins(value(v, "ui.skins"))).name },
+    ],
   },
-  { title: "settings.usage", keys: ["usage.five_hour_budget_usd", "usage.weekly_budget_usd"] },
-  { title: "settings.worktrees", keys: ["worktree.links", "builds.folder"] },
-  { title: "settings.integration", keys: ["integration.enabled", "integration.push", "integration.checks"] },
-  { title: "settings.models", keys: ["models.refusals"] },
-  // The plan of a request Vigía stopped links here.
-  { title: "settings.vigia", keys: ["vigia.vetoes"], id: "vetoes" },
+  {
+    key: "team",
+    sections: [
+      { key: "phase", icon: "rise", keys: ["project.phase"], now: (v) => tx(`phase.${value(v, "project.phase") === "prototype" ? "prototype" : "product"}`) },
+      { key: "models", icon: "crew", keys: ["models.refusals"] },
+      { key: "tools", icon: "folder", keys: ["tools.installs", "tools.prefer_installed", "tools.script_languages", "tools.heads_may_choose"] },
+      { key: "integration", icon: "branch", keys: ["integration.enabled", "integration.push", "integration.checks", "worktree.links", "builds.folder"], now: (v) => t(value(v, "integration.push") === true ? "settings.now.push" : "settings.now.local") },
+    ],
+  },
+  {
+    key: "limits",
+    sections: [
+      { key: "caps", icon: "gauge", keys: ["usage.weekly_budget_usd", "usage.five_hour_budget_usd"] },
+      { key: "vetoes", icon: "shield", keys: ["vigia.vetoes"], now: (v) => {
+        const n = readVetoes(value(v, "vigia.vetoes")).length;
+        return n ? count("settings.now.vetoes", n) : t("settings.now.noVetoes");
+      } },
+      { key: "when-out", icon: "clock", keys: ["usage.when_out", "usage.when_out_roles", "usage.local_model", "usage.other_models", "usage.extra_cap_usd"], now: (v) => firstWay(value(v, "usage.when_out")) },
+      { key: "money", icon: "lock", keys: [], global: true, now: (v) => (Number(value(v, "money.month_cap_usd") ?? 0) > 0 ? t("money.on") : t("money.off")) },
+      { key: "providers", icon: "layers", keys: [], global: true },
+    ],
+  },
 ];
+const firstWay = (v: unknown) => (Array.isArray(v) && typeof v[0] === "string" ? tx(`out.way.${v[0]}`) : "");
 
 /**
  * The roles that think, in the order they work on a task. The ones with a switch can be left out; the ones with a
@@ -95,6 +122,7 @@ function ThemeSetting() {
   const [theme, setTheme] = useState(storedTheme);
   return (
     <div className="setting">
+      <span className="label">{t("theme.label")}</span>
       <div className="segmented" role="radiogroup" aria-label={t("theme.label")}>
         {THEMES.map((v) => (
           <button
@@ -130,15 +158,12 @@ function TeamTable({ byKey, project, save }: { byKey: Map<string, Setting>; proj
   // The registry, for the model choices; until it loads, Claude's models.
   const providers = useQuery({ queryKey: ["providers"], queryFn: () => api.providers() });
   return (
-    <section className="card team-wrap">
-      <h3>{t("settings.team")}</h3>
-      <p className="hint">{t("team.hint")}</p>
+    <div className="team-wrap">
       <p className="hint">{t("team.modelsHint")}</p>
       <table className="team-table">
         <thead>
           <tr>
             <th scope="col">{t("team.role")}</th>
-            <th scope="col">{t("team.on")}</th>
             <th scope="col">{t("team.model")}</th>
             <th scope="col">{t("team.effort")}</th>
             {project !== undefined && <th scope="col" aria-label={t("settings.useGlobal")} />}
@@ -158,31 +183,16 @@ function TeamTable({ byKey, project, save }: { byKey: Map<string, Setting>; proj
                     <Avatar role={role} size={28} />
                     <span>
                       <strong>{tx(`role.${role}`)}</strong>
-                      <span className="faint">{tx(`team.does.${role}`)}</span>
+                      <span className="faint">{off && project !== undefined ? t("team.offHere") : tx(`team.does.${role}`)}</span>
                     </span>
+                    {switchable && enabled && (
+                      <span className="switch" title={tx(`settings.${key}.enabled`)}>
+                        <input type="checkbox" checked={enabled.value === true} onChange={(e) => save(enabled.key, e.target.checked)} aria-label={tx(`settings.${key}.enabled`)} />
+                        <span aria-hidden="true" />
+                      </span>
+                    )}
                   </span>
                 </th>
-                <td>
-                  {switchable && enabled ? (
-                    <label className="switch" title={tx(`settings.${key}.enabled`)}>
-                      <input
-                        type="checkbox"
-                        checked={enabled.value === true}
-                        onChange={(e) => save(enabled.key, e.target.checked)}
-                        aria-label={tx(`settings.${key}.enabled`)}
-                      />
-                      <span aria-hidden="true" />
-                    </label>
-                  ) : department && project !== undefined ? (
-                    <Link to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "team" }} className="link small">
-                      {t("team.byDepartment")}
-                    </Link>
-                  ) : department ? (
-                    <span className="faint">{t("team.byDepartment")}</span>
-                  ) : (
-                    <span className="faint">{t("team.always")}</span>
-                  )}
-                </td>
                 <td>
                   {model && (
                     <select
@@ -235,7 +245,7 @@ function TeamTable({ byKey, project, save }: { byKey: Map<string, Setting>; proj
           })}
         </tbody>
       </table>
-    </section>
+    </div>
   );
 }
 
@@ -251,47 +261,68 @@ export function SettingsPanel({ project, children }: { project?: number; childre
     },
   });
   const save = (key: string, value: unknown) => put.mutate({ key, value });
-  const byKey = new Map((q.data ?? []).map((s) => [s.key, s]));
-  const group = (g: (typeof GROUPS)[number]) => (
-    <section key={g.title} id={g.id} className="card">
-      <h3>{tx(g.title)}</h3>
-      {g.keys.map((k) => {
-        const s = byKey.get(k);
-        if (!s) return null;
-        return <Row key={k} s={s} project={project} save={save} own={k === "ui.skin" ? byKey.get("ui.skins")?.value : undefined} />;
-      })}
-    </section>
-  );
-  // How it looks goes first, beside the language or the project's phase; then who works in it.
-  const first = project === undefined ? 1 : 2;
+  const byKey: Values = new Map((q.data ?? []).map((s) => [s.key, s]));
+  const here = SECTIONS.map((g) => ({ ...g, sections: g.sections.filter((x) => project === undefined || !x.global) }));
+  const all = here.flatMap((g) => g.sections);
+  const [open, setOpen] = usePart(all.map((x) => x.key), all[0]!.key);
+  const shown = all.find((x) => x.key === open)!;
+  const own = (x: Section) => project !== undefined && [...x.keys, ...(x.key === "models" ? TEAM.flatMap((r) => [`${r.key}.model`, `${r.key}.effort`]) : [])].some((k) => byKey.get(k)?.source === "project");
+  const rows = shown.keys.map((k) => {
+    const s = byKey.get(k);
+    if (!s) return null;
+    return <Row key={k} s={s} project={project} save={save} own={k === "ui.skin" ? value(byKey, "ui.skins") : undefined} alone={shown.keys.length === 1} />;
+  });
   return (
-    <div className="settings">
-      {project !== undefined && <p className="card settings-note">{t("settings.project")}</p>}
-      {children}
-      {GROUPS.slice(0, first).map(group)}
-      {project === undefined && <Providers />}
-      <TeamTable byKey={byKey} project={project} save={save} />
-      {project === undefined && <RealMoney />}
-      <OutageSettings byKey={byKey} project={project} save={save} />
-      {GROUPS.slice(first).map(group)}
-    </div>
+    <Side
+      label={t("settings.title")}
+      open={open}
+      onOpen={setOpen}
+      groups={here.map((g) => ({
+        key: g.key,
+        title: tx(`settings.group.${g.key}`),
+        parts: g.sections.map((x) => ({
+          key: x.key,
+          title: tx(`settings.part.${x.key}`),
+          note: q.data ? x.now?.(byKey) : undefined,
+          icon: <Icon name={x.icon} size={18} />,
+          end: own(x) ? <span className="own-mark" title={t("settings.own")} /> : undefined,
+        })),
+      }))}
+    >
+      <SideHead title={tx(`settings.part.${open}`)} note={`${tx(`settings.part.${open}.hint`)}${project === undefined ? "" : ` ${t("settings.project")}`}`} />
+      {put.isError && <p className="field-error" role="alert">{t("settings.failed")}</p>}
+      <div className="settings">
+        {open === "general" && children}
+        {open === "models" && <TeamTable byKey={byKey} project={project} save={save} />}
+        {open === "money" && <RealMoney />}
+        {open === "providers" && <Providers />}
+        {open === "caps" && (
+          <>
+            <Caps project={project} />
+            <SideHead title={t("settings.usage")} note={t("settings.usage.hint")} />
+          </>
+        )}
+        {open === "when-out" ? <OutageSettings byKey={byKey} project={project} save={save} /> : rows}
+      </div>
+    </Side>
   );
 }
 
-function Row({ s, project, save, own }: { s: Setting; project?: number; save: (k: string, v: unknown) => void; own?: unknown }) {
+function Row({ s, project, save, own, alone }: { s: Setting; project?: number; save: (k: string, v: unknown) => void; own?: unknown; alone: boolean }) {
   const label = tx(`settings.${s.key}`);
   const overridden = project !== undefined && s.source === "project";
   return (
-    <div className={`setting ${overridden ? "overridden" : ""}`}>
-      <div className="setting-head">
-        <span className="label">{label}</span>
-        <span className={`chip src-${s.source}`}>{tx(`settings.source.${s.source}`)}</span>
-        {overridden && (
-          <button className="link small" onClick={() => save(s.key, null)}>
-            {t("settings.useGlobal")}
-          </button>
-        )}
-      </div>
+    <div className={`setting ${overridden ? "overridden" : ""} ${typeof s.value === "boolean" ? "flip" : ""}`}>
+      {(!alone || overridden) && (
+        <div className="setting-head">
+          <span className="label">{label}</span>
+          {overridden && (
+            <button className="link small" onClick={() => save(s.key, null)}>
+              {t("settings.useGlobal")}
+            </button>
+          )}
+        </div>
+      )}
       {s.key === "ui.skin" ? (
         <SkinPick
           value={String(s.value)}
@@ -403,7 +434,7 @@ function Refusals({ s, save }: { s: Setting; save: (k: string, v: unknown) => vo
 
 /** A budget in dollars. */
 function Budget({ s, save }: { s: Setting; save: (k: string, v: unknown) => void }) {
-  return <UsdInput key={String(s.value)} value={Number(s.value ?? 0)} label={tx(`settings.${s.key}`)} hint={t("settings.usage.hint")} onSave={(n) => save(s.key, n)} />;
+  return <UsdInput key={String(s.value)} value={Number(s.value ?? 0)} label={tx(`settings.${s.key}`)} onSave={(n) => save(s.key, n)} />;
 }
 
 function Languages({ s, save }: { s: Setting; save: (k: string, v: unknown) => void }) {
@@ -629,9 +660,8 @@ function Vetoes({ s, save }: { s: Setting; save: (k: string, v: unknown) => void
   const [note, setNote] = useState("");
   return (
     <div className="languages vetoes">
-      <p className="hint">{t("settings.vigia.hint")}</p>
       {list.length === 0 ? (
-        <p className="hint">{t("settings.vigia.none")}</p>
+        <p className="empty-line">{t("settings.vigia.none")}</p>
       ) : (
         <ul className="veto-list">
           {list.map((v, i) => (
@@ -646,6 +676,7 @@ function Vetoes({ s, save }: { s: Setting; save: (k: string, v: unknown) => void
           ))}
         </ul>
       )}
+      <h3>{t("settings.vigia.addTitle")}</h3>
       <form
         className="veto"
         onSubmit={(e) => {
@@ -677,9 +708,10 @@ function Vetoes({ s, save }: { s: Setting; save: (k: string, v: unknown) => void
         )}
         <input value={note} onChange={(e) => setNote(e.target.value)} aria-label={t("settings.vigia.newNote")} placeholder={t("settings.vigia.note")} />
         <button className="small" disabled={!value.trim()}>
-          {t("settings.vigia.add")}
+          <Icon name="plus" size={15} /> {t("settings.vigia.add")}
         </button>
       </form>
+      <p className="hint">{tx(`settings.vigia.does.${kind}`)}</p>
     </div>
   );
 }

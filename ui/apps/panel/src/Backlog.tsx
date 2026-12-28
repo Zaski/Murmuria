@@ -1,11 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useId, useState } from "react";
 import { api, type BacklogEntry, type BacklogKind, type BacklogState } from "./api";
 import { decisionRequest, entryActions } from "./backlogDecision";
 import { commentText, oldestFirst } from "./comments";
 import { ago, fmt, t, tx } from "./i18n";
 import { Icon, type IconName } from "./icons";
+import { useCut, usePart } from "./Side";
+import { useOpenSet } from "./useOpenSet";
 
 const KINDS: BacklogKind[] = ["idea", "improvement", "bug", "feature"];
 export const KIND_ICON: Record<BacklogKind, IconName> = { idea: "ideas", improvement: "rise", bug: "bug", feature: "sparkle" };
@@ -15,56 +17,99 @@ const authorName = (who: string) => (AUTHORS.includes(who) ? tx(`author.${who}`)
 const closed = (e: BacklogEntry) => e.state === "done" || e.state === "dropped";
 
 /**
- * Ideas and pending work, newest first and in a fixed order: acting on an entry never moves it. An entry closed
- * here stays in place, with a way to undo, until the view is left.
+ * Ideas and pending work, the owner's and the team's own, newest first and in a fixed order: acting on an entry never
+ * moves it. An entry closed here stays in place, with a way to undo, until the view is left.
  */
 export function Backlog({ id }: { id: number }) {
   const q = useQuery({ queryKey: ["backlog", id], queryFn: () => api.backlog(id) });
+  const [part, setPart] = usePart(["mine", "team"], "mine");
+  const team = part === "team";
   const [kind, setKind] = useState<BacklogKind | "all">("all");
-  const [team, setTeam] = useState(false);
+  const [department, setDepartment] = useState("");
+  const [find, setFind] = useState("");
   const [showClosed, setShowClosed] = useState(false);
   const [justClosed, setJustClosed] = useState<Set<number>>(new Set());
   const every = q.data ?? [];
   const all = every.filter((e) => (e.audience === "team") === team);
-  const waiting = (mine: boolean) => every.filter((e) => (e.audience === "team") !== mine && !closed(e)).length;
-  const list = all.filter((e) => (kind === "all" || e.kind === kind) && (closed(e) === showClosed || justClosed.has(e.id)));
+  const open = (x: boolean) => every.filter((e) => (e.audience === "team") === x && !closed(e));
+  const word = find.trim().toLocaleLowerCase();
+  const list = all.filter(
+    (e) =>
+      (kind === "all" || e.kind === kind) &&
+      (!team || !department || e.department === department) &&
+      (!word || e.title.toLocaleLowerCase().includes(word) || e.details.toLocaleLowerCase().includes(word)) &&
+      (closed(e) === showClosed || justClosed.has(e.id)),
+  );
   const closedCount = all.filter(closed).length;
+  const kinds = KINDS.map((k) => ({ k, n: all.filter((e) => e.kind === k && closed(e) === showClosed).length })).filter((x) => x.n > 0);
+  const departments = [...new Set(open(true).map((e) => e.department))].filter(Boolean).sort();
   return (
     <div className="backlog">
-      <div className="segmented" role="radiogroup" aria-label={t("backlog.whose")}>
-        {[false, true].map((x) => (
-          <button key={String(x)} role="radio" aria-checked={team === x} className={team === x ? "on" : ""} onClick={() => setTeam(x)}>
-            {t(x ? "backlog.team" : "backlog.mine")} <span className="count">{waiting(!x)}</span>
+      <div className="fused on-sheet" role="tablist" aria-label={t("backlog.whose")}>
+        {(["mine", "team"] as const).map((x) => (
+          <button key={x} role="tab" aria-selected={part === x} className={part === x ? "active" : ""} onClick={() => setPart(x)}>
+            <Icon name={x === "mine" ? "hand" : "crew"} size={17} /> {t(x === "mine" ? "backlog.mine" : "backlog.team")} <span className="badge">{open(x === "team").length}</span>
           </button>
         ))}
       </div>
-      {team ? <p className="block backlog-team">{t("backlog.teamHint")}</p> : <NewEntry id={id} />}
-      <div className="filters" role="group">
-        {(["all", ...KINDS] as const).map((k) => (
-          <button key={k} className={`pill ${kind === k ? "on" : ""}`} aria-pressed={kind === k} onClick={() => setKind(k)}>
-            {k !== "all" && <Icon name={KIND_ICON[k]} size={15} />}
-            {k === "all" ? t("backlog.all") : t(`backlog.kind.${k}`)}
+      <section className="block backlog-block">
+        {team ? <p className="backlog-team">{t("backlog.teamHint")}</p> : <NewEntry id={id} />}
+        <div className="filters" role="group">
+          <button className={`pill ${kind === "all" ? "on" : ""}`} aria-pressed={kind === "all"} onClick={() => setKind("all")}>
+            {t("backlog.all")}
           </button>
-        ))}
-        <span className="grow" />
-        {closedCount > 0 && (
-          <label className="toggle">
-            <input type="checkbox" checked={showClosed} onChange={(e) => setShowClosed(e.target.checked)} />
-            {t("backlog.closed")}
-          </label>
-        )}
-      </div>
-      {q.isSuccess && list.length === 0 && <p className="empty-line">{t("backlog.empty")}</p>}
-      <div className="entries">
-        {list.map((e) => (
-          <Entry
-            key={e.id}
-            e={e}
-            onClosed={() => setJustClosed((s) => new Set(s).add(e.id))}
-            settled={justClosed.has(e.id) && closed(e) && !showClosed}
-          />
-        ))}
-      </div>
+          {kinds.map(({ k, n }) => (
+            <button key={k} className={`pill ${kind === k ? "on" : ""}`} aria-pressed={kind === k} onClick={() => setKind(k)}>
+              <Icon name={KIND_ICON[k]} size={15} /> {t(`backlog.kind.${k}`)} <span className="count">{n}</span>
+            </button>
+          ))}
+          <span className="grow" />
+          {team && departments.length > 1 && (
+            <select value={department} aria-label={t("backlog.department")} onChange={(e) => setDepartment(e.target.value)}>
+              <option value="">{t("backlog.everyDepartment")}</option>
+              {departments.map((d) => (
+                <option key={d} value={d}>
+                  {departmentWord(d)} ({open(true).filter((e) => e.department === d).length})
+                </option>
+              ))}
+            </select>
+          )}
+          {all.length > 8 && <input type="search" value={find} onChange={(e) => setFind(e.target.value)} placeholder={t("backlog.find")} aria-label={t("backlog.find")} />}
+          {closedCount > 0 && (
+            <label className="switch-row">
+              {t("backlog.closed")}
+              <span className="switch">
+                <input type="checkbox" checked={showClosed} onChange={(e) => setShowClosed(e.target.checked)} />
+                <span aria-hidden="true" />
+              </span>
+            </label>
+          )}
+        </div>
+        {q.isSuccess && list.length === 0 && <p className="empty-line">{word || kind !== "all" ? t("backlog.noneFound") : t("backlog.empty")}</p>}
+        <Entries
+          key={`${part}${kind}${department}${word}${showClosed}`}
+          list={list}
+          team={team}
+          settled={(e) => justClosed.has(e.id) && closed(e) && !showClosed}
+          onClosed={(e) => setJustClosed((s) => new Set(s).add(e.id))}
+        />
+      </section>
+    </div>
+  );
+}
+
+/** A department's name by its key; one the project lost, as it was written. */
+const departmentWord = (key: string) => (tx(`dept.${key}`) === `dept.${key}` ? key : tx(`dept.${key}`));
+
+function Entries({ list, team, settled, onClosed }: { list: BacklogEntry[]; team: boolean; settled: (e: BacklogEntry) => boolean; onClosed: (e: BacklogEntry) => void }) {
+  const { shown, more } = useCut(list, 20);
+  const [open, toggle] = useOpenSet<number>();
+  return (
+    <div className="entries">
+      {shown.map((e) => (
+        <Entry key={e.id} e={e} team={team} open={open.has(e.id)} toggle={() => toggle(e.id)} settled={settled(e)} onClosed={() => onClosed(e)} />
+      ))}
+      {more}
     </div>
   );
 }
@@ -89,7 +134,7 @@ function NewEntry({ id }: { id: number }) {
   });
   return (
     <form
-      className="card new-entry"
+      className="new-entry"
       onSubmit={(e) => {
         e.preventDefault();
         if (title.trim()) add.mutate();
@@ -166,7 +211,9 @@ function ToDecision({ project, id, className, children }: { project: number; id:
   );
 }
 
-function Entry({ e, onClosed, settled }: { e: BacklogEntry; onClosed: () => void; settled: boolean }) {
+/** One entry: its kind, its name and how it stands; pressed, what it is about, its comments and what can be done. */
+function Entry({ e, team, open, toggle, onClosed, settled }: { e: BacklogEntry; team: boolean; open: boolean; toggle: () => void; onClosed: () => void; settled: boolean }) {
+  const details = useId();
   const client = useQueryClient();
   const decide = useDecideBacklog();
   const set = useMutation({
@@ -190,55 +237,67 @@ function Entry({ e, onClosed, settled }: { e: BacklogEntry; onClosed: () => void
     done: t("backlog.markDone"),
     dropped: t("backlog.drop"),
   };
-  const author = authorName(e.author);
+  const actions = (
+    <span className="actions">
+        {can.last !== null && (
+          <ToDecision project={e.project_id} id={can.last} className="link-btn">
+            {t("backlog.seeDecision")}
+          </ToDecision>
+        )}
+        {can.open !== null && (
+          <ToDecision project={e.project_id} id={can.open} className="button small">
+            <Icon name="question" size={15} /> {t("backlog.openDecision")} <Icon name="arrow" size={15} />
+          </ToDecision>
+        )}
+        {can.decide && (
+          <button className="small" title={t("backlog.decideHint")} disabled={decide.isPending} onClick={() => decide.mutate(e)}>
+            {t("backlog.decide")} <Icon name="arrow" size={15} />
+          </button>
+        )}
+        {can.states.map((s, i) => (
+          <button
+            key={s}
+            className={`small ${i > 0 || s === "dropped" ? "ghost" : ""}`}
+            disabled={set.isPending}
+            onClick={() => set.mutate(s)}
+          >
+            {label[s]}
+          </button>
+        ))}
+    </span>
+  );
   return (
-    <article className={`card entry ${e.state} ${settled ? "settled" : ""}`}>
-      <div className="entry-head">
-        <span className="kind" title={t(`backlog.kind.${e.kind}`)}>
-          <Icon name={KIND_ICON[e.kind]} />
+    <article className={`entry ${e.state} ${settled ? "settled" : ""} ${open ? "open" : ""}`}>
+      <button className="entry-row" aria-expanded={open} aria-controls={open ? details : undefined} onClick={toggle}>
+        <span className="bird-disc" title={t(`backlog.kind.${e.kind}`)}>
+          <Icon name={KIND_ICON[e.kind]} size={17} />
         </span>
-        <h4>{e.title}</h4>
-        {e.state !== "open" && <span className={`chip ${e.state}`}>{t(`backlog.state.${e.state}`)}</span>}
-      </div>
-      {!settled && e.details && <p className="pre">{e.details}</p>}
-      {!settled && e.trigger_note && (
-        <p className="trigger">
-          <Icon name="clock" size={15} /> {e.trigger_note}
-        </p>
+        <span className="entry-name">
+          <b>{e.title}</b>
+          {!open && e.details && <small>{e.details}</small>}
+        </span>
+        {team && e.department && <small className="entry-dept">{departmentWord(e.department)}</small>}
+        {e.state !== "open" && <span className={`tag ${e.state}`}>{t(`backlog.state.${e.state}`)}</span>}
+        <Icon name="down" size={16} />
+      </button>
+      {settled && actions}
+      {open && !settled && (
+        <div className="entry-open" id={details}>
+          {e.details && <p className="pre">{e.details}</p>}
+          {e.trigger_note && (
+            <p className="trigger">
+              <Icon name="clock" size={15} /> {e.trigger_note}
+            </p>
+          )}
+          <Comments entry={e.id} />
+          <div className="entry-foot">
+            <span className="faint" title={new Date(e.updated_at).toLocaleString()}>
+              {fmt("backlog.byWhen", { who: authorName(e.author), when: ago(e.created_at) })}
+            </span>
+            {actions}
+          </div>
+        </div>
       )}
-      {!settled && <Comments entry={e.id} />}
-      <div className="entry-foot">
-        <span className="faint" title={new Date(e.updated_at).toLocaleString()}>
-          {fmt("backlog.byWhen", { who: author, when: ago(e.created_at) })}
-        </span>
-        <span className="actions">
-          {can.last !== null && (
-            <ToDecision project={e.project_id} id={can.last} className="link-btn">
-              {t("backlog.seeDecision")}
-            </ToDecision>
-          )}
-          {can.open !== null && (
-            <ToDecision project={e.project_id} id={can.open} className="button small">
-              <Icon name="question" size={15} /> {t("backlog.openDecision")} <Icon name="arrow" size={15} />
-            </ToDecision>
-          )}
-          {can.decide && (
-            <button className="small" title={t("backlog.decideHint")} disabled={decide.isPending} onClick={() => decide.mutate(e)}>
-              {t("backlog.decide")} <Icon name="arrow" size={15} />
-            </button>
-          )}
-          {can.states.map((s, i) => (
-            <button
-              key={s}
-              className={`small ${i > 0 || s === "dropped" ? "ghost" : ""}`}
-              disabled={set.isPending}
-              onClick={() => set.mutate(s)}
-            >
-              {label[s]}
-            </button>
-          ))}
-        </span>
-      </div>
     </article>
   );
 }

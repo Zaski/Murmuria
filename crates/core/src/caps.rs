@@ -182,6 +182,12 @@ pub fn effective(rules: &[CapRule], events: &[UsageEvent], project: i64, now: i6
     }
 }
 
+/// The cap `project` keeps once no temporary one is left (0 for no project: the global one).
+pub fn fixed(rules: &[CapRule], project: i64, now: i64) -> f64 {
+    let lasting: Vec<CapRule> = rules.iter().filter(|r| !r.temporary()).cloned().collect();
+    effective(&lasting, &[], project, now).pct
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +243,14 @@ mod tests {
     fn with_nothing_set_the_product_default_is_100() {
         let c = effective(&[], &[], OTHER, NOW);
         assert_eq!((c.pct, c.source), (100.0, CapSource::ProductDefault));
+    }
+
+    #[test]
+    fn the_fixed_cap_is_the_one_left_when_the_temporary_one_ends() {
+        assert_eq!(fixed(&layered(), ALPHA, NOW), 75.0);
+        assert_eq!(fixed(&layered(), OTHER, NOW), 60.0);
+        assert_eq!(fixed(&layered(), 0, NOW), 60.0);
+        assert_eq!(fixed(&[], 0, NOW), 100.0);
     }
 
     #[test]

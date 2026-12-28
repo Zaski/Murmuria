@@ -4,9 +4,10 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
 import { api } from "./api";
+import { PageHead } from "./App";
 import { Avatar } from "./Avatar";
 import { brain } from "./TaskSheet";
-import { ago, lang, tx } from "./i18n";
+import { lang, tx } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { AREAS } from "./api";
 import { deptLabel, type Role, roleName } from "./people";
@@ -18,8 +19,7 @@ const ES = {
   title: "Cómo funciona Murmuria",
   visionTab: "Cómo será",
   todayTab: "Lo que hay hoy",
-  visionNote: "La visión que aprobaste, actualizada",
-  visionOpen: "Abrir en Docs",
+  visionOpen: "Abrir en Documentación",
   lead: "Una empresa entera a tu servicio. Tú hablas con una sola voz, en tu idioma; detrás, un equipo de estorninos se reparte el trabajo y se coordina solo, como una murmuración al atardecer.",
   who: "Quién es quién",
   you: "Tú",
@@ -46,18 +46,19 @@ const ES = {
   songLibrary: "Cambias o vetas una canción en Equipo, o solo para una orden en su ficha del tablero mientras no haya empezado",
   models: "Modelos",
   modelsHint: "Cada papel trabaja con un modelo y un esfuerzo; los cambias en Ajustes.",
-  modelsCloud: "Claude: Fable, Opus, Sonnet y Haiku",
+  modelsCloud: "Claude: Opus, Sonnet y Haiku, con tu plan",
   modelsLocal: "Modelos locales en tu PC con Ollama: gratis, privados y sin conexión. Corren con las mismas herramientas, de uno en uno",
   modelsOther: "Otros proveedores (OpenAI, Gemini, Grok, OpenRouter) con tu clave, para los papeles que no usan herramientas",
-  boards: "Los tableros",
-  boardsHint: "El equipo se comunica por los tableros, no pasándose todo de mano en mano.",
+  boards: "Las pestañas",
+  boardsHint: "Cada proyecto tiene las suyas.",
   board: [
-    ["chat", "Trina", "Tu conversación con el equipo."],
-    ["board", "Tablero", "Las tareas, por estado y departamento."],
-    ["crew", "Equipo", "Los departamentos del proyecto, sus jefes y especialidades (también las que los jefes crean a medida y Silbo conserva), y cuáles trabajan."],
+    ["sun", "Hoy", "Cómo va todo de un vistazo, y lo que te necesita."],
+    ["chat", "Trina", "Tu conversación con el equipo, y cómo va cada cosa que pediste."],
+    ["board", "Tablero", "Cada función: en qué paso va y qué espera."],
+    ["crew", "Equipo", "Los departamentos del proyecto, sus jefes, sus especialidades (también las hechas a medida) y cuáles trabajan."],
     ["decisions", "Decisiones", "Lo que necesita tu respuesta y lo que el equipo decidió solo."],
-    ["ideas", "Backlog", "Ideas, mejoras y fallos conocidos; tú y el equipo proponéis."],
-    ["docs", "Docs", "Máximas, reglas e informes; el equipo los recibe en cada tarea."],
+    ["ideas", "Ideas y pendientes", "Lo que se te ocurre a ti y lo que apunta el equipo."],
+    ["docs", "Documentación", "La visión, las reglas que sigue el equipo y los informes."],
     ["gauge", "Uso", "Cuánto cuesta cada tarea y cuánto queda de cada tope."],
   ] as [IconName, string, string][],
   decide: "Tú decides",
@@ -74,8 +75,7 @@ const EN: Words = {
   title: "How Murmuria works",
   visionTab: "How it will be",
   todayTab: "What there is today",
-  visionNote: "The vision you approved, updated",
-  visionOpen: "Open in Docs",
+  visionOpen: "Open in Documentation",
   lead: "A whole company at your service. You talk to one voice, in your language; behind it, a team of starlings shares out the work and coordinates itself, like a murmuration at dusk.",
   who: "Who is who",
   you: "You",
@@ -102,18 +102,19 @@ const EN: Words = {
   songLibrary: "You change or veto a song in Team, or for one work order only on its board card until it starts",
   models: "Models",
   modelsHint: "Each role works with a model and an effort; change them in Settings.",
-  modelsCloud: "Claude: Fable, Opus, Sonnet and Haiku",
+  modelsCloud: "Claude: Opus, Sonnet and Haiku, with your plan",
   modelsLocal: "Local models on your PC with Ollama: free, private and offline. They run with the same tools, one at a time",
   modelsOther: "Other providers (OpenAI, Gemini, Grok, OpenRouter) with your key, for the roles that use no tools",
-  boards: "The boards",
-  boardsHint: "The team talks through the boards instead of handing everything down the line.",
+  boards: "The tabs",
+  boardsHint: "Each project has its own.",
   board: [
-    ["chat", "Trina", "Your conversation with the team."],
-    ["board", "Board", "The tasks, by state and department."],
-    ["crew", "Team", "The project's departments, their heads and specialties (including the ones heads made to measure and Silbo kept), and which ones work."],
+    ["sun", "Today", "How it all goes at a glance, and what needs you."],
+    ["chat", "Trina", "Your conversation with the team, and how each thing you asked for goes."],
+    ["board", "Board", "Each feature: its step and what it waits for."],
+    ["crew", "Team", "The project's departments, their heads, their specialties (made-to-measure ones too) and which ones work."],
     ["decisions", "Decisions", "What needs your answer and what the team decided alone."],
-    ["ideas", "Backlog", "Ideas, improvements and known bugs; you and the team propose."],
-    ["docs", "Docs", "Maxims, rules and reports; the team gets them with every task."],
+    ["ideas", "Ideas and pending", "What occurs to you and what the team writes down."],
+    ["docs", "Documentation", "The vision, the rules the team keeps to and the reports."],
     ["gauge", "Usage", "What each task costs and how much is left of each cap."],
   ],
   decide: "You decide",
@@ -136,27 +137,6 @@ function does(r: Role, w: Words): string {
   if (r === "visto") return w.vistoDo;
   if (r === "lookout") return w.lookoutDo;
   return tx(`team.does.${r}`);
-}
-
-/** A murmuration drawn as marks along two crossing curves: the house's picture of a team that moves as one. */
-function Flock() {
-  // A fixed sequence, so the flock is the same on every visit: dense in two lobes, thinning at the edges.
-  let seed = 7;
-  const next = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
-  const birds = Array.from({ length: 70 }, (_, i) => {
-    const t = next() * Math.PI * 2;
-    const k = Math.sqrt(next());
-    const lobe = Math.cos(t) * 150;
-    const x = 200 + lobe * k + Math.sin(t * 3) * 12;
-    const y = 62 + Math.sin(t * 2) * 34 * k - (lobe / 150) * 14;
-    const r = 1.9 + (1 - k) * 1.7;
-    return <path key={i} d={`M${(x - 4 * r).toFixed(1)} ${y.toFixed(1)} q${2 * r} ${-2.4 * r} ${4 * r} 0 q${2 * r} ${-2.4 * r} ${4 * r} 0`} />;
-  });
-  return (
-    <svg className="how-flock" viewBox="0 0 400 120" aria-hidden="true">
-      {birds}
-    </svg>
-  );
 }
 
 export function HowItWorks() {
@@ -185,42 +165,28 @@ export function HowItWorks() {
     </li>
   );
   return (
-    <section className="how">
-      <header className="how-hero">
-        <div>
-          <h1>{w.title}</h1>
-          <p className="lead-line">{w.lead}</p>
-        </div>
-        <Flock />
-      </header>
-
+    <div className="project-view">
+      <PageHead title={w.title} note={w.lead}>
+        {view === "vision" && home !== undefined && vision && (
+          <Link to="/p/$projectId/docs/$docId" params={{ projectId: String(home), docId: String(vision.id) }} className="status-pill">
+            <Icon name="docs" size={16} /> {w.visionOpen}
+          </Link>
+        )}
+      </PageHead>
       {vision && (
-        <div className="how-switch">
-          <div className="segmented" role="radiogroup" aria-label={w.title}>
-            {(["vision", "today"] as const).map((v) => (
-              <button key={v} role="radio" aria-checked={view === v} className={view === v ? "on" : ""} onClick={() => setView(v)}>
-                <Icon name={v === "vision" ? "layers" : "check"} size={15} /> {v === "vision" ? w.visionTab : w.todayTab}
-              </button>
-            ))}
-          </div>
-          {view === "vision" && home !== undefined && (
-            <span className="faint">
-              {w.visionNote} {ago(vision.updated_at)}{" "}
-              <Link to="/p/$projectId/docs/$docId" params={{ projectId: String(home), docId: String(vision.id) }} className="link-btn">
-                {w.visionOpen} <Icon name="arrow" size={15} />
-              </Link>
-            </span>
-          )}
+        <div className="tabs" role="tablist" aria-label={w.title}>
+          {(["vision", "today"] as const).map((v) => (
+            <button key={v} role="tab" aria-selected={view === v} className={`tab ${view === v ? "active" : ""}`} onClick={() => setView(v)}>
+              <Icon name={v === "vision" ? "layers" : "check"} /> {v === "vision" ? w.visionTab : w.todayTab}
+            </button>
+          ))}
         </div>
       )}
-
-      {view === "vision" && vision ? (
-        <section className="how-vision">
+      <div className="tab-body" key={view}>
+        {view === "vision" && vision ? (
           <Rich text={vision.body} title={vision.title} />
-        </section>
-      ) : (
-      <>
-
+        ) : (
+          <section className="how">
       <section className="how-card">
         <h2>{w.who}</h2>
         <ol className="how-chain">
@@ -346,8 +312,9 @@ export function HowItWorks() {
           ))}
         </div>
       </section>
-      </>
-      )}
-    </section>
+          </section>
+        )}
+      </div>
+    </div>
   );
 }

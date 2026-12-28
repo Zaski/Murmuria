@@ -1,14 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { Link, Navigate, useNavigate } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { api, type BacklogEntry, type Decision, type DecisionOption, type Task } from "./api";
 import { Avatar } from "./Avatar";
 import { useDecideBacklog } from "./Backlog";
 import { decisionRequest } from "./backlogDecision";
-import { ago, fmt, t, tx } from "./i18n";
-import { Icon } from "./icons";
+import { ago, count, fmt, t, tx } from "./i18n";
+import { Icon, type IconName } from "./icons";
 import { ROLES, type Role, roleName } from "./people";
 import { isHtml, Rich } from "./rich";
+import { Side, SideHead, type TabLink, useCut, usePart } from "./Side";
 
 /** The decisions waiting for the owner, in the order to take them: those that hold work up first, then the oldest. */
 export function waitingFirst(chains: Decision[][]): Decision[][] {
@@ -111,88 +112,163 @@ function Who({ d, size = 24 }: { d: Decision; size?: number }) {
   );
 }
 
-export function Decisions({ id }: { id: number }) {
+/** What the tab of a question adds: what it holds up, or how long it has waited. */
+const holds = (d: Decision) =>
+  (d.blocks?.length ?? 0) > 0 ? count("decisions.stops", d.blocks!.length) : d.weight === "blocking" ? t("decisions.blocking") : ago(d.created_at);
+
+/**
+ * Every decision of the project: what waits for the owner first, each question one press from the next; then what the
+ * team proposes, what it settled alone and what the owner answered.
+ */
+export function Decisions({ id, decision }: { id: number; decision?: number }) {
   const q = useQuery({ queryKey: ["decisions", id], queryFn: () => api.decisions(id) });
   const tasks = useQuery({ queryKey: ["tasks", id], queryFn: () => api.tasks(id) });
   const backlog = useQuery({ queryKey: ["backlog", id], queryFn: () => api.backlog(id) });
-  const [history, setHistory] = useState(false);
   const all = threads(q.data ?? []);
-  // The parity review has its own section, so it never buries what is waiting for the owner.
+  const newest = (x: Decision[], y: Decision[]) => y[0].updated_at - x[0].updated_at;
+  // The parity review has a group of its own, so it never buries what is waiting for the owner.
   const chains = all.filter((c) => c[0].kind !== "parity");
-  const parity = all.filter((c) => c[0].kind === "parity");
   const pending = waitingFirst(chains);
-  const sent = chains.filter((c) => status(c[0]) === "sent");
-  const taken = chains.filter((c) => status(c[0]) === "taken").sort((a, b) => b[0].updated_at - a[0].updated_at);
-  const decided = chains.filter((c) => status(c[0]) === "decided").sort((a, b) => b[0].updated_at - a[0].updated_at);
+  const sent = chains.filter((c) => status(c[0]) === "sent").sort(newest);
+  const taken = chains.filter((c) => status(c[0]) === "taken").sort(newest);
+  const decided = all.filter((c) => status(c[0]) === "decided").sort(newest);
+  const parity = parityAreas(all.filter((c) => c[0].kind === "parity" && status(c[0]) !== "decided"));
   const proposedTasks = (tasks.data ?? []).filter(isProposed);
   // An idea with its decision open already shows as that decision.
   const proposedIdeas = (backlog.data ?? []).filter((e) => e.audience !== "team" && e.state === "proposed" && !e.open_decision_id);
-  const loading = q.isPending || tasks.isPending || backlog.isPending;
-  const nothing = pending.length + sent.length + proposedTasks.length + proposedIdeas.length + parity.length === 0;
+  const proposals = proposedTasks.length + proposedIdeas.length;
+
+  const lists: { key: string; group: string; title: string; icon: IconName; n: number; note?: string; chains?: Decision[][]; body: () => ReactNode }[] = [
+    { key: "proposals", group: "yours", title: t("decisions.proposals"), icon: "ideas", n: proposals, note: t("decisions.proposalsNote"), body: () => <Proposals project={id} tasks={proposedTasks} ideas={proposedIdeas} /> },
+    { key: "sent", group: "yours", title: t("decisions.waitingRound"), icon: "send", n: sent.length, note: t("decisions.waitingFeedback"), chains: sent, body: () => <Rows project={id} chains={sent} /> },
+    ...parity.map(({ area, chains: c }) => ({
+      key: `parity-${area}`,
+      group: "parity",
+      title: area,
+      icon: "layers" as const,
+      n: c.length,
+      chains: c,
+      body: () => (
+        <div className="decision-cards">
+          {c.map((x) => (
+            <PendingCard key={x[0].id} project={id} chain={x} />
+          ))}
+        </div>
+      ),
+    })),
+    { key: "taken", group: "past", title: t("decisions.takenForYou"), icon: "crew", n: taken.length, note: t("decisions.takenHint"), chains: taken, body: () => <Rows project={id} chains={taken} /> },
+    { key: "decided", group: "past", title: t("decisions.yourAnswers"), icon: "history", n: decided.length, note: t("decisions.yourAnswersNote"), chains: decided, body: () => <Rows project={id} chains={decided} /> },
+  ];
+  const there = lists.filter((l) => l.n > 0);
+  const [part] = usePart(there.map((l) => l.key), "");
+  if (q.isPending || tasks.isPending || backlog.isPending) return null;
+  const params = { projectId: String(id) };
+  if (decision === undefined && !part && pending.length > 0)
+    return <Navigate to="/p/$projectId/decisions/$decisionId" params={{ ...params, decisionId: String(pending[0][0].id) }} replace />;
+  const inChain = (c: Decision[]) => c.some((d) => d.id === decision);
+  const open = decision !== undefined ? (pending.some(inChain) ? `d${pending.find(inChain)![0].id}` : (there.find((l) => l.chains?.some(inChain))?.key ?? null)) : part || null;
+  const list = decision === undefined ? there.find((l) => l.key === open) : undefined;
+  const listParts = (group: string) =>
+    there
+      .filter((l) => l.group === group)
+      .map((l) => ({
+        key: l.key,
+        title: l.title,
+        icon: (
+          <span className="bird-disc">
+            <Icon name={l.icon} size={17} />
+          </span>
+        ),
+        end: <span className={`badge ${l.key === "proposals" ? "warn" : ""}`}>{l.n}</span>,
+        link: (tab: TabLink) => <Link to="/p/$projectId/$tab" params={{ ...params, tab: "decisions" }} hash={l.key} {...tab} />,
+      }));
   return (
-    <div className="decisions">
-      {!loading && nothing && (
+    <Side
+      label={t("tab.decisions")}
+      open={open}
+      groups={[
+        {
+          key: "yours",
+          title: t("decisions.yourTurn"),
+          parts: [
+            ...(pending.length === 0
+              ? [
+                  {
+                    key: "clear",
+                    title: t("decisions.nothingPending"),
+                    icon: (
+                      <span className="state-mark done">
+                        <Icon name="check" size={17} />
+                      </span>
+                    ),
+                    link: (tab: TabLink) => (
+                      <Link to="/p/$projectId/$tab" params={{ ...params, tab: "decisions" }} {...tab} className={`vtab ${open === null && decision === undefined ? "active" : ""}`} />
+                    ),
+                  },
+                ]
+              : pending.map((c) => ({
+                  key: `d${c[0].id}`,
+                  title: c[0].title,
+                  note: holds(c[0]),
+                  icon: <Avatar role={asker(c[0])} size={32} />,
+                  link: (tab: TabLink) => (
+                    <Link to="/p/$projectId/decisions/$decisionId" params={{ ...params, decisionId: String(c[0].id) }} {...tab} className={`${tab.className} wrap`} />
+                  ),
+                }))),
+            ...listParts("yours"),
+          ],
+        },
+        { key: "past", title: t("decisions.past.title"), parts: listParts("past") },
+        { key: "parity", title: t("decisions.parity"), parts: listParts("parity") },
+      ]}
+    >
+      {decision !== undefined ? (
+        <DecisionPage key={decision} project={id} id={decision} back={there.find((l) => l.key === open)} />
+      ) : list ? (
+        <article className="decision-list">
+          <SideHead title={list.title} note={list.group === "parity" ? t("decisions.parityHint") : list.note} />
+          {list.body()}
+        </article>
+      ) : (
         <div className="all-clear">
-          <Icon name="check" size={22} />
-          <p>{t("decisions.nothingPending")}</p>
+          <span className="state-mark done">
+            <Icon name="check" size={20} />
+          </span>
+          <h2>{t("decisions.nothingPending")}</h2>
+          <p>{t("decisions.nothingText")}</p>
         </div>
       )}
-      {pending.length > 0 && (
-        <section className="decision-section yours">
-          <h3>{t("decisions.yourTurn")}</h3>
-          <div className="decision-cards">
-            {pending.map((c) => (
-              <PendingCard key={c[0].id} project={id} chain={c} />
-            ))}
-          </div>
-        </section>
-      )}
-      {parity.length > 0 && <Parity project={id} chains={parity} />}
-      {(proposedTasks.length > 0 || proposedIdeas.length > 0) && (
-        <Proposals project={id} tasks={proposedTasks} ideas={proposedIdeas} />
-      )}
-      {sent.length > 0 && (
-        <section className="decision-section">
-          <h3>{t("decisions.waitingRound")}</h3>
-          <ul className="threads">
-            {sent.map((c) => (
-              <Row key={c[0].id} project={id} chain={c} />
-            ))}
-          </ul>
-        </section>
-      )}
-      {taken.length > 0 && (
-        <section className="decision-section ours">
-          <h3>{t("decisions.takenForYou")}</h3>
-          <p className="hint">{t("decisions.takenHint")}</p>
-          <ul className="threads">
-            {taken.map((c) => (
-              <Row key={c[0].id} project={id} chain={c} />
-            ))}
-          </ul>
-        </section>
-      )}
-      {decided.length > 0 && (
-        <section className="decision-section history">
-          <button className="group-head" aria-expanded={history} onClick={() => setHistory(!history)}>
-            <Icon name="history" size={15} />
-            <span>{fmt("decisions.historyN", { n: decided.length })}</span>
-            <Icon name={history ? "down" : "right"} size={15} />
-          </button>
-          {history && (
-            <ul className="threads">
-              {decided.map((c) => (
-                <Row key={c[0].id} project={id} chain={c} />
-              ))}
-            </ul>
-          )}
-        </section>
-      )}
-    </div>
+    </Side>
   );
 }
 
-/** A decision waiting for the owner, at a glance: who asks, the question, what is at stake and the options. */
+/** The parity review by area, each point in the order it was written, and what holds work up first. */
+function parityAreas(chains: Decision[][]): { area: string; chains: Decision[][] }[] {
+  const areas = new Map<string, Decision[][]>();
+  for (const c of [...chains].sort((x, y) => x[0].id - y[0].id)) {
+    const area = c[0].group_title || t("decisions.parity");
+    areas.set(area, [...(areas.get(area) ?? []), c]);
+  }
+  return [...areas].map(([area, list]) => ({ area, chains: list }));
+}
+
+function Rows({ project, chains }: { project: number; chains: Decision[][] }) {
+  const [find, setFind] = useState("");
+  const word = find.trim().toLocaleLowerCase();
+  const { shown, more } = useCut(word ? chains.filter((c) => c[0].title.toLocaleLowerCase().includes(word)) : chains);
+  return (
+    <>
+      {chains.length > 12 && <input type="search" className="find" value={find} onChange={(e) => setFind(e.target.value)} placeholder={t("decisions.find")} aria-label={t("decisions.find")} />}
+      <ul className="threads">
+        {shown.map((c) => (
+          <Row key={c[0].id} project={project} chain={c} />
+        ))}
+      </ul>
+      {more}
+    </>
+  );
+}
+
 /** What a waiting decision can be answered with from its card: the recommendation, a no, or Murmuria's call. */
 export function quickAnswers(d: Decision): { accept?: DecisionOption; decline?: DecisionOption } {
   const accept = d.options.find((o) => o.recommended);
@@ -204,6 +280,7 @@ export function quickAnswers(d: Decision): { accept?: DecisionOption; decline?: 
   return { accept, decline };
 }
 
+/** A decision waiting for the owner, at a glance: who asks, the question, what is at stake and the options. */
 function PendingCard({ project, chain }: { project: number; chain: Decision[] }) {
   const d = chain[0];
   const blocks = d.blocks ?? [];
@@ -295,52 +372,6 @@ function PendingCard({ project, chain }: { project: number; chain: Decision[] })
   );
 }
 
-/**
- * The parity review against the first Murmuria: one point per feature, by area, each answered and commented on by
- * the owner. The answers are gathered into one recovery plan.
- */
-function Parity({ project, chains }: { project: number; chains: Decision[][] }) {
-  const done = chains.filter((c) => c[0].state !== "pending").length;
-  const areas = new Map<string, Decision[][]>();
-  // In the order the review was written: its areas and points read top to bottom.
-  for (const c of [...chains].sort((x, y) => x[0].id - y[0].id)) {
-    const area = c[0].group_title || t("decisions.parity");
-    areas.set(area, [...(areas.get(area) ?? []), c]);
-  }
-  return (
-    <section className="decision-section parity">
-      <h3>
-        {t("decisions.parity")}{" "}
-        <span className="faint">{fmt("decisions.parityProgress", { done, n: chains.length })}</span>
-      </h3>
-      <p className="hint">{t("decisions.parityHint")}</p>
-      {[...areas].map(([area, list]) => {
-        const open = waitingFirst(list.filter((c) => c[0].state === "pending"));
-        const answered = list.filter((c) => c[0].state !== "pending");
-        return (
-          <div key={area} className="parity-area">
-            <h4>{area}</h4>
-            {open.length > 0 && (
-              <div className="decision-cards">
-                {open.map((c) => (
-                  <PendingCard key={c[0].id} project={project} chain={c} />
-                ))}
-              </div>
-            )}
-            {answered.length > 0 && (
-              <ul className="threads">
-                {answered.map((c) => (
-                  <Row key={c[0].id} project={project} chain={c} />
-                ))}
-              </ul>
-            )}
-          </div>
-        );
-      })}
-    </section>
-  );
-}
-
 /** What the team proposes and waits for the owner's go-ahead: new tasks (manual mode) and ideas for the backlog. */
 function Proposals({ project, tasks, ideas }: { project: number; tasks: Task[]; ideas: BacklogEntry[] }) {
   const client = useQueryClient();
@@ -363,10 +394,7 @@ function Proposals({ project, tasks, ideas }: { project: number; tasks: Task[]; 
       client.invalidateQueries({ queryKey: ["projects"] });
     },
   });
-  // The newest few ideas are enough to see what the team is proposing; the rest wait one click away.
-  const [everyIdea, setEveryIdea] = useState(false);
-  const newest = [...ideas].sort((a, b) => b.created_at - a.created_at);
-  const shownIdeas = everyIdea ? newest : newest.slice(0, IDEAS_SHOWN);
+  const { shown: shownIdeas, more } = useCut([...ideas].sort((a, b) => b.created_at - a.created_at), 8);
   const all = useMutation({
     mutationFn: async () => {
       for (const x of tasks) await api.approveTask(x.id);
@@ -374,15 +402,12 @@ function Proposals({ project, tasks, ideas }: { project: number; tasks: Task[]; 
     onSettled: refresh,
   });
   return (
-    <section className="decision-section">
-      <h3>
-        {t("decisions.proposals")}
-        {tasks.length > 1 && (
-          <button className="small" disabled={all.isPending} onClick={() => all.mutate()}>
-            <Icon name="check" /> {fmt("decisions.approveAll", { n: tasks.length })}
-          </button>
-        )}
-      </h3>
+    <>
+      {tasks.length > 1 && (
+        <button className="primary approve-all" disabled={all.isPending} onClick={() => all.mutate()}>
+          <Icon name="check" /> {fmt("decisions.approveAll", { n: tasks.length })}
+        </button>
+      )}
       <ul className="proposals">
         {tasks.map((x) => (
           <li key={`t${x.id}`} className="proposal">
@@ -438,17 +463,10 @@ function Proposals({ project, tasks, ideas }: { project: number; tasks: Task[]; 
           </li>
         ))}
       </ul>
-      {ideas.length > IDEAS_SHOWN && (
-        <button className="ghost small more-ideas" aria-expanded={everyIdea} onClick={() => setEveryIdea(!everyIdea)}>
-          <Icon name={everyIdea ? "back" : "down"} size={15} />
-          {everyIdea ? t("decisions.fewerIdeas") : fmt("decisions.moreIdeas", { n: ideas.length - IDEAS_SHOWN })}
-        </button>
-      )}
-    </section>
+      {more}
+    </>
   );
 }
-
-const IDEAS_SHOWN = 5;
 
 function Row({ project, chain }: { project: number; chain: Decision[] }) {
   const d = chain[0];
@@ -524,11 +542,13 @@ function extraStep(d: Decision): "first" | "second" | null {
   return null;
 }
 
-export function DecisionPage({ project, id }: { project: number; id: number }) {
+export function DecisionPage({ project, id, back }: { project: number; id: number; back?: { key: string; title: string } }) {
   const q = useQuery({ queryKey: ["decisions", project], queryFn: () => api.decisions(project) });
   const backlog = useQuery({ queryKey: ["backlog", project], queryFn: () => api.backlog(project) });
   const client = useQueryClient();
   const [shownId, setShownId] = useState<number | null>(null);
+  // Answered on this visit: what it says next is what was chosen and the way to the following question.
+  const [answered, setAnswered] = useState(false);
   const chain = threads(q.data ?? []).find((c) => c.some((d) => d.id === id));
   const linked = chain?.find((d) => d.backlog_id !== null)?.backlog_id;
   const entry = linked ? (backlog.data ?? []).find((e) => e.id === linked) : undefined;
@@ -536,12 +556,18 @@ export function DecisionPage({ project, id }: { project: number; id: number }) {
     for (const key of ["decisions", "tasks", "backlog"]) client.invalidateQueries({ queryKey: [key, project] });
     client.invalidateQueries({ queryKey: ["projects"] });
   };
-  const choose = useMutation({ mutationFn: (o: number) => api.choose(chain![0].id, o), onSettled: refresh });
-  const feedback = useMutation({ mutationFn: () => api.feedback(chain![0].id), onSettled: refresh });
+  const choose = useMutation({
+    mutationFn: ({ option, murmuria = false }: { option: number; murmuria?: boolean }) => api.choose(chain![0].id, option, murmuria),
+    onSuccess: () => setAnswered(true),
+    onSettled: refresh,
+  });
+  const feedback = useMutation({ mutationFn: () => api.feedback(chain![0].id), onSuccess: () => setAnswered(true), onSettled: refresh });
   const comment = useMutation({ mutationFn: (c: string) => api.comment(chain![0].id, c), onSettled: refresh });
   const latest = chain?.[0];
   const commentBox = useAutosave(latest?.comment ?? "", (v) => comment.mutate(v));
-  const waiting = waitingFirst(threads(q.data ?? [])).map((c) => c[0].id);
+  const queue = waitingFirst(threads(q.data ?? []).filter((c) => c[0].kind !== "parity" || latest?.kind === "parity")).map((c) => c[0]);
+  const waiting = queue.map((d) => d.id);
+  const following = queue.find((d) => d.id !== latest?.id);
   useDecisionKeys(project, latest?.id ?? id, waiting);
   if (!chain || !latest) return q.isPending ? null : <p className="empty-line">{t("decisions.gone")}</p>;
   const shown = chain.find((d) => d.id === shownId) ?? latest;
@@ -556,11 +582,25 @@ export function DecisionPage({ project, id }: { project: number; id: number }) {
   const anything = shown.options.some((o) => o.starred || o.note.trim()) || commentBox.value.trim() !== "";
   const who = roleName(asker(shown));
   const step = extraStep(shown);
+  const failed = choose.isError || feedback.isError;
   return (
     <article className="decision-page">
-      <Link className="crumbs link-btn" to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "decisions" }}>
-        <Icon name="back" size={16} /> {t("decisions.back")}
-      </Link>
+      {back && (
+        <Link className="crumbs link-btn" to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "decisions" }} hash={back.key}>
+          <Icon name="back" size={16} /> {back.title}
+        </Link>
+      )}
+      {answered && !open && (
+        <div className="answered" role="status">
+          <Icon name="check" size={18} />
+          <span>{chosen ? fmt("decisions.youChose", { label: chosen.label }) : t("decisions.sentNow")}</span>
+          {following && (
+            <Link className="btn primary" to="/p/$projectId/decisions/$decisionId" params={{ projectId: String(project), decisionId: String(following.id) }}>
+              {t("decisions.next")} <Icon name="arrow" size={16} />
+            </Link>
+          )}
+        </div>
+      )}
       <header className="decision-hero">
         <Who d={shown} size={30} />
         <h2>{shown.title}</h2>
@@ -629,8 +669,17 @@ export function DecisionPage({ project, id }: { project: number; id: number }) {
             <strong>{fmt("decisions.recommends", { who, label: best.label })}</strong>
             {shown.recommendation && <p>{shown.recommendation}</p>}
           </div>
+          <span className="verdict-acts" role="group" aria-label={t("decisions.quick")}>
+            <button className="primary" disabled={choose.isPending} onClick={() => choose.mutate({ option: best.id })}>
+              <Icon name="check" size={16} /> {t("decisions.quick.accept")}
+            </button>
+            <button disabled={choose.isPending} title={t("decisions.quick.delegateHint")} onClick={() => choose.mutate({ option: best.id, murmuria: true })}>
+              <Icon name="sparkle" size={16} /> {t("decisions.quick.delegate")}
+            </button>
+          </span>
         </div>
       )}
+      {failed && <p className="field-error" role="alert">{t("decisions.failed")}</p>}
       {!free && (
         <div className="option-grid">
           {shown.options.map((o) => (
@@ -641,7 +690,7 @@ export function DecisionPage({ project, id }: { project: number; id: number }) {
               chosen={shown.chosen === o.id}
               open={open}
               revisable={current && !open}
-              onChoose={() => choose.mutate(o.id)}
+              onChoose={() => choose.mutate({ option: o.id })}
               busy={choose.isPending}
             />
           ))}

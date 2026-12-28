@@ -479,7 +479,10 @@ export type CapSource =
   | { kind: "project"; rule: number }
   | { kind: "temporary"; rule: number; ends_at: number | null; ends_on_event: string | null };
 
-export type Cap = { pct: number; source: CapSource; above_global: boolean; clamped: boolean };
+export type UsageWindow = "weekly" | "five_hour";
+/** `fixed` is the cap that stays when a temporary one ends. */
+export type Cap = { pct: number; source: CapSource; above_global: boolean; clamped: boolean; fixed: number };
+export type NewCap = { project_id: number | null; window: UsageWindow; pct: number; may_exceed_global: boolean; ends_at: number | null };
 
 /** Something that happened to the account (`provider` and `window` empty: all of it). */
 export type UsageEvent = {
@@ -992,6 +995,9 @@ export const api = {
   patchDoc: (doc: number, p: Partial<Pick<Doc, "kind" | "title" | "body" | "active">>) =>
     call<Doc>("PATCH", `/api/docs/${doc}`, p),
   deleteDoc: (doc: number) => call<void>("DELETE", `/api/docs/${doc}`),
+  /** The caps of every project without its own. */
+  globalCaps: () => call<{ weekly: Cap; five_hour: Cap; events: UsageEvent[] }>("GET", "/api/caps"),
+  addCap: (cap: NewCap) => call<{ id: number }>("POST", "/api/caps", cap),
   /** The caps per window and the latest usage events (oldest first). */
   caps: (id: number) => call<{ weekly: Cap; five_hour: Cap; events: UsageEvent[] }>("GET", `/api/projects/${id}/caps`),
   /** The house's departments, as every project starts with them. */

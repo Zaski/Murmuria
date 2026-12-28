@@ -82,15 +82,8 @@ function ThemePick() {
 
 /** What is left of the plan and what has been charged, for everything Murmuria does. */
 function Spent({ usage }: { usage: Usage }) {
-  const busy = usage.working + usage.leads;
   return (
     <section className="spent" aria-label={t("top.usage")} title={t("top.usageHint")}>
-      {busy > 0 && (
-        <p className="crew">
-          <Murmur />
-          {busy === 1 ? t("top.workingOne") : fmt("top.working", { n: busy })}
-        </p>
-      )}
       {usage.providers.map((p) => (
         <div key={p.provider} className={p.limit ? "limited" : ""}>
           <b>{p.provider === "claude" ? "Claude" : p.provider}</b>
@@ -249,11 +242,6 @@ function Rail({ usage }: { usage?: Usage }) {
           ))}
         </div>
         <div className="rail-foot">
-          {usage && <Spent usage={usage} />}
-          <div className="rail-all">
-            <Panic />
-            <ThemePick />
-          </div>
           <Link to="/how" className="vtab" activeProps={{ className: "vtab active" }}>
             <Icon name="layers" size={18} />
             <span className="name">{t("app.how")}</span>
@@ -262,6 +250,11 @@ function Rail({ usage }: { usage?: Usage }) {
             <Icon name="settings" size={18} />
             <span className="name">{t("app.settings")}</span>
           </Link>
+          {usage && <Spent usage={usage} />}
+          <div className="rail-all">
+            <Panic />
+            <ThemePick />
+          </div>
         </div>
       </nav>
       <NewProject dialog={dialog} />
@@ -442,8 +435,8 @@ export function PageHead({ title, note, children }: { title: string; note?: Reac
           <h1>{title}</h1>
           {note && <p>{note}</p>}
         </div>
+        {children && <div className="status-strip">{children}</div>}
       </header>
-      {children}
     </>
   );
 }

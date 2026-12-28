@@ -7,6 +7,7 @@ import { api, type BoardParty, type BoardPiece, type BoardPost } from "./api";
 import { t, tx } from "./i18n";
 import { Icon } from "./icons";
 import { Prose } from "./prose";
+import { SideHead } from "./Side";
 import { useOpenSet } from "./useOpenSet";
 
 /** The posts of one request: its asks, each with the deliveries that answer it, and the deliveries with no ask. */
@@ -53,13 +54,9 @@ export function DepartmentBoard({ id }: { id: number }) {
     placed.current = [...fresh.filter((g) => !known.has(keyOf(g))).map(keyOf), ...placed.current.filter((k) => fresh.some((g) => keyOf(g) === k))];
     return placed.current.map((k) => fresh.find((g) => keyOf(g) === k)!);
   }, [q.data]);
-  const title = useId();
   return (
-    <section className="card deptboard" aria-labelledby={title}>
-      <header className="deptboard-head">
-        <h3 id={title}>{t("deptboard.title")}</h3>
-        <p className="hint">{t("deptboard.intro")}</p>
-      </header>
+    <section className="card deptboard" aria-label={t("deptboard.title")}>
+      <SideHead title={t("deptboard.title")} note={t("deptboard.intro")} />
       {q.isError ? (
         <p className="empty-line">{t("deptboard.err")}</p>
       ) : q.isSuccess && groups.length === 0 ? (

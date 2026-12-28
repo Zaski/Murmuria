@@ -1,19 +1,20 @@
-// The project's team: its departments as an org chart by area, each with its head, its specialties and whether it
-// works in this project. The owner switches departments here; their choice wins over Rumbo's. Starlings stay
-// anonymous: only the heads have a name and a face. Each department also shows its songs as this project sees them.
+// The project's team: every department by area, each fused to its own page: whether it works here, what it has in its
+// hands, what it can do, its songs and what it has learnt. The owner's choice of who works wins over Rumbo's.
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useEffect, useId, useRef, useState } from "react";
-import { ApiFailure, api, AREAS, type Area, type Department, type DepartmentList, type NewDepartment, type Specialty } from "./api";
-import { Face } from "./Avatar";
+import { useEffect, useRef, useState } from "react";
+import { ApiFailure, api, AREAS, type Area, type CardState, type Department, type DepartmentList, type NewDepartment, type OwnerCard, type Specialty } from "./api";
+import { Avatar, Face } from "./Avatar";
+import { useBoard } from "./cards";
 import { DepartmentBoard } from "./DepartmentBoard";
-import { ago, fmt, t, tx } from "./i18n";
+import { StateMark } from "./glyphs";
+import { ago, count, fmt, t, tx } from "./i18n";
 import { Improve } from "./Improve";
 import { Icon } from "./icons";
 import { deptHue, deptLabel, deptName, specialtyName, useDepartments } from "./people";
 import { Songs } from "./Songs";
-import { Lessons } from "./TaskSheet";
-import { useOpenSet } from "./useOpenSet";
+import { Lessons } from "./Lessons";
+import { Side, SideHead, useCut, usePart } from "./Side";
 
 /** The words for an error the core gave back, by its code (and field). */
 function orgError(e: unknown): string {
@@ -48,234 +49,216 @@ function changedBy(d: Department): string {
 
 export function Team({ id }: { id: number }) {
   const q = useDepartments(id);
-  const client = useQueryClient();
-  const [open, toggle] = useOpenSet<string>();
+  const board = useBoard(id);
   const [adding, setAdding] = useState(false);
-  // The core answers with the department as it now is: put it in place, so no row moves and nothing reloads.
-  const put = (d: Department) =>
-    client.setQueryData<DepartmentList>(["departments", id], (old) =>
-      old ? { ...old, departments: old.departments.map((x) => (x.key === d.key ? d : x)) } : old,
-    );
-  const refresh = () => client.invalidateQueries({ queryKey: ["departments", id] });
-  const set = useMutation({
-    mutationFn: ({ key, active }: { key: string; active: boolean | null }) => api.setDepartment(id, key, active),
-    onSuccess: put,
-    onSettled: refresh,
-  });
-  const remove = useMutation({
-    mutationFn: (key: string) => api.deleteDepartment(id, key),
-    onSettled: () => {
-      refresh();
-      client.invalidateQueries({ queryKey: ["tasks", id] });
-    },
-  });
-  if (q.isError) return <p className="empty-line">{t("org.err.load")}</p>;
   const all = q.data?.departments ?? [];
-  const row = (d: Department) => (
-    <DepartmentRow
-      key={d.key}
-      project={id}
-      d={d}
-      open={open.has(d.key)}
-      toggle={() => toggle(d.key)}
-      saving={set.isPending && set.variables?.key === d.key}
-      setActive={(active) => set.mutate({ key: d.key, active })}
-      remove={() => remove.mutate(d.key)}
-      removing={remove.isPending && remove.variables === d.key}
-      error={
-        set.isError && set.variables?.key === d.key
-          ? orgError(set.error)
-          : remove.isError && remove.variables === d.key
-            ? orgError(remove.error)
-            : null
-      }
-    />
-  );
-  const area = (a: Area) => all.filter((d) => d.area === a);
+  const [open, setOpen] = usePart(["improve", "asks", ...all.map((d) => d.key)], "improve");
+  const shown = all.find((d) => d.key === open);
+  const busy = (d: Department) => (board.data?.cards ?? []).filter((c) => c.department === d.key).reduce((n, c) => n + c.starlings, 0);
+  if (q.isError) return <p className="empty-line">{t("org.err.load")}</p>;
   return (
-    <section className="orgchart">
-      <Improve id={id} />
-      <header className="card orgchart-head">
-        <div>
-          <p className="hint">{t("org.intro")}</p>
-          <p className="hint">{t("org.starlings")}</p>
-        </div>
-        <button className="primary" onClick={() => setAdding(true)}>
+    <Side
+      label={t("tab.team")}
+      open={open}
+      onOpen={setOpen}
+      top={
+        <button onClick={() => setAdding(true)}>
           <Icon name="plus" size={16} /> {t("org.add")}
         </button>
-      </header>
-      {q.isSuccess && (
-        <>
-          <section className="card orgchart-tier" aria-labelledby={`orgchart-${id}-coordinate`}>
-            <h3 id={`orgchart-${id}-coordinate`}>{tx("area.coordinate")}</h3>
-            <ul className="orgchart-rows">{area("coordinate").map(row)}</ul>
-          </section>
-          {(["create", "care", "operate"] as const).map((a) => (
-            <section key={a} className={`card orgchart-area orgchart-${a}`} aria-labelledby={`orgchart-${id}-${a}`}>
-              <h3 id={`orgchart-${id}-${a}`}>{tx(`area.${a}`)}</h3>
-              <ul className="orgchart-rows">{area(a).map(row)}</ul>
-            </section>
-          ))}
-        </>
-      )}
-      <DepartmentBoard id={id} />
-      <Lessons id={id} departments={all} />
+      }
+      groups={[
+        {
+          key: "whole",
+          title: t("org.whole"),
+          parts: [
+            { key: "improve", title: t("improve.title"), icon: <Avatar role="coach" size={32} /> },
+            { key: "asks", title: t("deptboard.title"), icon: <span className="bird-disc"><Icon name="chat" size={17} /></span> },
+          ],
+        },
+        ...AREAS.map((a) => ({
+          key: a,
+          title: tx(`area.${a}`),
+          parts: all
+            .filter((d) => d.area === a)
+            .map((d) => ({
+              key: d.key,
+              title: d.head,
+              note: d.active ? deptName(d) : fmt("org.offIn", { name: deptName(d) }),
+              icon: <Face head={d.head} portrait={d.portrait} hue={deptHue(d)} size={32} />,
+              end: busy(d) > 0 ? <span className="badge warn" title={count("says.working", busy(d))}>{busy(d)}</span> : undefined,
+              off: !d.active,
+            })),
+        })),
+      ]}
+    >
+      {open === "improve" && <Improve id={id} />}
+      {open === "asks" && <DepartmentBoard id={id} />}
+      {shown && <DepartmentPage key={shown.key} project={id} d={shown} cards={(board.data?.cards ?? []).filter((c) => c.department === shown.key)} onGone={() => setOpen("improve")} />}
       {adding && <AddDepartment project={id} close={() => setAdding(false)} />}
-    </section>
+    </Side>
   );
 }
 
-function DepartmentRow(props: {
-  project: number;
-  d: Department;
-  open: boolean;
-  toggle: () => void;
-  saving: boolean;
-  setActive: (active: boolean | null) => void;
-  remove: () => void;
-  removing: boolean;
-  error: string | null;
-}) {
-  const { d, open } = props;
+/** What a department has in its hands, the nearest first. */
+const IN_HAND: CardState[] = ["running", "needs_you", "paused", "next", "waiting"];
+
+/** One department: its head, whether it works here, what it has in its hands, what it knows and what it has learnt. */
+function DepartmentPage({ project, d, cards, onGone }: { project: number; d: Department; cards: OwnerCard[]; onGone: () => void }) {
+  const client = useQueryClient();
   const [confirm, setConfirm] = useState(false);
-  const details = useId();
-  const label = deptLabel(d);
   // The house's specialties are named by key; the ones heads made are named as written and have their own state.
   const house = d.specialties.filter((s) => s.state === "permanent");
   const made = d.specialties.filter((s) => s.state !== "permanent");
+  const refresh = () => client.invalidateQueries({ queryKey: ["departments", project] });
+  const set = useMutation({
+    mutationFn: (active: boolean | null) => api.setDepartment(project, d.key, active),
+    // The core answers with the department as it now is: put it in place, so nothing moves or reloads.
+    onSuccess: (now) =>
+      client.setQueryData<DepartmentList>(["departments", project], (old) =>
+        old ? { ...old, departments: old.departments.map((x) => (x.key === now.key ? now : x)) } : old,
+      ),
+    onSettled: refresh,
+  });
+  const remove = useMutation({
+    mutationFn: () => api.deleteDepartment(project, d.key),
+    onSuccess: onGone,
+    onSettled: () => {
+      refresh();
+      client.invalidateQueries({ queryKey: ["tasks", project] });
+    },
+  });
+  const error = set.isError ? orgError(set.error) : remove.isError ? orgError(remove.error) : null;
+  const hand = IN_HAND.flatMap((s) => cards.filter((c) => c.state === s));
+  const { shown, more } = useCut(hand, 5);
   return (
-    <li className={`orgchart-dept${d.active ? "" : " off"}${open ? " open" : ""}`} data-dept={d.key}>
-      <div className="orgchart-row">
-        <button
-          className="orgchart-open"
-          aria-expanded={open}
-          aria-controls={details}
-          aria-label={fmt("org.open", { name: label })}
-          onClick={props.toggle}
-        >
-          <Face head={d.head} portrait={d.portrait} hue={deptHue(d)} size={40} />
-          <span className="orgchart-names">
-            <span className="orgchart-name">
-              <strong>{d.head}</strong> <span className="muted">({deptName(d)})</span>
-            </span>
-            <span className="faint orgchart-caption" title={caption(d)}>
-              {caption(d)}
-            </span>
-          </span>
-          <Icon name="down" size={16} />
-        </button>
+    <article className={`dept-page ${d.active ? "" : "off"}`} data-dept={d.key}>
+      <SideHead icon={<Face head={d.head} portrait={d.portrait} hue={deptHue(d)} size={60} />} title={d.head} note={deptName(d)}>
         {d.locked ? (
-          <span className="faint orgchart-always">{t("org.always")}</span>
+          <span className="tag">{caption(d)}</span>
         ) : (
-          <label className="switch" onClick={(e) => e.stopPropagation()}>
-            <input
-              type="checkbox"
-              checked={d.active}
-              disabled={props.saving}
-              aria-label={fmt("org.switch", { name: label })}
-              onChange={(e) => props.setActive(e.target.checked)}
-            />
-            <span aria-hidden="true" />
+          <label className="switch-row">
+            {t("org.worksHere")}
+            <span className="switch">
+              <input type="checkbox" checked={d.active} disabled={set.isPending} aria-label={fmt("org.switch", { name: deptLabel(d) })} onChange={(e) => set.mutate(e.target.checked)} />
+              <span aria-hidden="true" />
+            </span>
           </label>
         )}
-      </div>
-      {props.error && <p className="why small">{props.error}</p>}
-      <div id={details} className="orgchart-details" hidden={!open}>
-        {open && (
-          <>
-            <p className="small muted">{tx(`org.why.${d.activation}`)}</p>
-            {(d.provisional || d.custom) && (
-              <p className="small faint">{d.provisional ? t("org.provisional") : t("org.own")}</p>
+      </SideHead>
+      {error && <p className="field-error" role="alert">{error}</p>}
+      <section className="tile">
+        <h3>{t("org.how")}</h3>
+        <p>
+          {tx(`org.why.${d.activation}`)} {changedBy(d)}{" "}
+          {d.owner !== null && d.rumbo !== null && t(d.rumbo ? "org.rumboWas.on" : "org.rumboWas.off")}
+        </p>
+        {(d.provisional || d.custom) && <p>{d.provisional ? t("org.provisional") : t("org.own")}</p>}
+        {((d.owner !== null && !d.locked) || d.custom) && (
+          <div className="tile-acts">
+            {d.owner !== null && !d.locked && (
+              <button className="small" title={t("org.letRumboHint")} disabled={set.isPending} onClick={() => set.mutate(null)}>
+                {t("org.letRumbo")}
+              </button>
             )}
-            <h4>{t("org.specialties")}</h4>
-            {house.length === 0 && made.length === 0 && <p className="small faint">{t("org.noSpecialties")}</p>}
-            {house.length > 0 && (
-              <ul className="chips orgchart-specs">
-                {house.map((s) => (
-                  <li key={s.key} className="chip">
-                    {specialtyName(d, s)}
-                  </li>
-                ))}
-              </ul>
-            )}
-            {made.length > 0 && <MadeToMeasure project={props.project} list={made} />}
-            <Songs project={props.project} department={d.key} name={deptName(d)} custom={d.custom} />
-            <p className="small">
-              {changedBy(d)}{" "}
-              {d.owner !== null && d.rumbo !== null && <span className="muted">{t(d.rumbo ? "org.rumboWas.on" : "org.rumboWas.off")}</span>}
-            </p>
-            <div className="actions orgchart-actions">
-              {d.owner !== null && !d.locked && (
-                <button className="small" title={t("org.letRumboHint")} disabled={props.saving} onClick={() => props.setActive(null)}>
-                  {t("org.letRumbo")}
-                </button>
-              )}
-              {d.custom &&
-                (confirm ? (
-                  <>
-                    <span className="small muted">{t("org.deleteHint")}</span>
-                    <button className="small ghost" onClick={() => setConfirm(false)}>
-                      {t("org.cancel")}
-                    </button>
-                    <button className="small danger" disabled={props.removing} onClick={props.remove}>
-                      {fmt("org.deleteConfirm", { name: deptName(d) })}
-                    </button>
-                  </>
-                ) : (
-                  <button className="small danger" onClick={() => setConfirm(true)}>
-                    {t("org.delete")}
+            {d.custom &&
+              (confirm ? (
+                <>
+                  <span>{t("org.deleteHint")}</span>
+                  <button className="small" onClick={() => setConfirm(false)}>
+                    {t("org.cancel")}
                   </button>
-                ))}
-            </div>
-          </>
+                  <button className="small danger" disabled={remove.isPending} onClick={() => remove.mutate()}>
+                    {fmt("org.deleteConfirm", { name: deptName(d) })}
+                  </button>
+                </>
+              ) : (
+                <button className="small danger" onClick={() => setConfirm(true)}>
+                  {t("org.delete")}
+                </button>
+              ))}
+          </div>
         )}
-      </div>
-    </li>
+      </section>
+      {d.active && (
+        <section className="tile">
+          <h3>
+            {t("org.hand")} <span className="count">{hand.length}</span>
+          </h3>
+          {hand.length === 0 ? (
+            <p>{t("org.handNone")}</p>
+          ) : (
+            shown.map((c) => (
+              <Link key={c.id} className="plain-row" to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "board" }} search={{ task: c.id }}>
+                <StateMark state={c.state} />
+                <span>{c.title}</span>
+                <small>{tx(`card.state.${c.state}`)}</small>
+              </Link>
+            ))
+          )}
+          {more}
+        </section>
+      )}
+      {(house.length > 0 || made.length === 0) && (
+        <section className="tile">
+          <h3>
+            {t("org.specialties")} <span className="count">{house.length}</span>
+          </h3>
+          {house.length === 0 ? (
+            <p>{t("org.noSpecialties")}</p>
+          ) : (
+            <ul className="tags orgchart-specs">
+              {house.map((s) => (
+                <li key={s.key} className="tag">
+                  {specialtyName(d, s)}
+                </li>
+              ))}
+            </ul>
+          )}
+          <p>{t("org.starlings")}</p>
+        </section>
+      )}
+      {made.length > 0 && <MadeToMeasure project={project} list={made} />}
+      <Songs project={project} department={d.key} name={deptName(d)} custom={d.custom} />
+      <Lessons id={project} department={d.key} />
+    </article>
   );
 }
 
-/** The specialties heads made for a piece: their state, kind and description, and where they came from. */
+/** The specialties heads made to measure: whether each stays, what it does and where it came from. */
 function MadeToMeasure({ project, list }: { project: number; list: Specialty[] }) {
-  const pid = String(project);
-  const heading = useId();
+  const projectId = String(project);
   return (
-    <section className="orgchart-made" aria-labelledby={heading}>
-      <h4 id={heading}>{t("org.made")}</h4>
-      <p className="small faint">{t("org.made.hint")}</p>
-      <ul className="orgchart-made-list">
-        {list.map((s) => (
-          <li key={s.key}>
-            <details className="more orgchart-made-item">
-              <summary>
-                <span className="orgchart-made-name">{s.name}</span>
-                <span className={`chip ${s.state === "kept" ? "ok" : "warn"}`}>{tx(`org.made.${s.state}`)}</span>
-                {s.kind === "song" && <span className="chip song">{t("org.made.song")}</span>}
-                <Icon name="down" size={15} />
-              </summary>
-              <div className="more-body orgchart-made-body">
-                <p>{s.description || t("org.made.noDescription")}</p>
-                <p className="muted">{s.state === "kept" ? t("org.made.keptNote") : t("org.made.temporaryNote")}</p>
-                <p className="orgchart-made-links">
-                  {s.task_id !== null && (
-                    <Link className="link-btn" to="/p/$projectId/$tab" params={{ projectId: pid, tab: "board" }} search={{ task: s.task_id }}>
-                      {fmt("org.made.piece", { id: s.task_id })}
-                    </Link>
-                  )}
-                  {s.state === "kept" && s.decision_id !== null && (
-                    <Link
-                      className="link-btn"
-                      to="/p/$projectId/decisions/$decisionId"
-                      params={{ projectId: pid, decisionId: String(s.decision_id) }}
-                    >
-                      {t("org.made.decision")}
-                    </Link>
-                  )}
-                </p>
-              </div>
-            </details>
-          </li>
-        ))}
-      </ul>
+    <section className="tile made" aria-label={t("org.made")}>
+      <h3>
+        {t("org.made")} <span className="count">{list.length}</span>
+      </h3>
+      <p>{t("org.made.hint")}</p>
+      {list.map((s) => (
+        <details key={s.key}>
+          <summary className="plain-row">
+            <Icon name="sparkle" size={17} />
+            <span>{s.name}</span>
+            {s.kind === "song" && <span className="tag">{t("org.made.song")}</span>}
+            <span className={`tag ${s.state === "kept" ? "done" : "running"}`}>{tx(`org.made.${s.state}`)}</span>
+            <Icon name="down" size={15} />
+          </summary>
+          <p>
+            {s.description || t("org.made.noDescription")} {s.state === "kept" ? t("org.made.keptNote") : t("org.made.temporaryNote")}
+          </p>
+          <div className="tile-acts">
+            {s.task_id !== null && (
+              <Link className="button small" to="/p/$projectId/$tab" params={{ projectId, tab: "board" }} search={{ task: s.task_id }}>
+                {fmt("org.made.piece", { id: s.task_id })}
+              </Link>
+            )}
+            {s.state === "kept" && s.decision_id !== null && (
+              <Link className="button small" to="/p/$projectId/decisions/$decisionId" params={{ projectId, decisionId: String(s.decision_id) }}>
+                {t("org.made.decision")}
+              </Link>
+            )}
+          </div>
+        </details>
+      ))}
     </section>
   );
 }
