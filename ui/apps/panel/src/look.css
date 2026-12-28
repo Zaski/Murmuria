@@ -149,6 +149,7 @@
   .ring svg { position: absolute; inset: 0; fill: none; stroke: var(--surface-3); stroke-width: 3.6; rotate: -90deg; }
   .ring .v { stroke: var(--ok); stroke-linecap: round; }
   .ring b { font-size: 0.78rem; font-weight: 680; font-variant-numeric: tabular-nums; }
+  .ring.wide b { scale: 0.8; }
   .goal { position: relative; width: 34px; height: 34px; border-radius: var(--r-sm); display: grid; place-items: center; background: var(--surface-3); color: var(--text); flex: none; }
 
   /* ---- Branches: what hangs from what ----------------------------------------------------------------------------- */
@@ -314,7 +315,9 @@
   .backlog > .segmented { justify-self: start; background: var(--surface); }
   .backlog-team { padding: 0.9rem 1.1rem; color: var(--text-2); max-width: none; }
   .orgchart-head.card { padding: 0.9rem 1.1rem; }
-  .orgchart-details[hidden] { display: none; }
+  [hidden] { display: none !important; }
+  .how-hero { padding: 1.3rem 1.5rem; background: var(--surface); border-radius: var(--r-lg); }
+  .how-switch .segmented { background: var(--surface); }
   .deptboard .empty-line { padding-block: 0.8rem 1.2rem; }
   .orgchart-head > div { flex: 1; min-width: 16rem; display: grid; gap: 0.2rem; }
   .orgchart-head .hint { max-width: none; }

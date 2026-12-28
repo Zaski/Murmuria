@@ -85,7 +85,7 @@ export function Ring({ done, total }: { done: number; total: number }) {
   const round = 2 * Math.PI * 15;
   const says = fmt("card.orders", { done, total });
   return (
-    <span className="ring" role="img" aria-label={says} title={says}>
+    <span className={total > 9 ? "ring wide" : "ring"} role="img" aria-label={says} title={says}>
       <svg viewBox="0 0 36 36" aria-hidden="true">
         <circle cx="18" cy="18" r="15" />
         {done > 0 && <circle className="v" cx="18" cy="18" r="15" strokeDasharray={`${((round * done) / total).toFixed(1)} ${round.toFixed(1)}`} />}

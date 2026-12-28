@@ -16,9 +16,9 @@ type Words = typeof ES;
 
 const ES = {
   title: "Cómo funciona Murmuria",
-  visionTab: "Visión en revisión",
+  visionTab: "Cómo será",
   todayTab: "Lo que hay hoy",
-  visionNote: "Propuesta para revisar contigo, actualizada",
+  visionNote: "La visión que aprobaste, actualizada",
   visionOpen: "Abrir en Docs",
   lead: "Una empresa entera a tu servicio. Tú hablas con una sola voz, en tu idioma; detrás, un equipo de estorninos se reparte el trabajo y se coordina solo, como una murmuración al atardecer.",
   who: "Quién es quién",
@@ -72,9 +72,9 @@ const ES = {
 const EN: Words = {
   ...ES,
   title: "How Murmuria works",
-  visionTab: "Vision under review",
+  visionTab: "How it will be",
   todayTab: "What there is today",
-  visionNote: "A proposal to review with you, updated",
+  visionNote: "The vision you approved, updated",
   visionOpen: "Open in Docs",
   lead: "A whole company at your service. You talk to one voice, in your language; behind it, a team of starlings shares out the work and coordinates itself, like a murmuration at dusk.",
   who: "Who is who",
