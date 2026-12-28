@@ -413,15 +413,95 @@ pub(crate) async fn insert_usage_event(
 pub mod tests {
     use super::*;
 
+    /// How long a run may take to lock its folder: a younger one is left alone.
+    const JUST_MADE: Duration = Duration::from_secs(60);
+
+    /// The folder of this run of the tests, locked while the run lives. Windows does not delete a database that is
+    /// still open when its test ends, so what a run leaves is deleted by the runs after it.
+    fn run_dir() -> &'static Path {
+        static RUN: std::sync::OnceLock<(std::path::PathBuf, std::fs::File)> =
+            std::sync::OnceLock::new();
+        let (dir, _) = RUN.get_or_init(|| {
+            let all = std::env::temp_dir().join("mu-core");
+            let dir = all.join(format!("{}-{}", std::process::id(), now_ms()));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let lock = std::fs::File::create(dir.join("lock")).expect("lock");
+            lock.lock().expect("lock");
+            std::thread::spawn(move || delete_ended(&all, JUST_MADE));
+            (dir, lock)
+        });
+        dir
+    }
+
+    /// Delete the folders of the runs that ended: nobody holds their lock.
+    fn delete_ended(all: &Path, just_made: Duration) {
+        for run in std::fs::read_dir(all).into_iter().flatten().flatten() {
+            let dir = run.path();
+            let old = |p: &Path| {
+                p.metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t.elapsed().is_ok_and(|e| e >= just_made))
+            };
+            let lock = dir.join("lock");
+            let ended = match std::fs::File::open(&lock) {
+                Ok(f) => old(&lock) && f.try_lock().is_ok(),
+                // One whose deletion did not end may have lost its lock already.
+                Err(_) => !lock.exists() && old(&dir),
+            };
+            if ended {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
     pub fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("mu-core-{tag}-{}-{}", std::process::id(), now_ms()));
+        static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = run_dir().join(format!("{tag}-{n}"));
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
     }
 
+    #[test]
+    fn a_run_deletes_what_ended_runs_left_and_nothing_else() {
+        let all = temp_dir("ended-runs");
+        for run in ["alive", "ended", "half-deleted"] {
+            std::fs::create_dir_all(all.join(run).join("project")).unwrap();
+        }
+        let alive = std::fs::File::create(all.join("alive").join("lock")).unwrap();
+        alive.lock().unwrap();
+        std::fs::File::create(all.join("ended").join("lock")).unwrap();
+        delete_ended(&all, Duration::from_secs(3600));
+        assert!(all.join("ended").exists(), "it may be about to lock it");
+        delete_ended(&all, Duration::ZERO);
+        let left: Vec<_> = std::fs::read_dir(&all)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["alive"]);
+    }
+
+    /// An empty database with every migration, made once per run. Tests copy it: going through every migration in
+    /// each of them was most of what they cost.
+    static EMPTY: tokio::sync::OnceCell<Vec<u8>> = tokio::sync::OnceCell::const_new();
+
+    async fn empty() -> &'static [u8] {
+        EMPTY
+            .get_or_init(|| async {
+                let dir = temp_dir("empty");
+                let path = dir.join("murmuria.db");
+                // Closing the last connection leaves the whole database in its one file.
+                open(&path).await.expect("open").close().await;
+                let whole = std::fs::read(&path).expect("read");
+                let _ = std::fs::remove_dir_all(&dir);
+                whole
+            })
+            .await
+    }
+
     pub async fn store(tag: &str) -> (Sqlite, std::path::PathBuf) {
         let dir = temp_dir(tag);
+        std::fs::write(dir.join("murmuria.db"), empty().await).expect("copy");
         (
             Sqlite {
                 pool: open(&dir.join("murmuria.db")).await.expect("open"),
