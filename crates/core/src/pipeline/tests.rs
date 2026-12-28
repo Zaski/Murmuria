@@ -1733,7 +1733,8 @@ async fn after_three_features_the_team_looks_at_itself() {
                         4 => ("keep", json!(0)),
                         _ => ("drop", json!(0)),
                     };
-                    json!({"idea": id, "verdict": verdict, "into": into, "why": "x"})
+                    json!({"idea": id, "verdict": verdict, "into": into, "why": "x",
+                        "owner_title": if verdict == "owner" { "Una nota tuya" } else { "" }, "owner_text": ""})
                 })
                 .collect();
             let feature = json!({"title": "Tidy tips", "owner_title": "Propinas claras", "gives": "Se leen mejor.",
@@ -1846,6 +1847,12 @@ async fn after_three_features_the_team_looks_at_itself() {
     assert_eq!(
         (count("dropped", "team"), count("proposed", "owner")),
         (5, 1)
+    );
+    assert!(
+        backlog
+            .iter()
+            .any(|b| b.audience == "owner" && b.title == "Una nota tuya"),
+        "what reaches the owner is in the owner's words"
     );
     let made = st
         .store
