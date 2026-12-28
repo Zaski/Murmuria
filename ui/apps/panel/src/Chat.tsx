@@ -67,6 +67,17 @@ export function useFollow(box: RefObject<HTMLElement | null>, count: number, bus
     if (atEnd.current) el.scrollTop = el.scrollHeight;
     else if (added > 0) setUnseen((u) => u + added);
   }, [box, count, busy]);
+  // What is read above may grow after it is painted (a portrait, a font): the end stays the end.
+  useEffect(() => {
+    const el = box.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const grown = new ResizeObserver(() => {
+      if (atEnd.current) el.scrollTop = el.scrollHeight;
+    });
+    grown.observe(el);
+    for (const row of el.children) grown.observe(row);
+    return () => grown.disconnect();
+  }, [box, count, busy]);
   return {
     unseen,
     /** The reader's own message: always go down to it. */

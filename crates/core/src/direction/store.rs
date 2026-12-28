@@ -1283,7 +1283,8 @@ impl DirectionStore for Sqlite {
                     (SELECT group_concat(department, ' ') FROM
                        (SELECT department FROM direction_team
                         WHERE plan_id = p.id AND state IN ('convened', 'dismissed') ORDER BY position)),
-                    (SELECT count(*) FROM direction_tasks WHERE plan_id = p.id),
+                    (SELECT count(*) FROM direction_tasks d LEFT JOIN tasks t ON t.id = d.task_id
+                     WHERE d.plan_id = p.id AND coalesce(t.state, '') <> 'cancelled'),
                     (SELECT count(*) FROM direction_tasks d JOIN tasks t ON t.id = d.task_id
                      WHERE d.plan_id = p.id AND t.state = 'done')
              FROM direction_plans p JOIN requests r ON r.id = p.request_id

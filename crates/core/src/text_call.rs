@@ -9,6 +9,10 @@ use crate::envelope::Sealed;
 use crate::pipeline::{self, Ending, Launch};
 use crate::settings::Effective;
 
+/// How the owner is spoken to in what Murmuria writes for them.
+pub const TONE: &str = "Speak to the owner as a colleague would: in Spanish «tú», never «usted», and likewise in other \
+languages.";
+
 /// The call as a worker gets it.
 #[derive(Debug, Clone)]
 pub struct TextCall {

@@ -80,6 +80,20 @@ export function PlanPage({ project, number }: { project: number; number: number 
             <Icon name={state === "kickoff" || state === "vetoed" ? "pause" : state === "done" ? "check" : "info"} /> {tx(`plan.state.${state}`)}
           </span>
           {plan && plan.version > 1 && <span className="chip">{fmt("plan.version", { n: plan.version })}</span>}
+          {plan && (
+            <>
+              <span className="chip">{tx(`plan.size.${plan.size}`)}</span>
+              {plan.types.map((k) => (
+                <span key={k} className="chip">
+                  {tx(`plan.type.${k}`)}
+                </span>
+              ))}
+              <span className="chip">{tx(`plan.criticality.${plan.criticality}`)}</span>
+              {plan.template && !plan.types.includes(plan.template) && (
+                <span className="chip">{fmt("plan.template", { name: tx(`plan.template.${plan.template}`) })}</span>
+              )}
+            </>
+          )}
         </div>
       </header>
       {state === "vetoed" && <Stopped project={project} />}
@@ -95,7 +109,7 @@ export function PlanPage({ project, number }: { project: number; number: number 
  */
 function Stopped({ project }: { project: number }) {
   return (
-    <section className="card plan-stopped" aria-label={t("plan.stopped.title")}>
+    <section className="tile plan-stopped" aria-label={t("plan.stopped.title")}>
       <div className="verdict">
         <Icon name="pause" size={18} />
         <div>
@@ -103,7 +117,7 @@ function Stopped({ project }: { project: number }) {
           <p>{t("plan.stopped.why")}</p>
         </div>
       </div>
-      <Link className="link-btn" to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "settings" }} hash="vetoes">
+      <Link className="link-pill" to="/p/$projectId/$tab" params={{ projectId: String(project), tab: "settings" }} hash="vetoes">
         {t("plan.stopped.toVetoes")} <Icon name="arrow" size={15} />
       </Link>
     </section>
@@ -131,7 +145,7 @@ function Kickoff({ project, plan, decision }: { project: number; plan: PlanView;
   });
   const busy = choose.isPending || again.isPending;
   return (
-    <section className="card kickoff" aria-label={t("plan.kickoff.title")}>
+    <section className="tile kickoff" aria-label={t("plan.kickoff.title")}>
       <div className="verdict">
         <Icon name="star" size={18} />
         <div>
@@ -210,20 +224,10 @@ function PlanBody({ project, plan }: { project: number; plan: PlanView }) {
   const rest = plan.team.filter((m) => m.state === "left_out" || m.state === "unavailable");
   return (
     <>
-      <div className="plan-facts">
-        <span className="chip">{tx(`plan.size.${plan.size}`)}</span>
-        {plan.types.map((k) => (
-          <span key={k} className="chip">
-            {tx(`plan.type.${k}`)}
-          </span>
-        ))}
-        <span className="chip">{tx(`plan.criticality.${plan.criticality}`)}</span>
-        {plan.template && <span className="chip">{fmt("plan.template", { name: tx(`plan.template.${plan.template}`) })}</span>}
-      </div>
-      <p className="muted">{tx(`plan.coordination.${plan.coordination}`)}</p>
       {plan.state !== "kickoff" && <Estimate plan={plan} />}
-      <section className="plan-section">
+      <section className="tile plan-section">
         <h3>{t("plan.team")}</h3>
+        <p>{tx(`plan.coordination.${plan.coordination}`)}</p>
         <ol className="plan-team">
           {convened.map((m) => (
             <Member key={m.department} m={m} />
@@ -251,9 +255,9 @@ function PlanBody({ project, plan }: { project: number; plan: PlanView }) {
         )}
       </section>
       {plan.tasks.length > 0 && (
-        <section className="plan-section">
+        <section className="tile plan-section">
           <h3>
-            {t("plan.tasks")} <span className="faint">{plan.tasks.length}</span>
+            {t("plan.tasks")} <span className="count">{plan.tasks.length}</span>
           </h3>
           <ol className="threads plan-tasks">
             {plan.tasks.map((x) => (
@@ -278,7 +282,7 @@ function PlanBody({ project, plan }: { project: number; plan: PlanView }) {
         </section>
       )}
       {plan.decisions.length > 0 && (
-        <section className="plan-section">
+        <section className="tile plan-section">
           <h3>{t("plan.decisions")}</h3>
           <ul className="threads">
             {plan.decisions.map((d) => (
@@ -287,56 +291,59 @@ function PlanBody({ project, plan }: { project: number; plan: PlanView }) {
           </ul>
         </section>
       )}
-      {plan.unsettled.length > 0 && (
+      <section className="tile plan-section" aria-label={t("plan.record")}>
+        <h3>{t("plan.record")}</h3>
+        {plan.unsettled.length > 0 && (
+          <details className="more">
+            <summary>
+              <Icon name="right" /> {t("plan.unsettled")} ({plan.unsettled.length})
+            </summary>
+            <ul className="plan-left">
+              {plan.unsettled.map((u) => (
+                <li key={u}>{u}</li>
+              ))}
+            </ul>
+          </details>
+        )}
+        {plan.council_rounds > 0 && <Council plan={plan} />}
+        {plan.consults.length > 0 && (
+          <details className="more">
+            <summary>
+              <Icon name="right" /> {t("plan.consults")} ({plan.consults.length})
+            </summary>
+            <ul className="plan-left">
+              {plan.consults.map((c, i) => (
+                <li key={i}>
+                  <strong>
+                    {tx(`dept.${c.department}`)}, {c.specialty}
+                  </strong>
+                  <span lang="en">
+                    {c.question} {c.answer}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+        {plan.owner_note && (
+          <details className="more">
+            <summary>
+              <Icon name="right" /> {t("plan.ownerNote")}
+            </summary>
+            <p className="pre">
+              {plan.owner_note}
+            </p>
+          </details>
+        )}
         <details className="more">
           <summary>
-            <Icon name="right" /> {t("plan.unsettled")} ({plan.unsettled.length})
+            <Icon name="right" /> {t("plan.forTeam")}
           </summary>
-          <ul className="plan-left">
-            {plan.unsettled.map((u) => (
-              <li key={u}>{u}</li>
-            ))}
-          </ul>
-        </details>
-      )}
-      {plan.council_rounds > 0 && <Council plan={plan} />}
-      {plan.consults.length > 0 && (
-        <details className="more">
-          <summary>
-            <Icon name="right" /> {t("plan.consults")} ({plan.consults.length})
-          </summary>
-          <ul className="plan-left">
-            {plan.consults.map((c, i) => (
-              <li key={i}>
-                <strong>
-                  {tx(`dept.${c.department}`)}, {c.specialty}
-                </strong>
-                <span lang="en">
-                  {c.question} {c.answer}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
-      {plan.owner_note && (
-        <details className="more">
-          <summary>
-            <Icon name="right" /> {t("plan.ownerNote")}
-          </summary>
-          <p className="pre">
-            {plan.owner_note}
+          <p className="pre" lang="en">
+            {plan.summary}
           </p>
         </details>
-      )}
-      <details className="more">
-        <summary>
-          <Icon name="right" /> {t("plan.forTeam")}
-        </summary>
-        <p className="pre" lang="en">
-          {plan.summary}
-        </p>
-      </details>
+      </section>
     </>
   );
 }
@@ -346,7 +353,7 @@ function Member({ m }: { m: PlanMember }) {
   const [open, setOpen] = useState(false);
   const done = m.state === "dismissed";
   return (
-    <li className={`plan-member hued ${done ? "done" : ""}`} style={{ ["--hue" as string]: deptHue(m.department) }}>
+    <li className="plan-member hued" style={{ ["--hue" as string]: deptHue(m.department) }}>
       <button type="button" className="plan-member-row" aria-expanded={open} onClick={() => setOpen(!open)}>
         <Face head={m.head} portrait={m.portrait} hue={deptHue(m.department)} size={32} />
         <span className="plan-member-name">

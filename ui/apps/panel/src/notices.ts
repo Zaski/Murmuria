@@ -183,6 +183,14 @@ export function noticeText(m: Pick<Message, "body">): string {
   return tx(key) === key ? t("msg.info") : tx(key);
 }
 
+/** A notice of a wait that has ended already: what it says is no longer so. */
+export function isOver(m: Pick<Message, "body">): boolean {
+  const { code, rest } = split(m.body);
+  const caps = code === "task_cap" || code === "lead_cap";
+  const ends = caps ? parseCap(m.body)?.resumesAt : code === "limit" || code === "lead_limit" ? until(rest[0]) : null;
+  return !!ends && ends <= Date.now();
+}
+
 /** What a failed answer's technical detail is, when it says more than one of the reasons the line already names. */
 export function noticeTechnical(m: Pick<Message, "body">): string {
   const { code, rest } = split(m.body);

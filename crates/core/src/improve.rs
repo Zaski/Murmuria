@@ -561,6 +561,7 @@ fn propose_message(
              or the setting's value.",
         );
     look.put(e)
+        .say(text_call::TONE)
         .data("owner_language", language)
         .items("lever", levers.iter().map(|(k, v)| format!("{k}: now {v}")))
         .items(
@@ -647,7 +648,7 @@ fn usable(
     levers: &[(String, String)],
     rules: &[Change],
 ) -> Option<Proposal> {
-    let clip = |t: &str, max| -> String { crate::work::notice_part(t).chars().take(max).collect() };
+    let clip = |t: &str, max| crate::work::clip(&crate::work::notice_part(t), max);
     let mut p = Proposal {
         title: clip(&p.title, TITLE_CHARS),
         why: clip(&p.why, TEXT_CHARS),

@@ -4,7 +4,7 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { api, type BacklogEntry, type Decision, type DecisionOption, type Task } from "./api";
 import { Avatar } from "./Avatar";
 import { useDecideBacklog } from "./Backlog";
-import { decisionRequest } from "./backlogDecision";
+import { decisionRequest, offered } from "./backlogDecision";
 import { ago, count, fmt, t, tx } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { ROLES, type Role, roleName } from "./people";
@@ -135,11 +135,11 @@ export function Decisions({ id, decision }: { id: number; decision?: number }) {
   const parity = parityAreas(all.filter((c) => c[0].kind === "parity" && status(c[0]) !== "decided"));
   const proposedTasks = (tasks.data ?? []).filter(isProposed);
   // An idea with its decision open already shows as that decision.
-  const proposedIdeas = (backlog.data ?? []).filter((e) => e.audience !== "team" && e.state === "proposed" && !e.open_decision_id);
+  const proposedIdeas = (backlog.data ?? []).filter(offered);
   const proposals = proposedTasks.length + proposedIdeas.length;
 
   const lists: { key: string; group: string; title: string; icon: IconName; n: number; note?: string; chains?: Decision[][]; body: () => ReactNode }[] = [
-    { key: "proposals", group: "yours", title: t("decisions.proposals"), icon: "ideas", n: proposals, note: t("decisions.proposalsNote"), body: () => <Proposals project={id} tasks={proposedTasks} ideas={proposedIdeas} /> },
+    { key: "proposals", group: "yours", title: t("decisions.proposals"), icon: "ideas", n: proposals, note: t(proposedTasks.length > 0 ? "decisions.proposalsNote" : "decisions.ideasNote"), body: () => <Proposals project={id} tasks={proposedTasks} ideas={proposedIdeas} /> },
     { key: "sent", group: "yours", title: t("decisions.waitingRound"), icon: "send", n: sent.length, note: t("decisions.waitingFeedback"), chains: sent, body: () => <Rows project={id} chains={sent} /> },
     ...parity.map(({ area, chains: c }) => ({
       key: `parity-${area}`,
@@ -179,7 +179,7 @@ export function Decisions({ id, decision }: { id: number; decision?: number }) {
             <Icon name={l.icon} size={17} />
           </span>
         ),
-        end: <span className={`badge ${l.key === "proposals" ? "warn" : ""}`}>{l.n}</span>,
+        end: <span className={`badge ${l.key === "proposals" && proposedTasks.length > 0 ? "warn" : ""}`}>{l.n}</span>,
         link: (tab: TabLink) => <Link to="/p/$projectId/$tab" params={{ ...params, tab: "decisions" }} hash={l.key} {...tab} />,
       }));
   return (

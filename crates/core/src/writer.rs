@@ -95,7 +95,7 @@ pub struct OrderTitle {
 }
 
 fn clip(text: &str, max: usize) -> String {
-    notice_part(text).chars().take(max).collect()
+    crate::work::clip(&notice_part(text), max)
 }
 
 /// The writer's message: only what is still to be written is asked for.
@@ -105,6 +105,7 @@ pub fn message(s: &Sheet) -> Sealed {
         .say(
             "Write in `language`. `owner_words` show how the owner speaks: use the owner's terms. No jargon, no file names, no names of functions, no praise and no promises.",
         )
+        .say(text_call::TONE)
         .say("`title`, `objective` and `outcome` are the team's notes on the piece, written for the team.");
     if p.wants_title() {
         e = e.say("title: what the piece is, in at most six words, as the name of a thing and not as an order.");
@@ -115,7 +116,7 @@ pub fn message(s: &Sheet) -> Sealed {
     if p.wants_result() {
         e = e.say(
             "now: the piece is finished. One or two sentences with what the owner has now and where to look at it. \
-             When nothing changes on screen, say what works differently. Say what `outcome` leaves out or half done.",
+             When nothing changes on screen, say what works differently. Say what `outcome` leaves out or half done. At most 300 characters.",
         );
         e = e.say(
             "try: one short sentence telling the owner how to see it or use it now: where to go and what to do there. \

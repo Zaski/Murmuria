@@ -407,4 +407,14 @@ describe("a notice's button", () => {
     expect(await hrefs(`lead_limit|${until}|${PROVIDER}`)).toEqual([]);
     expect(await hrefs("lead_not_installed")).toEqual([]);
   });
+
+  it("knows when a wait is over, and that every other notice stays true", async () => {
+    const { n } = await load("es");
+    const past = Date.now() - 60_000;
+    const ahead = Date.now() + 60_000;
+    for (const body of [`task_cap|weekly|91|80|${past}`, `lead_cap|weekly|91|80|${past}`, `limit|${past}`, `lead_limit|${past}`])
+      expect([body, n.isOver(message(body))]).toEqual([body, true]);
+    for (const body of [`task_cap|weekly|91|80|${ahead}`, "task_cap|weekly|91|80|0", `limit|${ahead}`, "limit|0", `told|${past}|x|y`])
+      expect([body, n.isOver(message(body))]).toEqual([body, false]);
+  });
 });

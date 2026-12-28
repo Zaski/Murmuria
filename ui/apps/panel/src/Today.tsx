@@ -12,7 +12,8 @@ import { CardPanel, type PanelTab, SeeIt } from "./CardPanel";
 import { inState, nowLine, useBoard } from "./cards";
 import { Ring } from "./glyphs";
 import { ago, at, count, fmt, t, tx, usd } from "./i18n";
-import { noticeHint, noticeText } from "./notices";
+import { offered } from "./backlogDecision";
+import { isOver, noticeHint, noticeText } from "./notices";
 import { Icon } from "./icons";
 import { useSkin } from "./look";
 import { useDepartments } from "./people";
@@ -194,6 +195,8 @@ function Stuck({ card: c, project, onOpen }: { card: OwnerCard; project: number;
 /** What waits for the owner. What holds nothing up is said apart, in one line. */
 function Questions({ project, go, onOpen }: { project: number; go: OwnerCard[]; onOpen: (id: number, from: Element | null) => void }) {
   const all = useQuery({ queryKey: ["decisions", project], queryFn: () => api.decisions(project) });
+  const backlog = useQuery({ queryKey: ["backlog", project], queryFn: () => api.backlog(project) });
+  const ideas = (backlog.data ?? []).filter(offered).length;
   const pending = (all.data ?? []).filter((d) => d.state === "pending");
   const calm = pending.filter((d) => d.kind === "parity").length;
   const now = pending.filter((d) => d.kind !== "parity").slice(0, 4);
@@ -233,10 +236,19 @@ function Questions({ project, go, onOpen }: { project: number; go: OwnerCard[]; 
           ))}
         </>
       )}
-      {calm > 0 && (
-        <Link className="link-pill" to="/p/$projectId/$tab" params={{ ...params, tab: "decisions" }}>
-          {count("today.calmQuestions", calm)}
-        </Link>
+      {calm + ideas > 0 && (
+        <div className="calm">
+          {ideas > 0 && (
+            <Link className="link-pill" to="/p/$projectId/$tab" params={{ ...params, tab: "decisions" }} hash="proposals">
+              {count("today.ideas", ideas)}
+            </Link>
+          )}
+          {calm > 0 && (
+            <Link className="link-pill" to="/p/$projectId/$tab" params={{ ...params, tab: "decisions" }}>
+              {count("today.calmQuestions", calm)}
+            </Link>
+          )}
+        </div>
       )}
     </section>
   );
@@ -256,7 +268,7 @@ function TrinaSays({ id }: { id: number }) {
       void navigate({ to: "/p/$projectId/$tab", params: { projectId: String(id), tab: "chat" } });
     },
   });
-  const last = [...(q.data?.messages ?? [])].reverse().find((m) => m.author === "lead" && m.kind !== "error");
+  const last = [...(q.data?.messages ?? [])].reverse().find((m) => m.author === "lead" && m.kind !== "error" && !(m.kind === "notice" && isOver(m)));
   const words = !last ? "" : last.kind === "text" ? last.body.trim().split(/\n\s*\n/)[0] : noticeText(last) || noticeHint(last);
   return (
     <section className="block">

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::departments::{DepartmentView, Source};
 use crate::requests::{NOT_HINTED, RequestView, normalise};
 use crate::usage::WindowUse;
-use crate::work::{DECISION_KINDS, NewDecision, NewOption, NewTask};
+use crate::work::{DECISION_KINDS, NewDecision, NewOption, NewTask, clip};
 
 /// How big a request is.
 pub const SIZES: &[&str] = &["question", "script", "improvement", "project"];
@@ -362,14 +362,6 @@ impl Unusable {
             }
             Unusable::NoSummary => "The plan has no summary: write one.",
         }
-    }
-}
-
-fn clip(s: &str, max: usize) -> String {
-    let s = s.trim();
-    match s.char_indices().nth(max) {
-        Some((i, _)) => s[..i].trim_end().to_owned(),
-        None => s.to_owned(),
     }
 }
 

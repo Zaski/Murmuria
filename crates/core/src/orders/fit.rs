@@ -11,6 +11,7 @@ use crate::providers::{self, Cost, Location};
 use crate::settings::Effective;
 use crate::specialties::Kind;
 use crate::vigia::{self, Veto};
+pub(crate) use crate::work::clip;
 use crate::work::{NewDecision, Task};
 
 /// How the starlings of an order work together.
@@ -315,14 +316,6 @@ pub struct FitContext<'a> {
     /// The departments up the chain of asks that created this piece, nearest first; empty when the owner's request
     /// created it.
     pub ask_chain: &'a [String],
-}
-
-pub(crate) fn clip(s: &str, max: usize) -> String {
-    let s = s.trim();
-    match s.char_indices().nth(max) {
-        Some((i, _)) => s[..i].trim_end().to_owned(),
-        None => s.to_owned(),
-    }
 }
 
 pub(crate) fn one_line(s: &str) -> String {

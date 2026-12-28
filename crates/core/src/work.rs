@@ -245,6 +245,40 @@ pub fn notice_part(text: &str) -> String {
         .join(" ")
 }
 
+/// `text` within `max` characters, ended where a reader would end it: after its last whole sentence when that keeps
+/// half of it at least, else after its last whole word, with an ellipsis. One endless word is cut as it comes.
+pub fn clip(text: &str, max: usize) -> String {
+    let text = text.trim();
+    let Some((end, _)) = text.char_indices().nth(max) else {
+        return text.to_owned();
+    };
+    let half = end / 2;
+    let sentence = text[..end]
+        .char_indices()
+        .rfind(|(i, c)| {
+            matches!(c, '.' | '!' | '?') && text[i + 1..].starts_with(char::is_whitespace)
+        })
+        .map(|(i, _)| i + 1);
+    if let Some(i) = sentence.filter(|i| *i >= half) {
+        return text[..i].to_owned();
+    }
+    // The ellipsis takes one of the characters.
+    let room = text
+        .char_indices()
+        .nth(max.saturating_sub(1))
+        .map_or(end, |(i, _)| i);
+    match text[..room]
+        .rfind(char::is_whitespace)
+        .filter(|i| *i >= half)
+    {
+        Some(i) => format!(
+            "{}…",
+            text[..i].trim_end_matches(|c: char| !c.is_alphanumeric())
+        ),
+        None => text[..end].to_owned(),
+    }
+}
+
 /// Why a decision on a backlog entry could not be opened.
 #[derive(Debug)]
 pub enum BacklogDecisionError {
@@ -2341,6 +2375,32 @@ mod tests {
         .await
         .unwrap()
         .id
+    }
+
+    #[test]
+    fn a_text_too_long_ends_where_a_reader_would_end_it() {
+        assert_eq!(clip("  Cabe entero. ", 40), "Cabe entero.");
+        // The last whole sentence, when it keeps half of it at least.
+        assert_eq!(
+            clip(
+                "Ya se guardan solos. Quedan fuera los adjuntos temporales",
+                40
+            ),
+            "Ya se guardan solos."
+        );
+        // A dot inside a number ends nothing, and neither does a sentence that would leave too little.
+        assert_eq!(
+            clip("Sí. Ocupa 3.5 GB (los adjuntos temporales y copias)", 36),
+            "Sí. Ocupa 3.5 GB (los adjuntos…"
+        );
+        // Whole characters, never more than asked for.
+        assert_eq!(clip("ñandú ñandú", 8), "ñandú…");
+        assert_eq!(clip("ñññññññññññ", 4), "ññññ");
+        for max in 1..60 {
+            let text =
+                "Diana pone primero «Avisos». Después «El tablero» y al final «Solo el móvil».";
+            assert!(clip(text, max).chars().count() <= max);
+        }
     }
 
     #[tokio::test]

@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  Navigate,
   Outlet,
   RouterProvider,
   createRootRoute,
@@ -89,6 +90,8 @@ const how = createRoute({ getParentRoute: () => root, path: "/how", component: H
 const router = createRouter({
   routeTree: root.addChildren([home, project, decisionPage, requestPage, docPage, projectTab, settings, how]),
   defaultErrorComponent: Broken,
+  // An old or mistyped address: back to what there is.
+  defaultNotFoundComponent: () => <Navigate to="/" replace />,
 });
 
 declare module "@tanstack/react-router" {

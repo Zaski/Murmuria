@@ -12,6 +12,10 @@ export type EntryActions = {
   last: number | null;
 };
 
+/** An idea the team offers the owner and nobody has decided on. One with its decision open shows as that decision. */
+export const offered = (e: Pick<BacklogEntry, "audience" | "state" | "open_decision_id">) =>
+  e.audience !== "team" && e.state === "proposed" && !e.open_decision_id;
+
 export function entryActions(e: BacklogEntry): EntryActions {
   const open = e.open_decision_id ?? null;
   const last = open === null ? (e.last_decision_id ?? null) : null;

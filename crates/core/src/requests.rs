@@ -17,6 +17,7 @@ use serde_json::json;
 use crate::db::{Sqlite, now_ms};
 use crate::envelope::Envelope;
 use crate::protocol::{self, Kind, Msg, Who};
+use crate::work::clip;
 
 /// The kinds of point: what the request needs, would like, must keep to, and what is left for the team to settle.
 pub const KINDS: &[&str] = &["must", "should", "constraint", "open"];
@@ -375,14 +376,6 @@ pub fn matching_terms<'a>(text: &str, all: &'a [Term], cap: usize) -> Vec<(&'a T
 
 // ---- Checking what Trina wrote ------------------------------------------------------------------------------------
 
-fn clip(s: &str, max: usize) -> String {
-    let s = s.trim();
-    match s.char_indices().nth(max) {
-        Some((i, _)) => s[..i].trim_end().to_owned(),
-        None => s.to_owned(),
-    }
-}
-
 /// A language tag such as es, ca or en-gb; anything else is left empty.
 fn language_ok(l: &str) -> String {
     let l = l.trim().to_ascii_lowercase();
@@ -402,7 +395,8 @@ fn fit_point(p: &NewPoint, original: &Normalised, keys: &[String], open: bool) -
     }
     let mut sources = Vec::new();
     for q in p.quotes.iter().take(MAX_QUOTES) {
-        let q = clip(q, QUOTE_CHARS);
+        // The owner's words stay as they were written, wherever they are cut.
+        let q: String = q.trim().chars().take(QUOTE_CHARS).collect();
         for (fragment, at) in fragments(&q).into_iter().zip(locate_in(original, &q)) {
             sources.push((fragment, at));
         }

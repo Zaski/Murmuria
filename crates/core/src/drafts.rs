@@ -195,7 +195,7 @@ structure (findings, steps, comparisons). Keep every finding. Leave summary, why
 recommendation and options empty.
 
 Write everything in the owner's language, in plain words: no jargon, no file names, no secrets, no personal paths, \
-no private data.";
+no private data. Speak to them as a colleague would: in Spanish «tú», never «usted», and likewise in other languages.";
 
 /// The JSON shape of the writer's answer (Claude Code's structured output).
 pub fn schema() -> Value {

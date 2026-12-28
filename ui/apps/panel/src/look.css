@@ -414,6 +414,7 @@
   .usage-spent { background: var(--surface); border-radius: var(--r-lg); padding: 1.1rem; }
   .decision-card { grid-template-rows: auto auto 1fr; }
   .decision-card .quick { border-top: none; align-self: end; }
+  .calm { display: flex; flex-wrap: wrap; gap: 0.5rem; }
   .decision-hero { background: var(--surface); border-radius: var(--r-lg); padding: 1.2rem 1.3rem; }
   .decision-hero .lead-line { max-width: none; }
   .decision-page .keys-hint { background: var(--surface); border-radius: var(--r-lg); padding: 0.7rem 1.1rem; margin: 0; max-width: none; color: var(--text-2); }
@@ -608,6 +609,7 @@
   .plain-row.lesson > span:not(.switch) { font-weight: 450; }
   .plain-row.lesson.off > span:not(.switch) { color: var(--text-3); }
   .tile .more { margin: 0; background: var(--surface-3); }
+  .tile details.more { background: none; }
   .find { max-width: 22rem; }
 
   /* Team */

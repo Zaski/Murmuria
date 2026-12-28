@@ -287,6 +287,15 @@ describe("a plan under way", () => {
     expect(choice.textContent).toContain(t("plan.decision.revoked"));
   });
 
+  it("says how each task stands with a word for one task", async () => {
+    const [one] = plan({}).tasks;
+    const at = (position: number, task_state: "done" | "cancelled") => ({ ...one, position, title: `T${position}`, task_id: position, task_state });
+    serve(plan({ state: "filed", kickoff: false, decision_id: null, tasks: [at(1, "done"), at(2, "cancelled")] }));
+    await show(<PlanPage project={1} number={3} />);
+    expect((await screen.findByText("T1")).closest("a")?.textContent).toContain(t("state.done"));
+    expect(screen.getByText("T2").closest("a")?.textContent).toContain(t("state.cancelled"));
+  });
+
   it("shows the council's rounds with their evidence and rulings", async () => {
     serve(
       plan({

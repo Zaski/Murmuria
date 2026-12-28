@@ -319,6 +319,7 @@ fn ideas_message(
              `owner_language` and without jargon; value: what it is worth to the owner.",
         )
         .data("department", department)
+        .say(text_call::TONE)
         .data("owner_language", language)
         .items(
             "built",
@@ -345,7 +346,7 @@ fn ideas_message(
 }
 
 fn short(text: &str) -> String {
-    text.trim().chars().take(TEXT_CHARS).collect()
+    crate::work::clip(text, TEXT_CHARS)
 }
 
 fn ideas_schema(ideas: &[Idea]) -> Value {
@@ -500,6 +501,7 @@ fn queue_message(queue: &[Queued], language: &str) -> Sealed {
             "why: one sentence in `owner_language`, without jargon, with what goes first and the reason, naming the \
              features as the owner knows them.",
         )
+        .say(text_call::TONE)
         .data("owner_language", language)
         .items(
             "feature",
@@ -587,10 +589,7 @@ pub async fn order_queue<S: crate::api::Store>(
         return;
     };
     let order = read_order(&queue, &answer);
-    let why: String = notice_part(answer["why"].as_str().unwrap_or_default())
-        .chars()
-        .take(TEXT_CHARS)
-        .collect();
+    let why = short(&notice_part(answer["why"].as_str().unwrap_or_default()));
     if !order.is_empty() && st.store.put_in_order(project, &order, &why).await.is_ok() {
         st.emit("tasks", project, json!({}));
     }
