@@ -109,7 +109,13 @@ async fn ask_head<S: Store>(
         tools: true,
     };
     let seat = crate::outage::gather::seat(st, call).await;
+    let mut again = !input.unusable.is_empty();
     loop {
+        // One more call only while the work may go on; the first one starts right after the claim.
+        if again && let Some(stop) = halt(st, project, piece).await {
+            return Err(stop);
+        }
+        again = true;
         let launch = Launch::seated(project, piece, "head", &seat, &input.effort);
         let call = prompt::HeadInput {
             model: launch.model.clone(),
@@ -138,8 +144,9 @@ async fn ask_head<S: Store>(
                 continue;
             }
         };
-        if let Some(stop) = halt(st, project, piece).await {
-            return Err(stop);
+        // An answer that came is kept with the project stopped or at its cap: its orders wait like any other work.
+        if let Some(Stop::Withdrawn) = halt(st, project, piece).await {
+            return Err(Stop::Withdrawn);
         }
         let next = reroute(st, &launch, round, pipeline::MAX_ROUNDS, &found)
             .await

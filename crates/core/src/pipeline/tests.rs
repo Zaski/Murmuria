@@ -197,7 +197,7 @@ type ArbitrateFn =
 type VigiaFn =
     Box<dyn Fn(usize, &crate::vigia_judge::JudgeCall) -> Result<Reply, CallError> + Send + Sync>;
 
-/// A worker that follows a script; `slow` makes each build take a moment, to stop it midway. The head writes one
+/// A worker that follows a script; `slow` makes builds and heads take a moment, to stop them midway. The head writes one
 /// change order that mirrors its piece, every Visto lens approves and the coach keeps nothing unless a test says
 /// otherwise.
 pub(crate) struct Scripted {
@@ -286,7 +286,12 @@ impl Scripted {
 impl Worker for Scripted {
     fn head(&self, i: HeadInput) -> WorkFuture<'_, HeadOut> {
         let n = self.heads.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move { (self.head)(n, &i) })
+        Box::pin(async move {
+            if self.slow {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            (self.head)(n, &i)
+        })
     }
     fn report(&self, i: StarlingInput) -> WorkFuture<'_, ReportOut> {
         let n = self.reports.fetch_add(1, Ordering::SeqCst);
@@ -3066,6 +3071,36 @@ async fn nothing_is_claimed_once_the_project_is_stopped() {
     st.store.set_autorun(Some(p), true).await.unwrap();
     let claimed = st.store.claim_task(p, now_ms(), None, &[]).await.unwrap();
     assert_eq!(claimed.map(|c| c.id), Some(t));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_orders_a_head_writes_while_the_project_is_stopped_are_kept() {
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    // Long enough to stop the project while the head is at work.
+    worker.slow = true;
+    let (st, _repo, p, t, dir) = setup("stopped-head", worker, "small").await;
+    let by = Instant::now() + PATIENCE;
+    while st.store.task(t).await.unwrap().unwrap().stage != "ordering" {
+        assert!(Instant::now() < by, "its head never began");
+        tick(&st).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    st.store.set_autorun(Some(p), false).await.unwrap();
+    while st.store.task(t).await.unwrap().unwrap().state == "working" {
+        assert!(Instant::now() < by, "never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let piece = st.store.task(t).await.unwrap().unwrap();
+    assert_eq!(piece.stage, "ordered", "{piece:?}");
+    tick(&st).await;
+    let all = st.store.tasks(p).await.unwrap();
+    let orders: Vec<_> = all.iter().filter(|o| o.parent_id == Some(t)).collect();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(
+        orders[0].state, "todo",
+        "nothing starts while it is stopped"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -6849,6 +6884,38 @@ async fn a_started_piece_is_worked_and_integrated_before_a_new_piece_is_planned(
     assert_eq!(claim().await, Some(t));
     st.store.set_task_state(t, "done").await.unwrap();
     assert_eq!(claim().await, Some(next));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_started_piece_to_plan_again_goes_before_a_new_one() {
+    let (st, _repo, p, new, dir) = setup("replan-order", writes_per_task(), "small").await;
+    let started = add_task(&st, p, "Otra pieza", vec![]).await;
+    assert!(started > new);
+    let order = write_order(&st, p, started).await;
+    let claim = || async {
+        let got = st.store.claim_task(p, now_ms(), None, &[]).await.unwrap();
+        got.map(|t| t.id)
+    };
+    assert_eq!(claim().await, Some(order));
+    let piece = st.store.replan_piece(order, "dropped").await.unwrap();
+    assert_eq!(piece.map(|t| t.id), Some(started));
+    assert_eq!(claim().await, Some(started));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_worktree_is_made_where_the_remains_of_an_old_one_are() {
+    let (st, repo, p, t, dir) = setup("remains", writes_per_task(), "small").await;
+    let task = st.store.task(t).await.unwrap().unwrap();
+    let root = &st.pipeline.worktrees;
+    let old = root.join(format!("p{p}")).join(format!("t{t}"));
+    std::fs::create_dir_all(old.join("ui").join("node_modules")).unwrap();
+    let (wt, _, started) = worktree(&repo, root, p, &task, &[], "main").await.unwrap();
+    assert_eq!(wt, old);
+    assert!(wt.join(".git").exists());
+    assert!(!wt.join("ui").join("node_modules").exists());
+    assert!(started.is_some());
     let _ = std::fs::remove_dir_all(dir);
 }
 

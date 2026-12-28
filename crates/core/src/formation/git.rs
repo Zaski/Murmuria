@@ -64,17 +64,10 @@ pub(crate) async fn remove_member(
 ) -> Vec<String> {
     let dir = member_dir(root, project, order, slot);
     let mut warnings = Vec::new();
-    if std::fs::symlink_metadata(&dir).is_ok() {
-        let at = dir.to_string_lossy().to_string();
-        if git(folder, &["worktree", "remove", "--force", &at])
-            .await
-            .is_err()
-            && let Err(e) = std::fs::remove_dir_all(&dir)
-        {
-            warnings.push(format!(
-                "The folder of part {slot} could not be removed: {e}"
-            ));
-        }
+    if let Err(e) = crate::pipeline::folders::take_down(Some(folder), &dir).await {
+        warnings.push(format!(
+            "The folder of part {slot} could not be removed: {e}"
+        ));
     }
     let _ = git(folder, &["worktree", "prune"]).await;
     warnings

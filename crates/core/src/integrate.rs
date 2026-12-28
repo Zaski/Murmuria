@@ -1572,13 +1572,7 @@ pub async fn leftovers<S: Store>(st: &AppState<S>, task_id: i64) -> Option<Strin
         }
     }
     if has_wt {
-        let at = wt.to_string_lossy().to_string();
-        if git(&folder, &["worktree", "remove", "--force", &at])
-            .await
-            .is_err()
-        {
-            let _ = std::fs::remove_dir_all(&wt);
-        }
+        let _ = pipeline::folders::take_down(Some(&folder), &wt).await;
         let _ = git(&folder, &["worktree", "prune"]).await;
     }
     let mut kept = kept_name(&task.branch);

@@ -25,6 +25,8 @@
 //! A queued task waits while a finished but unintegrated branch touches the same paths, and a task that depends on
 //! another starts only once that one is integrated.
 
+pub(crate) mod folders;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -1550,9 +1552,12 @@ impl PipelineStore for Sqlite {
                       OR NOT EXISTS (SELECT 1 FROM tasks s WHERE s.parent_id = t.parent_id AND s.id <> t.id
                                        AND s.base_sha <> '' AND s.state NOT IN ('done', 'cancelled')))
                -- What is closest to the base branch goes first: a finished piece to integrate, then the work orders of
-               -- the pieces already started, and only then a new piece, so no head plans on a base about to change.
+               -- the pieces already started, or such a piece when its head has to plan again, and only then a new
+               -- piece, so no head plans on a base about to change.
                ORDER BY CASE WHEN t.integration IN ('pending', 'failed') THEN 0
-                             WHEN t.parent_id IS NOT NULL THEN 1 ELSE 2 END,
+                             WHEN t.parent_id IS NOT NULL
+                               OR EXISTS (SELECT 1 FROM work_orders w WHERE w.piece_id = t.id) THEN 1
+                             ELSE 2 END,
                         coalesce(t.parent_id, t.id), t.id LIMIT 1)
              RETURNING *",
         )
@@ -2344,6 +2349,13 @@ pub(crate) async fn worktree(
     if !path.join(".git").exists() {
         let _ = std::fs::create_dir_all(path.parent().unwrap_or(root));
         let _ = git(folder, &["worktree", "prune"]).await;
+        if let Some(aside) = folders::make_room(&path)? {
+            crate::steps::note(format!(
+                "task {}: an old folder with files was in the way of its worktree and is now {}",
+                task.id,
+                aside.display()
+            ));
+        }
         let p = path.to_string_lossy().to_string();
         let exists = git(
             folder,
@@ -2430,21 +2442,11 @@ pub async fn remove_worktree(
         Some(f) if f.is_dir() && is_repo(f).await => Some(f),
         _ => None,
     };
-    if std::fs::symlink_metadata(&path).is_ok() {
-        let p = path.to_string_lossy().to_string();
-        let removed = match repo {
-            Some(f) => git(f, &["worktree", "remove", "--force", &p]).await.is_ok(),
-            None => false,
-        };
-        if !removed {
-            set_writable(&path);
-            if let Err(e) = std::fs::remove_dir_all(&path) {
-                warnings.push(format!(
-                    "The worktree folder {} could not be removed: {e}",
-                    path.display()
-                ));
-            }
-        }
+    if let Err(e) = folders::take_down(repo, &path).await {
+        warnings.push(format!(
+            "The worktree folder {} could not be removed: {e}",
+            path.display()
+        ));
     }
     let Some(folder) = repo else {
         if !task.branch.is_empty() {
@@ -2795,6 +2797,12 @@ pub fn spawn<S: crate::api::Store>(st: crate::api::AppState<S>) {
             crate::steps::note(format!("task {id} resumed after restart"));
         }
         crate::formation::sweep(&st).await;
+        // Before any task runs: no worktree is being made meanwhile.
+        let root = st.pipeline.worktrees.clone();
+        let swept = tokio::task::spawn_blocking(move || folders::sweep(&root)).await;
+        if let Ok(n @ 1..) = swept {
+            crate::steps::note(format!("removed the empty remains of {n} old worktrees"));
+        }
         loop {
             tick(&st).await;
             tokio::select! {
