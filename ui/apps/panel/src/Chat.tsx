@@ -47,13 +47,17 @@ function useDraft(project: number) {
  */
 export function useFollow(box: RefObject<HTMLElement | null>, count: number, busy: boolean) {
   const atEnd = useRef(true);
+  const top = useRef(0);
   const seen = useRef(0);
   const [unseen, setUnseen] = useState(0);
   useEffect(() => {
     const el = box.current;
     if (!el) return;
     const onScroll = () => {
-      atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+      // Only going up leaves the end: what grows below it moves the end away without the reader doing anything.
+      const near = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+      atEnd.current = near || (atEnd.current && el.scrollTop >= top.current);
+      top.current = el.scrollTop;
       if (atEnd.current) setUnseen(0);
     };
     el.addEventListener("scroll", onScroll, { passive: true });
