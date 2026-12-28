@@ -542,6 +542,16 @@ function extraStep(d: Decision): "first" | "second" | null {
   return null;
 }
 
+/** What the agent wrote before Trina worded the question, from its draft; empty when there is none or it cannot be read. */
+export function draftText(draft: string): string {
+  try {
+    const text = (JSON.parse(draft) as { text?: unknown }).text;
+    return typeof text === "string" ? text.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
 export function DecisionPage({ project, id, back }: { project: number; id: number; back?: { key: string; title: string } }) {
   const q = useQuery({ queryKey: ["decisions", project], queryFn: () => api.decisions(project) });
   const backlog = useQuery({ queryKey: ["backlog", project], queryFn: () => api.backlog(project) });
@@ -582,6 +592,7 @@ export function DecisionPage({ project, id, back }: { project: number; id: numbe
   const anything = shown.options.some((o) => o.starred || o.note.trim()) || commentBox.value.trim() !== "";
   const who = roleName(asker(shown));
   const step = extraStep(shown);
+  const original = shown.written_by === "trina" ? draftText(shown.draft) : "";
   const failed = choose.isError || feedback.isError;
   return (
     <article className="decision-page">
@@ -635,12 +646,26 @@ export function DecisionPage({ project, id, back }: { project: number; id: numbe
           )}
         </div>
         {st === "taken" && current && shown.purpose === "behalf" && <p className="hint">{t("plan.revokeHint")}</p>}
+        {shown.written_by === "draft" && <p className="hint">{t("decisions.asWritten")}</p>}
         {shown.context && shown.context !== shown.title && !isHtml(shown.context) && (
           <Details label={t("decisions.context")}>
             <p className="pre">{shown.context}</p>
           </Details>
         )}
       </header>
+      {(shown.why || shown.improves) && (
+        <div className="reasons">
+          {([["decisions.why", shown.why], ["decisions.improves", shown.improves]] as const).map(
+            ([key, text]) =>
+              text && (
+                <section key={key} className="tile">
+                  <h3>{t(key)}</h3>
+                  <p>{text}</p>
+                </section>
+              ),
+          )}
+        </div>
+      )}
       {shown.context && isHtml(shown.context) && (
         <section className="decision-report" aria-label={t("decisions.report")}>
           <Rich text={shown.context} title={shown.title} />
@@ -730,6 +755,11 @@ export function DecisionPage({ project, id, back }: { project: number; id: numbe
             <p className="pre">{shown.comment}</p>
           )}
         </section>
+      )}
+      {original && (
+        <Details label={t("decisions.original")}>
+          <p className="pre">{original}</p>
+        </Details>
       )}
       <p className="keys-hint">
         {open && !free && (

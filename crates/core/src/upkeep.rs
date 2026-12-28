@@ -18,6 +18,9 @@ const BATCHES: usize = 3;
 const ENOUGH: usize = 8;
 const MAX_FEATURES: usize = 2;
 const TEXT_CHARS: usize = 400;
+/// How many finished features a head is shown, the newest first.
+const BUILT: i64 = 60;
+const DAY_MS: i64 = 86_400_000;
 const VALUES: &[&str] = &["high", "medium", "low"];
 
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
@@ -26,6 +29,17 @@ pub struct Idea {
     pub kind: String,
     pub title: String,
     pub details: String,
+    pub created_at: i64,
+}
+
+/// A feature an idea may already be covered by: finished since the idea was written, or on its way.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct Covering {
+    pub id: i64,
+    pub title: String,
+    pub done_when: String,
+    /// When it was finished; none for one on its way.
+    pub done_at: Option<i64>,
 }
 
 /// A piece that has not started, as the queue shows it.
@@ -54,6 +68,12 @@ pub trait UpkeepStore: Send + Sync {
         &self,
         project: i64,
     ) -> impl Future<Output = Result<(String, Vec<Idea>), sqlx::Error>> + Send;
+    /// What may cover an idea written since then: the features finished after it, and the ones on their way.
+    fn covering(
+        &self,
+        project: i64,
+        since: i64,
+    ) -> impl Future<Output = Result<Vec<Covering>, sqlx::Error>> + Send;
     /// Leave an idea in this state, for the owner or the team, with why. `words` are the title and text the owner reads,
     /// for one that goes to them.
     fn settle_idea(
@@ -97,7 +117,7 @@ impl UpkeepStore for Sqlite {
             return Ok(Default::default());
         };
         let ideas = sqlx::query_as(
-            "SELECT id, kind, title, details FROM backlog
+            "SELECT id, kind, title, details, created_at FROM backlog
              WHERE project_id = ? AND audience = 'team' AND state = 'proposed' AND department = ?
              ORDER BY id LIMIT ?",
         )
@@ -107,6 +127,21 @@ impl UpkeepStore for Sqlite {
         .fetch_all(&self.pool)
         .await?;
         Ok((department, ideas))
+    }
+
+    async fn covering(&self, project: i64, since: i64) -> Result<Vec<Covering>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT id, title, done_when, iif(state = 'done', coalesce(integrated_at, updated_at), NULL) AS done_at
+             FROM tasks
+             WHERE project_id = ?1 AND parent_id IS NULL AND state <> 'cancelled'
+               AND (state <> 'done' OR coalesce(integrated_at, updated_at) >= ?2)
+             ORDER BY state = 'done', coalesce(integrated_at, updated_at) DESC, id DESC LIMIT ?3",
+        )
+        .bind(project)
+        .bind(since)
+        .bind(BUILT)
+        .fetch_all(&self.pool)
+        .await
     }
 
     async fn settle_idea(
@@ -239,9 +274,30 @@ struct Joined {
     ideas: Vec<i64>,
 }
 
-fn ideas_message(ideas: &[Idea], department: &str, prototype: bool, language: &str) -> Sealed {
+/// How long ago, in days: a head compares dates better than instants.
+fn days(now: i64, at: i64) -> i64 {
+    (now - at).max(0) / DAY_MS
+}
+
+fn ideas_message(
+    ideas: &[Idea],
+    covering: &[Covering],
+    department: &str,
+    prototype: bool,
+    language: &str,
+    now: i64,
+) -> Sealed {
     Envelope::new(IDEAS_HEAD)
-        .say("Each `idea` is one note of your department: its number, its kind, its title and its details.")
+        .say(
+            "Each `idea` is one note of your department: its number, its kind, how many days ago it was written, its \
+             title and its details. A note says how things were that day, not how they are now.",
+        )
+        .say(
+            "Each `built` is a feature finished since the oldest of these notes, with how many days ago, and each \
+             `coming` one that is under way or in the queue. Check every idea against them first: one that a feature \
+             built later has solved is dropped, and one that a feature coming covers is dropped too, with that \
+             feature's number in why. Never make a feature out of what is already built or coming.",
+        )
         .say(
             "One ruling for each, in verdict. drop: it is not worth doing, it is out of date or it says nothing \
              concrete. join: another idea of the list says the same or covers it, and into is that one's number. keep: \
@@ -265,13 +321,31 @@ fn ideas_message(ideas: &[Idea], department: &str, prototype: bool, language: &s
         .data("department", department)
         .data("owner_language", language)
         .items(
+            "built",
+            covering.iter().filter_map(|f| {
+                let ago = days(now, f.done_at?);
+                Some(format!("{} ({ago} days ago): {}\n{}", f.id, f.title, short(&f.done_when)))
+            }),
+        )
+        .items(
+            "coming",
+            covering
+                .iter()
+                .filter(|f| f.done_at.is_none())
+                .map(|f| format!("{}: {}\n{}", f.id, f.title, short(&f.done_when))),
+        )
+        .items(
             "idea",
             ideas.iter().map(|i| {
-                let details: String = i.details.chars().take(TEXT_CHARS).collect();
-                format!("{} ({}): {}\n{details}", i.id, i.kind, i.title)
+                let ago = days(now, i.created_at);
+                format!("{} ({}, {ago} days ago): {}\n{}", i.id, i.kind, i.title, short(&i.details))
             }),
         )
         .seal()
+}
+
+fn short(text: &str) -> String {
+    text.trim().chars().take(TEXT_CHARS).collect()
 }
 
 fn ideas_schema(ideas: &[Idea]) -> Value {
@@ -311,6 +385,11 @@ pub async fn ideas<S: crate::api::Store>(
         if ideas.is_empty() || (!all && ideas.len() < ENOUGH) {
             break;
         }
+        let since = ideas.iter().map(|i| i.created_at).min().unwrap_or_default();
+        // Without knowing what is built, an old note would be made again.
+        let Ok(covering) = st.store.covering(project, since).await else {
+            break;
+        };
         let ask = Ask {
             role: "head",
             project,
@@ -318,7 +397,14 @@ pub async fn ideas<S: crate::api::Store>(
             model: "head.model",
             effort: "writer.effort",
             schema: ideas_schema(&ideas),
-            message: ideas_message(&ideas, &department, prototype, &language),
+            message: ideas_message(
+                &ideas,
+                &covering,
+                &department,
+                prototype,
+                &language,
+                now_ms(),
+            ),
         };
         let Some(answer) = text_call::ask(st, ask).await else {
             break;
@@ -625,7 +711,7 @@ mod tests {
             (department.as_str(), ideas.len(), ideas[0].id),
             ("uiux", 1, tidy.id)
         );
-        let asked = ideas_message(&ideas, &department, true, "es")
+        let asked = ideas_message(&ideas, &[], &department, true, "es", now_ms())
             .text()
             .to_owned();
         assert!(asked.contains("improvement by starling") && asked.contains("prototype"));
@@ -639,6 +725,62 @@ mod tests {
         assert!(db.team_ideas(p).await.unwrap().1.is_empty());
         let said = db.backlog_comments(tidy.id).await.unwrap();
         assert_eq!((said.len(), said[0].author.as_str()), (1, "head"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_head_sees_what_was_built_since_a_note_and_what_is_on_its_way() {
+        let (db, dir) = crate::db::tests::store("upkeep-covering").await;
+        let new = NewProject {
+            name: "p".into(),
+            description: String::new(),
+            folder: None,
+        };
+        let p = db.create_project(new).await.unwrap().id;
+        let task = |t: &str| NewTask {
+            title: t.into(),
+            done_when: format!("{t} works."),
+            ..NewTask::default()
+        };
+        let ids = db
+            .file_tasks(
+                p,
+                "",
+                &[task("Old"), task("Vetoes"), task("Map"), task("Gone")],
+                false,
+            )
+            .await
+            .unwrap();
+        let now = now_ms();
+        for (id, state, at) in [
+            (ids[0], "done", now - 9 * DAY_MS),
+            (ids[1], "done", now - DAY_MS),
+            (ids[3], "cancelled", now),
+        ] {
+            sqlx::query("UPDATE tasks SET state = ?, integrated_at = ? WHERE id = ?")
+                .bind(state)
+                .bind(at)
+                .bind(id)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        let covering = db.covering(p, now - 3 * DAY_MS).await.unwrap();
+        let seen: Vec<_> = covering.iter().map(|f| (f.id, f.done_at)).collect();
+        assert_eq!(seen, [(ids[2], None), (ids[1], Some(now - DAY_MS))]);
+        let idea = Idea {
+            id: 7,
+            kind: "improvement".into(),
+            title: "Show the vetoes in the settings".into(),
+            details: String::new(),
+            created_at: now - 3 * DAY_MS,
+        };
+        let asked = ideas_message(&[idea], &covering, "uiux", false, "es", now)
+            .text()
+            .to_owned();
+        assert!(asked.contains(&format!("{} (1 days ago): Vetoes\nVetoes works.", ids[1])));
+        assert!(asked.contains(&format!("{}: Map\nMap works.", ids[2])));
+        assert!(asked.contains("7 (improvement, 3 days ago): Show the vetoes in the settings"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

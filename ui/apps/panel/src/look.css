@@ -665,6 +665,7 @@
   .side-page .option-card.chosen { box-shadow: 0 0 0 2px var(--ok); }
   .side-page :is(.thread, .proposal):hover { background: var(--surface-3); }
   .side-page .threads { gap: 6px; }
+  .reasons { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 0.75rem; }
   .side-page .decision-report { background: var(--tile); }
   .side-page .keys-hint { background: none; padding: 0; }
   .verdict { flex-wrap: wrap; align-items: center; background: var(--tile); padding: 0.9rem 1.1rem; }

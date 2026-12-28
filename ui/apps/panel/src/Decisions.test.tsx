@@ -1,9 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider, createMemoryHistory, createRootRoute, createRouter } from "@tanstack/react-router";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, type BacklogEffect, type Decision } from "./api";
-import { DecisionPage } from "./Decisions";
+import { DecisionPage, draftText } from "./Decisions";
 import { t } from "./i18n";
 
 const option = (id: number, label: string, effect: BacklogEffect, cons = "") => ({
@@ -42,6 +42,10 @@ const decision = (options: Decision["options"], context = ""): Decision => ({
   created_at: 0,
   updated_at: 0,
   summary: "",
+  why: "",
+  improves: "",
+  written_by: "",
+  draft: "",
   recommendation: "",
   backlog_id: null,
   request_id: null,
@@ -83,6 +87,23 @@ describe("the two yeses that buy extra usage", () => {
     await show(decision([option(1, "Yes, confirm", "extra_confirm"), option(2, "No", "extra_no")]));
     expect(await screen.findByText(t("decision.extra.second"))).toBeTruthy();
     expect(screen.queryByText(t("decision.extra.first"))).toBeNull();
+  });
+
+  it("says why it is asked now and what settling it gives, and keeps what the agent wrote behind a line", async () => {
+    await show({ ...decision([]), why: "The board starts from an old version.", improves: "The board works from the first day.", written_by: "trina", draft: '{"text":"Bring T-6 in first?"}' });
+    await screen.findByRole("heading", { name: t("decisions.why") });
+    expect(within(screen.getByRole("heading", { name: t("decisions.why") }).closest("section")!).getByText("The board starts from an old version.")).toBeTruthy();
+    expect(within(screen.getByRole("heading", { name: t("decisions.improves") }).closest("section")!).getByText("The board works from the first day.")).toBeTruthy();
+    expect(screen.getByText("Bring T-6 in first?").closest("details")?.open).toBe(false);
+    expect(screen.queryByText(t("decisions.asWritten"))).toBeNull();
+  });
+
+  it("says when Trina could not word it, and shows no broken draft", async () => {
+    await show({ ...decision([]), written_by: "draft", draft: "{" });
+    expect(await screen.findByText(t("decisions.asWritten"))).toBeTruthy();
+    expect(screen.queryByText(t("decisions.original"))).toBeNull();
+    expect(screen.queryByRole("heading", { name: t("decisions.why") })).toBeNull();
+    expect(draftText('{"text":3}')).toBe("");
   });
 
   it("says nothing on an ordinary decision", async () => {

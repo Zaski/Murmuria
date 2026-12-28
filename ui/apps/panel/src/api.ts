@@ -349,6 +349,13 @@ export type Decision = {
   updated_at: number;
   /** What is at stake, in one sentence; context has the long explanation. */
   summary: string;
+  /** Why it is asked now, and what settling it gives; empty in the older ones. */
+  why: string;
+  improves: string;
+  /** Who worded it for the owner: Trina, or nobody (`draft`: it reads as the agent wrote it). */
+  written_by: "" | "trina" | "draft";
+  /** What the agent wrote before Trina worded it, as JSON; empty when there was nothing before. */
+  draft: string;
   /** Why the recommended option. */
   recommendation: string;
   /** The backlog entry this decision accepts or drops. */
