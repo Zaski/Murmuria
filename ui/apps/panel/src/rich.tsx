@@ -1,7 +1,7 @@
 // Reports for the owner can be written as HTML: headings, cards, tables, diagrams drawn in SVG, arrows. They are
 // shown in a sandboxed frame: no script runs and nothing is loaded from outside, so a report can only be looked at.
 // The frame wears the panel's theme, light or dark, and grows to fit its content.
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Prose } from "./prose";
 
 /** Whether a text is an HTML report rather than plain text with light formatting. */
@@ -57,6 +57,12 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 1.2em 0; }
 .flow { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin: 0.8em 0; }
 .flow > * { background: var(--surface-2); border-radius: var(--r-sm); padding: 0.4rem 0.7rem; }
 .flow > .arrow { border: 0; background: none; padding: 0; color: var(--text-3); }
+@media (min-width: 721px) {
+  /* The arrow goes with the step it leads to, so that no line ends in one. */
+  .flow > .arrow { display: none; }
+  .flow > .arrow + * { position: relative; margin-left: 1.3rem; }
+  .flow > .arrow + *::before { content: "→"; position: absolute; left: -1.45rem; color: var(--text-3); }
+}
 @media (max-width: 720px) {
   .flow { flex-direction: column; align-items: stretch; }
   .flow > .arrow { align-self: center; rotate: 90deg; }
@@ -64,10 +70,11 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 1.2em 0; }
 .pros li::marker { content: "+  "; color: var(--ok); } .cons li::marker { content: "−  "; color: var(--bad); }
 `;
 
-function frameDoc(html: string): string {
-  const root = getComputedStyle(document.documentElement);
-  const vars = VARS.map((v) => `${v}: ${root.getPropertyValue(v)};`).join(" ");
-  const scheme = root.colorScheme || "light dark";
+function frameDoc(html: string, inside: Element): string {
+  // The colours of the block the report is in: a card in it is a tone up from there, not from the page.
+  const around = getComputedStyle(inside);
+  const vars = VARS.map((v) => `${v}: ${around.getPropertyValue(v)};`).join(" ");
+  const scheme = around.colorScheme || "light dark";
   return `<!doctype html><html><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:">
 <base target="_blank"><style>:root { ${vars} color-scheme: ${scheme}; } ${BASE}</style></head><body>${html}</body></html>`;
@@ -95,7 +102,10 @@ function HtmlFrame({ html, title }: { html: string; title: string }) {
   const frame = useRef<HTMLIFrameElement>(null);
   const [height, setHeight] = useState(160);
   const theme = useThemeKey();
-  const doc = useMemo(() => frameDoc(html), [html, theme]);
+  const [doc, setDoc] = useState("");
+  useLayoutEffect(() => {
+    if (frame.current?.parentElement) setDoc(frameDoc(html, frame.current.parentElement));
+  }, [html, theme]);
   useEffect(() => {
     const f = frame.current;
     if (!f) return;
