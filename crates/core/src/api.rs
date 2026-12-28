@@ -555,6 +555,7 @@ async fn usage_now<S: Store>(State(st): State<AppState<S>>) -> Result<Json<Value
         }],
         "working": working,
         "leads": leads,
+        "updating": st.pipeline.draining(),
     })))
 }
 
@@ -3780,6 +3781,18 @@ async fn put_setting<S: Store>(
     {
         st.emit("backlog", id, json!({}));
         st.emit("projects", id, json!({}));
+    }
+    // What a veto stopped is looked at again, now against the vetoes as they are.
+    if p.key == "vigia.vetoes" {
+        for id in st
+            .store
+            .plan_vetoed_again(p.project_id)
+            .await
+            .map_err(database)?
+        {
+            st.emit("requests", id, json!({}));
+            direction::spawn_direction(st.clone(), id);
+        }
     }
     // Back to autopilot: what waited for a go-ahead goes ahead.
     if p.key == "project.mode"

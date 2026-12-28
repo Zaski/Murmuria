@@ -1509,6 +1509,47 @@ async fn a_vetoed_request_reaches_no_coordinator_and_says_so_once() {
 }
 
 #[tokio::test]
+async fn a_request_a_veto_stopped_is_planned_once_the_owner_lifts_it() {
+    let fake = Fake::new(|_, _| Ok(answer("improvement", "relay")));
+    let mut s = setup("dir-veto-lifted", fake.clone()).await;
+    vetoing(&mut s, json!([{"veto": 1, "reason": "it is a bakery"}])).await;
+    let n = hand_over(&s).await;
+    run_pending(&s.st, s.project).await;
+    assert_eq!(plan_state(&s, n).await, ("vetoed".to_owned(), false));
+    // Another veto that stops it too says so again.
+    let other = json!([{"kind": "work", "value": "shops", "note": ""}]);
+    s.db.set_setting(Some(s.project), "vigia.vetoes", Some(&other))
+        .await
+        .unwrap();
+    assert_eq!(s.db.plan_vetoed_again(None).await.unwrap(), [s.project]);
+    run_pending(&s.st, s.project).await;
+    assert_eq!(plan_state(&s, n).await, ("vetoed".to_owned(), false));
+    let told = notices(&s).await;
+    assert_eq!(
+        told.iter().filter(|b| b.starts_with("vetoed|1|")).count(),
+        2
+    );
+    assert!(fake.calls().is_empty());
+    let app = crate::api::router(s.api.clone());
+    let body = json!({"project_id": s.project, "key": "vigia.vetoes", "value": []});
+    let (status, _) = call(&app, "PUT", "/api/settings", Some(body)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    run_pending(&s.st, s.project).await;
+    let mut state = plan_state(&s, n).await;
+    // The core started it by itself: whichever of the two runs has it ends it.
+    for _ in 0..100 {
+        if state.1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        state = plan_state(&s, n).await;
+    }
+    assert_eq!(state, ("filed".to_owned(), true));
+    let none: Vec<i64> = s.db.plan_vetoed_again(Some(s.project)).await.unwrap();
+    assert!(none.is_empty(), "nothing is planned twice");
+}
+
+#[tokio::test]
 async fn a_request_vigia_cannot_judge_is_stopped_too() {
     let fake = Fake::new(|_, _| Ok(answer("improvement", "relay")));
     let s = setup("dir-unjudged", fake.clone()).await;

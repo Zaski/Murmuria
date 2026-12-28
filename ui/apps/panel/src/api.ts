@@ -385,6 +385,8 @@ export type Usage = {
   providers: { provider: string; limit: ProviderLimit | null; windows: { five_hour: Spend; weekly: Spend } }[];
   working: number;
   leads: number;
+  /** A new version of Murmuria is ready: nothing starts, and it goes in once what works now ends. */
+  updating?: boolean;
 };
 export type TaskRun = {
   task_id: number;

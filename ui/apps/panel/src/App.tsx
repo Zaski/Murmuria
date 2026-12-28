@@ -102,6 +102,18 @@ function Spent({ usage }: { usage: Usage }) {
   );
 }
 
+/** A new version waits for the work under way: without this, a team that starts nothing would have no reason in sight. */
+export function Updating({ working }: { working: number }) {
+  return (
+    <section className="spent updating" role="status">
+      <b>
+        <Icon name="sparkle" size={16} /> {t("app.updating")}
+      </b>
+      <span>{working > 0 ? count("app.updating.waits", working) : t("app.updating.now")}</span>
+    </section>
+  );
+}
+
 const Murmur = () => (
   <span className="murmur" aria-hidden="true">
     <i />
@@ -250,6 +262,7 @@ function Rail({ usage }: { usage?: Usage }) {
             <Icon name="settings" size={18} />
             <span className="name">{t("app.settings")}</span>
           </Link>
+          {usage?.updating && <Updating working={usage.working} />}
           {usage && <Spent usage={usage} />}
           <div className="rail-all">
             <Panic />

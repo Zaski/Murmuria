@@ -38,6 +38,14 @@ describe("the usage caps", () => {
     expect(card.getByText(/80 %/)).toBeTruthy();
   });
 
+  it("says when it goes over the cap for every project, and when that one holds it", async () => {
+    show(1, cap(100, { above_global: true }));
+    expect((await week()).getByText(new RegExp(t("caps.above")))).toBeTruthy();
+    cleanup();
+    show(1, cap(70, { clamped: true }));
+    expect((await week()).getByText(new RegExp(t("caps.clamped")))).toBeTruthy();
+  });
+
   it("saves nothing until it is asked to, and then a project's cap that lasts", async () => {
     const add = show(1, cap(80));
     const card = await week();

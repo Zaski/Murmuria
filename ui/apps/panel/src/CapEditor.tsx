@@ -56,6 +56,7 @@ function CapCard({ project, window, cap, used, resets }: { project?: number; win
             : project !== undefined && cap.source.kind !== "project"
               ? t("caps.fromAll")
               : t("caps.always")}
+          {(cap.above_global || cap.clamped) && ` ${t(cap.clamped ? "caps.clamped" : "caps.above")}`}
         </p>
       ) : (
         <div className="tile-acts">

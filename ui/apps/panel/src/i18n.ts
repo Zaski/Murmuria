@@ -1295,6 +1295,12 @@ const es = {
   "decisions.improves": "Qué ganas",
   "decisions.asWritten": "Está como la escribió el equipo: Trina no pudo ponerla en limpio.",
   "decisions.original": "Lo que escribió el equipo",
+  "app.updating": "Versión nueva lista",
+  "app.updating.now": "Se está poniendo ahora mismo.",
+  "app.updating.waits.one": "Se pone sola cuando acabe el encargo en marcha. Hasta entonces no empieza nada más.",
+  "app.updating.waits.other": "Se pone sola cuando acaben los {n} encargos en marcha. Hasta entonces no empieza nada más.",
+  "caps.above": "Está por encima del límite de todos los proyectos, porque así lo pediste.",
+  "caps.clamped": "Pide más que el límite de todos los proyectos, así que vale el de todos.",
   "home.first": "Empieza tu primer proyecto",
   "home.firstText": "Cuéntale a Trina qué quieres, como te salga. El equipo lo planifica, lo construye y te lo enseña.",
   "says.asks.one": "Tiene 1 pregunta para ti",
@@ -1449,11 +1455,10 @@ const es = {
   "notice.budget_warn": "El plan de «{title}» se lleva un {pct} % de la semana y no cabe en lo que queda: espera tu decisión.",
   "notice.replanned": "Rumbo ha rehecho el plan de «{title}» con tus cambios.",
   "notice.direction_failed": "No se pudo planificar «{title}»: va entero como una sola tarea.",
-  "notice.vetoed.veto": "{code} («{title}») choca con uno de tus vetos; nadie lo hará.",
+  "notice.vetoed.veto": "{code} («{title}») choca con uno de tus vetos y nadie lo hará. Si cambias el veto, el equipo lo vuelve a mirar solo.",
   "notice.vetoed.unjudged":
     "Vigía no ha podido comprobar {code} («{title}») contra tus vetos, así que nadie lo hará por ahora. Pídemela otra vez en un rato.",
-  "notice.replan_vetoed.veto":
-    "Los cambios que pides en «{title}» van contra uno de tus vetos: el plan sigue como estaba. Cambia el veto o pide los cambios de otra forma.",
+  "notice.replan_vetoed.veto": "Los cambios que pides en «{title}» van contra uno de tus vetos: el plan sigue como estaba. Pídelos de otra forma, o cambia el veto y vuelve a pedirlos.",
   "notice.replan_vetoed.unjudged":
     "Vigía no ha podido comprobar los cambios de «{title}» contra tus vetos: el plan sigue como estaba. Pídelos otra vez en un rato.",
   "notice.thisRequest": "Esta petición",
@@ -1478,8 +1483,7 @@ const es = {
   "plan.state.fallback": "En marcha, sin plan detallado",
   "plan.state.vetoed": "Parado por Vigía",
   "plan.stopped.title": "Vigía lo ha parado",
-  "plan.stopped.why":
-    "Choca con uno de tus vetos o Vigía no ha podido comprobarlo contra ellos; el aviso del chat dice cuál de las dos. Así nadie lo hará: cuando cambies tus vetos, o pasado un rato, pídeselo otra vez a Trina.",
+  "plan.stopped.why": "Choca con uno de tus vetos, o Vigía no ha podido comprobarlo; el aviso del chat dice cuál de las dos. Mientras siga así nadie lo hará. Si cambias tus vetos, el equipo lo vuelve a mirar solo.",
   "plan.stopped.toVetoes": "Ver tus vetos",
   "plan.size.question": "Una pregunta",
   "plan.size.script": "Un script pequeño",
@@ -2984,6 +2988,12 @@ const en: Record<Key, string> = {
   "decisions.improves": "What you gain",
   "decisions.asWritten": "It is as the team wrote it: Trina could not tidy it up.",
   "decisions.original": "What the team wrote",
+  "app.updating": "New version ready",
+  "app.updating.now": "It is going in right now.",
+  "app.updating.waits.one": "It goes in by itself once the order under way ends. Nothing else starts until then.",
+  "app.updating.waits.other": "It goes in by itself once the {n} orders under way end. Nothing else starts until then.",
+  "caps.above": "It is above the limit for every project, because you asked for it.",
+  "caps.clamped": "It asks for more than the limit for every project, so that one applies.",
   "home.first": "Start your first project",
   "home.firstText": "Tell Trina what you want, however it comes out. The team plans it, builds it and shows it to you.",
   "says.asks.one": "Has 1 question for you",
@@ -3138,11 +3148,10 @@ const en: Record<Key, string> = {
   "notice.budget_warn": "The plan for “{title}” takes {pct} % of the week and does not fit what is left: it waits for your decision.",
   "notice.replanned": "Rumbo has redone the plan for “{title}” with your changes.",
   "notice.direction_failed": "“{title}” could not be planned: it goes whole as one task.",
-  "notice.vetoed.veto": "{code} (“{title}”) breaks one of your vetoes; nobody will do it.",
+  "notice.vetoed.veto": "{code} (“{title}”) breaks one of your vetoes and nobody will do it. If you change the veto, the team looks at it again by itself.",
   "notice.vetoed.unjudged":
     "Vigía could not check {code} (“{title}”) against your vetoes, so nobody will do it for now. Ask me for it again in a while.",
-  "notice.replan_vetoed.veto":
-    "The changes you asked for in “{title}” break one of your vetoes: the plan goes on as it was. Change the veto or ask for the changes another way.",
+  "notice.replan_vetoed.veto": "The changes you asked for in “{title}” break one of your vetoes: the plan goes on as it was. Ask for them another way, or change the veto and ask again.",
   "notice.replan_vetoed.unjudged":
     "Vigía could not check the changes to “{title}” against your vetoes: the plan goes on as it was. Ask for them again in a while.",
   "notice.thisRequest": "This request",
@@ -3167,8 +3176,7 @@ const en: Record<Key, string> = {
   "plan.state.fallback": "Under way, without a detailed plan",
   "plan.state.vetoed": "Stopped by Vigía",
   "plan.stopped.title": "Vigía stopped it",
-  "plan.stopped.why":
-    "It breaks one of your vetoes, or Vigía could not check it against them; the notice in the chat says which. As it is, nobody will do it: once you change your vetoes, or after a while, ask Trina for it again.",
+  "plan.stopped.why": "It breaks one of your vetoes, or Vigía could not check it; the notice in the chat says which. As it is, nobody will do it. If you change your vetoes, the team looks at it again by itself.",
   "plan.stopped.toVetoes": "See your vetoes",
   "plan.size.question": "A question",
   "plan.size.script": "A small script",

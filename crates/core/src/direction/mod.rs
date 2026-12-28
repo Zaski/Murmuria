@@ -1168,7 +1168,7 @@ async fn run_job<S: Store>(
 
 /// The request breaks a veto of work, or Vigía could not judge it: its waiting jobs close and no coordinator is
 /// called. With no plan yet it shows as `vetoed`; with one, that plan and its tasks stay as they are and only this
-/// replan is not made. The owner is told once which of the two happened and why (`veto` or `unjudged`):
+/// replan is not made. The owner is told once per stop which of the two happened and why (`veto` or `unjudged`):
 /// `vetoed|n|<cause>|title`, or `replan_vetoed|n|<cause>|title`. When the stop cannot be stored the jobs wait and
 /// try again, never going on to a plan of the code's own.
 async fn stop_vetoed<S: Store>(
@@ -1191,16 +1191,12 @@ async fn stop_vetoed<S: Store>(
         _ => "unjudged",
     };
     let n = ctx.number;
-    let (kind, fingerprint) = if planned {
-        ("replan_vetoed", format!("{n}|{last}"))
-    } else {
-        ("vetoed", n.to_string())
-    };
+    let kind = if planned { "replan_vetoed" } else { "vetoed" };
     let body = format!("{kind}|{n}|{cause}|{}", ctx.title);
     let _ = ctx
         .st
         .store
-        .add_project_notice(ctx.project, kind, &body, &fingerprint)
+        .add_project_notice(ctx.project, kind, &body, &format!("{n}|{last}"))
         .await;
     announce(&ctx.st, ctx.project, n);
     Ok(())

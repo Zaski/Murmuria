@@ -3066,6 +3066,11 @@ impl Pipeline {
         self.running.lock().map(|r| r.len()).unwrap_or(MAX_PARALLEL)
     }
 
+    /// Whether the core waits for the work under way to leave for a new version.
+    pub fn draining(&self) -> bool {
+        self.draining.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// One more process for a task already running (a second starling of its formation), under `key`, when the
     /// limit on processes at once allows it. It counts as running until the seat is dropped, so the scheduler starts
     /// nothing in its place meanwhile.
@@ -3121,11 +3126,7 @@ pub fn spawn<S: crate::api::Store>(st: crate::api::AppState<S>) {
 
 /// Start what can start now. Public for tests.
 pub async fn tick<S: crate::api::Store>(st: &crate::api::AppState<S>) {
-    if st
-        .pipeline
-        .draining
-        .load(std::sync::atomic::Ordering::SeqCst)
-    {
+    if st.pipeline.draining() {
         return;
     }
     crate::money::refresh(st).await;

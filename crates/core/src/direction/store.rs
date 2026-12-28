@@ -295,6 +295,12 @@ pub trait DirectionStore: Clone + Send + Sync + 'static {
         request_id: i64,
         last: i64,
     ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+    /// The owner's vetoes changed: what one of them stopped is planned again, in this project or, with none, in every
+    /// one. Gives the projects with something to plan.
+    fn plan_vetoed_again(
+        &self,
+        project: Option<i64>,
+    ) -> impl Future<Output = Result<Vec<i64>, sqlx::Error>> + Send;
     /// Who coordinates the request in Rumbo's place (`rumbo`, or `trina`): the model that does and why, stored in one
     /// transaction. False when the request has a fallback already, which stays as it is.
     fn set_fallback(
@@ -624,6 +630,23 @@ impl DirectionStore for Sqlite {
             .execute(&mut *tx)
             .await?;
         tx.commit().await
+    }
+
+    async fn plan_vetoed_again(&self, project: Option<i64>) -> Result<Vec<i64>, sqlx::Error> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let stopped: Vec<(i64, i64)> = sqlx::query_as(
+            "UPDATE requests SET vetoed = 0 WHERE vetoed = 1 AND (?1 IS NULL OR project_id = ?1)
+             RETURNING id, project_id",
+        )
+        .bind(project)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (id, _) in &stopped {
+            enqueue_in(&mut tx, *id, "plan", "", None).await?;
+        }
+        tx.commit().await?;
+        let projects: std::collections::BTreeSet<i64> = stopped.iter().map(|(_, p)| *p).collect();
+        Ok(projects.into_iter().collect())
     }
 
     async fn set_fallback(

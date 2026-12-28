@@ -96,6 +96,8 @@
   .spent { display: grid; gap: 0.5rem; padding: 0.75rem 0.85rem; border-radius: var(--r); background: var(--surface-2); font-size: 0.86rem; }
   .spent > div { display: grid; gap: 0.35rem; }
   .spent .limited { color: var(--bad); }
+  .updating b { display: flex; align-items: center; gap: 0.4rem; }
+  .updating svg { color: var(--accent-text); }
   .spent .crew { display: flex; gap: 0.5rem; align-items: center; color: var(--frame-busy); font-weight: 600; }
   .meter { display: grid; grid-template-columns: 3.6rem minmax(0, 1fr) 2.9rem; gap: 0.5rem; align-items: center; }
   .meter > span:last-child, .meter > b { text-align: right; font-weight: 620; }

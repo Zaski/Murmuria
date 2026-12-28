@@ -307,6 +307,8 @@ async fn try_core(core: &Path, data: &Path) -> Result<(), String> {
 async fn drain<S: Store>(st: &AppState<S>) {
     let _step = steps::step("waiting for the work under way before the new version");
     st.pipeline.stop_claiming();
+    // The panel says why nothing new starts meanwhile.
+    st.emit("usage", 0, serde_json::json!({}));
     let mut quiet = 0;
     while quiet < QUIET_LOOKS {
         tokio::time::sleep(QUIET).await;
