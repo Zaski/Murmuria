@@ -1,5 +1,6 @@
-// Skins: a handful of colours from which every colour of the panel is worked out. A skin changes colours and the
-// landscape; the letter, the corners and the orange that marks what is happening now are Murmuria's own.
+// Skins: a handful of colours from which every colour of the panel is worked out. From outside in: the frame around
+// everything, the band of the open project (its name and tabs), the sheet of the open tab and the blocks on it. No
+// step of it is black: at night a skin is its own colour in the dark. A skin changes colours and the landscape; the letter, the corners and the orange that marks what is happening now are Murmuria's own.
 
 export type Mode = "light" | "dark";
 export type Shade = { frame: string; back: string; sheet: string; ink: string; accent: string };
@@ -17,6 +18,9 @@ export type Skin = {
   landscape: Landscape;
 };
 
+/** What is written on a light colour. */
+const NIGHT = "#1d1838";
+
 /** Murmuria's mark: the same in every built-in skin. */
 export const BRAND: Record<Mode, string> = { light: "#f2854f", dark: "#ff9b68" };
 
@@ -26,9 +30,9 @@ export const SKINS: Skin[] = [
   {
     id: "plumage",
     name: "Plumaje",
-    light: shade("#1e1b3d", "#e3e0ed", "#fffefc", "#17142b", "#40359a"),
-    dark: shade("#2d2859", "#0b0a16", "#191730", "#f3f1fb", "#b3abff"),
-    live: ["#2c2670", "#17626f"],
+    light: shade("#42388c", "#ebe9f9", "#fffefd", "#211d45", "#4a3eae"),
+    dark: shade("#231e50", "#292552", "#383466", "#f5f3ff", "#bdb5ff"),
+    live: ["#3b329a", "#1a7080"],
     sky: ["#3f4f9e", "#8f78bb", "#f6b8a4"],
     sun: "#fff0a8",
     hills: ["#7d5fa6", "#3c3b7a", "#191b45"],
@@ -37,9 +41,9 @@ export const SKINS: Skin[] = [
   {
     id: "peaks",
     name: "Cumbres",
-    light: shade("#451a47", "#f8e1d0", "#fffcf8", "#2c1030", "#a3194e"),
-    dark: shade("#5c2460", "#150915", "#2a1229", "#fdf0ea", "#ff9db4"),
-    live: ["#5a1d5c", "#b52a50"],
+    light: shade("#7a1f52", "#fbeade", "#fffcf9", "#3a1233", "#a3194e"),
+    dark: shade("#40143a", "#4b1d40", "#5e2b50", "#fff1ec", "#ffa9bd"),
+    live: ["#7a2568", "#b92e53"],
     sky: ["#fbd3b8", "#fde0b4", "#fff0c4"],
     sun: "#fffbe6",
     hills: ["#ee7b3c", "#b02056", "#451a47"],
@@ -48,9 +52,9 @@ export const SKINS: Skin[] = [
   {
     id: "lavender",
     name: "Lavanda",
-    light: shade("#3a2a55", "#ebe0ef", "#fffdfe", "#21162f", "#7a3a92"),
-    dark: shade("#4b3770", "#0e0a16", "#1f1830", "#f7f1fb", "#dcaef5"),
-    live: ["#4a2f7a", "#a13d78"],
+    light: shade("#5f3a86", "#f2e9f7", "#fffdfe", "#2f1d44", "#7a3a92"),
+    dark: shade("#301e48", "#392650", "#4a3563", "#faf3ff", "#e0b8f7"),
+    live: ["#5f3f98", "#a64180"],
     sky: ["#7a5ab6", "#cf87bd", "#ffc49c"],
     sun: "#fff3d6",
     hills: ["#8a6aa8", "#57437f", "#2a2148"],
@@ -59,9 +63,9 @@ export const SKINS: Skin[] = [
   {
     id: "autumn",
     name: "Otoño",
-    light: shade("#33222a", "#f2e4cf", "#fffdf8", "#24171a", "#8f3f12"),
-    dark: shade("#4a323a", "#100b0c", "#231a1c", "#fbf3e6", "#ffb27a"),
-    live: ["#4b2b3a", "#a34a1c"],
+    light: shade("#7a3a1c", "#f8ecdb", "#fffdf9", "#3b2016", "#8f3f12"),
+    dark: shade("#412018", "#4a2a20", "#5c392d", "#fff4e8", "#ffbd8c"),
+    live: ["#7a3b33", "#a54b1d"],
     sky: ["#fbd58c", "#f8bd55", "#fde7bb"],
     sun: "#fff8e2",
     hills: ["#94707a", "#b4561f", "#33222a"],
@@ -70,9 +74,9 @@ export const SKINS: Skin[] = [
   {
     id: "mist",
     name: "Niebla",
-    light: shade("#0c2f3c", "#d8e8ec", "#ffffff", "#0b1f28", "#0b6480"),
-    dark: shade("#17475a", "#060f14", "#0f222b", "#edf8fb", "#86dcf2"),
-    live: ["#0d4a63", "#17766f"],
+    light: shade("#0f5066", "#e0eff3", "#ffffff", "#0d2f3b", "#0b6480"),
+    dark: shade("#0a303e", "#103b4a", "#1c4c5d", "#effaff", "#94e2f5"),
+    live: ["#125b78", "#177a72"],
     sky: ["#93d2e1", "#b5e4ec", "#e2f6f4"],
     sun: "#ffffff",
     hills: ["#4f9db4", "#1f6a80", "#0a2d3a"],
@@ -81,9 +85,9 @@ export const SKINS: Skin[] = [
   {
     id: "forest",
     name: "Bosque",
-    light: shade("#16352a", "#dfe9dd", "#fefffb", "#10231b", "#1f6b43"),
-    dark: shade("#235040", "#08110d", "#13251d", "#f0f8f1", "#93e0b0"),
-    live: ["#17503a", "#476c1f"],
+    light: shade("#1d5a40", "#e6f1e5", "#fefffc", "#12352a", "#1f6b43"),
+    dark: shade("#103628", "#184032", "#255142", "#f1fbf3", "#9ee6b9"),
+    live: ["#1f6148", "#4a7120"],
     sky: ["#b5dcbc", "#e0ebb6", "#fff2c2"],
     sun: "#fffce8",
     hills: ["#6fa780", "#2f7050", "#123326"],
@@ -131,7 +135,7 @@ export function contrast(a: string, b: string): number {
 }
 
 /** What reads best on a colour: white or the darkest ink. */
-export const onColour = (c: string) => (contrast(c, "#ffffff") >= contrast(c, "#17142b") ? "#ffffff" : "#17142b");
+export const onColour = (c: string) => (contrast(c, "#ffffff") >= contrast(c, NIGHT) ? "#ffffff" : NIGHT);
 
 /** A text colour as soft as asked that still reads on every surface it may stand on. */
 function readable(ink: string, sheet: string, soft: number, on: string[]): string {
@@ -156,12 +160,15 @@ export function tokens(skin: Skin, mode: Mode): Record<string, string> {
   const c = skin[mode];
   const dark = mode === "dark";
   const sun = BRAND[mode];
-  const s2 = mix(c.sheet, c.accent, dark ? 0.09 : 0.075);
+  const s2 = mix(c.sheet, c.accent, dark ? 0.1 : 0.075);
   const s3 = mix(c.sheet, c.accent, dark ? 0.22 : 0.18);
   const onFrame = mix(onColour(c.frame), c.frame, 0.04);
-  const branch = mix(c.accent, c.sheet, 0.55);
-  const state = dark ? { ok: "#5fd6b4", warn: "#ffc278", bad: "#ff9a8b" } : { ok: "#1b7a60", warn: "#8a4a00", bad: "#b3392f" };
-  const tint = (x: string) => mix(c.sheet, x, dark ? 0.2 : 0.09);
+  const branch = mix(c.accent, c.sheet, dark ? 0.4 : 0.55);
+  // What holds the open project: a step from its sheet towards the accent.
+  const band = mix(c.back, c.accent, dark ? 0.16 : 0.18);
+  const state = dark ? { ok: "#7be3c5", warn: "#ffcf94", bad: "#ffb3a7" } : { ok: "#1b7a60", warn: "#8a4a00", bad: "#b3392f" };
+  const tint = (x: string) => mix(c.sheet, x, dark ? 0.14 : 0.09);
+  const says = (x: string) => inked(x, c.ink, [c.sheet, tint(x)]);
   const grounds = [c.sheet, s2, c.back];
   // The states on the frame, which is dark in both modes, each with a tint of its own to stand on.
   const onDark = Object.entries({ ok: "#5fd6b4", warn: "#ffc278", bad: "#ff9a8b", busy: sun }).flatMap(([k, x]) => {
@@ -173,10 +180,14 @@ export function tokens(skin: Skin, mode: Mode): Record<string, string> {
     frame: c.frame,
     "on-frame": onFrame,
     "on-frame-2": mix(onFrame, c.frame, 0.26),
+    band,
+    // What stands on the band: its buttons and pills.
+    "band-2": dark ? mix(band, c.accent, 0.14) : mix(band, c.sheet, 0.6),
     bg: c.back,
     // The sheet's own colours under names the frame does not take for itself.
     back: c.back,
     ink: c.ink,
+    "ink-2": readable(c.ink, c.sheet, 0.2, [...grounds, s3, band]),
     "sheet-3": s3,
     surface: c.sheet,
     "surface-2": s2,
@@ -185,7 +196,7 @@ export function tokens(skin: Skin, mode: Mode): Record<string, string> {
     border: mix(c.sheet, c.accent, dark ? 0.26 : 0.2),
     "border-strong": branch,
     text: c.ink,
-    "text-2": readable(c.ink, c.sheet, 0.2, [...grounds, s3]),
+    "text-2": readable(c.ink, c.sheet, 0.2, [...grounds, s3, band]),
     "text-3": readable(c.ink, c.sheet, dark ? 0.3 : 0.34, grounds),
     brand: c.accent,
     accent: c.accent,
@@ -195,12 +206,12 @@ export function tokens(skin: Skin, mode: Mode): Record<string, string> {
     "accent-text": inked(c.accent, c.ink, [...grounds, s3]),
     sun,
     "on-sun": onColour(sun),
-    ok: state.ok,
-    "on-ok": dark ? "#0b1f1a" : "#ffffff",
+    ok: says(state.ok),
+    "on-ok": dark ? "#0b2a22" : "#ffffff",
     "ok-soft": tint(state.ok),
-    warn: state.warn,
+    warn: says(state.warn),
     "warn-soft": tint(state.warn),
-    bad: state.bad,
+    bad: says(state.bad),
     "bad-soft": tint(state.bad),
     busy: c.accent,
     "busy-soft": s3,
@@ -214,12 +225,12 @@ export function tokens(skin: Skin, mode: Mode): Record<string, string> {
     "sky-2": skin.sky[1],
     "sky-3": skin.sky[2],
     "sky-ink": onColour(skin.sky[0]),
-    night: mix(skin.sky[0], "#080818", 0.55),
+    night: mix(skin.sky[0], skin.dark.frame, 0.7),
     orb: skin.sun,
     "hill-1": skin.hills[0],
     "hill-2": skin.hills[1],
     "hill-3": skin.hills[2],
-    bird: mix(skin.hills[2], "#000000", 0.35),
+    bird: mix(skin.hills[2], "#000000", 0.12),
   };
 }
 

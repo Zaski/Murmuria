@@ -1,14 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { Link, Navigate, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { create } from "zustand";
 import { ApiFailure, api, type Money, type Phase, type ProjectSummary, type Spend, type Usage } from "./api";
 import { useLive } from "./events";
-import { GROUPS, type Group, groupOf, needs, starlings } from "./groups";
-import { ago, at, fmt, t, tx, usd } from "./i18n";
+import { GROUPS, type Group, groupOf, needs, saysOf, starlings } from "./groups";
+import { ago, at, count, fmt, t, tx, usd } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { hueStyle, initials, projectHue } from "./people";
 import { PhasePick } from "./PhasePick";
-import { usePaint } from "./look";
+import { usePaint, useSkin } from "./look";
+import { scene } from "./scene";
 import { applyTheme, storedTheme, type Theme, THEMES } from "./theme";
 
 export function Layout({ children }: { children: ReactNode }) {
@@ -18,14 +20,20 @@ export function Layout({ children }: { children: ReactNode }) {
   const path = useRouterState({ select: (s) => s.location.pathname });
   const { projectId } = useParams({ strict: false }) as { projectId?: string };
   usePaint(projectId ? Number(projectId) : undefined);
-  // On a narrow window the project list is a drawer: going somewhere closes it.
+  // On a narrow window the rail is a drawer: going somewhere closes it.
   useEffect(() => {
     setNav(false);
   }, [path]);
   return (
     <div className={`shell ${nav ? "nav-open" : ""}`}>
-      <TopBar usage={usage.data} nav={nav} onNav={() => setNav(!nav)} />
-      <Sidebar />
+      <header className="phone-bar">
+        <button className="icon" aria-expanded={nav} aria-label={t("app.projects")} onClick={() => setNav(!nav)}>
+          <Icon name={nav ? "x" : "menu"} size={20} />
+        </button>
+        <Brand />
+        <Panic />
+      </header>
+      <Rail usage={usage.data} />
       <div className="scrim" onClick={() => setNav(false)} aria-hidden="true" />
       <main className="main">
         {!connected && (
@@ -40,67 +48,12 @@ export function Layout({ children }: { children: ReactNode }) {
   );
 }
 
-// ---- Top bar: Murmuria as a whole ----------------------------------------------------------------------------
-
-function TopBar({ usage, nav, onNav }: { usage?: Usage; nav: boolean; onNav: () => void }) {
-  const busy = (usage?.working ?? 0) + (usage?.leads ?? 0);
-  return (
-    <header className="topbar">
-      <button className="icon menu-btn" aria-expanded={nav} aria-label={t("app.projects")} onClick={onNav}>
-        <Icon name={nav ? "x" : "menu"} size={20} />
-      </button>
-      <Link to="/" className="brand">
-        <img className="app-icon" src="/icon.svg" alt="" width="30" height="30" />
-        <span>Murmuria</span>
-      </Link>
-      <div className="meters" title={t("top.usageHint")}>
-        {usage?.providers.map((p) => (
-          <div key={p.provider} className={`provider ${p.limit ? "limited" : ""}`}>
-            <span className="provider-name">
-              <Icon name="gauge" size={15} />
-              {p.provider === "claude" ? "Claude" : p.provider}
-            </span>
-            {p.limit ? (
-              <span className="meter">{fmt("top.resets", { when: at(p.limit.until) })}</span>
-            ) : (
-              <>
-                <Meter label={t("top.fiveHour")} spend={p.windows.five_hour} />
-                <Meter label={t("top.weekly")} spend={p.windows.weekly} />
-              </>
-            )}
-          </div>
-        ))}
-        {usage && <Paid money={usage.money} />}
-      </div>
-      <span className={`crew ${busy ? "on" : ""}`} title={busy === 0 ? t("top.idle") : undefined}>
-        {busy > 0 ? (
-          <span className="murmur" aria-hidden="true">
-            <i />
-            <i />
-            <i />
-          </span>
-        ) : (
-          <span className="dot ok" />
-        )}
-        <span className="label">
-          {busy === 0 ? t("top.idle") : busy === 1 ? t("top.workingOne") : fmt("top.working", { n: busy })}
-        </span>
-      </span>
-      <div className="top-actions">
-        <ThemePick />
-        <Panic />
-        <Link to="/how" className="nav-link" activeProps={{ className: "nav-link active" }} title={t("app.how")}>
-          <Icon name="layers" size={18} />
-          <span className="label">{t("app.how")}</span>
-        </Link>
-        <Link to="/settings" className="nav-link" activeProps={{ className: "nav-link active" }} title={t("app.settings")}>
-          <Icon name="settings" size={18} />
-          <span className="label">{t("app.settings")}</span>
-        </Link>
-      </div>
-    </header>
-  );
-}
+const Brand = () => (
+  <Link to="/" className="brand">
+    <img className="app-icon" src="/icon.svg" alt="" width="32" height="32" />
+    <span>Murmuria</span>
+  </Link>
+);
 
 const THEME_ICON: Record<Theme, IconName> = { system: "system", light: "sun", dark: "moon" };
 
@@ -127,6 +80,43 @@ function ThemePick() {
   );
 }
 
+/** What is left of the plan and what has been charged, for everything Murmuria does. */
+function Spent({ usage }: { usage: Usage }) {
+  const busy = usage.working + usage.leads;
+  return (
+    <section className="spent" aria-label={t("top.usage")} title={t("top.usageHint")}>
+      {busy > 0 && (
+        <p className="crew">
+          <Murmur />
+          {busy === 1 ? t("top.workingOne") : fmt("top.working", { n: busy })}
+        </p>
+      )}
+      {usage.providers.map((p) => (
+        <div key={p.provider} className={p.limit ? "limited" : ""}>
+          <b>{p.provider === "claude" ? "Claude" : p.provider}</b>
+          {p.limit ? (
+            <span>{fmt("top.resets", { when: at(p.limit.until) })}</span>
+          ) : (
+            <>
+              <Meter label={t("top.fiveHour")} spend={p.windows.five_hour} />
+              <Meter label={t("top.weekly")} spend={p.windows.weekly} />
+            </>
+          )}
+        </div>
+      ))}
+      <Paid money={usage.money} />
+    </section>
+  );
+}
+
+const Murmur = () => (
+  <span className="murmur" aria-hidden="true">
+    <i />
+    <i />
+    <i />
+  </span>
+);
+
 /** Real money charged this month: always in sight, zero included. */
 function Paid({ money }: { money: Money }) {
   const { month_cap_usd: cap, month_paid_usd: paid } = money;
@@ -134,7 +124,7 @@ function Paid({ money }: { money: Money }) {
     <Link
       to="/settings"
       hash="money"
-      className={`meter paid ${paid > 0 ? "some" : ""}`}
+      className="meter paid"
       title={cap > 0 ? fmt("top.paid.on", { paid: usd(paid), cap: usd(cap) }) : fmt("top.paid.off", { paid: usd(paid) })}
     >
       <span className="meter-label">{t("top.paid")}</span>
@@ -213,62 +203,85 @@ function Panic() {
   );
 }
 
-// ---- Sidebar: projects grouped by what they need --------------------------------------------------------------
+// ---- The rail: every project is a tab fused to what it opens, grouped by what it needs --------------------------
 
 const GROUP_ICON: Record<Group, IconName> = {
   needs: "hand",
   working: "bolt",
   queued: "clock",
   paused: "pause",
-  idle: "dot",
+  idle: "check",
   archived: "archive",
 };
 
-function Sidebar() {
+/** Asked from a page to open the sheet for a new project, which belongs to the rail. */
+const askNew = create(() => ({ asked: 0 }));
+
+function Rail({ usage }: { usage?: Usage }) {
   const projects = useQuery({ queryKey: ["projects"], queryFn: api.projects });
   const params = useParams({ strict: false }) as { projectId?: string };
   const dialog = useRef<HTMLDialogElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const asked = askNew((x) => x.asked);
+  const heard = useRef(asked);
+  useEffect(() => {
+    if (asked !== heard.current) dialog.current?.showModal();
+    heard.current = asked;
+  }, [asked]);
   const byGroup = new Map<Group, ProjectSummary[]>();
   for (const p of projects.data ?? []) byGroup.set(groupOf(p), [...(byGroup.get(groupOf(p)) ?? []), p]);
+  const known = projects.data?.length;
+  // With many projects the list scrolls: the open one is always in sight.
+  useEffect(() => {
+    list.current?.querySelector(".vtab.active")?.scrollIntoView?.({ block: "nearest" });
+  }, [params.projectId, known]);
   return (
     <>
-    <nav className="sidebar" aria-label={t("app.projects")}>
-      <button className="primary wide" onClick={() => dialog.current?.showModal()}>
-        <Icon name="plus" size={17} /> {t("app.newProject")}
-      </button>
-      {projects.isPending && (
-        <ul className="projects">
-          {[0, 1, 2].map((i) => (
-            <li key={i} className="skeleton" />
+      <nav className="rail" aria-label={t("app.projects")}>
+        <Brand />
+        <button className="new-project" onClick={() => dialog.current?.showModal()}>
+          <Icon name="plus" size={17} /> {t("app.newProject")}
+        </button>
+        <div className="rail-projects" ref={list}>
+          {projects.isPending && [0, 1, 2].map((i) => <span key={i} className="skeleton" />)}
+          {GROUPS.filter((g) => byGroup.has(g)).map((g) => (
+            <ProjectGroup key={g} group={g} list={byGroup.get(g)!} active={params.projectId} />
           ))}
-        </ul>
-      )}
-      {GROUPS.filter((g) => byGroup.has(g)).map((g) => (
-        <ProjectGroup key={g} group={g} list={byGroup.get(g)!} active={params.projectId} />
-      ))}
-    </nav>
-    <NewProject dialog={dialog} />
+        </div>
+        <div className="rail-foot">
+          {usage && <Spent usage={usage} />}
+          <div className="rail-all">
+            <Panic />
+            <ThemePick />
+          </div>
+          <Link to="/how" className="vtab" activeProps={{ className: "vtab active" }}>
+            <Icon name="layers" size={18} />
+            <span className="name">{t("app.how")}</span>
+          </Link>
+          <Link to="/settings" className="vtab" activeProps={{ className: "vtab active" }}>
+            <Icon name="settings" size={18} />
+            <span className="name">{t("app.settings")}</span>
+          </Link>
+        </div>
+      </nav>
+      <NewProject dialog={dialog} />
     </>
   );
 }
 
 function ProjectGroup({ group, list, active }: { group: Group; list: ProjectSummary[]; active?: string }) {
-  const [open, setOpen] = useState(group !== "archived");
+  const [picked, setPicked] = useState<boolean | null>(null);
+  // A closed group opens by itself for the project in view.
+  const open = picked ?? (group !== "archived" || list.some((p) => String(p.id) === active));
   return (
     <section className={`project-group ${group}`}>
-      <button className="group-head" aria-expanded={open} onClick={() => setOpen(!open)} title={tx(`group.${group}Hint`)}>
+      <button className="group-head" aria-expanded={open} onClick={() => setPicked(!open)} title={tx(`group.${group}Hint`)}>
         <Icon name={GROUP_ICON[group]} size={14} />
         <span>{tx(`group.${group}`)}</span>
         <span className="count">{list.length}</span>
         <Icon name={open ? "down" : "right"} size={14} />
       </button>
-      {open && (
-        <ul className="projects">
-          {list.map((p) => (
-            <ProjectItem key={p.id} p={p} active={String(p.id) === active} />
-          ))}
-        </ul>
-      )}
+      {open && list.map((p) => <ProjectItem key={p.id} p={p} active={String(p.id) === active} />)}
     </section>
   );
 }
@@ -282,39 +295,29 @@ export function ProjectMark({ name }: { name: string }) {
   );
 }
 
+/** A project's state in a few words, the most pressing first. */
+export function saidOf(p: ProjectSummary): string {
+  const { says, n } = saysOf(p);
+  return n > 0 ? count(`says.${says}`, n) : tx(`says.${says}`);
+}
+
 function ProjectItem({ p, active }: { p: ProjectSummary; active: boolean }) {
   const waiting = needs(p);
-  const crew = starlings(p);
   return (
-    <li>
-      <Link
-        to="/p/$projectId/$tab"
-        params={{ projectId: String(p.id), tab: "today" }}
-        className={`project ${active ? "active" : ""}`}
-        aria-current={active ? "page" : undefined}
-      >
-        <ProjectMark name={p.name} />
+    <Link
+      to="/p/$projectId/$tab"
+      params={{ projectId: String(p.id), tab: "today" }}
+      className={`vtab project ${active ? "active" : ""}`}
+      aria-current={active ? "page" : undefined}
+      title={`${p.name}\n${ago(p.last_activity)}`}
+    >
+      <ProjectMark name={p.name} />
+      <span className="vtab-text">
         <span className="name">{p.name}</span>
-        <span className="counts">
-          {waiting > 0 && (
-            <span className="badge warn" title={t("status.needs")}>
-              {waiting}
-            </span>
-          )}
-          {crew > 0 && (
-            <span className="badge busy" title={t("status.starlings")}>
-              <span className="murmur tiny" aria-hidden="true">
-                <i />
-                <i />
-                <i />
-              </span>
-              {crew}
-            </span>
-          )}
-        </span>
-        <span className="when">{ago(p.last_activity)}</span>
-      </Link>
-    </li>
+        <small>{saidOf(p)}</small>
+      </span>
+      {waiting > 0 ? <span className="badge warn">{waiting}</span> : starlings(p) > 0 ? <Murmur /> : null}
+    </Link>
   );
 }
 
@@ -376,15 +379,72 @@ function NewProject({ dialog }: { dialog: React.RefObject<HTMLDialogElement | nu
   );
 }
 
+/** Every project at a glance. With only one there is nothing to choose: straight to it. */
 export function Home() {
   const projects = useQuery({ queryKey: ["projects"], queryFn: api.projects });
-  const any = (projects.data?.length ?? 0) > 0;
+  const list = projects.data;
+  if (!list) return null;
+  if (list.length === 1) return <Navigate to="/p/$projectId/$tab" params={{ projectId: String(list[0]!.id), tab: "today" }} replace />;
+  if (list.length === 0) return <Start />;
+  const order = [...list].sort((a, b) => GROUPS.indexOf(groupOf(a)) - GROUPS.indexOf(groupOf(b)) || b.last_activity - a.last_activity);
   return (
-    <div className="empty-state">
-      <img className="app-icon" src="/icon.svg" alt="" width="72" height="72" />
-      <h2>{any ? t("home.title") : t("home.first")}</h2>
-      <p>{any ? t("app.pick") : t("app.empty")}</p>
-    </div>
+    <section className="project-view">
+      <PageHead title={t("home.title")} />
+      <div className="tab-body only">
+        <div className="block home-projects">
+          {order.map((p) => (
+            <Link key={p.id} className={`home-project ${groupOf(p)}`} to="/p/$projectId/$tab" params={{ projectId: String(p.id), tab: "today" }}>
+              <ProjectMark name={p.name} />
+              <span>
+                <b>{p.name}</b>
+                {p.description && <small>{p.description}</small>}
+              </span>
+              <span className="tag">{saidOf(p)}</span>
+              <small className="when">{ago(p.last_activity)}</small>
+            </Link>
+          ))}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/** Nothing yet: what Murmuria is for, and the one thing to do. */
+function Start() {
+  const skin = useSkin();
+  const art = useMemo(() => scene("well", skin.landscape, 5), [skin.landscape]);
+  return (
+    <section className="project-view">
+      <div className="tab-body only">
+        <section className="landscape well">
+          <div className="art" dangerouslySetInnerHTML={{ __html: art }} />
+          <div className="said">
+            <h2>{t("home.first")}</h2>
+            <p>{t("home.firstText")}</p>
+            <div className="said-more">
+              <button className="primary" onClick={() => askNew.setState((x) => ({ asked: x.asked + 1 }))}>
+                <Icon name="plus" size={17} /> {t("app.newProject")}
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </section>
+  );
+}
+
+/** The name on the band of a page that belongs to every project, with its tabs when it has them. */
+export function PageHead({ title, note, children }: { title: string; note?: ReactNode; children?: ReactNode }) {
+  return (
+    <>
+      <header className="project-head">
+        <div className="project-title">
+          <h1>{title}</h1>
+          {note && <p>{note}</p>}
+        </div>
+      </header>
+      {children}
+    </>
   );
 }
 

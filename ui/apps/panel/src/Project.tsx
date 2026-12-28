@@ -1,8 +1,8 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { api, type ProjectSummary } from "./api";
-import { ProjectMark } from "./App";
+import { saidOf } from "./App";
 import { Avatar } from "./Avatar";
 import { Backlog } from "./Backlog";
 import { Board } from "./Board";
@@ -10,8 +10,8 @@ import { capText } from "./caps";
 import { Chat } from "./Chat";
 import { DecisionPage, Decisions } from "./Decisions";
 import { Docs } from "./Docs";
-import { groupOf } from "./groups";
-import { at, est, fmt, t, tx, usd } from "./i18n";
+import { saysOf } from "./groups";
+import { at, fmt, t, tx } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { roleName, stageRole } from "./people";
 import { PlanPage } from "./Plan";
@@ -42,12 +42,7 @@ const TAB_ICON: Record<Tab, IconName> = {
 
 export function ProjectView(props: { id: number; tab: Tab; decision?: number; doc?: number; task?: number; request?: number }) {
   const { id, tab, decision, doc, task, request } = props;
-  const client = useQueryClient();
   const projects = useQuery({ queryKey: ["projects"], queryFn: api.projects });
-  const archive = useMutation({
-    mutationFn: (on: boolean) => api.setArchived(id, on),
-    onSettled: () => client.invalidateQueries({ queryKey: ["projects"] }),
-  });
   const p = projects.data?.find((x) => x.id === id);
   // In a narrow window the row of tabs scrolls: the open one is always in sight.
   // In braces: what an effect returns is run when it ends, and newer browsers return a promise here.
@@ -63,26 +58,10 @@ export function ProjectView(props: { id: number; tab: Tab; decision?: number; do
     <section className="project-view">
       <header className="project-head">
         <div className="project-title">
-          <ProjectMark name={p.name} />
-          <div>
-            <h1>{p.name}</h1>
-            {p.description && (
-              <p className="muted" title={p.description}>
-                {p.description}
-              </p>
-            )}
-          </div>
+          <h1>{p.name}</h1>
+          {p.description && <p title={p.description}>{p.description}</p>}
         </div>
         <ProjectStatus p={p} />
-        <button
-          className="icon"
-          title={p.archived ? t("project.unarchive") : t("project.archive")}
-          aria-label={p.archived ? t("project.unarchive") : t("project.archive")}
-          disabled={archive.isPending}
-          onClick={() => archive.mutate(!p.archived)}
-        >
-          <Icon name="archive" size={17} />
-        </button>
       </header>
       <nav className="tabs" role="tablist">
         {TABS.map(({ group, tabs }) => (
@@ -120,128 +99,143 @@ export function ProjectView(props: { id: number; tab: Tab; decision?: number; do
   );
 }
 
-/** What is happening in the project now: its state, who works, its mode, and what it spends against its caps. */
+/** What is happening in the project now, who works, and the two things that change it: how it decides and whether it goes on. */
 function ProjectStatus({ p }: { p: ProjectSummary }) {
   const id = p.id;
   useUsageVersion(id);
   const client = useQueryClient();
   const tasks = useQuery({ queryKey: ["tasks", id], queryFn: () => api.tasks(id) });
-  const settings = useQuery({ queryKey: ["settings", id], queryFn: () => api.settings(id) });
   const usage = useQuery({ queryKey: ["usage", id], queryFn: () => api.usage(id), refetchInterval: 30_000 });
-  const caps = useQuery({ queryKey: ["caps", id], queryFn: () => api.caps(id) });
   const now = useQuery({ queryKey: ["usage-now"], queryFn: api.usageNow, refetchInterval: 30_000 });
   const autorun = useMutation({
     mutationFn: (on: boolean) => api.setAutorun(id, on),
     onSettled: () => client.invalidateQueries({ queryKey: ["projects"] }),
   });
-  const mode = useMutation({
-    mutationFn: (m: "auto" | "manual") => api.putSetting("project.mode", m, id),
-    onSettled: () => client.invalidateQueries({ queryKey: ["settings"] }),
-  });
-  const current = (settings.data?.find((s) => s.key === "project.mode")?.value as "auto" | "manual" | undefined) ?? "auto";
-  const working = (tasks.data ?? []).filter((x) => x.state === "working");
-  const group = groupOf(p);
+  const { says } = saysOf(p);
   const limit = now.data?.providers.find((x) => x.limit)?.limit;
   const over = usage.data ? Object.values(usage.data).find((w) => w.over)?.over : undefined;
-  const state = group === "archived" ? "idle" : group;
-  const stateHint = limit
-    ? fmt("status.limitHeld", { provider: "Claude", when: at(limit.until) })
-    : state === "needs"
-      ? t("status.needsHint")
-      : "";
+  const params = { projectId: String(id) };
   const crew = [
     ...(p.lead_busy ? [{ key: "lead", role: "lead" as const, title: `${roleName("lead")}: ${t("chat.thinking")}` }] : []),
-    ...working.map((x) => {
-      const role = stageRole(x.stage) ?? "starling";
-      return { key: `t${x.id}`, role, title: `${roleName(role)}: #${x.id} ${x.title}, ${tx(`stage.${x.stage}`)}` };
-    }),
+    ...(tasks.data ?? [])
+      .filter((x) => x.state === "working")
+      .map((x) => {
+        const role = stageRole(x.stage) ?? "starling";
+        return { key: `t${x.id}`, role, title: `${roleName(role)}: ${x.title}, ${tx(`stage.${x.stage}`)}` };
+      }),
   ];
-  const capsLine = caps.data
-    ? fmt("status.caps", { five: Math.round(caps.data.five_hour.pct), week: Math.round(caps.data.weekly.pct) })
-    : "";
   const pill = (
     <>
-      <span className="dot" />
-      {tx(`status.${state}`)}
+      <span className="dot" /> {saidOf(p)}
     </>
   );
+  const way = says === "asks" || says === "proposed" ? "decisions" : says === "stuck" ? "board" : null;
   return (
     <div className="status-strip">
-      {state === "needs" ? (
-        <Link
-          className={`status-pill status ${state}`}
-          title={stateHint}
-          to="/p/$projectId/$tab"
-          params={{ projectId: String(id), tab: "decisions" }}
-          resetScroll={false}
-        >
+      {way ? (
+        <Link className={`status-pill ${says}`} to="/p/$projectId/$tab" params={{ ...params, tab: way }} resetScroll={false}>
           {pill}
         </Link>
       ) : (
-        <span className={`status-pill status ${state}`} title={stateHint || undefined}>
+        <span className={`status-pill ${says}`} title={limit ? fmt("status.limitHeld", { provider: "Claude", when: at(limit.until) }) : undefined}>
           {pill}
         </span>
       )}
       {crew.length > 0 && (
         <span className="crew-now" aria-label={t("status.starlings")}>
-          {crew.map((c) => (
+          {crew.slice(0, 5).map((c) => (
             <span key={c.key} title={c.title}>
-              <Avatar role={c.role} size={24} busy />
+              <Avatar role={c.role} size={26} busy />
             </span>
           ))}
+          {crew.length > 5 && <span className="crew-more">+{crew.length - 5}</span>}
         </span>
       )}
-      <span className="segmented mode" role="radiogroup" aria-label={t("mode.label")} title={current === "auto" ? t("mode.autoHint") : t("mode.manualHint")}>
+      {over && (
+        <Link
+          className="status-pill stuck"
+          title={capText({ window: over.window, used: Math.floor(over.used_pct), cap: Math.round(over.cap_pct), resumesAt: over.resumes_at })}
+          to="/p/$projectId/$tab"
+          params={{ ...params, tab: "usage" }}
+        >
+          {t("caps.reached")}
+        </Link>
+      )}
+      {p.archived ? null : !p.folder ? (
+        <Link className="status-pill" to="/p/$projectId/$tab" params={{ ...params, tab: "chat" }}>
+          {t("project.noFolder")}
+        </Link>
+      ) : p.autorun ? (
+        <button title={t("status.teamOn")} disabled={autorun.isPending} onClick={() => autorun.mutate(false)}>
+          <Icon name="pause" size={15} /> {t("project.pause")}
+        </button>
+      ) : (
+        <button className="primary" title={t("status.teamOff")} disabled={autorun.isPending} onClick={() => autorun.mutate(true)}>
+          <Icon name="play" size={15} /> {t("project.resume")}
+        </button>
+      )}
+      <ProjectMenu p={p} />
+    </div>
+  );
+}
+
+/** How the team decides, with what each way means, and putting the project away. */
+function ProjectMenu({ p }: { p: ProjectSummary }) {
+  const client = useQueryClient();
+  const settings = useQuery({ queryKey: ["settings", p.id], queryFn: () => api.settings(p.id) });
+  const box = useRef<HTMLDivElement>(null);
+  const mode = useMutation({
+    mutationFn: (m: "auto" | "manual") => api.putSetting("project.mode", m, p.id),
+    onSettled: () => client.invalidateQueries({ queryKey: ["settings"] }),
+  });
+  const archive = useMutation({
+    mutationFn: (on: boolean) => api.setArchived(p.id, on),
+    onSettled: () => client.invalidateQueries({ queryKey: ["projects"] }),
+  });
+  const current = (settings.data?.find((s) => s.key === "project.mode")?.value as "auto" | "manual" | undefined) ?? "auto";
+  const done = () => box.current?.hidePopover?.();
+  if (p.archived)
+    return (
+      <button className="primary" disabled={archive.isPending} onClick={() => archive.mutate(false)}>
+        <Icon name="archive" size={15} /> {t("project.unarchive")}
+      </button>
+    );
+  return (
+    <>
+      <button className="menu-anchor" popoverTarget="project-menu" title={t("mode.label")}>
+        <Icon name={current === "auto" ? "bolt" : "hand"} size={15} /> {t(`mode.${current}`)} <Icon name="down" size={14} />
+      </button>
+      <div id="project-menu" popover="auto" ref={box} className="menu" role="radiogroup" aria-label={t("mode.label")}>
         {(["auto", "manual"] as const).map((m) => (
           <button
             key={m}
             role="radio"
             aria-checked={current === m}
-            className={current === m ? "on" : ""}
-            disabled={mode.isPending}
-            onClick={() => current !== m && mode.mutate(m)}
+            className={`pick ${current === m ? "on" : ""}`}
+            onClick={() => {
+              if (current !== m) mode.mutate(m);
+              done();
+            }}
           >
-            <Icon name={m === "auto" ? "bolt" : "hand"} />
-            {m === "auto" ? t("mode.auto") : t("mode.manual")}
+            <b>
+              <Icon name={m === "auto" ? "bolt" : "hand"} size={15} /> {t(`mode.${m}`)}
+            </b>
+            <span>{t(`mode.${m}Hint`)}</span>
           </button>
         ))}
-      </span>
-      {!p.folder ? (
-        <span className="muted small-text">{t("project.noFolder")}</span>
-      ) : p.autorun ? (
-        <button className="small" title={t("status.teamOn")} disabled={autorun.isPending} onClick={() => autorun.mutate(false)}>
-          <Icon name="pause" size={15} /> {t("project.pause")}
-        </button>
-      ) : (
-        <button className="small primary" title={t("status.teamOff")} disabled={autorun.isPending} onClick={() => autorun.mutate(true)}>
-          <Icon name="play" size={15} /> {t("project.resume")}
-        </button>
-      )}
-      {over ? (
-        <span
-          className="chip bad"
-          title={capText({ window: over.window, used: Math.floor(over.used_pct), cap: Math.round(over.cap_pct), resumesAt: over.resumes_at })}
+        <button
+          className="pick"
+          onClick={() => {
+            archive.mutate(true);
+            done();
+          }}
         >
-          {t("caps.reached")}
-        </span>
-      ) : (
-        usage.data && (
-          <Link
-            className="usage-line"
-            title={`${t("status.money.hint")} ${capsLine}`}
-            to="/p/$projectId/$tab"
-            params={{ projectId: String(id), tab: "usage" }}
-            resetScroll={false}
-          >
-            <span>
-              <span className="muted">{t("status.paid")}</span> <b>{usd(usage.data.weekly.project_paid_usd)}</b>
-            </span>
-            <span>
-              <span className="muted">{t("status.saved")}</span> <b>{est(usage.data.weekly.project_usd - usage.data.weekly.project_paid_usd)}</b>
-            </span>
-          </Link>
-        )
-      )}
-    </div>
+          <b>
+            <Icon name="archive" size={15} /> {t("project.archive")}
+          </b>
+          <span>{t("project.archiveHint")}</span>
+        </button>
+      </div>
+    </>
   );
 }
