@@ -50,7 +50,10 @@ export function ProjectView(props: { id: number; tab: Tab; decision?: number; do
   });
   const p = projects.data?.find((x) => x.id === id);
   // In a narrow window the row of tabs scrolls: the open one is always in sight.
-  useEffect(() => document.querySelector(".tab.active")?.scrollIntoView?.({ block: "nearest", inline: "center" }), [tab, !p]);
+  // In braces: what an effect returns is run when it ends, and newer browsers return a promise here.
+  useEffect(() => {
+    document.querySelector(".tab.active")?.scrollIntoView?.({ block: "nearest", inline: "center" });
+  }, [tab, !p]);
   if (!p) return <div className="empty-state">{projects.isPending ? null : t("app.pick")}</div>;
   const counts: Partial<Record<Tab, number>> = {
     decisions: p.pending_decisions,

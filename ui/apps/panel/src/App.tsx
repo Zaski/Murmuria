@@ -19,7 +19,9 @@ export function Layout({ children }: { children: ReactNode }) {
   const { projectId } = useParams({ strict: false }) as { projectId?: string };
   usePaint(projectId ? Number(projectId) : undefined);
   // On a narrow window the project list is a drawer: going somewhere closes it.
-  useEffect(() => setNav(false), [path]);
+  useEffect(() => {
+    setNav(false);
+  }, [path]);
   return (
     <div className={`shell ${nav ? "nav-open" : ""}`}>
       <TopBar usage={usage.data} nav={nav} onNav={() => setNav(!nav)} />

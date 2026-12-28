@@ -28,7 +28,9 @@ export function tone(m: Pick<Message, "author" | "kind" | "body">): Tone {
 function useDraft(project: number) {
   const key = `murmuria.draft.${project}`;
   const [text, setText] = useState(() => localStorage.getItem(key) ?? "");
-  useEffect(() => setText(localStorage.getItem(key) ?? ""), [key]);
+  useEffect(() => {
+    setText(localStorage.getItem(key) ?? "");
+  }, [key]);
   const change = (v: string) => {
     setText(v);
     if (v) localStorage.setItem(key, v);
