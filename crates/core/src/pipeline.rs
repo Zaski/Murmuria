@@ -296,6 +296,10 @@ pub trait Worker: Send + Sync + 'static {
     fn arbitrate(&self, _input: ArbitrateInput) -> WorkFuture<'_, ArbitrateOut> {
         Box::pin(async { Err(CallError::NotInstalled) })
     }
+    /// Communication's writer puts a piece in the owner's words ([`crate::writer`]): no tools, in an empty folder.
+    fn write(&self, _input: crate::writer::WriteCall) -> WorkFuture<'_, Reply> {
+        Box::pin(async { Err(CallError::NotInstalled) })
+    }
     /// Vigía judges a piece of work against the owner's vetoes of work ([`crate::vigia_judge`]): no tools, in an
     /// empty folder, on the model the call names. A worker without one says the CLI is missing, which blocks.
     fn vigia(&self, _input: crate::vigia_judge::JudgeCall) -> WorkFuture<'_, Reply> {
@@ -807,6 +811,70 @@ fn field(v: &Value, k: &str) -> String {
     v[k].as_str().unwrap_or_default().trim().to_owned()
 }
 
+/// A call that works from its message alone.
+struct TextCall<'a> {
+    role: &'static str,
+    project: i64,
+    task: Option<i64>,
+    model: &'a str,
+    effort: &'a str,
+    /// An empty folder.
+    cwd: &'a Path,
+    schema: Value,
+    message: Sealed,
+}
+
+impl ClaudeWorker {
+    /// A call with no tool at all.
+    async fn text_call(&self, c: TextCall<'_>) -> Result<Reply, CallError> {
+        let mut deny: Vec<&str> = NEVER.to_vec();
+        deny.extend(INSTALLERS);
+        deny.extend([
+            "Edit",
+            "Write",
+            "MultiEdit",
+            "NotebookEdit",
+            "Bash",
+            "Read",
+            "Glob",
+            "Grep",
+        ]);
+        let args = vec![
+            "--tools".into(),
+            String::new(),
+            "--disallowedTools".into(),
+            deny.join(","),
+        ];
+        let _ = std::fs::create_dir_all(c.cwd);
+        crate::runner::run_agent(
+            &self.models,
+            crate::runner::AgentCall {
+                scope: crate::runner::Scope::Project(c.project),
+                role: c.role,
+                exe: self.exe.as_deref(),
+                cwd: c.cwd,
+                model: c.model,
+                effort: c.effort,
+                schema: Some(detect::with_result(c.schema, false)),
+                args,
+                message: c.message,
+                what: match c.task {
+                    Some(t) => format!("{} for task {t}", c.role),
+                    None => c.role.into(),
+                },
+                timeout: self.review_timeout,
+                trace: true,
+                idle_timeout: Some(self.idle_timeout),
+                track: c.task.map(|t| (&self.procs, t)),
+                env: vec![],
+                log: c.task.map(crate::runner::task_log),
+                text_only: true,
+            },
+        )
+        .await
+    }
+}
+
 impl Worker for ClaudeWorker {
     fn head(&self, i: HeadInput) -> WorkFuture<'_, HeadOut> {
         Box::pin(async move {
@@ -1152,51 +1220,33 @@ impl Worker for ClaudeWorker {
 
     fn vigia(&self, c: crate::vigia_judge::JudgeCall) -> WorkFuture<'_, Reply> {
         Box::pin(async move {
-            // No tool at all: Vigía judges the text it is given and nothing else.
-            let mut deny: Vec<&str> = NEVER.to_vec();
-            deny.extend(INSTALLERS);
-            deny.extend([
-                "Edit",
-                "Write",
-                "MultiEdit",
-                "NotebookEdit",
-                "Bash",
-                "Read",
-                "Glob",
-                "Grep",
-            ]);
-            let args = vec![
-                "--tools".into(),
-                String::new(),
-                "--disallowedTools".into(),
-                deny.join(","),
-            ];
-            let _ = std::fs::create_dir_all(&c.cwd);
-            crate::runner::run_agent(
-                &self.models,
-                crate::runner::AgentCall {
-                    scope: crate::runner::Scope::Project(c.project),
-                    role: "vigia",
-                    exe: self.exe.as_deref(),
-                    cwd: &c.cwd,
-                    model: &c.model,
-                    effort: &c.effort,
-                    schema: Some(detect::with_result(crate::vigia_judge::schema(), false)),
-                    args,
-                    message: crate::vigia_judge::message(&c.input),
-                    what: match c.task {
-                        Some(t) => format!("vigia for task {t}"),
-                        None => "vigia".into(),
-                    },
-                    timeout: self.review_timeout,
-                    trace: true,
-                    idle_timeout: Some(self.idle_timeout),
-                    track: c.task.map(|t| (&self.procs, t)),
-                    env: vec![],
-                    log: c.task.map(crate::runner::task_log),
-                    text_only: true,
-                },
-            )
+            // Vigía judges the text it is given and nothing else.
+            self.text_call(TextCall {
+                role: "vigia",
+                project: c.project,
+                task: c.task,
+                model: &c.model,
+                effort: &c.effort,
+                cwd: &c.cwd,
+                schema: crate::vigia_judge::schema(),
+                message: crate::vigia_judge::message(&c.input),
+            })
+            .await
+        })
+    }
+
+    fn write(&self, c: crate::writer::WriteCall) -> WorkFuture<'_, Reply> {
+        Box::pin(async move {
+            self.text_call(TextCall {
+                role: crate::writer::ROLE,
+                project: c.sheet.piece.project,
+                task: Some(c.sheet.piece.task),
+                model: &c.model,
+                effort: &c.effort,
+                cwd: &c.cwd,
+                schema: crate::writer::schema(&c.sheet),
+                message: crate::writer::message(&c.sheet),
+            })
             .await
         })
     }
@@ -3719,7 +3769,7 @@ pub(crate) async fn record<S: crate::api::Store>(
 }
 
 /// The note of a run that ended in an error other than a stall, short enough for the task's history.
-fn error_note(e: &CallError) -> String {
+pub(crate) fn error_note(e: &CallError) -> String {
     e.text().trim().chars().take(300).collect()
 }
 
@@ -4024,7 +4074,7 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
     st.emit("tasks", task.project_id, json!({"task": task}));
     st.emit("projects", task.project_id, json!({}));
     let result = work(st, p, task.clone()).await;
-    let title = notice_part(&task.title);
+    let title = crate::writer::shown_title(&task);
     match result {
         Ok(Done {
             summary,
@@ -4054,17 +4104,10 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
                 }
                 // A piece whose work is on the base branch now.
                 (None, Some(i)) => {
-                    task_notice(
-                        st,
-                        p.id,
-                        id,
-                        format!(
-                            "task_integrated|{id}|{title}|{}|{}",
-                            i.short(),
-                            u8::from(i.pushed)
-                        ),
-                        &summary,
-                    )
+                    let (commit, pushed) = (i.short(), u8::from(i.pushed));
+                    crate::writer::tell_finished(st, &task, |title| {
+                        format!("task_integrated|{id}|{title}|{commit}|{pushed}")
+                    })
                     .await;
                     // Its request's plan releases the heads whose work is over.
                     crate::direction::after_task(st, id).await;
@@ -4073,13 +4116,9 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
                     crate::integrate::clean_up(st, p, &task).await;
                 }
                 (None, None) => {
-                    task_notice(
-                        st,
-                        p.id,
-                        id,
-                        format!("task_done|{id}|{title}|{branch}"),
-                        &summary,
-                    )
+                    crate::writer::tell_finished(st, &task, |title| {
+                        format!("task_done|{id}|{title}|{branch}")
+                    })
                     .await;
                     crate::direction::after_task(st, id).await;
                 }
@@ -4091,6 +4130,7 @@ async fn run_task<S: crate::api::Store>(st: &crate::api::AppState<S>, p: &Projec
                 st.emit(kind, p.id, json!({}));
             }
             st.pipeline.kick();
+            crate::writer::write(st, id).await;
         }
         // The piece's head asked other departments: their pieces go to the queue, and it waits for them.
         Err(Stop::Asked) => {
@@ -4697,6 +4737,15 @@ async fn work<S: crate::api::Store>(
             return Err(stop);
         }
         let _ = st.store.add_task_event(task.id, "vetoed", &why).await;
+        // Vigía sends the order back to the head that wrote it.
+        let fields = json!({"verdict": "changes", "serious": 1, "minor": 0, "noticeable": "no",
+            "round": task.review_round + 1});
+        let head = Who::Head(task.department.clone());
+        let m = Msg::new(p.id, Kind::Review, Who::Security, head, fields)
+            .task(task.id)
+            .request(task.request_id)
+            .saying(&why);
+        let _ = st.store.send(m).await;
         return Err(Stop::Blocked(why));
     }
     // Every order of a piece works in the piece's worktree, on its branch, so each sees what the ones before did.

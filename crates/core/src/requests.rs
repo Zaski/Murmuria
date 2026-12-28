@@ -1211,7 +1211,7 @@ pub(crate) async fn insert_request(
     )
     .request(Some(id))
     .saying(&f.original);
-    protocol::put(&mut **tx, &asked).await?;
+    protocol::put(tx, &asked).await?;
     for term in used {
         let added = sqlx::query(
             "INSERT OR IGNORE INTO request_terms(request_id, glossary_id)

@@ -288,14 +288,14 @@ pub async fn plan_for_task<S: Store>(st: &AppState<S>, call: Call<'_>, task: i64
         return plan;
     };
     let events = st.store.task_events(task).await.unwrap_or_default();
-    let said: Vec<&str> = events
+    let kept: Vec<&str> = events
         .iter()
         .filter(|e| e.kind == SKIP_EVENT && e.created_at >= since)
         .map(|e| e.note.as_str())
         .collect();
     for (way, why) in skipped {
         let note = format!("{}|{why}", way.as_str());
-        if !said.contains(&note.as_str())
+        if !kept.contains(&note.as_str())
             && let Err(e) = st.store.add_task_event(task, SKIP_EVENT, &note).await
         {
             crate::steps::note(format!("task {task}: skipped way not kept: {e}"));

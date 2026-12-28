@@ -332,10 +332,10 @@ pub enum Needs {
     Text,
 }
 
-/// The roles that work from their prompt alone: the coach. Every other role uses tools.
+/// The roles that work from their prompt alone: the coach and the writer. Every other role uses tools.
 pub fn role_needs(role: &str) -> Needs {
     match role {
-        "coach" => Needs::Text,
+        "coach" | crate::writer::ROLE => Needs::Text,
         _ => Needs::Tools,
     }
 }
@@ -498,6 +498,7 @@ mod tests {
         assert_eq!(role_needs("briefer"), Needs::Tools, "no such role any more");
         assert_eq!(role_needs("head"), Needs::Tools);
         assert_eq!(role_needs("coach"), Needs::Text);
+        assert_eq!(role_needs("writer"), Needs::Text);
         assert_eq!(role_needs("starling"), Needs::Tools);
         assert_eq!(role_needs("lead"), Needs::Tools);
         for (v, tools, text) in [

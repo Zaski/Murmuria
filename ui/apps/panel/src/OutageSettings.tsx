@@ -15,7 +15,7 @@ const WAYS = ["wait", "local", "provider", "extra"] as const;
 type Way = (typeof WAYS)[number];
 
 /** The roles that can follow the ways, the ones that work on tasks first. */
-const ROLES = ["starling", "head", "direction", "lead", "specialist", "visto", "coach", "vigia", "integrator"] as const;
+const ROLES = ["starling", "head", "direction", "lead", "specialist", "visto", "coach", "writer", "vigia", "integrator"] as const;
 type FollowRole = (typeof ROLES)[number];
 /** How a role looks: Vigía is the lookout's guide. */
 const look = (r: FollowRole): Role => (r === "vigia" ? "lookout" : r);

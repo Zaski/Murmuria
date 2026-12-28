@@ -194,6 +194,7 @@ type ExamineFn = Box<dyn Fn(usize, &ExamineInput) -> Result<ExamineOut, CallErro
 type DebateFn = Box<dyn Fn(usize, &DebateInput) -> Result<DebateOut, CallError> + Send + Sync>;
 type ArbitrateFn =
     Box<dyn Fn(usize, &ArbitrateInput) -> Result<ArbitrateOut, CallError> + Send + Sync>;
+type WriterFn = Box<dyn Fn(&crate::writer::WriteCall) -> Result<Reply, CallError> + Send + Sync>;
 type VigiaFn =
     Box<dyn Fn(usize, &crate::vigia_judge::JudgeCall) -> Result<Reply, CallError> + Send + Sync>;
 
@@ -225,6 +226,8 @@ pub(crate) struct Scripted {
     /// Vigía judging an order against the owner's vetoes of work: no CLI, unless a test says otherwise.
     pub(crate) vigia: VigiaFn,
     pub(crate) vigias: AtomicUsize,
+    /// Communication's writer: no CLI, unless a test says otherwise.
+    pub(crate) writer: WriterFn,
     pub(crate) heads: AtomicUsize,
     pub(crate) reports: AtomicUsize,
     pub(crate) builds: AtomicUsize,
@@ -275,6 +278,7 @@ impl Scripted {
             arbitrations: AtomicUsize::new(0),
             vigia: Box::new(|_, _| Err(CallError::NotInstalled)),
             vigias: AtomicUsize::new(0),
+            writer: Box::new(|_| Err(CallError::NotInstalled)),
             heads: AtomicUsize::new(0),
             reports: AtomicUsize::new(0),
             builds: AtomicUsize::new(0),
@@ -352,6 +356,9 @@ impl Worker for Scripted {
     fn vigia(&self, c: crate::vigia_judge::JudgeCall) -> WorkFuture<'_, Reply> {
         let n = self.vigias.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move { (self.vigia)(n, &c) })
+    }
+    fn write(&self, c: crate::writer::WriteCall) -> WorkFuture<'_, Reply> {
+        Box::pin(async move { (self.writer)(&c) })
     }
 }
 
@@ -1616,6 +1623,51 @@ async fn a_piece_leaves_its_messages_with_fields_and_the_words_decide_nothing() 
                 .all(|m| m.sender == "communication" && m.recipient == "owner")
     );
     assert!(told.iter().any(|m| m.fields.0["about"] == "feature_done"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_owner_reads_a_finished_piece_in_the_writers_words() {
+    let mut worker = Scripted::new(Box::new(writes_tip), Box::new(|_, _| approve()));
+    worker.writer = Box::new(|c| {
+        let p = &c.sheet.piece;
+        let mut said = json!({"result": "finished"});
+        if p.done {
+            said["now"] = json!("La propina ya se calcula | sola.");
+        } else {
+            said["title"] = json!("Propinas");
+            said["summary"] = json!("Verás la propina de cada mesa.");
+            said["orders"] = c
+                .sheet
+                .orders
+                .iter()
+                .map(|(id, _)| json!({"id": id, "title": "Calcular la propina"}))
+                .collect();
+        }
+        Ok(Reply {
+            structured: said,
+            ..Default::default()
+        })
+    });
+    let (st, _repo, p, t, dir) = setup("pipe-writer", worker, "normal").await;
+    let done = settle(&st, t).await;
+    assert_eq!(done.state, "done");
+    let told = notices_of(&st, p, "told|").await;
+    assert_eq!(
+        told,
+        [format!(
+            "told|{t}|Propinas|La propina ya se calcula / sola."
+        )]
+    );
+    assert!(notices_of(&st, p, "task_done|").await.is_empty());
+    let order = first_order(&st, t).await;
+    assert_eq!(order.owner_title, "Calcular la propina");
+    let said = crate::protocol::ProtocolStore::said_about(&st.store, t)
+        .await
+        .unwrap();
+    let last = said.iter().rfind(|m| m.kind == "notice").unwrap();
+    assert_eq!(last.fields.0["written_by"], "writer");
+    assert_eq!(last.fields.0["about"], "feature_done");
     let _ = std::fs::remove_dir_all(dir);
 }
 

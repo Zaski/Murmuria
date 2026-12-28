@@ -86,6 +86,7 @@ const TEAM: { role: Role; key: string; switchable: boolean; department?: string 
   { role: "visto", key: "visto", switchable: false, department: "quality" },
   { role: "integrator", key: "integrator", switchable: false },
   { role: "coach", key: "coach", switchable: false, department: "improvement" },
+  { role: "writer", key: "writer", switchable: false },
 ];
 const EFFORTS = ["auto", "low", "medium", "high", "xhigh", "max"];
 

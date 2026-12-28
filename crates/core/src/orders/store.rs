@@ -359,6 +359,9 @@ async fn last_position(
 /// How many times a piece goes back to its head because an order of it was dropped.
 pub const MAX_REPLANS: i64 = 2;
 
+/// The task event of a piece stopped for what it had cost.
+pub const OVERSPENT: &str = "overspent";
+
 /// An order of a piece as its head reads it when the piece is planned again.
 #[derive(Debug, Clone, Default, PartialEq, sqlx::FromRow)]
 pub struct EarlierOrder {
@@ -560,6 +563,15 @@ pub trait OrderStore: Clone + Send + Sync + 'static {
         &self,
         dropped: i64,
         why: &str,
+    ) -> impl Future<Output = Result<Option<Task>, sqlx::Error>> + Send;
+    /// Stop a piece that has cost more than `times` its `forecast` and still has orders to start: in one transaction,
+    /// they are taken back and the piece goes back to its head. None, and nothing changed, when it has not, one of its
+    /// orders is under way, or it was stopped for this before.
+    fn stop_overspent(
+        &self,
+        piece_id: i64,
+        forecast: f64,
+        times: f64,
     ) -> impl Future<Output = Result<Option<Task>, sqlx::Error>> + Send;
     /// End a piece whose latest batch of orders is all done or cancelled, in one transaction: done when at least one
     /// is done (its outcome one line per done order, then one per order left out), else cancelled. Returns it with its
@@ -1074,6 +1086,67 @@ impl OrderStore for Sqlite {
             .bind(now)
             .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
+        Ok(Some(piece))
+    }
+
+    async fn stop_overspent(
+        &self,
+        piece_id: i64,
+        forecast: f64,
+        times: f64,
+    ) -> Result<Option<Task>, sqlx::Error> {
+        let now = now_ms();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let spent: Option<f64> = sqlx::query_scalar(
+            "SELECT (SELECT TOTAL(r.cost_usd) FROM runs r
+                     WHERE r.task_id = p.id OR r.task_id IN (SELECT id FROM tasks WHERE parent_id = p.id))
+             FROM tasks p
+             WHERE p.id = ?1 AND p.stage = 'ordered' AND p.state NOT IN ('done', 'cancelled')
+               AND EXISTS (SELECT 1 FROM tasks o WHERE o.parent_id = p.id AND o.state NOT IN ('done', 'cancelled'))
+               AND NOT EXISTS (SELECT 1 FROM tasks o WHERE o.parent_id = p.id AND o.state = 'working')
+               AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = p.id AND e.kind = ?2)",
+        )
+        .bind(piece_id)
+        .bind(OVERSPENT)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(spent) = spent.filter(|s| *s > forecast * times) else {
+            return Ok(None);
+        };
+        let note =
+            format!("It has cost {spent:.2} dollars, estimated, and {forecast:.2} were expected");
+        sqlx::query(
+            "UPDATE tasks SET state = 'cancelled', stage = 'replanned', outcome = ?2, paused_until = NULL,
+               pause_reason = '', blocked_by_decision = NULL, updated_at = ?3, state_changed_at = ?3
+             WHERE parent_id = ?1 AND state NOT IN ('done', 'cancelled')",
+        )
+        .bind(piece_id)
+        .bind("Planned again with its piece, which cost more than expected")
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        // A piece the owner paused stays paused, and goes to its head when it is resumed.
+        let piece: Task = sqlx::query_as(
+            "UPDATE tasks SET state = CASE WHEN state = 'paused' THEN state ELSE 'todo' END, stage = 'queued',
+               review_round = 0, updated_at = ?2, state_changed_at = ?2
+             WHERE id = ?1 RETURNING *",
+        )
+        .bind(piece_id)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+        for kind in [OVERSPENT, "replanned"] {
+            sqlx::query(
+                "INSERT INTO task_events(task_id, kind, note, created_at) VALUES (?, ?, ?, ?)",
+            )
+            .bind(piece_id)
+            .bind(kind)
+            .bind(&note)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         Ok(Some(piece))
     }

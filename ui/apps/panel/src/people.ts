@@ -16,6 +16,7 @@ export type Role =
   | "integrator"
   | "lookout"
   | "coach"
+  | "writer"
   | "user"
   | "claude";
 
@@ -53,6 +54,7 @@ export const ROLES: Record<Role, { hue: number; mark: string; guide?: Guide }> =
   integrator: { hue: 185, mark: "I" },
   lookout: { hue: 330, mark: "V", guide: "vigia" },
   coach: { hue: 80, mark: "S", guide: "silbo" },
+  writer: { hue: 20, mark: "C" },
   user: { hue: 265, mark: "" },
   claude: { hue: 35, mark: "" },
 };

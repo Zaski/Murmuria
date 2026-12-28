@@ -66,7 +66,7 @@ describe("model choices", () => {
   });
 
   it("adds a connected provider's offered models for the coach", () => {
-    for (const role of ["coach"]) {
+    for (const role of ["coach", "writer"]) {
       const v = values(modelOptions(list, role, "sonnet"));
       expect(v).toContain("openai:gpt-5");
       expect(v).not.toContain("openai:gpt-5-mini");

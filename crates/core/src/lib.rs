@@ -43,3 +43,4 @@ pub mod vigia;
 pub mod vigia_judge;
 pub mod visto;
 pub mod work;
+pub mod writer;

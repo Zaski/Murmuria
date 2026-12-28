@@ -513,7 +513,7 @@ pub async fn tell_pause(
 /// What a notice is about and where the owner sees more, by the code its body starts with.
 pub fn notice(body: &str) -> (&'static str, &'static str) {
     match body.split('|').next().unwrap_or_default() {
-        "task_done" => ("feature_done", "board"),
+        "task_done" | "task_integrated" | "told" => ("feature_done", "board"),
         "question" | "kickoff" | "extra_ask" => ("needs_you", "decisions"),
         "limit" | "lead_limit" | "task_cap" | "lead_cap" | "outage" => ("paused", "usage"),
         "task_blocked" | "integration_failed" | "direction_failed" | "lead_failed"
@@ -537,12 +537,18 @@ pub async fn tell_owner(
     .fetch_optional(&mut *c)
     .await?;
     let (about, screen) = notice(body);
+    // The writer's words go in a notice of their own; every other one is a template.
+    let by = if body.starts_with("told|") {
+        "writer"
+    } else {
+        "template"
+    };
     let mut m = Msg::new(
         project,
         Kind::Notice,
         Who::Communication,
         Who::Owner,
-        json!({"about": about, "written_by": "template", "screen": screen,
+        json!({"about": about, "written_by": by, "screen": screen,
             "language": language.unwrap_or_else(|| "en".into())}),
     )
     .saying(body);

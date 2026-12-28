@@ -133,13 +133,15 @@ pub struct MemberBrief {
     pub draft: String,
 }
 
-/// What a head reads of its piece's earlier orders when one was dropped and it plans the rest. Empty for a piece
-/// planned for the first time.
+/// What a head reads of its piece's earlier orders when one was dropped, or the piece cost far more than expected, and
+/// it plans the rest. Empty for a piece planned for the first time.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Earlier {
     pub done: Vec<String>,
     pub dropped: Vec<String>,
     pub waiting: Vec<String>,
+    /// How far past its forecast the piece went, when that is why it is planned again.
+    pub overspent: String,
 }
 
 /// How much of a done order's outcome its head reads again.
@@ -364,6 +366,13 @@ const EARLIER_SAY: &str = "You planned this piece before, and an order of it was
     piece is finished (documentation, a changelog) goes last. `after` counts only the orders you write now. Write no \
     orders only when the assignment is already done without the dropped work, and say why in summary.";
 
+/// What a head is told when it plans a piece again because it cost far more than expected.
+const OVERSPENT_SAY: &str = "You planned this piece before, and it was stopped because it cost far more than expected: \
+    `overspent` says how much. Each `order_done` is committed in this folder already: never order it again. Each \
+    `order_waiting` never started and was taken back. Plan again with the least that leaves the assignment working: \
+    one order when one is enough, fewer rounds, and nothing that was only nice to have. Write no orders when what is \
+    done already serves, and say in summary what is left out.";
+
 pub fn head_message(i: &HeadInput) -> Sealed {
     let e = Envelope::new(HEAD_ORDERS)
         .system(crate::work::HOW_TO_ASK)
@@ -425,6 +434,8 @@ pub fn head_message(i: &HeadInput) -> Sealed {
         )
         .items("finding", i.findings.iter().map(String::as_str))
         .say_if(!i.earlier.dropped.is_empty(), EARLIER_SAY)
+        .say_if(!i.earlier.overspent.is_empty(), OVERSPENT_SAY)
+        .data_opt("overspent", i.earlier.overspent.as_str())
         .items("order_done", i.earlier.done.iter().map(String::as_str))
         .items(
             "order_dropped",
@@ -574,6 +585,7 @@ pub const HEAD_BLOCKS: &[&str] = &[
     "order_done",
     "order_dropped",
     "order_waiting",
+    "overspent",
     "unusable",
     "retry_reason",
 ];

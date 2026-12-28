@@ -386,7 +386,12 @@ fn cards(f: &Facts) -> Vec<Card> {
             Card {
                 id: p.id,
                 title: first_of(&p.owner_title, &p.title),
-                summary: p.owner_summary.trim().to_owned(),
+                // What it brings, and once it is finished, what the owner has.
+                summary: if p.state == "done" {
+                    first_of(&p.owner_result, &p.owner_summary)
+                } else {
+                    p.owner_summary.trim().to_owned()
+                },
                 objective: p.objective_id,
                 state,
                 reason,

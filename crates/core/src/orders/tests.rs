@@ -406,6 +406,54 @@ async fn a_dropped_order_sends_its_piece_back_to_its_head_for_what_is_missing() 
 }
 
 #[tokio::test]
+async fn a_piece_past_twice_its_forecast_goes_back_to_its_head_once() {
+    let read = Plans::default();
+    let mut worker = replanning(
+        vec![
+            vec![once("One", &[]), once("Docs", &[1])],
+            vec![once("Two", &[]), once("Three", &[1])],
+        ],
+        &read,
+    );
+    let build = worker.build;
+    worker.build = Box::new(move |n, i| {
+        let mut b = build(n, i)?;
+        b.reply.cost_usd = 100.0;
+        Ok(b)
+    });
+    let (st, _repo, _p, t, dir) = setup("orders-overspent", worker, "normal").await;
+    let piece = settle(&st, t).await;
+    assert_eq!(piece.state, "done", "{}", piece.outcome);
+    let orders = orders_of(&st, t).await;
+    // The second plan costs as much again, and goes on: its head has looked already.
+    assert_eq!(
+        ended(&orders),
+        [
+            ("One", "done", "done"),
+            ("Docs", "cancelled", "replanned"),
+            ("Two", "done", "done"),
+            ("Three", "done", "done"),
+        ]
+    );
+    let read = read.lock().unwrap().clone();
+    assert_eq!(read.len(), 2);
+    let second = &read[1];
+    assert!(second.overspent.contains("100"), "{second:?}");
+    assert_eq!(
+        (
+            second.done.len(),
+            second.dropped.len(),
+            second.waiting.len()
+        ),
+        (1, 0, 1)
+    );
+    let events = st.store.task_events(t).await.unwrap();
+    let times = events.iter().filter(|e| e.kind == super::store::OVERSPENT);
+    assert_eq!(times.count(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn a_piece_whose_work_keeps_being_dropped_goes_on_without_it_and_writes_it_down() {
     let read = Plans::default();
     let worker = replanning(
@@ -487,6 +535,7 @@ fn only_a_head_that_plans_again_reads_of_earlier_orders_and_may_write_none() {
             done: vec!["W-1.1 One: did it".into()],
             dropped: vec!["W-1.2 Two".into()],
             waiting: vec!["W-1.3 Three".into()],
+            ..Default::default()
         },
         ..Default::default()
     };

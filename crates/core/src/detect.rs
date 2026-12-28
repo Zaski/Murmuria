@@ -354,9 +354,7 @@ mod tests {
 
     /// A change with a marker on a context line (already in the file) and a finished added line.
     fn diff() -> String {
-        format!(
-            "diff --git a/tip.rs b/tip.rs\n--- a/tip.rs\n+++ b/tip.rs\n@@ -1,2 +1,3 @@\n // old note\n+fn tip(x: f64) -> f64 {{ x * 0.1 }}\n"
-        )
+        "diff --git a/tip.rs b/tip.rs\n--- a/tip.rs\n+++ b/tip.rs\n@@ -1,2 +1,3 @@\n // old note\n+fn tip(x: f64) -> f64 { x * 0.1 }\n".to_owned()
     }
 
     #[test]

@@ -14,7 +14,7 @@ export function modelName(model: string): string {
 }
 
 /** The roles that work from their prompt alone, so a provider without tools may take them. */
-export const TEXT_ROLES = ["coach"];
+export const TEXT_ROLES = ["coach", "writer"];
 
 /** Claude's models, for a select drawn before the registry has loaded. */
 const CLAUDE = ["fable", "opus", "sonnet", "haiku"];

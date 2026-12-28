@@ -260,7 +260,8 @@ pub(crate) fn dropped_ref(order: i64) -> String {
     format!("refs/murmuria/dropped/{order}")
 }
 
-/// What the head of a piece planned again reads of its earlier orders: nothing unless its last batch had a dropped one.
+/// What the head of a piece planned again reads of its earlier orders: nothing unless its last batch had a dropped one
+/// or was stopped for what the piece had cost.
 async fn earlier<S: Store>(
     st: &AppState<S>,
     piece: i64,
@@ -281,7 +282,15 @@ async fn earlier<S: Store>(
         .collect();
     let mut read = prompt::Earlier::default();
     if dropped.is_empty() {
-        return (read, dropped);
+        if !orders.iter().any(|o| o.batch == last && o.taken_back()) {
+            return (read, dropped);
+        }
+        let events = st.store.task_events(piece).await.unwrap_or_default();
+        read.overspent = events
+            .into_iter()
+            .rfind(|e| e.kind == store::OVERSPENT)
+            .map(|e| e.note)
+            .unwrap_or_default();
     }
     for o in &dropped {
         let kept = dropped_ref(o.task_id);
@@ -435,7 +444,7 @@ async fn head_stage<S: Store>(
         .map(|f| f.text)
         .collect();
     let (earlier, dropped) = earlier(st, piece.id, &cwd).await;
-    let replanning = !dropped.is_empty();
+    let replanning = !dropped.is_empty() || !earlier.overspent.is_empty();
     let manual = setting(eff, "project.mode").as_str() == Some("manual");
     let phase = crate::phase::Phase::of(eff, &piece);
     let trail = st.store.ask_trail(piece.id).await.unwrap_or_default();
@@ -628,10 +637,52 @@ async fn head_stage<S: Store>(
     }
 }
 
+/// Past this many times what a piece of its size costs, it stops and its head plans the rest again.
+const OVERSPENT_TIMES: f64 = 2.0;
+
+/// Stop a piece that has cost far more than expected with orders still to do: its head plans the least that finishes
+/// it. Once per piece, so a piece that is simply large goes on after its head has looked again.
+async fn rein_in<S: Store>(st: &AppState<S>, piece_id: i64) -> bool {
+    let Ok(Some(piece)) = st.store.task(piece_id).await else {
+        return false;
+    };
+    let samples = st
+        .store
+        .size_costs(piece.project_id)
+        .await
+        .unwrap_or_default();
+    let forecast = crate::direction::plan::median_costs(&samples)
+        .of(&piece.size)
+        .usd;
+    match st
+        .store
+        .stop_overspent(piece_id, forecast, OVERSPENT_TIMES)
+        .await
+    {
+        Ok(Some(piece)) => {
+            crate::steps::note(format!(
+                "task {piece_id}: past {OVERSPENT_TIMES} times its forecast, goes back to its head"
+            ));
+            st.emit("tasks", piece.project_id, json!({"task": piece}));
+            st.emit("projects", piece.project_id, json!({}));
+            st.pipeline.kick();
+            true
+        }
+        Ok(None) => false,
+        Err(e) => {
+            crate::steps::note(format!("task {piece_id}: its cost not checked: {e}"));
+            false
+        }
+    }
+}
+
 /// After an order ends (done, cancelled or deleted): when it was the last open one of its piece, the piece goes back
 /// to the queue to be integrated, or, with nothing to integrate, it is done (or cancelled), posts its one notice and
 /// its request's plan hears of it.
 pub(crate) async fn after_order<S: Store>(st: &AppState<S>, piece_id: i64) {
+    if rein_in(st, piece_id).await {
+        return;
+    }
     let touches = crate::integrate::to_integrate(st, piece_id).await;
     let finished = match st.store.finish_piece(piece_id, touches.as_deref()).await {
         Ok(f) => f,
@@ -667,17 +718,9 @@ pub(crate) async fn after_order<S: Store>(st: &AppState<S>, piece_id: i64) {
         crate::integrate::leftovers(st, piece.id).await;
     }
     if piece.state == "done" {
-        pipeline::task_notice(
-            st,
-            piece.project_id,
-            piece.id,
-            format!(
-                "task_done|{}|{}|{branch}",
-                piece.id,
-                pipeline::notice_part(&piece.title)
-            ),
-            &piece.outcome,
-        )
+        crate::writer::tell_finished(st, &piece, |title| {
+            format!("task_done|{}|{title}|{branch}", piece.id)
+        })
         .await;
     }
     crate::direction::after_task(st, piece.id).await;

@@ -57,6 +57,11 @@ export function noticeText(m: Pick<Message, "body">): string {
       const [, title, , pushed] = rest;
       return fmt(pushed === "1" ? "notice.task_integrated_pushed" : "notice.task_integrated", { title: title ?? "" });
     }
+    // `told|<task>|<title>|<what the owner has now>`, in the words of Communication's writer.
+    case "told": {
+      const [, title, ...said] = rest;
+      return fmt("notice.told", { title: title ?? "", said: said.join("|") });
+    }
     case "integration_failed": {
       const [, kind, ...title] = rest;
       const known = ["conflict", "checks", "vigia"].includes(kind ?? "");
@@ -198,6 +203,7 @@ export function noticeTarget(m: Pick<Message, "body">): NoticeTarget {
   };
   switch (code) {
     case "task_done":
+    case "told":
     case "task_integrated":
     case "integration_failed":
     case "task_blocked":

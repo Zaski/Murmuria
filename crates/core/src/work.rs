@@ -88,6 +88,8 @@ pub struct Task {
     /// Its title and what the owner gets from it, in the owner's words; empty when nobody wrote them.
     pub owner_title: String,
     pub owner_summary: String,
+    /// What the owner has now that it is finished, in the owner's words.
+    pub owner_result: String,
     pub objective_id: Option<i64>,
     /// How much it is worth to the owner: high, medium, low or empty.
     pub value: String,
@@ -772,9 +774,9 @@ async fn tell_question(
     .request(d.request_id)
     .saying(&d.title);
     m.task = task;
-    protocol::put(&mut **tx, &m).await?;
+    protocol::put(tx, &m).await?;
     if let Some(chosen) = d.decided {
-        tell_answer(&mut **tx, project, id, to, chosen as i64 + 1).await?;
+        tell_answer(tx, project, id, to, chosen as i64 + 1).await?;
     }
     Ok(())
 }

@@ -58,6 +58,7 @@ pub trait Store:
     + crate::phase::PhaseStore
     + crate::cards::CardStore
     + crate::protocol::ProtocolStore
+    + crate::writer::WriterStore
 {
 }
 impl<
@@ -79,7 +80,8 @@ impl<
         + crate::outage::ExtraStore
         + crate::phase::PhaseStore
         + crate::cards::CardStore
-        + crate::protocol::ProtocolStore,
+        + crate::protocol::ProtocolStore
+        + crate::writer::WriterStore,
 > Store for T
 {
 }
@@ -1267,13 +1269,11 @@ pub fn lead_brain(all: &[settings::Effective]) -> (String, String) {
 const RECENT_REQUESTS: i64 = 8;
 
 /// The departments Trina is told about and may hint on a point: those working in the project. When none of them
-/// could take a hint (a database that cannot say, or only Customer service and Direction left), the house's stand in,
+/// could take a hint (a database that cannot say, or only those that never switch off left), the house's stand in,
 /// so the hint list in her answer's shape is never empty.
 async fn lead_departments<S: Store>(store: &S, project: i64) -> Vec<(String, String)> {
-    let hintable = |list: &[departments::DepartmentView]| {
-        list.iter()
-            .any(|d| !requests::NOT_HINTED.contains(&d.key.as_str()))
-    };
+    let hintable =
+        |list: &[departments::DepartmentView]| list.iter().any(|d| d.activation != "always");
     let active: Vec<departments::DepartmentView> = store
         .departments(project, None)
         .await
@@ -7180,15 +7180,14 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(sent["feedback_sent_at"].is_i64());
         let (_, msgs) = call(&app, "GET", &format!("/api/projects/{id}/messages"), None).await;
-        let last = msgs["messages"].as_array().unwrap().last().unwrap()["body"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        assert!(
-            last.contains("General: closer to A")
-                && last.contains("- A ★")
-                && last.contains("- B: thinner lines")
-        );
+        // Trina may have answered already: the feedback is one of the messages, not always the last.
+        let told = msgs["messages"].as_array().unwrap().iter().any(|m| {
+            let body = m["body"].as_str().unwrap_or_default();
+            ["General: closer to A", "- A ★", "- B: thinner lines"]
+                .iter()
+                .all(|part| body.contains(part))
+        });
+        assert!(told, "{msgs}");
         // The next round keeps the group and makes the first one history.
         let (_, d2) = call(
             &app,

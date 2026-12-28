@@ -53,6 +53,7 @@ pub const OUTAGE_ROLES: &[&str] = &[
     "specialist",
     "visto",
     "coach",
+    "writer",
     "vigia",
     "integrator",
 ];
@@ -335,6 +336,17 @@ pub const KNOWN: &[Known] = &[
     Known {
         key: "coach.effort",
         default: || json!("medium"),
+        valid: effort,
+    },
+    Known {
+        // Communication's writer puts each piece in the owner's words (`crate::writer`).
+        key: "writer.model",
+        default: || json!("sonnet"),
+        valid: |v| providers::valid_for(v, Needs::Text),
+    },
+    Known {
+        key: "writer.effort",
+        default: || json!("low"),
         valid: effort,
     },
     Known {
